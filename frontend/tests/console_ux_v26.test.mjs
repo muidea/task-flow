@@ -109,7 +109,11 @@ function createConsoleUxHarness(apiOverrides = {}) {
       querySelectorAll() {
         return [];
       },
-      focus() {},
+      focus() {
+        if (typeof sandbox !== 'undefined' && sandbox?.document) {
+          sandbox.document.activeElement = el;
+        }
+      },
       scrollTo(opts) {
         if (opts && typeof opts.top === 'number') this.scrollTop = opts.top;
       },
@@ -139,7 +143,8 @@ function createConsoleUxHarness(apiOverrides = {}) {
   }
   if (!domById.has('toast-box')) domById.set('toast-box', createEl('div', 'toast-box'));
 
-  const sandbox = {
+  let sandbox;
+  sandbox = {
     console,
     Math,
     Date,
@@ -240,9 +245,13 @@ function createConsoleUxHarness(apiOverrides = {}) {
     appSource +
       `\n;globalThis.__v26 = {
         state,
+        feState,
         api,
         toast: msg => globalThis.__toasts.push(msg),
         switchTab,
+        openLiveConsole,
+        openModal,
+        closeModal,
         syncConsoleImmersiveChrome,
         syncWorkspaceConsoleHeaderMeta,
         setSseBadge,
@@ -273,6 +282,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
 
   return {
     app: sandbox.__v26,
+    doc: sandbox.document,
     domById,
     toasts,
     createEl,
@@ -290,9 +300,15 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.match(indexHtmlRaw, /<button[^>]*id="header-version-badge"[^>]*class="[^"]*\blg:hidden\b/);
   // Sidebar footer auth wrapper carries sb-label so sidebar collapse hides it cleanly
   assert.match(indexHtmlRaw, /<div class="sb-label flex items-center gap-1\.5 min-w-0 flex-1">\s*<div id="conn-badge"/);
-  // Dropdown buttons include ARIA attributes
-  assert.match(indexHtmlRaw, /<button id="wc-ws-manage-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"/);
-  assert.match(indexHtmlRaw, /<button id="wc-more-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"/);
+  assert.match(indexHtmlRaw, /<button id="wc-ws-manage-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-manage-menu"/);
+  assert.match(indexHtmlRaw, /<div id="wc-ws-manage-menu"[^>]*role="menu"[^>]*aria-labelledby="wc-ws-manage-btn"/);
+  assert.match(indexHtmlRaw, /<button id="wc-more-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-more-menu"/);
+  assert.match(indexHtmlRaw, /<div id="wc-more-menu"[^>]*role="menu"[^>]*aria-labelledby="wc-more-btn"/);
+  const stylesCssRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/styles.css'), 'utf8');
+  assert.equal(stylesCssRaw.includes('.acp-status-bar-running'), false);
+  assert.match(stylesCssRaw, /#app-main-content\.console-immersive-main[\s\S]*height:\s*100dvh;[\s\S]*overflow-y:\s*auto;/);
+  assert.match(stylesCssRaw, /#app-main-content\.console-immersive-main\s*>\s*#tab-workspace-console:not\(\.hidden\)[\s\S]*margin-top:\s*0;/);
+  assert.match(stylesCssRaw, /\.fe-media-canvas img\.fit-mode\.svg-no-intrinsic-size/);
 
   // Global header & main have stable IDs for immersive console mode
   assert.match(indexHtmlRaw, /<header[^>]*id="app-global-header"/);
@@ -870,4 +886,159 @@ test('Menus sync aria-expanded and close on Escape, scroll pill clears unread st
   app.updateAcpClockDomOnly();
   assert.match(compactClockEl.textContent, /^\d{2}:\d{2}$/);
   assert.match(normalClockEl.textContent, /^已运行 \d{2}:\d{2}$/);
+});
+
+test('P1/P2 console UX fixes: stalledMins tick, Escape z-order & focus return, async scrollTo, Orchestrator snapSess clear, openLiveConsole feState teardown, and hostEl disabled', async () => {
+  const { app, doc, domById, createEl, dispatchDocEvent, setQsaOverride } = createConsoleUxHarness({
+    sendWorkspaceInput: async () => ({ ok: true }),
+    getWorkspaceRuntime: async () => {
+      throw new Error('runtime fetch fail');
+    },
+    getWorkspaceDetail: async () => ({
+      workspace: { workspace_id: 'WS-1', name: 'Proj', status: 'ACTIVE', assigned_node_id: 'node-1', current_epoch: 1 },
+      tasks: [],
+      items: [],
+    }),
+    getWorkspaceResources: async () => [],
+    getWorkspaceSessionHistory: async () => ({ turns: [] }),
+    getNodes: async () => [],
+  });
+  const ws = { workspace_id: 'WS-1', name: 'Proj', status: 'ACTIVE', assigned_node_id: 'node-1', current_epoch: 1 };
+  app.state.allWorkspaces = [ws];
+
+  // 1. #wc-hosting-badge disabled = !degraded
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    wsStatus: 'ACTIVE',
+    epoch: 1,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    ssePhase: 'connected',
+    sseTone: 'emerald',
+    sseLabel: 'SSE 实时连接中',
+    detail: { workspace: ws, items: [{ item_id: 'ITM-1', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'main' } }] },
+    snapshot: {
+      node_id: 'node-1',
+      sessions: [
+        {
+          session_key: 'main',
+          status: 'IDLE',
+          current_model: 'gemini-4-neon',
+          current_thought_level: 'high',
+          available_thought_levels: [{ value: 'high', name: 'High' }],
+        },
+      ],
+    },
+    turnsBySession: {
+      main: {
+        turnOrder: [1],
+        turns: { 1: { turnIndex: 1, completed: false, startedAt: Date.now() - 200_000, lastEventAt: Date.now() - 185_000 } },
+        currentModel: 'gemini-4-neon',
+        currentThoughtLevel: 'high',
+        availableModels: [
+          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        ],
+        availableThoughtLevels: [{ value: 'high', name: 'High' }],
+      },
+    },
+    executions: [],
+  };
+  app.renderWorkspaceConsoleHostAndSsePill();
+  const hostBtn = domById.get('wc-hosting-badge');
+  assert.equal(hostBtn.disabled, true);
+  assert.match(hostBtn.className, /cursor-default/);
+  app.state.liveConsole.ssePhase = 'degraded';
+  app.state.liveConsole.sseTone = 'amber';
+  app.renderWorkspaceConsoleHostAndSsePill();
+  assert.equal(hostBtn.disabled, false);
+  assert.match(hostBtn.className, /cursor-pointer/);
+
+  // 2. stalledMins ticks from 3 to 4 minutes and [data-acp-silent] stays consistent
+  const headlineEl = createEl('span');
+  const silentEl = createEl('span');
+  setQsaOverride('[data-acp-stalled-headline]', () => [headlineEl]);
+  setQsaOverride('[data-acp-silent]', () => [silentEl]);
+  setQsaOverride('[data-acp-elapsed]', () => []);
+  app.renderAcpStatusIndicators();
+  const bar = domById.get('wc-acp-status-bar');
+  assert.ok(bar.innerHTML.includes('已等待超过 3 分钟无新事件'));
+  // Crossing minute boundary (3 -> 4 min) changes _lastStatusSig and triggers full status bar re-render
+  app.state.liveConsole.turnsBySession.main.turns[1].lastEventAt = Date.now() - 245_000;
+  app.updateAcpClockDomOnly();
+  assert.ok(bar.innerHTML.includes('已等待超过 4 分钟无新事件'));
+  // Ticking within minute 4 updates DOM spans directly
+  app.state.liveConsole.turnsBySession.main.turns[1].lastEventAt = Date.now() - 255_000;
+  app.updateAcpClockDomOnly();
+  assert.equal(headlineEl.textContent, '已等待超过 4 分钟无新事件');
+  assert.match(silentEl.textContent, /^最近事件 4m\d+s 前（等待模型\/子任务）$/);
+  setQsaOverride('[data-acp-stalled-headline]', () => []);
+  setQsaOverride('[data-acp-silent]', () => []);
+
+  // 3. Escape respects z-index (modals before menu) and returns focus to menu button
+  const manageBtn = domById.get('wc-ws-manage-btn');
+  const manageMenu = domById.get('wc-ws-manage-menu');
+  app.setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', true);
+  app.openModal('states-modal');
+  app.openModal('confirm-modal');
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('states-modal').classList.contains('hidden'), false);
+  assert.equal(manageMenu.classList.contains('hidden'), false);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('states-modal').classList.contains('hidden'), true);
+  assert.equal(manageMenu.classList.contains('hidden'), false);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(manageMenu.classList.contains('hidden'), true);
+  assert.equal(manageBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(doc.activeElement, manageBtn);
+
+  // Verify active element restored to trigger button
+  app.setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('wc-more-menu').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-more-btn').getAttribute('aria-expanded'), 'false');
+  assert.equal(doc.activeElement, domById.get('wc-more-btn'));
+
+  // 4. Async smooth scrollTo keeps jump-bottom hidden during animation window
+  const vp = domById.get('wc-primary-viewport');
+  vp.scrollTo = () => {}; // Simulate async browser animation (scrollTop still at 0)
+  vp.scrollTop = 0;
+  vp.scrollHeight = 1400;
+  vp.clientHeight = 400;
+  app.state.liveConsole.hasUnreadBelow = true;
+  app.scrollConsoleViewportToBottom({ smooth: true });
+  await vp.dispatchEvent({ type: 'scroll' });
+  assert.equal(domById.get('wc-jump-bottom-btn').classList.contains('hidden'), true);
+  assert.equal(app.state.liveConsole.hasUnreadBelow, false);
+  app.state.liveConsole._jumpingBottomUntil = Date.now() - 1;
+  await vp.dispatchEvent({ type: 'scroll' });
+  assert.equal(domById.get('wc-jump-bottom-btn').classList.contains('hidden'), false);
+
+  // 5. Orchestrator switch clears snapSess.available_thought_levels when getWorkspaceRuntime fails
+  const pill = domById.get('wc-acp-model-effort-pill');
+  const sel = {
+    value: 'gemini-pro-orchestrator-neon',
+    selectedIndex: 0,
+    options: [{ textContent: 'Orchestrator (Neon)' }],
+    getAttribute: k => (k === 'data-acp-config-select' ? 'model' : null),
+    closest: s => (s === '[data-acp-config-select]' ? sel : null),
+  };
+  await pill.dispatchEvent({ type: 'change', target: sel });
+  assert.equal(app.state.liveConsole.snapshot.sessions[0].available_thought_levels.length, 0);
+  assert.equal(app.state.liveConsole.snapshot.sessions[0].current_thought_level, null);
+  assert.equal(app.resolveActiveSessionModelEffort().availableThoughtLevels.length, 0);
+  assert.doesNotMatch(pill.innerHTML, /data-acp-config-select="thought_level"/);
+
+  // 6. openLiveConsole tears down active File Explorer state
+  app.feState.open = true;
+  app.feState.editing = true;
+  app.feState.htmlAllowScripts = true;
+  await app.openLiveConsole('WS-1');
+  assert.equal(app.feState.open, false);
+  assert.equal(app.feState.editing, false);
+  assert.equal(app.feState.htmlAllowScripts, false);
 });

@@ -1930,11 +1930,44 @@ async function applyHashRoute() {
   }
 }
 
-function setConsoleMenuOpen(menuId, btnId, open) {
+function setConsoleMenuOpen(menuId, btnId, open, opts = {}) {
   const menu = document.getElementById(menuId);
   const btn = document.getElementById(btnId);
+  const wasOpen = Boolean(menu && !menu.classList.contains('hidden'));
   if (menu) menu.classList.toggle('hidden', !open);
-  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (btn) {
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open && wasOpen && opts.restoreFocus && typeof btn.focus === 'function') {
+      btn.focus();
+    }
+  }
+}
+
+function teardownWorkspaceFilesView() {
+  if (typeof feState === 'undefined') return;
+  clearTimeout(feState.searchTimer);
+  feState.searchTimer = null;
+  clearTimeout(feState._editHtmlDebounceTimer);
+  feState._editHtmlDebounceTimer = null;
+  clearTimeout(feState._editMdDebounceTimer);
+  feState._editMdDebounceTimer = null;
+  feState.searchLoading = false;
+  feState.open = false;
+  feState.fullscreen = false;
+  feState.editing = false;
+  feState.htmlAllowScripts = false;
+  feState.contentData = null;
+  if (typeof feRevokeSvgUrl === 'function') {
+    feRevokeSvgUrl();
+  }
+  const feScrollEl = document.getElementById('fe-content-scroll');
+  if (feScrollEl) {
+    feScrollEl.innerHTML = '';
+    feScrollEl._feContentSig = '';
+  }
+  if (typeof feSyncAutoRefreshTimer === 'function') {
+    feSyncAutoRefreshTimer();
+  }
 }
 
 function syncConsoleImmersiveChrome(tabName) {
@@ -1968,27 +2001,8 @@ function switchTab(tab, opts = {}) {
   if (tab === 'audit') {
     state.topoSubView = 'migrations';
   }
-  if (normalized !== 'workspace-files' && typeof feState !== 'undefined') {
-    clearTimeout(feState.searchTimer);
-    feState.searchTimer = null;
-    clearTimeout(feState._editHtmlDebounceTimer);
-    feState._editHtmlDebounceTimer = null;
-    clearTimeout(feState._editMdDebounceTimer);
-    feState._editMdDebounceTimer = null;
-    feState.searchLoading = false;
-    feState.open = false;
-    feState.fullscreen = false;
-    feState.editing = false;
-    feState.contentData = null;
-    feRevokeSvgUrl();
-    const feScrollEl = document.getElementById('fe-content-scroll');
-    if (feScrollEl) {
-      feScrollEl.innerHTML = '';
-      feScrollEl._feContentSig = '';
-    }
-    if (typeof feSyncAutoRefreshTimer === 'function') {
-      feSyncAutoRefreshTimer();
-    }
+  if (normalized !== 'workspace-files') {
+    teardownWorkspaceFilesView();
   }
   if (normalized !== 'drafts') {
     draftsMod?.stopTriagePolling?.();
@@ -4839,14 +4853,16 @@ function renderWorkspaceConsoleHostAndSsePill() {
       (lc.ssePhase === 'degraded' || (!lc.ssePhase && lc.sseTone && lc.sseTone !== 'emerald'))
   );
   if (!nodeId) {
-    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
+    hostEl.disabled = true;
+    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200 cursor-default';
     if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
     hostEl.title = '未托管，发送指令时按需调度';
     setInnerHtmlIfChanged(hostEl, '<span>未托管</span>');
     return;
   }
   if (isConnecting) {
-    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-200';
+    hostEl.disabled = true;
+    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-200 cursor-default';
     if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
     hostEl.title = `正在建立实时流连接 (Epoch ${epoch}) · ${lc.sseLabel || '连接中'}`;
     setInnerHtmlIfChanged(
@@ -4857,6 +4873,7 @@ function renderWorkspaceConsoleHostAndSsePill() {
   }
   if (degraded) {
     const isError = lc.sseTone === 'rose';
+    hostEl.disabled = false;
     hostEl.className = isError
       ? 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 cursor-pointer'
       : 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 cursor-pointer';
@@ -4871,9 +4888,10 @@ function renderWorkspaceConsoleHostAndSsePill() {
   const dotCls = lc.interactive
     ? 'w-1.5 h-1.5 rounded-full bg-emerald-500'
     : 'w-1.5 h-1.5 rounded-full bg-slate-400';
+  hostEl.disabled = true;
   hostEl.className = lc.interactive
-    ? 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200'
-    : 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
+    ? 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200 cursor-default'
+    : 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200 cursor-default';
   if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
   hostEl.title = `已托管 @ ${nodeId} · Epoch ${epoch} · ${lc.sseLabel || (lc.interactive ? 'SSE 实时连接中' : '离线快照')}`;
   setInnerHtmlIfChanged(hostEl, `<span class="${dotCls}"></span><span>${esc(nodeId)}</span>`);
@@ -4948,6 +4966,13 @@ function stopAcpStatusTicker() {
   }
 }
 
+function formatAcpSilentStatusText(st) {
+  if (st?.silentSec == null) return '';
+  return st.isLongSilence
+    ? `最近事件 ${formatSilentAgo(st.silentSec)}（等待模型/子任务）`
+    : `最近事件 ${formatSilentAgo(st.silentSec)}`;
+}
+
 function updateAcpClockDomOnly() {
   const lc = state.liveConsole;
   if (!lc?.open) {
@@ -4956,7 +4981,8 @@ function updateAcpClockDomOnly() {
   }
   const st = deriveAcpExecutionStatus();
   const isStalled = isCurrentSessionStalled(st);
-  const sig = `${st.code}:${st.isLongSilence}:${isStalled}:${st.tone}`;
+  const stalledMins = isStalled ? Math.floor((st.silentSec || 180) / 60) : 0;
+  const sig = `${st.code}:${st.isLongSilence}:${isStalled}:${stalledMins}:${st.tone}`;
   if (lc._lastStatusSig && sig !== lc._lastStatusSig) {
     renderAcpStatusIndicators();
     return;
@@ -4970,14 +4996,12 @@ function updateAcpClockDomOnly() {
           : `已运行 ${clock}`
         : '';
   });
+  document.querySelectorAll('[data-acp-stalled-headline]').forEach(el => {
+    el.textContent = `已等待超过 ${stalledMins} 分钟无新事件`;
+  });
+  const silentText = formatAcpSilentStatusText(st);
   document.querySelectorAll('[data-acp-silent]').forEach(el => {
-    if (st.silentSec == null) {
-      el.textContent = '';
-    } else if (st.isLongSilence) {
-      el.textContent = `最近事件 ${formatSilentAgo(st.silentSec)}（等待模型/子任务）`;
-    } else {
-      el.textContent = `最近事件 ${formatSilentAgo(st.silentSec)}`;
-    }
+    el.textContent = silentText;
   });
   if (!st.isBusy) {
     stopAcpStatusTicker();
@@ -5093,20 +5117,29 @@ function summarizeInjectedContextTags(sysCtx) {
 }
 
 function isRestrictedWorkspaceRelPath(relPath, scope = 'workspace') {
-  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!clean) return false;
   const cleanLower = clean.toLowerCase();
   if (
-    clean === '.taskflow/runtime_state.json' ||
-    clean.startsWith('.taskflow/runtime/ssh/') ||
-    clean.startsWith('tmp/.taskflow-runtime/ssh/') ||
+    cleanLower === '.taskflow/runtime_state.json' ||
+    cleanLower === '.taskflow/runtime_epoch' ||
+    cleanLower === '.taskflow/runtime' ||
+    cleanLower.startsWith('.taskflow/runtime/') ||
+    cleanLower === '.taskflow/runtime.staging' ||
+    cleanLower.startsWith('.taskflow/runtime.staging/') ||
+    cleanLower === '.taskflow/runtime.old' ||
+    cleanLower.startsWith('.taskflow/runtime.old/') ||
+    cleanLower === 'tmp/.taskflow-runtime' ||
+    cleanLower.startsWith('tmp/.taskflow-runtime/') ||
     clean.split('/').some(seg => seg === '..' || seg === '.git')
   ) {
     return true;
   }
   if (
     scope === 'tmp' &&
-    (cleanLower === 'runtime/ssh' ||
+    (cleanLower === '.taskflow-runtime' ||
+      cleanLower.startsWith('.taskflow-runtime/') ||
+      cleanLower === 'runtime/ssh' ||
       cleanLower.startsWith('runtime/ssh/') ||
       cleanLower === 'runtime.staging' ||
       cleanLower.startsWith('runtime.staging/') ||
@@ -5193,7 +5226,13 @@ function matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx) {
   const envWs = /^\$\{?TASKFLOW_WORKSPACE_DIR\}?(?:\/(.*))?$/.exec(cleanFull);
   if (envWs) return { scope: 'workspace', tail: envWs[1] || '' };
   const envArt = /^\$\{?TASKFLOW_ARTIFACTS_DIR\}?(?:\/(.*))?$/.exec(cleanFull);
-  if (envArt) return { scope: 'workspace', tail: envArt[1] ? `artifacts/${envArt[1]}` : 'artifacts' };
+  if (envArt) {
+    return {
+      scope: 'workspace',
+      tail: envArt[1] ? `artifacts/${envArt[1]}` : 'artifacts',
+      forceDir: !envArt[1],
+    };
+  }
 
   const candidates = [];
   if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
@@ -5203,6 +5242,7 @@ function matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx) {
   for (const cand of candidates) {
     if (!cand) continue;
     const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normCand) continue;
     const m = findScopedMarkerTail(cleanFull, `.scratch/workspaces/${normCand}`);
     if (m.matched) return { scope: 'tmp', tail: m.tail };
   }
@@ -5211,6 +5251,7 @@ function matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx) {
   for (const cand of candidates) {
     if (!cand) continue;
     const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normCand) continue;
     const m = findScopedMarkerTail(cleanFull, `.workdata/${normCand}`);
     if (m.matched) return { scope: 'data', tail: m.tail };
   }
@@ -5237,6 +5278,7 @@ function matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx) {
   for (const cand of candidates) {
     if (!cand) continue;
     const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normCand) continue;
     const m = findScopedMarkerTail(cleanFull, `workspaces/${normCand}`);
     if (m.matched) {
       // Safeguard for custom TASKFLOW_SCRATCH_ROOT whose parent path omits /.scratch/:
@@ -5268,39 +5310,57 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
     decoded = rawPathPart;
   }
   decoded = decoded.replace(/\\/g, '/').replace(/^\/([A-Za-z]:\/)/, '$1');
-  const isDir = decoded.endsWith('/');
   const cleanFull = decoded.replace(/\/+$/, '');
 
   const matched = matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx);
+  const isDir = decoded.endsWith('/') || Boolean(matched.forceDir);
   let scope = matched.scope;
   let relPath = '';
+  let rejected = false;
   if (scope && matched.tail) {
     const normTail = normalizeScopedTailPath(matched.tail, scope);
     if (!normTail) {
       scope = null;
       relPath = '';
+      rejected = true;
     } else {
       relPath = normTail;
     }
   }
 
-  return { scope, relPath, isDir, lineAnchor, fullPath: cleanFull };
+  return { scope, relPath, isDir, rejected, lineAnchor, fullPath: cleanFull };
 }
 
 function resolveTurnAttachmentTarget(rawPath) {
-  const norm = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!norm || norm.split('/').some(seg => seg === '..')) return null;
-  if (norm.startsWith('chat-attachments/')) {
-    if (isRestrictedWorkspaceRelPath(norm, 'tmp')) return null;
-    return { scope: 'tmp', path: norm, source: 'live' };
+  const raw = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!raw || raw.endsWith('/')) return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    decoded = raw;
   }
-  if (norm.startsWith('tmp/chat-attachments/')) {
-    const stripped = norm.slice('tmp/'.length);
-    if (isRestrictedWorkspaceRelPath(stripped, 'tmp')) return null;
+  const clean = decoded.replace(/\\/g, '/');
+  if (clean.endsWith('/')) return null;
+  const norm = clean.replace(/^\/+/, '');
+  if (!norm || norm.split('/').some(seg => seg === '..')) return null;
+  const attScope =
+    norm.startsWith('chat-attachments/') || norm.startsWith('tmp/chat-attachments/')
+      ? 'tmp'
+      : 'workspace';
+  const segNorm = normalizeScopedTailPath(norm, attScope);
+  if (!segNorm) return null;
+  if (segNorm.startsWith('chat-attachments/')) {
+    if (isRestrictedWorkspaceRelPath(segNorm, 'tmp')) return null;
+    return { scope: 'tmp', path: segNorm, source: 'live' };
+  }
+  if (segNorm.startsWith('tmp/chat-attachments/')) {
+    const stripped = segNorm.slice('tmp/'.length);
+    if (!stripped || isRestrictedWorkspaceRelPath(stripped, 'tmp')) return null;
     return { scope: 'tmp', path: stripped, source: 'live' };
   }
-  if (isRestrictedWorkspaceRelPath(norm, 'workspace')) return null;
-  return { scope: 'workspace', path: norm, source: 'auto' };
+  if (isRestrictedWorkspaceRelPath(segNorm, 'workspace')) return null;
+  return { scope: 'workspace', path: segNorm, source: 'auto' };
 }
 
 function resolveRelativeScopedPath(rawPath, opts = {}) {
@@ -5316,12 +5376,16 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
     return null;
   }
 
-  const looksExplicit =
+  const normalizedPathOnly = pathOnly.replace(/\\/g, '/');
+  const isWinDrivePath = /^\/?[A-Za-z]:\//.test(normalizedPathOnly);
+  const hasExplicitScopeToken =
+    /^\$\{?TASKFLOW_/.test(pathOnly) ||
     /^file:\/\//i.test(pathOnly) ||
-    /^\$\{?TASKFLOW_[A-Z_]+_DIR\}?(?:[\\/]|$)/.test(pathOnly) ||
+    isWinDrivePath ||
     pathOnly.startsWith('/') ||
-    /^(?:\.\.?[\\/])/.test(pathOnly) ||
-    /(?:^|[\\/])(?:\.workdata|\.scratch[\\/]workspaces|workspaces)[\\/]/.test(pathOnly);
+    /(?:^|[\\/])(?:\.workdata|\.scratch[\\/]workspaces|workspaces)(?:[\\/]|$)/.test(normalizedPathOnly);
+
+  const looksExplicit = hasExplicitScopeToken || /^(?:\.\.?[\\/])/.test(pathOnly);
 
   if (looksExplicit) {
     const resolved = resolveWorkspaceFileLink(str, opts);
@@ -5334,12 +5398,26 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
         explicit: true,
       };
     }
-    if (/^\$\{?TASKFLOW_/.test(pathOnly) || /^file:\/\//i.test(pathOnly) || pathOnly.startsWith('/')) {
+    if (resolved.isDir || resolved.rejected || hasExplicitScopeToken) {
       return null;
     }
   }
 
-  const normForAtt = pathOnly.replace(/\\/g, '/').replace(/^\.\//, '');
+  let decodedForAtt = pathOnly;
+  try {
+    decodedForAtt = decodeURIComponent(pathOnly);
+  } catch {
+    decodedForAtt = pathOnly;
+  }
+  const normForAtt = decodedForAtt.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (
+    normForAtt === 'chat-attachments' ||
+    normForAtt === 'chat-attachments/' ||
+    normForAtt === 'tmp/chat-attachments' ||
+    normForAtt === 'tmp/chat-attachments/'
+  ) {
+    return null;
+  }
   if (normForAtt.startsWith('chat-attachments/') || normForAtt.startsWith('tmp/chat-attachments/')) {
     const attTarget = resolveTurnAttachmentTarget(normForAtt);
     if (attTarget && attTarget.scope === 'tmp' && attTarget.path) {
@@ -5368,18 +5446,26 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
 }
 
 function formatAcpExecTarget(target, wsCtx) {
-  const raw = String(target || '').trim();
-  if (!raw) return '';
-  const norm = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+  const rawStr = String(target ?? '');
+  const raw = rawStr.trim();
+  if (!raw || /^\s/.test(rawStr)) return raw;
+  // Never strip command tokens from multi-argument shell invocations such as "cat /.../a.txt"
+  if (/^\S+\s+(?:\/|[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|\$\{?TASKFLOW_|workspaces[\\/]|\.workdata[\\/]|\.scratch[\\/])/.test(raw)) {
+    return raw;
+  }
+  const norm = raw.replace(/\\/g, '/').replace(/^\/([A-Za-z]:\/)/, '$1').replace(/\/+$/, '');
   const matched = matchWorkspaceLinkScopeAndTail(norm, wsCtx);
+  if (!matched.scope) return raw;
+  const cleanTail = matched.tail ? normalizeScopedTailPath(matched.tail, matched.scope) : '';
+  if (matched.tail && !cleanTail) return raw;
   if (matched.scope === 'tmp') {
-    return matched.tail ? `[tmp] ${matched.tail}` : '[tmp]';
+    return cleanTail ? `[tmp] ${cleanTail}` : '[tmp]';
   }
   if (matched.scope === 'data') {
-    return matched.tail ? `[data] ${matched.tail}` : '[data]';
+    return cleanTail ? `[data] ${cleanTail}` : '[data]';
   }
   if (matched.scope === 'workspace') {
-    return matched.tail || '.';
+    return cleanTail || '.';
   }
   return raw;
 }
@@ -6873,25 +6959,58 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
       snapSess.current_thought_level_name = parsed.thoughtLevelName || null;
     }
   } else if (isFullSnapshot) {
-    if (bucket) {
-      bucket.currentThoughtLevel = null;
-      bucket.currentThoughtLevelName = null;
-      bucket.pendingThoughtLevel = '';
-      bucket._thoughtLevelCleared = true;
-    }
+    clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: false });
     if (turn) {
       turn.thoughtLevel = '';
       turn.thoughtLevelName = '';
     }
-    if (snapSess) {
-      snapSess.current_thought_level = null;
-      snapSess.current_thought_level_name = null;
-    }
   }
   if (Array.isArray(parsed.availableThoughtLevels)) {
     if (parsed.availableThoughtLevels.length > 0 || isFullSnapshot) {
-      if (bucket) bucket.availableThoughtLevels = parsed.availableThoughtLevels;
+      if (bucket) {
+        bucket.availableThoughtLevels = parsed.availableThoughtLevels;
+        bucket._thoughtLevelsCleared = parsed.availableThoughtLevels.length === 0;
+      }
       if (snapSess) snapSess.available_thought_levels = parsed.availableThoughtLevels;
+    }
+  } else if (
+    isFullSnapshot ||
+    (parsed.modelId && isOrchestratorModel(parsed.modelId, parsed.modelName || ''))
+  ) {
+    const switchingToOrch = Boolean(
+      parsed.modelId && isOrchestratorModel(parsed.modelId, parsed.modelName || '')
+    );
+    clearAcpSessionThoughtState(bucket, snapSess, {
+      clearCurrent: Boolean(isFullSnapshot || switchingToOrch),
+      clearAvailable: true,
+    });
+  }
+}
+
+function clearAcpSessionThoughtState(
+  bucket,
+  snapSess,
+  { clearCurrent = true, clearAvailable = true } = {}
+) {
+  if (bucket) {
+    if (clearCurrent) {
+      bucket.pendingThoughtLevel = '';
+      bucket.currentThoughtLevel = null;
+      bucket.currentThoughtLevelName = null;
+      bucket._thoughtLevelCleared = true;
+    }
+    if (clearAvailable) {
+      bucket.availableThoughtLevels = [];
+      bucket._thoughtLevelsCleared = true;
+    }
+  }
+  if (snapSess) {
+    if (clearCurrent) {
+      snapSess.current_thought_level = null;
+      snapSess.current_thought_level_name = null;
+    }
+    if (clearAvailable) {
+      snapSess.available_thought_levels = [];
     }
   }
 }
@@ -6912,18 +7031,20 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
         : [];
   const modelCleared = Boolean(bucket?._modelCleared);
   const thoughtCleared = Boolean(bucket?._thoughtLevelCleared);
+  const thoughtLevelsCleared = Boolean(bucket?._thoughtLevelsCleared);
   const isPendingSwitchToOrch = Boolean(
     bucket?.pendingModel &&
       bucket.pendingModel !== (bucket?.currentModel || snapSess?.current_model || '') &&
       isOrchestratorModel(bucket.pendingModel, '')
   );
-  const availableThoughtLevels = isPendingSwitchToOrch
-    ? []
-    : Array.isArray(bucket?.availableThoughtLevels) && bucket.availableThoughtLevels.length > 0
-      ? bucket.availableThoughtLevels
-      : Array.isArray(snapSess?.available_thought_levels) && snapSess.available_thought_levels.length > 0
-        ? snapSess.available_thought_levels
-        : [];
+  const availableThoughtLevels =
+    isPendingSwitchToOrch || thoughtLevelsCleared
+      ? []
+      : Array.isArray(bucket?.availableThoughtLevels) && bucket.availableThoughtLevels.length > 0
+        ? bucket.availableThoughtLevels
+        : Array.isArray(snapSess?.available_thought_levels) && snapSess.available_thought_levels.length > 0
+          ? snapSess.available_thought_levels
+          : [];
 
   let modelId = modelCleared
     ? bucket?.pendingModel || ''
@@ -7186,7 +7307,8 @@ function renderAcpStatusIndicators() {
 
   const st = deriveAcpExecutionStatus();
   const isStalled = isCurrentSessionStalled(st);
-  lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${isStalled}:${st.tone}`;
+  const stalledMins = isStalled ? Math.floor((st.silentSec || 180) / 60) : 0;
+  lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${isStalled}:${stalledMins}:${st.tone}`;
   const pillToneCls =
     st.tone === 'emerald'
       ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
@@ -7253,11 +7375,12 @@ function renderAcpStatusIndicators() {
           : '';
       const refreshBtn = `<button type="button" data-action="wc-refresh-status" ${lc._statusRefreshing ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">${lc._statusRefreshing ? '刷新中...' : '刷新状态'}</button>`;
 
-      const headline = sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
-        ? `⚠ ${lc.sseLabel || '实时流已断开'}`
-        : isStalled
-          ? `已等待超过 ${Math.floor((st.silentSec || 180) / 60)} 分钟无新事件`
-          : st.label;
+      const headline =
+        sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
+          ? `⚠ ${lc.sseLabel || '实时流已断开'}`
+          : isStalled
+            ? `已等待超过 ${stalledMins} 分钟无新事件`
+            : st.label;
       const summaryDetail = sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
         ? '当前展示控制面快照，建议重连实时流或手动刷新'
         : st.detail;
@@ -7267,9 +7390,9 @@ function renderAcpStatusIndicators() {
         `
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           ${st.pulsing ? '<span class="w-2 h-2 rounded-full bg-current acp-pulse-dot shrink-0"></span>' : ''}
-          <span class="font-bold">${esc(headline)}</span>
+          <span class="font-bold"${isStalled ? ' data-acp-stalled-headline' : ''}>${esc(headline)}</span>
           ${st.code === 'busy_other_session' && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-90">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}
-          ${isStalled && st.silentSec != null ? `<span data-acp-silent class="badge-mono text-[10px] opacity-85">最近事件 ${formatSilentAgo(st.silentSec)}</span>` : ''}
+          ${isStalled && st.silentSec != null ? `<span data-acp-silent class="badge-mono text-[10px] opacity-85">${esc(formatAcpSilentStatusText(st))}</span>` : ''}
           ${sseWarn && st.isBusy ? `<span class="px-1.5 py-0.5 rounded bg-white/85 border border-rose-200 text-rose-700 font-semibold text-[10px]">${esc(lc.sseLabel)}</span>` : ''}
           <span class="truncate opacity-85">${esc(summaryDetail)}</span>
         </div>
@@ -7845,7 +7968,7 @@ function renderAcpTurnCard(turn) {
          </div>
          <div class="badge-mono text-[10px] opacity-85 shrink-0 flex items-center gap-2">
            ${activeStatus.elapsedSec != null ? `<span data-acp-elapsed>已运行 ${formatElapsedClock(activeStatus.elapsedSec)}</span>` : ''}
-           ${activeStatus.silentSec != null ? `<span data-acp-silent>${activeStatus.isLongSilence ? `最近事件 ${formatSilentAgo(activeStatus.silentSec)}（等待模型/子任务）` : `最近事件 ${formatSilentAgo(activeStatus.silentSec)}`}</span>` : ''}
+           ${activeStatus.silentSec != null ? `<span data-acp-silent>${esc(formatAcpSilentStatusText(activeStatus))}</span>` : ''}
          </div>
        </div>`
     : '';
@@ -7877,7 +8000,10 @@ function renderAcpTurnCard(turn) {
                 : ex.status === 'failed' || ex.status === 'stopped'
                   ? '<span class="text-amber-700 font-semibold">已中止</span>'
                   : '<span class="text-emerald-700 font-semibold">已完成</span>';
-          const shortTarget = formatAcpExecTarget(ex.target, wsCtx);
+          const shortTarget =
+            ex.kind === 'command'
+              ? String(ex.target || '').trim()
+              : formatAcpExecTarget(ex.target, wsCtx);
           return `
             <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition">
               <span class="badge-mono text-[10px] text-slate-500">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
@@ -8020,6 +8146,11 @@ function syncConsoleJumpBottomBtn() {
   const farFromBottom = dist > 64;
   if (!farFromBottom) {
     lc.hasUnreadBelow = false;
+    lc._jumpingBottomUntil = 0;
+  } else if (Date.now() < (lc._jumpingBottomUntil || 0)) {
+    lc.hasUnreadBelow = false;
+    jumpBtn.classList.add('hidden');
+    return;
   }
   jumpBtn.classList.toggle('hidden', !farFromBottom);
   jumpBtn.classList.toggle('has-unread', Boolean(farFromBottom && lc.hasUnreadBelow));
@@ -9127,7 +9258,7 @@ function scheduleConsoleReconnect(wsId, baseReason) {
     return;
   }
   if (state.liveConsole.reconnectAttempts >= 5) {
-    setSseBadge(`${baseReason} (请点击更多->重连)`, 'border-rose-200 bg-rose-50 text-rose-700');
+    setSseBadge(`${baseReason}（请点击状态胶囊或“重连数据流”重连）`, 'border-rose-200 bg-rose-50 text-rose-700');
     return;
   }
   state.liveConsole.reconnectAttempts += 1;
@@ -9342,6 +9473,7 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
 }
 
 async function openLiveConsole(wsId, opts = {}) {
+  teardownWorkspaceFilesView();
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
   closeWsDetail();
@@ -12153,11 +12285,10 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
     }
   };
 
-  const hasLiveSession = Boolean(
-    lc.interactive &&
-      Array.isArray(lc.snapshot?.sessions) &&
-      lc.snapshot.sessions.some(s => s.session_key === lc.sessionKey)
-  );
+  const snapSess = Array.isArray(lc.snapshot?.sessions)
+    ? lc.snapshot.sessions.find(s => s.session_key === lc.sessionKey) || null
+    : null;
+  const hasLiveSession = Boolean(lc.interactive && snapSess);
 
   if (!value) {
     if (configId === 'model') {
@@ -12172,10 +12303,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
         bucket.currentModel = null;
         bucket.currentModelName = null;
         bucket._modelCleared = true;
-        bucket.pendingThoughtLevel = '';
-        bucket.currentThoughtLevel = null;
-        bucket.currentThoughtLevelName = null;
-        bucket._thoughtLevelCleared = true;
+        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
         renderAcpModelEffortPill();
         toast('已恢复跟随全局默认模型');
       }
@@ -12186,10 +12314,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
         renderAcpModelEffortPill();
         toast('已清除工作区默认思考等级覆盖；新建或重启会话后生效');
       } else {
-        bucket.pendingThoughtLevel = '';
-        bucket.currentThoughtLevel = null;
-        bucket.currentThoughtLevelName = null;
-        bucket._thoughtLevelCleared = true;
+        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: false });
         renderAcpModelEffortPill();
         toast('已恢复默认思考等级');
       }
@@ -12203,6 +12328,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
   const prevPendingModel = bucket.pendingModel;
   const prevPendingThoughtLevel = bucket.pendingThoughtLevel;
   const prevCleared = bucket._thoughtLevelCleared;
+  const prevLevelsCleared = bucket._thoughtLevelsCleared;
 
   if (configId === 'model') {
     bucket.pendingModel = value;
@@ -12210,8 +12336,10 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
     if (isOrchestratorModel(value, label)) {
       bucket.pendingThoughtLevel = '';
       bucket._thoughtLevelCleared = true;
+      bucket._thoughtLevelsCleared = true;
     } else {
       bucket._thoughtLevelCleared = false;
+      bucket._thoughtLevelsCleared = false;
     }
   } else if (configId === 'thought_level') {
     bucket.pendingThoughtLevel = value;
@@ -12227,6 +12355,9 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
       : { default_acp_thought_level: value };
 
   if (!hasLiveSession) {
+    if (configId === 'model' && isOrchestratorModel(value, label)) {
+      clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+    }
     await persistMainWorkspaceDefault(defaultPatch);
     renderAcpModelEffortPill();
     toast(`已保存${lc.sessionKey === 'main' ? '工作区默认' : '预选'}${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
@@ -12243,22 +12374,28 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
       value,
     });
     if (configId === 'model') {
-      const prevCurrentModel = bucket.currentModel;
+      const prevEffectiveModel = bucket.currentModel || snapSess?.current_model || '';
       bucket.currentModel = value;
       bucket.currentModelName = label;
       bucket.pendingModel = '';
+      if (snapSess) {
+        snapSess.current_model = value;
+        snapSess.current_model_name = label;
+      }
       if (isOrchestratorModel(value, label)) {
-        bucket.availableThoughtLevels = [];
-        bucket.currentThoughtLevel = null;
-        bucket.currentThoughtLevelName = null;
-        bucket._thoughtLevelCleared = true;
-      } else if (prevCurrentModel && prevCurrentModel !== value) {
-        bucket.availableThoughtLevels = [];
+        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+      } else if (prevEffectiveModel && prevEffectiveModel !== value) {
+        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: false, clearAvailable: true });
       }
     } else if (configId === 'thought_level') {
       bucket.currentThoughtLevel = value;
       bucket.currentThoughtLevelName = label;
       bucket.pendingThoughtLevel = '';
+      bucket._thoughtLevelCleared = false;
+      if (snapSess) {
+        snapSess.current_thought_level = value;
+        snapSess.current_thought_level_name = label;
+      }
     }
     if (lc.sessionKey === 'main') {
       syncWorkspaceAcpCache({
@@ -12288,12 +12425,16 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
   } catch (err) {
     const msg = String(err?.message || '');
     if (msg.includes('not active on node') || msg.includes('not alive')) {
+      if (configId === 'model' && isOrchestratorModel(value, label)) {
+        clearAcpSessionThoughtState(bucket, snapSess, { clearCurrent: true, clearAvailable: true });
+      }
       await persistMainWorkspaceDefault(defaultPatch);
       toast(`已保存${lc.sessionKey === 'main' ? '工作区默认' : '预选'}${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
     } else {
       bucket.pendingModel = prevPendingModel;
       bucket.pendingThoughtLevel = prevPendingThoughtLevel;
       bucket._thoughtLevelCleared = prevCleared;
+      bucket._thoughtLevelsCleared = prevLevelsCleared;
       toast(`切换${configId === 'model' ? '模型' : '思考等级'}失败：${msg}`, true);
     }
   } finally {
@@ -13873,6 +14014,7 @@ const feState = {
   searchTruncated: false,
   searchLoading: false,
   searchSeq: 0,
+  selectSeq: 0,
   searchTimer: null,
   expanded: new Set(['']),
   dirCache: {}, // dirPath -> { entries, total, hasMore, nextOffset, loading, error }
@@ -13989,6 +14131,60 @@ function feRevokeSvgUrl() {
   feState._lastMediaSig = '';
 }
 
+function feIsVirtualQuickJumpDir(relPath, scope = feState.scope) {
+  const p = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!p) return false;
+  if (scope === 'tmp') return p === 'chat-attachments';
+  if (scope === 'workspace') return p === 'artifacts' || p === 'drafts' || p === 'tmp';
+  return false;
+}
+
+function feIsNotFoundError(err) {
+  if (!err) return false;
+  if (err.status === 404 || err.code === 'ERR_NOT_FOUND' || err.code === 'NOT_FOUND') return true;
+  const msg = String(err.message || err || '');
+  return /\[?ERR_NOT_FOUND\]?|not found|\b404\b|ENOENT/i.test(msg);
+}
+
+function feResetScopeBrowseState(nextScope) {
+  clearTimeout(feState._editHtmlDebounceTimer);
+  feState._editHtmlDebounceTimer = null;
+  clearTimeout(feState._editMdDebounceTimer);
+  feState._editMdDebounceTimer = null;
+  feRevokeSvgUrl();
+  feState.scope = nextScope === 'data' ? 'data' : nextScope === 'tmp' ? 'tmp' : 'workspace';
+  feState.requestedSource = feState.scope === 'data' || feState.scope === 'tmp' ? 'live' : 'auto';
+  feState.hideIgnored = feState.scope === 'data';
+  clearTimeout(feState.searchTimer);
+  feState.searchTimer = null;
+  feState.search = '';
+  feState.searchResults = null;
+  feState.searchTruncated = false;
+  feState.searchLoading = false;
+  feState.searchSeq++;
+  feState.selectSeq = (feState.selectSeq || 0) + 1;
+  feState.selectedPath = '';
+  feState.largeMode = 'head';
+  feState.htmlAllowScripts = false;
+  feState.htmlFullText = null;
+  feState.htmlFullTooLarge = false;
+  feState.treeData = null;
+  feState.treeError = null;
+  feState.dirCache = {};
+  feState.entryMeta = {};
+  feState.contentData = null;
+  feState.contentError = null;
+  feState.editing = false;
+  feState.editPath = '';
+  feState.editDraft = '';
+  feState.editOriginal = '';
+  feState.editBaseSha256 = null;
+  feState.conflictData = null;
+  feState.expanded = new Set(['']);
+  const searchEl = document.getElementById('fe-tree-search');
+  if (searchEl) searchEl.value = '';
+}
+
 function feSyncAutoRefreshTimer() {
   if (feState.autoRefreshTimer) {
     clearInterval(feState.autoRefreshTimer);
@@ -14012,14 +14208,9 @@ const wsInlineImgInflight = new Map();
 
 function fnv1a32Hex(raw) {
   const s = String(raw ?? '');
-  let sample = s;
-  if (s.length > 65536) {
-    const mid = Math.floor(s.length / 2);
-    sample = s.slice(0, 16384) + s.slice(mid - 8192, mid + 8192) + s.slice(-16384);
-  }
   let h = 0x811c9dc5;
-  for (let i = 0; i < sample.length; i++) {
-    h ^= sample.charCodeAt(i);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return `${s.length}:${h.toString(16)}`;
@@ -14043,17 +14234,11 @@ function injectSandboxedHtmlCsp(htmlText, allowScripts = false) {
     cspDirective.push("script-src 'unsafe-inline'");
   }
   const metaTag = `<meta http-equiv="Content-Security-Policy" content="${cspDirective.join('; ')};">`;
-  const headOpenRe = /<head(?:\s[^>]*)?>/i;
-  if (headOpenRe.test(src)) {
-    return src.replace(headOpenRe, m => `${m}${metaTag}`);
-  }
-  const htmlOpenRe = /<html(?:\s[^>]*)?>/i;
-  if (htmlOpenRe.test(src)) {
-    return src.replace(htmlOpenRe, m => `${m}<head>${metaTag}</head>`);
-  }
-  const doctypeRe = /^\s*<!doctype\b[^>]*>/i;
+  // Always inject at document head (immediately after optional leading BOM + <!doctype>) so
+  // untrusted comments, attributes, <script>, <template>, or body tags cannot bypass CSP.
+  const doctypeRe = /^\uFEFF?\s*<!doctype\b[^>]*>/i;
   if (doctypeRe.test(src)) {
-    return src.replace(doctypeRe, m => `${m}<head>${metaTag}</head>`);
+    return src.replace(doctypeRe, m => `${m}${metaTag}`);
   }
   return `${metaTag}${src}`;
 }
@@ -14070,8 +14255,6 @@ const WS_HTML_ASSET_CACHE_MAX = 32;
 const WS_HTML_ASSET_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const WS_HTML_HYDRATED_CACHE_MAX = 8;
 const TRANSPARENT_GIF_DATA_URL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
-const HTML_ASSET_TOKEN_SOURCE =
-  '<!--[\\s\\S]*?-->|<style\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>([\\s\\S]*?)<\\/style\\s*>|<script\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>([\\s\\S]*?)<\\/script\\s*>|<link\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>|<img\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>|<source\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>';
 let wsHtmlAssetCacheEpoch = 0;
 let wsHtmlAssetCacheBytes = 0;
 const wsHtmlAssetCache = new Map();
@@ -14119,17 +14302,43 @@ function isRelativeHtmlRef(rawRef) {
 function isParentOriginLeakableRef(rawRef) {
   const s = String(rawRef || '').trim();
   if (!s || s.startsWith('#') || s.startsWith('//')) return false;
+  // Same-scheme relative URLs (e.g. http:/api/v1/... or https:foo) resolve against parent origin in WHATWG URL parsing.
+  if (/^https?:(?!\/\/)/i.test(s)) return true;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
   return true;
 }
 
+function splitSrcsetCandidates(srcsetRaw) {
+  const s = String(srcsetRaw || '').trim();
+  const cands = [];
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    while (i < n && /[\s,]/.test(s[i])) i++;
+    if (i >= n) break;
+    const urlStart = i;
+    while (i < n && !/\s/.test(s[i])) {
+      if (s[i] === ',' && !/^data:/i.test(s.slice(urlStart, i))) {
+        break;
+      }
+      i++;
+    }
+    let urlPart = s.slice(urlStart, i);
+    if (urlPart.endsWith(',')) {
+      urlPart = urlPart.slice(0, -1);
+      i--;
+    }
+    const descStart = i;
+    while (i < n && s[i] !== ',') i++;
+    const descPart = s.slice(descStart, i).trim();
+    if (i < n && s[i] === ',') i++;
+    cands.push({ url: urlPart, descriptor: descPart });
+  }
+  return cands;
+}
+
 function hasLeakableSrcset(srcsetRaw) {
-  const raw = String(srcsetRaw || '').trim();
-  if (!raw) return false;
-  return raw.split(',').some(cand => {
-    const urlPart = cand.trim().split(/\s+/)[0];
-    return isParentOriginLeakableRef(urlPart);
-  });
+  return splitSrcsetCandidates(srcsetRaw).some(c => isParentOriginLeakableRef(c.url));
 }
 
 function resolveHtmlRelativeAssetPath(rawRef, baseDir, allowedExts) {
@@ -14168,15 +14377,59 @@ function resolveHtmlRelativeAssetPath(rawRef, baseDir, allowedExts) {
   return rel;
 }
 
+function parseHtmlAttrList(attrsRaw) {
+  const raw = String(attrsRaw || '');
+  const n = raw.length;
+  const list = [];
+  let i = 0;
+  while (i < n) {
+    while (i < n && /[\s/]/.test(raw[i])) i++;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && !/[\s=/>]/.test(raw[i])) i++;
+    if (i === nameStart) {
+      i++;
+      continue;
+    }
+    const name = raw.slice(nameStart, i);
+    let val = '';
+    let hasValue = false;
+    let j = i;
+    while (j < n && /\s/.test(raw[j])) j++;
+    if (j < n && raw[j] === '=') {
+      hasValue = true;
+      j++;
+      while (j < n && /\s/.test(raw[j])) j++;
+      if (j < n && (raw[j] === '"' || raw[j] === "'")) {
+        const q = raw[j++];
+        const vStart = j;
+        while (j < n && raw[j] !== q) j++;
+        val = raw.slice(vStart, j);
+        if (j < n && raw[j] === q) j++;
+      } else {
+        const vStart = j;
+        while (j < n && !/[\s>]/.test(raw[j])) j++;
+        val = raw.slice(vStart, j);
+      }
+      i = j;
+    }
+    list.push({
+      name,
+      nameLower: name.toLowerCase(),
+      val: decodeBasicHtmlEntities(val),
+      hasValue,
+    });
+  }
+  return list;
+}
+
 function parseHtmlTagAttributes(attrRaw) {
   const attrs = {};
-  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let m;
-  while ((m = re.exec(String(attrRaw || ''))) !== null) {
-    const name = String(m[1] || '').toLowerCase();
-    if (!name) continue;
-    const rawVal = m[2] ?? m[3] ?? m[4] ?? '';
-    attrs[name] = decodeBasicHtmlEntities(rawVal);
+  for (const item of parseHtmlAttrList(attrRaw)) {
+    // HTML5 first-wins attribute precedence
+    if (!Object.prototype.hasOwnProperty.call(attrs, item.nameLower)) {
+      attrs[item.nameLower] = item.val;
+    }
   }
   return attrs;
 }
@@ -14186,11 +14439,18 @@ function escapeInlineStyleContent(cssText) {
 }
 
 function escapeInlineScriptContent(jsText) {
-  return String(jsText ?? '').replace(/<\/(script)/gi, '<\\/$1');
+  return String(jsText ?? '')
+    .replace(/<!--/g, '<!\\u002d-')
+    .replace(/<(\/)(script)(?=[\s/>]|$)/gi, '<\\/$2')
+    .replace(/<(s)(cript)(?=[\s/>]|$)/gi, (_m, s, rest) => `<\\u00${s === 'S' ? '53' : '73'}${rest}`);
 }
 
 function safeHtmlCommentText(s) {
   return String(s ?? '').replace(/--/g, '- -').replace(/[<>]/g, '');
+}
+
+function safeCssCommentText(s) {
+  return String(s ?? '').replace(/\*\//g, '* /').replace(/--/g, '- -').replace(/[<>]/g, '');
 }
 
 function measureUtf8Bytes(text) {
@@ -14247,79 +14507,278 @@ async function blobToDataUrl(blob, relPath, fallbackMime = '') {
   return `data:${mime};charset=utf-8,${encodeURIComponent(txt)}`;
 }
 
-function rewriteImgTagAttrs(attrsRaw, nextSrcOrNull) {
-  const raw = String(attrsRaw || '');
-  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+function rewriteHtmlTagAttrs(attrsRaw, { urlReplacements = null, stripLeakSrcset = false, rewriteStyleFn = null } = {}) {
+  const attrList = parseHtmlAttrList(attrsRaw);
+  const out = [];
+  const seen = new Set();
+  for (const attr of attrList) {
+    if (seen.has(attr.nameLower)) continue;
+    seen.add(attr.nameLower);
+    if (urlReplacements && Object.prototype.hasOwnProperty.call(urlReplacements, attr.nameLower)) {
+      const nextVal = urlReplacements[attr.nameLower];
+      out.push(`${attr.name}="${esc(nextVal)}"`);
+    } else if (stripLeakSrcset && (attr.nameLower === 'srcset' || attr.nameLower === 'imagesrcset')) {
+      if (hasLeakableSrcset(attr.val)) {
+        out.push(`data-taskflow-stripped-${attr.nameLower}="${esc(attr.val)}"`);
+      } else if (attr.hasValue) {
+        out.push(`${attr.name}="${esc(attr.val)}"`);
+      } else {
+        out.push(attr.name);
+      }
+    } else if (rewriteStyleFn && attr.nameLower === 'style' && attr.hasValue) {
+      out.push(`style="${esc(rewriteStyleFn(attr.val))}"`);
+    } else if (attr.hasValue) {
+      out.push(`${attr.name}="${esc(attr.val)}"`);
+    } else {
+      out.push(attr.name);
+    }
+  }
+  return out.length ? ` ${out.join(' ')}` : '';
+}
+
+function decodeCssAtRuleEscapes(cssText) {
+  return String(cssText ?? '').replace(/\\([0-9a-fA-F]{1,6})\s?/g, (full, hex) => {
+    const code = parseInt(hex, 16);
+    if ((code >= 0x40 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x2d) {
+      return String.fromCharCode(code);
+    }
+    return full;
+  });
+}
+
+function skipCssWsAndComments(s, idx) {
+  const n = s.length;
+  let i = idx;
+  while (i < n) {
+    while (i < n && /\s/.test(s[i])) i++;
+    if (i + 1 < n && s[i] === '/' && s[i + 1] === '*') {
+      const close = s.indexOf('*/', i + 2);
+      if (close < 0) return n;
+      i = close + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function neutralizeCssImportsLinear(cssText) {
+  const s = decodeCssAtRuleEscapes(cssText);
+  const n = s.length;
   const parts = [];
   let lastIdx = 0;
-  let m;
-  while ((m = re.exec(raw)) !== null) {
-    const name = String(m[1] || '').toLowerCase();
-    const gap = raw.slice(lastIdx, m.index);
-    parts.push(gap === '' && lastIdx > 0 ? ' ' : gap);
-    if (name === 'src' && nextSrcOrNull !== null) {
-      parts.push(`src="${esc(nextSrcOrNull)}"`);
-    } else if (name === 'srcset') {
-      const rawVal = decodeBasicHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
-      if (hasLeakableSrcset(rawVal)) {
-        parts.push(`data-taskflow-stripped-srcset="${esc(rawVal)}"`);
-      } else {
-        parts.push(m[0]);
-      }
-    } else {
-      parts.push(m[0]);
+  let i = 0;
+  while (i < n) {
+    const at = s.indexOf('@', i);
+    if (at < 0) break;
+    if (s.slice(at + 1, at + 7).toLowerCase() !== 'import' || (at + 7 < n && /[a-zA-Z0-9_-]/.test(s[at + 7]))) {
+      i = at + 1;
+      continue;
     }
-    lastIdx = re.lastIndex;
+    let j = skipCssWsAndComments(s, at + 7);
+    let rawRef = '';
+    if (s.slice(j, j + 4).toLowerCase() === 'url(') {
+      j = skipCssWsAndComments(s, j + 4);
+      if (s[j] === '"' || s[j] === "'") {
+        const q = s[j++];
+        const rStart = j;
+        while (j < n && s[j] !== q) j++;
+        rawRef = s.slice(rStart, j);
+        if (j < n) j++;
+      } else {
+        const rStart = j;
+        while (j < n && !/[\s)"';{}]/.test(s[j])) j++;
+        rawRef = s.slice(rStart, j);
+      }
+      while (j < n && s[j] !== ')' && s[j] !== ';' && s[j] !== '}') j++;
+      if (s[j] === ')') j++;
+    } else if (s[j] === '"' || s[j] === "'") {
+      const q = s[j++];
+      const rStart = j;
+      while (j < n && s[j] !== q) j++;
+      rawRef = s.slice(rStart, j);
+      if (j < n) j++;
+    } else {
+      i = at + 1;
+      continue;
+    }
+    while (j < n && s[j] !== ';' && s[j] !== '{' && s[j] !== '}') j++;
+    const ruleEnd = s[j] === ';' ? j + 1 : j;
+    const cleanRef = decodeBasicHtmlEntities(rawRef.trim());
+    if (isParentOriginLeakableRef(cleanRef)) {
+      parts.push(s.slice(lastIdx, at));
+      parts.push(`/* taskflow-preview: skipped @import ${safeCssCommentText(cleanRef)} */`);
+      lastIdx = ruleEnd;
+    }
+    i = Math.max(ruleEnd, at + 1);
   }
-  parts.push(raw.slice(lastIdx));
+  if (lastIdx === 0) return s;
+  parts.push(s.slice(lastIdx));
+  return parts.join('');
+}
+
+function scanCssUrlAndImageSet(cssText, onUrlRef) {
+  const s = neutralizeCssImportsLinear(cssText);
+  const n = s.length;
+  const parts = [];
+  let lastIdx = 0;
+  let i = 0;
+  while (i < n) {
+    if (s[i] === '/' && s[i + 1] === '*') {
+      const close = s.indexOf('*/', i + 2);
+      if (close < 0) break;
+      i = close + 2;
+      continue;
+    }
+    const lowerSlice = s.slice(i, i + 10).toLowerCase();
+    const isUrlCall =
+      lowerSlice.startsWith('url(') && (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]));
+    const isImgSetCall =
+      lowerSlice.startsWith('image-set(') && (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]));
+    if (isUrlCall) {
+      let j = skipCssWsAndComments(s, i + 4);
+      let rawUrl = '';
+      if (s[j] === '"' || s[j] === "'") {
+        const q = s[j++];
+        const uStart = j;
+        while (j < n && s[j] !== q) j++;
+        rawUrl = s.slice(uStart, j);
+        if (j < n) j++;
+      } else {
+        const uStart = j;
+        while (j < n && !/[\s)"']/.test(s[j])) j++;
+        rawUrl = s.slice(uStart, j);
+      }
+      j = skipCssWsAndComments(s, j);
+      if (j < n && s[j] === ')') {
+        j++;
+        const cleanUrl = decodeBasicHtmlEntities(rawUrl.trim());
+        const repl = onUrlRef(cleanUrl, s.slice(i, j));
+        if (repl !== null && repl !== s.slice(i, j)) {
+          parts.push(s.slice(lastIdx, i), repl);
+          lastIdx = j;
+        }
+        i = j;
+        continue;
+      }
+    } else if (isImgSetCall) {
+      let j = i + 10;
+      let depth = 1;
+      const setParts = [];
+      let setLast = i;
+      while (j < n && depth > 0) {
+        if (s[j] === '/' && s[j + 1] === '*') {
+          const close = s.indexOf('*/', j + 2);
+          if (close < 0) {
+            j = n;
+            break;
+          }
+          j = close + 2;
+          continue;
+        }
+        if (s[j] === '(') {
+          if (s.slice(j - 3, j + 1).toLowerCase() === 'url(' && (j - 4 < 0 || !/[a-zA-Z0-9_-]/.test(s[j - 4]))) {
+            let k = skipCssWsAndComments(s, j + 1);
+            let rawUrl = '';
+            if (s[k] === '"' || s[k] === "'") {
+              const q = s[k++];
+              const uStart = k;
+              while (k < n && s[k] !== q) k++;
+              rawUrl = s.slice(uStart, k);
+              if (k < n) k++;
+            } else {
+              const uStart = k;
+              while (k < n && !/[\s)"']/.test(s[k])) k++;
+              rawUrl = s.slice(uStart, k);
+            }
+            k = skipCssWsAndComments(s, k);
+            if (k < n && s[k] === ')') {
+              const cleanUrl = decodeBasicHtmlEntities(rawUrl.trim());
+              const fullCall = s.slice(j - 3, k + 1);
+              const repl = onUrlRef(cleanUrl, fullCall);
+              if (repl !== null && repl !== fullCall) {
+                setParts.push(s.slice(setLast, j - 3), repl);
+                setLast = k + 1;
+              }
+              j = k + 1;
+              continue;
+            }
+          }
+          depth++;
+          j++;
+          continue;
+        }
+        if (s[j] === ')') {
+          depth--;
+          j++;
+          continue;
+        }
+        if (depth === 1 && (s[j] === '"' || s[j] === "'")) {
+          const q = s[j];
+          const strStart = j;
+          j++;
+          const uStart = j;
+          while (j < n && s[j] !== q) j++;
+          const rawStr = s.slice(uStart, j);
+          if (j < n) j++;
+          const cleanUrl = decodeBasicHtmlEntities(rawStr.trim());
+          const fullStr = s.slice(strStart, j);
+          const replUrl = onUrlRef(cleanUrl, null);
+          if (replUrl !== null) {
+            setParts.push(s.slice(setLast, strStart), `"${replUrl}"`);
+            setLast = j;
+          }
+          void fullStr;
+          continue;
+        }
+        j++;
+      }
+      if (setLast > i) {
+        parts.push(s.slice(lastIdx, i));
+        parts.push(...setParts, s.slice(setLast, j));
+        lastIdx = j;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  if (lastIdx === 0) return s;
+  parts.push(s.slice(lastIdx));
   return parts.join('');
 }
 
 function collectCssRelativeImageRefs(cssText, cssBaseDir) {
-  const cleaned = String(cssText ?? '').replace(
-    /@import\s+(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)"'\s]+)\s*\)|"[^"]*"|'[^']*')[^;]*;/gi,
-    ''
-  );
   const refs = [];
-  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi;
-  let m;
-  while ((m = urlRe.exec(cleaned)) !== null) {
-    const rawUrl = decodeBasicHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '').trim());
-    if (!isRelativeHtmlRef(rawUrl)) continue;
-    refs.push({
-      rawUrl,
-      relPath: resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS),
-    });
-  }
+  scanCssUrlAndImageSet(cssText, rawUrl => {
+    if (isRelativeHtmlRef(rawUrl)) {
+      refs.push({
+        rawUrl,
+        relPath: resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS),
+      });
+    }
+    return null;
+  });
   return refs;
 }
 
 function cssHasLeakableRef(cssText) {
-  const txt = String(cssText ?? '');
-  const importRe = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;]*;/gi;
-  let m;
-  while ((m = importRe.exec(txt)) !== null) {
-    const rawRef = decodeBasicHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim());
-    if (isParentOriginLeakableRef(rawRef)) return true;
-  }
-  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi;
-  while ((m = urlRe.exec(txt)) !== null) {
-    const rawUrl = decodeBasicHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '').trim());
-    if (isParentOriginLeakableRef(rawUrl)) return true;
-  }
-  return false;
+  const raw = decodeCssAtRuleEscapes(cssText);
+  const afterImport = neutralizeCssImportsLinear(raw);
+  if (afterImport !== raw) return true;
+  let found = false;
+  scanCssUrlAndImageSet(afterImport, rawUrl => {
+    if (isParentOriginLeakableRef(rawUrl)) found = true;
+    return null;
+  });
+  return found;
 }
 
 function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef = null) {
-  const importRe = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;]*;/gi;
-  let out = String(cssText ?? '').replace(importRe, (full, u1, u2, u3, s1, s2) => {
-    const rawRef = decodeBasicHtmlEntities(String(u1 ?? u2 ?? u3 ?? s1 ?? s2 ?? '').trim());
-    if (!isParentOriginLeakableRef(rawRef)) return full;
-    return `/* taskflow-preview: skipped @import ${safeHtmlCommentText(rawRef)} */`;
-  });
-  out = out.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (full, q1, q2, q3) => {
-    const rawUrl = decodeBasicHtmlEntities(String(q1 ?? q2 ?? q3 ?? '').trim());
-    if (!isParentOriginLeakableRef(rawUrl)) return full;
+  return scanCssUrlAndImageSet(cssText, (rawUrl, originalUrlCall) => {
+    if (!isParentOriginLeakableRef(rawUrl)) {
+      return originalUrlCall !== null ? originalUrlCall : null;
+    }
     const relPath = isRelativeHtmlRef(rawUrl)
       ? resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS)
       : null;
@@ -14332,29 +14791,178 @@ function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef
         nextUrl = asset.dataUrl;
       }
     }
-    return `url("${nextUrl}")`;
+    return originalUrlCall !== null ? `url("${nextUrl}")` : nextUrl;
   });
-  return out;
 }
 
-function classifyHtmlToken(match, baseDir) {
-  const full = match[0];
-  if (full.startsWith('<!--')) {
-    return { kind: 'passthrough' };
+function scanHtmlTokensLinear(htmlText) {
+  const src = String(htmlText ?? '');
+  const n = src.length;
+  const tokens = [];
+  let lastBodyCloseIdx = -1;
+  let i = 0;
+
+  while (i < n) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) break;
+
+    if (src.startsWith('<!--', lt)) {
+      if (src[lt + 4] === '>') {
+        i = lt + 5;
+        continue;
+      }
+      if (src[lt + 4] === '-' && src[lt + 5] === '>') {
+        i = lt + 6;
+        continue;
+      }
+      const cEnd1 = src.indexOf('-->', lt + 4);
+      const cEnd2 = src.indexOf('--!>', lt + 4);
+      if (cEnd1 < 0 && cEnd2 < 0) break;
+      i = cEnd1 >= 0 && (cEnd2 < 0 || cEnd1 <= cEnd2) ? cEnd1 + 3 : cEnd2 + 4;
+      continue;
+    }
+
+    if (src[lt + 1] === '/') {
+      const tagProbe = src.slice(lt + 2, lt + 9).toLowerCase();
+      if (tagProbe.startsWith('body') && (lt + 6 === n || /[\s/>]/.test(src[lt + 6]))) {
+        const gt = src.indexOf('>', lt + 6);
+        if (gt >= 0) {
+          lastBodyCloseIdx = lt;
+          i = gt + 1;
+          continue;
+        }
+      }
+      i = lt + 1;
+      continue;
+    }
+
+    const tagMatch = /^([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(src.slice(lt + 1, lt + 34));
+    if (!tagMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const tagLower = tagMatch[1].toLowerCase();
+    let j = lt + 1 + tagMatch[1].length;
+    let quote = '';
+    let sawEq = false;
+    let gt = -1;
+    while (j < n) {
+      const ch = src[j];
+      if (quote) {
+        if (ch === quote) quote = '';
+        j++;
+        continue;
+      }
+      if (ch === '>') {
+        gt = j;
+        break;
+      }
+      if (sawEq) {
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          sawEq = false;
+          j++;
+          continue;
+        }
+        if (!/\s/.test(ch)) sawEq = false;
+      } else if (ch === '=') {
+        sawEq = true;
+      }
+      j++;
+    }
+    if (gt < 0) break;
+
+    let attrsRaw = src.slice(lt + 1 + tagMatch[1].length, gt);
+    let selfClosing = false;
+    const scMatch = /\s*(\/)\s*$/.exec(attrsRaw);
+    if (scMatch) {
+      const beforeSlash = attrsRaw.slice(0, scMatch.index);
+      if (!beforeSlash || /[\s"']$/.test(beforeSlash) || /\.[a-z0-9]{1,8}$/i.test(beforeSlash)) {
+        selfClosing = true;
+        attrsRaw = beforeSlash;
+      }
+    }
+
+    if (tagLower === 'script' || tagLower === 'style' || tagLower === 'title' || tagLower === 'textarea') {
+      const lowerSrc = src.toLowerCase();
+      const needle = `</${tagLower}`;
+      let k = gt + 1;
+      let endTagStart = -1;
+      let endTagGt = -1;
+      while (k < n) {
+        const hit = lowerSrc.indexOf(needle, k);
+        if (hit < 0) break;
+        const nextCh = src[hit + needle.length] || '';
+        if (!nextCh || /[\s/>]/.test(nextCh)) {
+          const cGt = src.indexOf('>', hit + needle.length);
+          if (cGt >= 0) {
+            endTagStart = hit;
+            endTagGt = cGt;
+            break;
+          }
+        }
+        k = hit + 1;
+      }
+      if (endTagStart < 0) break;
+      if (tagLower === 'script' || tagLower === 'style') {
+        tokens.push({
+          kind: tagLower,
+          tagLower,
+          start: lt,
+          end: endTagGt + 1,
+          attrsRaw,
+          innerText: src.slice(gt + 1, endTagStart),
+        });
+      }
+      i = endTagGt + 1;
+      continue;
+    }
+
+    if (
+      tagLower === 'link' ||
+      tagLower === 'img' ||
+      tagLower === 'source' ||
+      tagLower === 'video' ||
+      tagLower === 'input' ||
+      tagLower === 'image' ||
+      tagLower === 'feimage' ||
+      /\b(?:style|background)\s*=/i.test(attrsRaw)
+    ) {
+      tokens.push({
+        kind: 'tag',
+        tagLower,
+        start: lt,
+        end: gt + 1,
+        attrsRaw,
+        selfClosing,
+      });
+    }
+    i = gt + 1;
   }
-  if (/^<style\b/i.test(full)) {
-    const attrsRaw = match[1] || '';
-    const cssText = match[2] || '';
-    if (!cssHasLeakableRef(cssText)) return { kind: 'passthrough' };
+
+  return { tokens, lastBodyCloseIdx };
+}
+
+function classifyHtmlParsedToken(tok, baseDir) {
+  if (tok.kind === 'style') {
+    const cssAttrs = parseHtmlTagAttributes(tok.attrsRaw);
+    const hasLeakCss = cssHasLeakableRef(tok.innerText);
+    const hasLeakInlineStyle = cssAttrs.style && cssHasLeakableRef(cssAttrs.style);
+    if (!hasLeakCss && !hasLeakInlineStyle) return { kind: 'passthrough' };
+    const relImgs = collectCssRelativeImageRefs(tok.innerText, baseDir);
+    if (hasLeakInlineStyle) {
+      relImgs.push(...collectCssRelativeImageRefs(cssAttrs.style, baseDir));
+    }
     return {
       kind: 'inline_style',
-      attrsRaw,
-      cssText,
-      relImgs: collectCssRelativeImageRefs(cssText, baseDir),
+      attrsRaw: tok.attrsRaw,
+      cssText: tok.innerText,
+      hasLeakInlineStyle,
+      relImgs,
     };
   }
-  if (/^<script\b/i.test(full)) {
-    const attrs = parseHtmlTagAttributes(match[3] || '');
+  if (tok.kind === 'script') {
+    const attrs = parseHtmlTagAttributes(tok.attrsRaw);
     const src = attrs.src;
     if (!isParentOriginLeakableRef(src)) return { kind: 'passthrough' };
     const scriptType = String(attrs.type || '').trim().toLowerCase();
@@ -14374,12 +14982,21 @@ function classifyHtmlToken(match, baseDir) {
     }
     return { kind: 'passthrough' };
   }
-  if (/^<link\b/i.test(full)) {
-    const attrs = parseHtmlTagAttributes(match[5] || '');
+  const attrs = parseHtmlTagAttributes(tok.attrsRaw);
+  const inlineStyle = attrs.style || '';
+  const hasInlineStyleLeak = Boolean(inlineStyle && cssHasLeakableRef(inlineStyle));
+  const styleRelImgs = hasInlineStyleLeak ? collectCssRelativeImageRefs(inlineStyle, baseDir) : [];
+  const hasBgLeak = isParentOriginLeakableRef(attrs.background);
+  const bgRelPath = hasBgLeak && isRelativeHtmlRef(attrs.background)
+    ? resolveHtmlRelativeAssetPath(attrs.background, baseDir, HTML_ASSET_IMG_EXTS)
+    : null;
+
+  if (tok.tagLower === 'link') {
     const href = attrs.href;
-    if (!isParentOriginLeakableRef(href)) return { kind: 'passthrough' };
     const relTokens = String(attrs.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
-    if (relTokens.includes('stylesheet')) {
+    const hasLeakHref = isParentOriginLeakableRef(href);
+    const hasLeakImgSet = hasLeakableSrcset(attrs.imagesrcset);
+    if (hasLeakHref && relTokens.includes('stylesheet')) {
       return {
         kind: 'stylesheet',
         raw: href,
@@ -14389,34 +15006,131 @@ function classifyHtmlToken(match, baseDir) {
           : null,
       };
     }
-    if (relTokens.some(t => t === 'icon' || t === 'shortcut' || t === 'apple-touch-icon')) {
-      return { kind: 'icon', raw: href };
+    if (hasLeakHref || hasLeakImgSet) {
+      return {
+        kind: relTokens.some(t => t === 'icon' || t === 'shortcut' || t === 'apple-touch-icon') ? 'icon' : 'leak_link',
+        raw: href || attrs.imagesrcset || '',
+      };
     }
-    return { kind: 'passthrough' };
-  }
-  if (/^<img\b/i.test(full)) {
-    const attrsRaw = match[6] || '';
-    const attrs = parseHtmlTagAttributes(attrsRaw);
+  } else if (tok.tagLower === 'img') {
     const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
     const hasLeakSet = hasLeakableSrcset(attrs.srcset);
-    if (!hasLeakSrc && !hasLeakSet) return { kind: 'passthrough' };
+    if (hasLeakSrc || hasLeakSet || hasInlineStyleLeak) {
+      return {
+        kind: 'image',
+        attrsRaw: tok.attrsRaw,
+        selfClosing: tok.selfClosing,
+        raw: attrs.src || '',
+        hasLeakSrc,
+        hasLeakSet,
+        hasInlineStyleLeak,
+        styleRelImgs,
+        relPath: hasLeakSrc && isRelativeHtmlRef(attrs.src)
+          ? resolveHtmlRelativeAssetPath(attrs.src, baseDir, HTML_ASSET_IMG_EXTS)
+          : null,
+      };
+    }
+  } else if (tok.tagLower === 'source') {
+    const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
+    const hasLeakSet = hasLeakableSrcset(attrs.srcset);
+    if (hasLeakSrc || hasLeakSet || hasInlineStyleLeak) {
+      return {
+        kind: 'media_source',
+        attrsRaw: tok.attrsRaw,
+        selfClosing: tok.selfClosing,
+        hasLeakSrc,
+        hasLeakSet,
+        hasInlineStyleLeak,
+        styleRelImgs,
+      };
+    }
+  } else if (tok.tagLower === 'video') {
+    const hasLeakPoster = isParentOriginLeakableRef(attrs.poster);
+    if (hasLeakPoster || hasInlineStyleLeak) {
+      return {
+        kind: 'attr_rewrite',
+        tagLower: 'video',
+        attrsRaw: tok.attrsRaw,
+        selfClosing: tok.selfClosing,
+        urlAttr: hasLeakPoster ? 'poster' : '',
+        raw: attrs.poster || '',
+        relPath: hasLeakPoster && isRelativeHtmlRef(attrs.poster)
+          ? resolveHtmlRelativeAssetPath(attrs.poster, baseDir, HTML_ASSET_IMG_EXTS)
+          : null,
+        hasInlineStyleLeak,
+        styleRelImgs,
+      };
+    }
+  } else if (tok.tagLower === 'input') {
+    const isImgInput = String(attrs.type || '').trim().toLowerCase() === 'image';
+    const hasLeakSrc = isImgInput && isParentOriginLeakableRef(attrs.src);
+    if (hasLeakSrc || hasInlineStyleLeak) {
+      return {
+        kind: 'attr_rewrite',
+        tagLower: 'input',
+        attrsRaw: tok.attrsRaw,
+        selfClosing: tok.selfClosing,
+        urlAttr: hasLeakSrc ? 'src' : '',
+        raw: attrs.src || '',
+        relPath: hasLeakSrc && isRelativeHtmlRef(attrs.src)
+          ? resolveHtmlRelativeAssetPath(attrs.src, baseDir, HTML_ASSET_IMG_EXTS)
+          : null,
+        hasInlineStyleLeak,
+        styleRelImgs,
+      };
+    }
+  } else if (tok.tagLower === 'image' || tok.tagLower === 'feimage') {
+    const leakAttrs = [];
+    if (isParentOriginLeakableRef(attrs.href)) {
+      const rawUrl = attrs.href || '';
+      leakAttrs.push({
+        urlAttr: 'href',
+        raw: rawUrl,
+        relPath: isRelativeHtmlRef(rawUrl)
+          ? resolveHtmlRelativeAssetPath(rawUrl, baseDir, HTML_ASSET_IMG_EXTS)
+          : null,
+      });
+    }
+    if (isParentOriginLeakableRef(attrs['xlink:href'])) {
+      const rawUrl = attrs['xlink:href'] || '';
+      leakAttrs.push({
+        urlAttr: 'xlink:href',
+        raw: rawUrl,
+        relPath: isRelativeHtmlRef(rawUrl)
+          ? resolveHtmlRelativeAssetPath(rawUrl, baseDir, HTML_ASSET_IMG_EXTS)
+          : null,
+      });
+    }
+    if (leakAttrs.length || hasInlineStyleLeak) {
+      const primary = leakAttrs[0] || { urlAttr: '', raw: '', relPath: null };
+      const extraUrlAttrs = leakAttrs.slice(1);
+      return {
+        kind: 'attr_rewrite',
+        tagLower: tok.tagLower,
+        attrsRaw: tok.attrsRaw,
+        selfClosing: tok.selfClosing,
+        urlAttr: primary.urlAttr,
+        raw: primary.raw,
+        relPath: primary.relPath,
+        extraUrlAttrs,
+        hasInlineStyleLeak,
+        styleRelImgs,
+      };
+    }
+  }
+
+  if (hasInlineStyleLeak || hasBgLeak) {
     return {
-      kind: 'image',
-      attrsRaw,
-      raw: attrs.src || '',
-      hasLeakSrc,
-      relPath: hasLeakSrc && isRelativeHtmlRef(attrs.src)
-        ? resolveHtmlRelativeAssetPath(attrs.src, baseDir, HTML_ASSET_IMG_EXTS)
-        : null,
+      kind: 'attr_rewrite',
+      tagLower: tok.tagLower,
+      attrsRaw: tok.attrsRaw,
+      selfClosing: tok.selfClosing,
+      urlAttr: hasBgLeak ? 'background' : '',
+      raw: attrs.background || '',
+      relPath: bgRelPath,
+      hasInlineStyleLeak,
+      styleRelImgs,
     };
-  }
-  if (/^<source\b/i.test(full)) {
-    const attrsRaw = match[7] || '';
-    const attrs = parseHtmlTagAttributes(attrsRaw);
-    const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
-    const hasLeakSet = hasLeakableSrcset(attrs.srcset);
-    if (!hasLeakSrc && !hasLeakSet) return { kind: 'passthrough' };
-    return { kind: 'media_source', attrsRaw, hasLeakSrc };
   }
   return { kind: 'passthrough' };
 }
@@ -14430,21 +15144,31 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
   const localImages = [];
   const inlineStyleImages = [];
   let hasInlineStyleRefs = false;
-  let hasMediaSourceLeak = false;
-  const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const info = classifyHtmlToken(m, baseDir);
+  let hasExtraLeak = false;
+  const { tokens } = scanHtmlTokensLinear(src);
+  for (const tok of tokens) {
+    const info = classifyHtmlParsedToken(tok, baseDir);
     if (info.kind === 'stylesheet') localStyles.push({ raw: info.raw, relPath: info.relPath });
     else if (info.kind === 'icon') localIcons.push({ raw: info.raw });
+    else if (info.kind === 'leak_link' || info.kind === 'media_source') hasExtraLeak = true;
     else if (info.kind === 'classic_script') localScripts.push({ raw: info.raw, relPath: info.relPath });
     else if (info.kind === 'module_script') localModules.push({ raw: info.raw });
     else if (info.kind === 'image') localImages.push({ raw: info.raw, relPath: info.relPath });
-    else if (info.kind === 'inline_style') {
+    else if (info.kind === 'attr_rewrite') {
+      hasExtraLeak = true;
+      if (info.urlAttr && info.relPath) inlineStyleImages.push({ raw: info.raw, relPath: info.relPath });
+      if (Array.isArray(info.extraUrlAttrs)) {
+        info.extraUrlAttrs.forEach(item => {
+          if (item.relPath) inlineStyleImages.push({ raw: item.raw, relPath: item.relPath });
+        });
+      }
+    } else if (info.kind === 'inline_style') {
       hasInlineStyleRefs = true;
-      (info.relImgs || []).forEach(r => inlineStyleImages.push(r));
-    } else if (info.kind === 'media_source') {
-      hasMediaSourceLeak = true;
+    }
+    if (Array.isArray(info.relImgs)) info.relImgs.forEach(r => inlineStyleImages.push(r));
+    if (Array.isArray(info.styleRelImgs)) {
+      hasInlineStyleRefs = hasInlineStyleRefs || info.styleRelImgs.length > 0;
+      info.styleRelImgs.forEach(r => inlineStyleImages.push(r));
     }
   }
   const hasAnyLocalRef =
@@ -14454,7 +15178,7 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
     localModules.length > 0 ||
     localImages.length > 0 ||
     hasInlineStyleRefs ||
-    hasMediaSourceLeak;
+    hasExtraLeak;
   return {
     localStyles,
     localIcons,
@@ -14466,36 +15190,85 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
   };
 }
 
+function resolveAttrRewriteReplacements(info, imgMap = null, budgetRef = null, stats = null) {
+  const items = [];
+  if (info.urlAttr) items.push({ urlAttr: info.urlAttr, raw: info.raw, relPath: info.relPath });
+  if (Array.isArray(info.extraUrlAttrs)) items.push(...info.extraUrlAttrs);
+  if (!items.length) return null;
+  const urlReplacements = {};
+  const perElementResolved = new Map();
+  for (const item of items) {
+    if (!imgMap) {
+      urlReplacements[item.urlAttr] = TRANSPARENT_GIF_DATA_URL;
+      continue;
+    }
+    if (item.relPath && perElementResolved.has(item.relPath)) {
+      urlReplacements[item.urlAttr] = perElementResolved.get(item.relPath);
+      continue;
+    }
+    const imgEntry = item.relPath ? imgMap.get(item.relPath) : null;
+    const imgBytes = imgEntry?.sizeBytes || 0;
+    const canInline = Boolean(imgEntry?.dataUrl && budgetRef && budgetRef.used + imgBytes <= budgetRef.max);
+    if (canInline) {
+      budgetRef.used += imgBytes;
+      if (stats) stats.inlinedImages++;
+      perElementResolved.set(item.relPath, imgEntry.dataUrl);
+      urlReplacements[item.urlAttr] = imgEntry.dataUrl;
+    } else {
+      if (stats) stats.skippedAssets.push(info.raw);
+      urlReplacements[item.urlAttr] = TRANSPARENT_GIF_DATA_URL;
+    }
+  }
+  return urlReplacements;
+}
+
 function neutralizeRelativeHtmlAssetsSync(htmlText, baseDir = '') {
   const src = String(htmlText ?? '');
+  const { tokens } = scanHtmlTokensLinear(src);
+  if (!tokens.length) return src;
   const parts = [];
-  const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
   let lastIdx = 0;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const info = classifyHtmlToken(m, baseDir);
+  for (const tok of tokens) {
+    const info = classifyHtmlParsedToken(tok, baseDir);
     if (info.kind === 'passthrough') continue;
-    parts.push(src.slice(lastIdx, m.index));
+    parts.push(src.slice(lastIdx, tok.start));
+    const closeSuffix = info.selfClosing ? ' />' : '>';
+    const styleFn = info.hasInlineStyleLeak || info.hasLeakInlineStyle
+      ? cssVal => rewriteCssRelativeImageUrls(cssVal, baseDir, null, null)
+      : null;
     if (info.kind === 'stylesheet') {
       parts.push(`<!-- taskflow-preview: hydrating local stylesheet ${safeHtmlCommentText(info.raw)} -->`);
-    } else if (info.kind === 'icon') {
-      parts.push('<!-- taskflow-preview: stripped icon link -->');
+    } else if (info.kind === 'icon' || info.kind === 'leak_link') {
+      parts.push('<!-- taskflow-preview: stripped link -->');
     } else if (info.kind === 'module_script') {
       parts.push(`<!-- taskflow-preview: skipped ES module script ${safeHtmlCommentText(info.raw)} -->`);
     } else if (info.kind === 'classic_script') {
       parts.push(`<!-- taskflow-preview: pending local script ${safeHtmlCommentText(info.raw)} -->`);
     } else if (info.kind === 'inline_style') {
-      parts.push(
-        `<style${info.attrsRaw}>${escapeInlineStyleContent(rewriteCssRelativeImageUrls(info.cssText, baseDir, null, null))}</style>`
-      );
+      const attrsStr = rewriteHtmlTagAttrs(info.attrsRaw, { rewriteStyleFn: styleFn });
+      parts.push(`<style${attrsStr}>${escapeInlineStyleContent(rewriteCssRelativeImageUrls(info.cssText, baseDir, null, null))}</style>`);
     } else if (info.kind === 'image') {
-      const selfClosing = /\/\s*>$/.test(m[0]);
-      parts.push(`<img${rewriteImgTagAttrs(info.attrsRaw, info.hasLeakSrc ? TRANSPARENT_GIF_DATA_URL : null)}${selfClosing ? ' />' : '>'}`);
+      const attrsStr = rewriteHtmlTagAttrs(info.attrsRaw, {
+        urlReplacements: info.hasLeakSrc ? { src: TRANSPARENT_GIF_DATA_URL } : null,
+        stripLeakSrcset: info.hasLeakSet,
+        rewriteStyleFn: styleFn,
+      });
+      parts.push(`<img${attrsStr}${closeSuffix}`);
     } else if (info.kind === 'media_source') {
-      const selfClosing = /\/\s*>$/.test(m[0]);
-      parts.push(`<source${rewriteImgTagAttrs(info.attrsRaw, info.hasLeakSrc ? TRANSPARENT_GIF_DATA_URL : null)}${selfClosing ? ' />' : '>'}`);
+      const attrsStr = rewriteHtmlTagAttrs(info.attrsRaw, {
+        urlReplacements: info.hasLeakSrc ? { src: TRANSPARENT_GIF_DATA_URL } : null,
+        stripLeakSrcset: info.hasLeakSet,
+        rewriteStyleFn: styleFn,
+      });
+      parts.push(`<source${attrsStr}${closeSuffix}`);
+    } else if (info.kind === 'attr_rewrite') {
+      const attrsStr = rewriteHtmlTagAttrs(info.attrsRaw, {
+        urlReplacements: resolveAttrRewriteReplacements(info),
+        rewriteStyleFn: styleFn,
+      });
+      parts.push(`<${info.tagLower}${attrsStr}${closeSuffix}`);
     }
-    lastIdx = re.lastIndex;
+    lastIdx = tok.end;
   }
   if (lastIdx === 0) return src;
   parts.push(src.slice(lastIdx));
@@ -14646,7 +15419,7 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   for (const [cssRelPath, cssText] of cssMap.entries()) {
     for (const ref of collectCssRelativeImageRefs(cssText, feParentDir(cssRelPath))) {
       if (!ref.relPath || imgMap.has(ref.relPath)) continue;
-      if (scheduled.size + cssImgTasks.length >= MAX_HTML_ASSET_COUNT) break;
+      if (scheduled.size >= MAX_HTML_ASSET_COUNT) break;
       const key = `image\x1f${ref.relPath}`;
       if (!scheduled.has(key)) {
         scheduled.set(key, { kind: 'image', relPath: ref.relPath, maxBytes: MAX_HTML_IMG_BYTES });
@@ -14674,15 +15447,24 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   }
 
   const budgetRef = { used: 0, max: MAX_HTML_TOTAL_INLINED_BYTES };
+  const { tokens, lastBodyCloseIdx } = scanHtmlTokensLinear(src);
   const parts = [];
   const deferredScripts = [];
-  const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
   let lastIdx = 0;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const token = classifyHtmlToken(m, baseDir);
+  let adjustedBodyCloseIdx = -1;
+
+  for (const tok of tokens) {
+    const token = classifyHtmlParsedToken(tok, baseDir);
     if (token.kind === 'passthrough') continue;
-    parts.push(src.slice(lastIdx, m.index));
+    if (lastBodyCloseIdx >= 0 && lastBodyCloseIdx >= lastIdx && lastBodyCloseIdx <= tok.start) {
+      adjustedBodyCloseIdx = parts.map(p => p.length).reduce((a, b) => a + b, 0) + (lastBodyCloseIdx - lastIdx);
+    }
+    parts.push(src.slice(lastIdx, tok.start));
+    const closeSuffix = token.selfClosing ? ' />' : '>';
+    const styleFn = token.hasInlineStyleLeak || token.hasLeakInlineStyle
+      ? cssVal => rewriteCssRelativeImageUrls(cssVal, baseDir, imgMap, budgetRef)
+      : null;
+
     if (token.kind === 'stylesheet') {
       const rawCss = token.relPath ? cssMap.get(token.relPath) : null;
       const cssBaseBytes = rawCss != null ? measureUtf8Bytes(rawCss) : 0;
@@ -14697,10 +15479,11 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
         parts.push(`<!-- taskflow-preview: skipped local stylesheet ${safeHtmlCommentText(token.raw)} -->`);
       }
     } else if (token.kind === 'inline_style') {
+      const attrsStr = rewriteHtmlTagAttrs(token.attrsRaw, { rewriteStyleFn: styleFn });
       const rewrittenInlineCss = rewriteCssRelativeImageUrls(token.cssText, baseDir, imgMap, budgetRef);
-      parts.push(`<style${token.attrsRaw}>${escapeInlineStyleContent(rewrittenInlineCss)}</style>`);
-    } else if (token.kind === 'icon') {
-      parts.push('<!-- taskflow-preview: stripped icon link -->');
+      parts.push(`<style${attrsStr}>${escapeInlineStyleContent(rewrittenInlineCss)}</style>`);
+    } else if (token.kind === 'icon' || token.kind === 'leak_link') {
+      parts.push('<!-- taskflow-preview: stripped link -->');
     } else if (token.kind === 'module_script') {
       stats.skippedModules.push(token.raw);
       parts.push(`<!-- taskflow-preview: skipped ES module script ${safeHtmlCommentText(token.raw)} -->`);
@@ -14736,27 +15519,36 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
           nextSrcOrNull = TRANSPARENT_GIF_DATA_URL;
         }
       }
-      const selfClosing = /\/\s*>$/.test(m[0]);
-      parts.push(`<img${rewriteImgTagAttrs(token.attrsRaw, nextSrcOrNull)}${selfClosing ? ' />' : '>'}`);
+      const attrsStr = rewriteHtmlTagAttrs(token.attrsRaw, {
+        urlReplacements: nextSrcOrNull !== null ? { src: nextSrcOrNull } : null,
+        stripLeakSrcset: token.hasLeakSet,
+        rewriteStyleFn: styleFn,
+      });
+      parts.push(`<img${attrsStr}${closeSuffix}`);
     } else if (token.kind === 'media_source') {
-      const selfClosing = /\/\s*>$/.test(m[0]);
-      parts.push(`<source${rewriteImgTagAttrs(token.attrsRaw, token.hasLeakSrc ? TRANSPARENT_GIF_DATA_URL : null)}${selfClosing ? ' />' : '>'}`);
+      const attrsStr = rewriteHtmlTagAttrs(token.attrsRaw, {
+        urlReplacements: token.hasLeakSrc ? { src: TRANSPARENT_GIF_DATA_URL } : null,
+        stripLeakSrcset: token.hasLeakSet,
+        rewriteStyleFn: styleFn,
+      });
+      parts.push(`<source${attrsStr}${closeSuffix}`);
+    } else if (token.kind === 'attr_rewrite') {
+      const urlReplacements = resolveAttrRewriteReplacements(token, imgMap, budgetRef, stats);
+      const attrsStr = rewriteHtmlTagAttrs(token.attrsRaw, { urlReplacements, rewriteStyleFn: styleFn });
+      parts.push(`<${token.tagLower}${attrsStr}${closeSuffix}`);
     }
-    lastIdx = re.lastIndex;
+    lastIdx = tok.end;
+  }
+  if (lastBodyCloseIdx >= 0 && lastBodyCloseIdx >= lastIdx) {
+    adjustedBodyCloseIdx = parts.map(p => p.length).reduce((a, b) => a + b, 0) + (lastBodyCloseIdx - lastIdx);
   }
   parts.push(src.slice(lastIdx));
 
   let outHtml = parts.join('');
   if (deferredScripts.length > 0) {
     const deferBlock = `\n${deferredScripts.join('\n')}\n`;
-    const bodyCloseRe = /<\/body\s*>/gi;
-    let lastBodyIdx = -1;
-    let bm;
-    while ((bm = bodyCloseRe.exec(outHtml)) !== null) {
-      lastBodyIdx = bm.index;
-    }
-    if (lastBodyIdx >= 0) {
-      outHtml = `${outHtml.slice(0, lastBodyIdx)}${deferBlock}${outHtml.slice(lastBodyIdx)}`;
+    if (adjustedBodyCloseIdx >= 0) {
+      outHtml = `${outHtml.slice(0, adjustedBodyCloseIdx)}${deferBlock}${outHtml.slice(adjustedBodyCloseIdx)}`;
     } else {
       outHtml = `${outHtml}${deferBlock}`;
     }
@@ -14773,10 +15565,12 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
   const scriptsEnabled = Boolean(allowScripts);
   // Security invariant: never combine allow-scripts with allow-same-origin or allow-top-navigation.
   const sandboxVal = scriptsEnabled ? 'allow-scripts' : '';
+  const sandboxChanged =
+    iframeEl._lastSandbox !== sandboxVal || iframeEl.getAttribute('sandbox') !== sandboxVal;
   if (iframeEl.getAttribute('referrerpolicy') !== 'no-referrer') {
     iframeEl.setAttribute('referrerpolicy', 'no-referrer');
   }
-  if (iframeEl._lastSandbox !== sandboxVal || iframeEl.getAttribute('sandbox') !== sandboxVal) {
+  if (sandboxChanged) {
     iframeEl.setAttribute('sandbox', sandboxVal);
     iframeEl._lastSandbox = sandboxVal;
   }
@@ -14815,8 +15609,9 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
   }
 
   const seq = (iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1);
-  // Keep existing rendered frame during live edits to avoid FOUC flash until async hydration finishes.
-  if (!iframeEl._lastSrcdoc) {
+  // Immediately replace document when disabling scripts (ON -> OFF) or on first paint;
+  // keep existing rendered frame only during same-sandbox live edits to avoid FOUC flash.
+  if (!iframeEl._lastSrcdoc || (sandboxChanged && !scriptsEnabled)) {
     writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
   }
   return hydrateSandboxedHtmlWorkspaceAssets(htmlText, {
@@ -14829,9 +15624,12 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
   })
     .then(res => {
       if (!iframeEl.isConnected || iframeEl._hydrateSeq !== seq) return;
-      writeSrcdoc(res?.html ?? htmlText);
+      writeSrcdoc(res?.html ?? neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
     })
-    .catch(() => {});
+    .catch(() => {
+      if (!iframeEl.isConnected || iframeEl._hydrateSeq !== seq) return;
+      writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
+    });
 }
 
 async function fetchRichPreviewData(
@@ -15018,7 +15816,9 @@ function buildMediaPreviewHtml({
     ? ''
     : naturalSize && naturalSize.width > 0
       ? `width:${Math.max(1, Math.round((naturalSize.width * zoom) / 100))}px;height:auto;max-width:none;`
-      : `width:${zoom}%;height:auto;max-width:none;`;
+      : isSvg
+        ? `width:${Math.max(1, Math.round((640 * zoom) / 100))}px;min-height:${Math.max(1, Math.round((240 * zoom) / 100))}px;height:auto;max-width:none;`
+        : `width:${zoom}%;height:auto;max-width:none;`;
   return (
     svgSwitchHtml +
     (truncated && isSvg ? '<div class="px-3 py-1.5 mb-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]">已自动拉取完整 SVG 矢量文件进行无损渲染。</div>' : '') +
@@ -15057,7 +15857,14 @@ function bindMediaImageHandlers(prefix, st) {
         syncQuickFilePreviewSub();
       }
     } else if (isSvg) {
-      img.classList.add('svg-no-intrinsic-size');
+      img.classList.toggle('svg-no-intrinsic-size', Boolean(st.mediaFitMode && (st.mediaZoom || 100) === 100));
+      if (!st.mediaFitMode || (st.mediaZoom || 100) !== 100) {
+        const z = st.mediaZoom || 100;
+        img.style.width = `${Math.max(1, Math.round((640 * z) / 100))}px`;
+        img.style.minHeight = `${Math.max(1, Math.round((240 * z) / 100))}px`;
+      } else {
+        img.style.minHeight = '';
+      }
       const dimEl = document.getElementById(`${prefix}-media-dims`);
       if (dimEl) dimEl.textContent = '矢量自适应';
     }
@@ -15936,6 +16743,11 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   }
   closeWsDetail();
   closeContextDrawer();
+  closeModal('md-preview-modal');
+  const qfpModal = document.getElementById('ws-file-preview-modal');
+  if (qfpState?.open || (qfpModal && !qfpModal.classList.contains('hidden'))) {
+    closeModal('ws-file-preview-modal');
+  }
   if (state.liveConsole?.open) {
     clearConsolePendingAttachments();
     clearConsoleDetailDelayTimer();
@@ -15954,38 +16766,9 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
     document.getElementById('wc-exit-fullscreen-btn')?.classList.add('hidden');
     document.getElementById('wc-fs-title')?.classList.add('hidden');
   }
-  clearTimeout(feState._editHtmlDebounceTimer);
-  feState._editHtmlDebounceTimer = null;
-  clearTimeout(feState._editMdDebounceTimer);
-  feState._editMdDebounceTimer = null;
-  feRevokeSvgUrl();
   feState.open = true;
   feState.wsId = wsId;
-  feState.scope = opts.scope === 'data' ? 'data' : opts.scope === 'tmp' ? 'tmp' : 'workspace';
-  feState.requestedSource = feState.scope === 'data' || feState.scope === 'tmp' ? 'live' : 'auto';
-  feState.hideIgnored = feState.scope === 'data';
-  feState.search = '';
-  feState.searchResults = null;
-  feState.searchTruncated = false;
-  clearTimeout(feState.searchTimer);
-  feState.searchTimer = null;
-  feState.searchLoading = false;
-  feState.searchSeq++;
-  feState.selectedPath = '';
-  feState.largeMode = 'head';
-  feState.htmlAllowScripts = false;
-  feState.treeData = null;
-  feState.dirCache = {};
-  feState.entryMeta = {};
-  feState.contentData = null;
-  feState.contentError = null;
-  feState.editing = false;
-  feState.editPath = '';
-  feState.editDraft = '';
-  feState.editOriginal = '';
-  feState.editBaseSha256 = null;
-  feState.conflictData = null;
-  feState.expanded = new Set(['']);
+  feResetScopeBrowseState(opts.scope);
   if (opts.path) {
     const cleanP = String(opts.path).replace(/^\/+|\/+$/g, '');
     if (cleanP) {
@@ -16001,8 +16784,6 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
       }
     }
   }
-  const searchEl = document.getElementById('fe-tree-search');
-  if (searchEl) searchEl.value = '';
   const autoChk = document.getElementById('fe-autorefresh-chk');
   if (autoChk) autoChk.checked = Boolean(feState.autoRefresh);
   feSyncAutoRefreshTimer();
@@ -16136,14 +16917,29 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
       if (seq !== feState.treeSeq || !feState.open) return;
     }
 
+    const selIsVirtualDir = feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope);
     if (
       preservePath &&
       feState.selectedPath &&
-      (feState.entryMeta[feState.selectedPath]?.is_dir || feState.expanded.has(feState.selectedPath)) &&
-      !feState.dirCache[feState.selectedPath] &&
+      (feState.entryMeta[feState.selectedPath]?.is_dir || feState.expanded.has(feState.selectedPath) || selIsVirtualDir) &&
+      (!feState.dirCache[feState.selectedPath] || feState.dirCache[feState.selectedPath].error) &&
       (feState.selectedPath !== 'tmp' || resp?.source === 'AGENT_LIVE')
     ) {
-      await feLoadDirLevel(feState.selectedPath, { append: false, renderAfter: false }).catch(() => null);
+      try {
+        await feLoadDirLevel(feState.selectedPath, { append: false, renderAfter: false });
+      } catch (dirErr) {
+        if (seq !== feState.treeSeq || !feState.open) return;
+        if (selIsVirtualDir && feIsNotFoundError(dirErr)) {
+          feState.dirCache[feState.selectedPath] = {
+            entries: [],
+            total: 0,
+            hasMore: false,
+            nextOffset: 0,
+            loading: false,
+            error: null,
+          };
+        }
+      }
       if (seq !== feState.treeSeq || !feState.open) return;
     }
 
@@ -16151,18 +16947,26 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
     feState.treeData = resp;
 
     if (!preservePath || !feState.selectedPath) {
+      const prevSelected = feState.selectedPath;
       const rootEntries = feState.dirCache['']?.entries || [];
       const filesOnly = rootEntries.filter(e => !e.is_dir);
       const preferred = filesOnly.find(e => e.path === 'README.md') || filesOnly[0];
-      feState.selectedPath = preferred ? preferred.path : '';
+      const nextSelected = preferred ? preferred.path : '';
+      if (nextSelected !== prevSelected) {
+        feRevokeSvgUrl();
+        feState.htmlAllowScripts = false;
+      }
+      feState.selectedPath = nextSelected;
     }
 
     if (feState.search.trim()) {
       await feRunSearch({ renderAfter: false });
+      if (seq !== feState.treeSeq || !feState.open) return;
     }
 
     if (resp?.source === 'UNAVAILABLE') {
       if (!feState.editing) {
+        feRevokeSvgUrl();
         feState.contentData = null;
         feState.contentError = null;
       }
@@ -16171,19 +16975,24 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
     }
 
     const selMeta = feState.entryMeta[feState.selectedPath];
+    const isVirtualDir = feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope);
     if (selMeta && !selMeta.is_dir && !feState.editing) {
       await loadWorkspaceFilePreview(selMeta.path, { resetLargeMode: !preservePath, silent: isAutoRefresh });
     } else if (feState.selectedPath && !selMeta && feState.selectedPath !== 'tmp') {
-      // Selected path might be inside a freshly created/edited nested dir: inspect preview unless it's a dir
-      if (feState.dirCache[feState.selectedPath]) {
-        feState.contentData = null;
-        feState.contentError = null;
+      // Selected path might be a virtual quick-jump directory or inside a freshly created/edited nested dir.
+      if (feState.dirCache[feState.selectedPath] || isVirtualDir) {
+        if (!feState.editing) {
+          feRevokeSvgUrl();
+          feState.contentData = null;
+          feState.contentError = null;
+        }
         renderWorkspaceFilesView();
       } else {
         await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: !preservePath, silent: isAutoRefresh });
       }
     } else {
       if (!feState.editing) {
+        feRevokeSvgUrl();
         feState.contentData = null;
         feState.contentError = null;
       }
@@ -16798,7 +17607,11 @@ function renderWorkspaceFilesView() {
   }
 
   const selMeta = feState.selectedPath ? feState.entryMeta[feState.selectedPath] : null;
-  const isSelectedDir = !feState.selectedPath || Boolean(selMeta?.is_dir) || Boolean(feState.dirCache[feState.selectedPath]);
+  const isSelectedDir =
+    !feState.selectedPath ||
+    Boolean(selMeta?.is_dir) ||
+    Boolean(feState.dirCache[feState.selectedPath]) ||
+    feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope);
 
   if (isSelectedDir && !feState.editing) {
     contentEl._feContentSig = '';
@@ -16814,8 +17627,17 @@ function renderWorkspaceFilesView() {
     } else if (dirKey === 'tmp') {
       info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>tmp/（节点本地临时目录）</b>：仅保存在当前节点磁盘，不迁移且禁止 Web 编辑。</div>';
     }
-    if (!dirCache || (dirCache.loading && !dirCache.entries?.length)) {
+    if (!dirCache || (dirCache.loading && !dirCache.entries?.length && !dirCache.error)) {
       contentEl.innerHTML = `${info}<div class="p-8 rounded-2xl border border-slate-200 text-center text-slate-400">正在加载目录 <code class="badge-mono">${esc(dirKey || '/')}</code> ...</div>`;
+      return;
+    }
+    if (dirCache.error && !dirCache.entries?.length) {
+      contentEl.innerHTML =
+        `${info}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2">` +
+        `<div class="font-bold">加载目录失败</div>` +
+        `<div>${esc(dirCache.error)}</div>` +
+        `<button type="button" id="fe-retry-dir-btn" data-fe-retry-dir="${esc(dirKey)}" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700">重试</button>` +
+        `</div>`;
       return;
     }
     const items = dirCache.entries || [];
@@ -16921,13 +17743,12 @@ function renderWorkspaceFilesView() {
     if (isMd && feState.editMdSplit) {
       editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft, mdRenderOpts)}</div></div>`;
     } else if (isHtml && feState.editMdSplit) {
-      const editLocalInfo = inspectHtmlLocalReferences(feState.editDraft, feParentDir(feState.editPath || feState.selectedPath));
-      const editHintHtml =
-        !feState.htmlAllowScripts && editLocalInfo.localScripts.length > 0
-          ? `<div class="px-3 py-1 border-b border-amber-200 bg-amber-50 text-amber-900 text-[10px]">检测到本地脚本（${esc(formatHtmlLocalRefSummary(editLocalInfo.localScripts))}），勾选右侧「沙箱脚本」可内联预览脚本效果。</div>`
-          : feState.htmlAllowScripts && editLocalInfo.localModules.length > 0
-            ? `<div class="px-3 py-1 border-b border-slate-200 bg-slate-50 text-slate-600 text-[10px]">已跳过 ES 模块脚本（${esc(formatHtmlLocalRefSummary(editLocalInfo.localModules))}），仅展示静态布局与样式。</div>`
-            : '';
+      const hintInfo = buildSplitEditorHtmlHintContent(
+        feState.editDraft,
+        feParentDir(feState.editPath || feState.selectedPath),
+        Boolean(feState.htmlAllowScripts)
+      );
+      const editHintHtml = `<div id="fe-editor-html-hint" class="${hintInfo.className}">${esc(hintInfo.text)}</div>`;
       editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div class="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col"><div class="px-3 py-1.5 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-600 flex items-center justify-between gap-2"><span>HTML 沙箱实时预览</span><div class="flex items-center gap-2"><label class="inline-flex items-center gap-1 cursor-pointer select-none"><input type="checkbox" id="fe-editor-html-scripts-chk" ${feState.htmlAllowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label><span id="fe-editor-html-sandbox-badge" class="badge-mono text-[10px] text-slate-400">sandbox=&quot;${feState.htmlAllowScripts ? 'allow-scripts' : ''}&quot;</span></div></div>${editHintHtml}<iframe id="fe-editor-html-live" class="fe-html-iframe flex-1 border-0 rounded-none shadow-none" sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 实时编辑沙箱预览"></iframe></div></div>`;
     }
 
@@ -17133,6 +17954,16 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
     return;
   }
 
+  const mySelectSeq = (feState.selectSeq = (feState.selectSeq || 0) + 1);
+  const ctxWsId = feState.wsId;
+  const ctxScope = feState.scope;
+  const isStale = () =>
+    !feState.open ||
+    feState.selectSeq !== mySelectSeq ||
+    feState.wsId !== ctxWsId ||
+    feState.scope !== ctxScope ||
+    feState.selectedPath !== path;
+
   let needReload = false;
   if (feState.scope === 'workspace' && (path === '.taskflow' || path.startsWith('.taskflow/')) && !feState.showHidden) {
     feState.showHidden = true;
@@ -17165,8 +17996,9 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
   for (let i = 0; i < parts.length - 1; i++) {
     acc = acc ? `${acc}/${parts[i]}` : parts[i];
     feState.expanded.add(acc);
-    if (!feState.dirCache[acc]) {
+    if (!feState.dirCache[acc] || feState.dirCache[acc].error) {
       await feLoadDirLevel(acc, { append: false, renderAfter: false }).catch(() => null);
+      if (isStale()) return;
     }
   }
 
@@ -17176,16 +18008,21 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
 
   if (needReload) {
     await loadWorkspaceFilesTree({ preservePath: true });
+    if (isStale()) return;
     return;
   }
 
   const meta = feState.entryMeta[path];
-  const isDir = !path || Boolean(opts.forceDir) || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path]);
+  const isVirtualDir = feIsVirtualQuickJumpDir(path, feState.scope);
+  const isDir = !path || Boolean(opts.forceDir) || isVirtualDir || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path]);
   if (isDir) {
     if (path !== 'tmp' || feState.treeData?.source === 'AGENT_LIVE') {
-      if (!feState.dirCache[path]) {
-        await feLoadDirLevel(path, { append: false, renderAfter: false }).catch(() => {
-          if (opts.forceDir && path && !feState.dirCache[path]) {
+      if (!feState.dirCache[path] || feState.dirCache[path].error) {
+        try {
+          await feLoadDirLevel(path, { append: false, renderAfter: false });
+        } catch (err) {
+          if (isStale()) return;
+          if ((opts.forceDir || isVirtualDir) && path && feIsNotFoundError(err)) {
             feState.dirCache[path] = {
               entries: [],
               total: 0,
@@ -17195,15 +18032,17 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
               error: null,
             };
           }
-          return null;
-        });
+        }
+        if (isStale()) return;
       }
     }
+    if (isStale()) return;
     feRevokeSvgUrl();
     feState.contentData = null;
     feState.contentError = null;
     renderWorkspaceFilesView();
   } else {
+    if (isStale()) return;
     await loadWorkspaceFilePreview(path, { resetLargeMode: true });
   }
 }
@@ -17255,7 +18094,14 @@ document.getElementById('fe-act-detail')?.addEventListener('click', () => {
   if (feState.wsId) openWsDetail(feState.wsId);
 });
 document.getElementById('fe-act-console')?.addEventListener('click', () => {
-  if (feState.wsId) openLiveConsole(feState.wsId);
+  if (!feState.wsId) return;
+  const targetWsId = feState.wsId;
+  const go = () => openLiveConsole(targetWsId);
+  if (typeof feConfirmDiscardIfDirty === 'function') {
+    feConfirmDiscardIfDirty(go);
+  } else {
+    go();
+  }
 });
 document.getElementById('fe-act-context')?.addEventListener('click', () => {
   if (feState.wsId) openContextDrawer(feState.wsId);
@@ -17295,6 +18141,8 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
         feOpenConflictModal(resp);
       }
+      invalidateWsInlineImgCache(feState.wsId, feState.scope);
+      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: false });
       await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
@@ -17314,6 +18162,8 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
         feOpenConflictModal(resp);
       }
+      invalidateWsInlineImgCache(feState.wsId, feState.scope);
+      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       const dirClean = target.replace(/\/+$/, '');
       const segs = dirClean.split('/');
       let acc = '';
@@ -17382,22 +18232,7 @@ document.addEventListener('click', async e => {
     const nextScope = scopeBtn.getAttribute('data-fe-scope');
     if (nextScope && nextScope !== feState.scope) {
       feConfirmDiscardIfDirty(async () => {
-        feState.scope = nextScope;
-        feState.requestedSource = nextScope === 'data' || nextScope === 'tmp' ? 'live' : 'auto';
-        feState.hideIgnored = nextScope === 'data';
-        feState.editing = false;
-        feState.selectedPath = '';
-        clearTimeout(feState.searchTimer);
-        feState.searchTimer = null;
-        feState.search = '';
-        feState.searchResults = null;
-        feState.searchLoading = false;
-        feState.searchSeq++;
-        feState.expanded = new Set(['']);
-        feState.dirCache = {};
-        feState.entryMeta = {};
-        const searchEl = document.getElementById('fe-tree-search');
-        if (searchEl) searchEl.value = '';
+        feResetScopeBrowseState(nextScope);
         if (!state._applyingRoute) syncHash();
         loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
         await loadWorkspaceFilesTree({ preservePath: false });
@@ -17466,8 +18301,8 @@ document.addEventListener('click', async e => {
         toast(res.message || `已跳过拉取 (${res.status})`, true);
       }
       await refreshData();
-      invalidateWsInlineImgCache(wsId, feState.scope);
-      invalidateWsHtmlAssetCache(wsId, feState.scope);
+      invalidateWsInlineImgCache(wsId, 'data');
+      invalidateWsHtmlAssetCache(wsId);
       if (feState.wsId === wsId) {
         await loadWorkspaceFilesTree({ preservePath: true });
         await loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
@@ -17758,6 +18593,12 @@ document.addEventListener('click', async e => {
     await loadWorkspaceFilesTree({ preservePath: true });
     return;
   }
+  if (e.target.id === 'fe-retry-dir-btn') {
+    const dirKey = e.target.getAttribute('data-fe-retry-dir') || '';
+    delete feState.dirCache[dirKey];
+    await feLoadDirLevel(dirKey, { append: false, renderAfter: true }).catch(() => null);
+    return;
+  }
   if (e.target.id === 'fe-retry-content-btn') {
     feState._manualRefreshGen++;
     invalidateWsInlineImgCache(feState.wsId, feState.scope, feState.selectedPath);
@@ -17882,8 +18723,13 @@ document.addEventListener('click', async e => {
       renderHarvestAuditModal(wsId);
       try {
         await api.cleanWorkspaceTmp(wsId);
+        invalidateWsInlineImgCache(wsId, 'tmp');
+        invalidateWsHtmlAssetCache(wsId, 'tmp');
         toast('工作区临时目录已清理');
         await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
+        if (feState.open && feState.wsId === wsId && feState.scope === 'tmp') {
+          await loadWorkspaceFilesTree({ preservePath: true });
+        }
       } catch (err) {
         state.wsHarvestAuditErrorToast[wsId] = err.message || '清理临时目录失败';
         toast(`清理临时目录失败: ${err.message}`, true);
@@ -18026,6 +18872,7 @@ document.addEventListener('input', e => {
             filePath: feState.editPath || feState.selectedPath,
             source: feEffectiveRequestSource(),
           });
+          syncSplitEditorHtmlHint();
         }
       }, 250);
     }
@@ -18134,8 +18981,38 @@ document.addEventListener('change', async e => {
     if (badgeEl) {
       badgeEl.textContent = `sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}"`;
     }
+    syncSplitEditorHtmlHint();
   }
 });
+
+function buildSplitEditorHtmlHintContent(draft, baseDir, htmlAllowScripts) {
+  const editLocalInfo = inspectHtmlLocalReferences(draft || '', baseDir || '');
+  if (!htmlAllowScripts && editLocalInfo.localScripts.length > 0) {
+    return {
+      className: 'px-3 py-1 border-b border-amber-200 bg-amber-50 text-amber-900 text-[10px]',
+      text: `检测到本地脚本（${formatHtmlLocalRefSummary(editLocalInfo.localScripts)}），勾选右侧「沙箱脚本」可内联预览脚本效果。`,
+    };
+  }
+  if (htmlAllowScripts && editLocalInfo.localModules.length > 0) {
+    return {
+      className: 'px-3 py-1 border-b border-slate-200 bg-slate-50 text-slate-600 text-[10px]',
+      text: `已跳过 ES 模块脚本（${formatHtmlLocalRefSummary(editLocalInfo.localModules)}），仅展示静态布局与样式。`,
+    };
+  }
+  return { className: 'hidden', text: '' };
+}
+
+function syncSplitEditorHtmlHint() {
+  const el = document.getElementById('fe-editor-html-hint');
+  if (!el) return;
+  const info = buildSplitEditorHtmlHintContent(
+    feState.editDraft,
+    feParentDir(feState.editPath || feState.selectedPath),
+    Boolean(feState.htmlAllowScripts)
+  );
+  el.className = info.className;
+  el.textContent = info.text;
+}
 
 document.getElementById('fe-tree-search')?.addEventListener('input', e => {
   feState.search = e.target.value;
@@ -18162,26 +19039,6 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
-  if (state.openRowMenuWsId) {
-    closeWsRowMenu();
-    return;
-  }
-  const manageMenu = document.getElementById('wc-ws-manage-menu');
-  if (manageMenu && !manageMenu.classList.contains('hidden')) {
-    setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
-    return;
-  }
-  const moreMenu = document.getElementById('wc-more-menu');
-  if (moreMenu && !moreMenu.classList.contains('hidden')) {
-    setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
-    return;
-  }
-  const newSessionBox = document.getElementById('wc-new-session-box');
-  if (newSessionBox && !newSessionBox.classList.contains('hidden')) {
-    newSessionBox.classList.add('hidden');
-    renderWorkspaceConsoleControls();
-    return;
-  }
   const dismissLayers = [
     // Descending z-index stack matching frontend/index.html
     { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
@@ -18209,6 +19066,7 @@ document.addEventListener('keydown', e => {
     { id: 'draft-merge-modal', fn: () => closeModal('draft-merge-modal') },
     { id: 'quick-capture-modal', fn: () => closeModal('quick-capture-modal') },
     { id: 'resource-refs-drawer', fn: closeResourceRefsDrawer },
+    { isOpen: () => Boolean(state.openRowMenuWsId), fn: closeWsRowMenu },
     { id: 'credential-rotate-modal', fn: () => closeModal('credential-rotate-modal') },
     { id: 'credential-editor-modal', fn: () => closeModal('credential-editor-modal') },
     { id: 'resource-editor-modal', fn: () => closeModal('resource-editor-modal') },
@@ -18228,8 +19086,37 @@ document.addEventListener('keydown', e => {
     { id: 'host-drawer-backdrop', fn: closeHostDrawer },
     { id: 'context-drawer-backdrop', fn: closeContextDrawer },
     { id: 'ws-detail-backdrop', fn: closeWsDetail },
+    {
+      id: 'wc-ws-manage-menu',
+      fn: () => setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false, { restoreFocus: true }),
+    },
+    {
+      id: 'wc-more-menu',
+      fn: () => setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false, { restoreFocus: true }),
+    },
+    {
+      id: 'wc-new-session-box',
+      fn: () => {
+        const box = document.getElementById('wc-new-session-box');
+        const activeInside = Boolean(
+          box && typeof document.activeElement !== 'undefined' && box.contains?.(document.activeElement)
+        );
+        box?.classList.add('hidden');
+        renderWorkspaceConsoleControls();
+        if (activeInside) {
+          document.getElementById('wc-session-select')?.focus?.();
+        }
+      },
+    },
   ];
   for (const layer of dismissLayers) {
+    if (typeof layer.isOpen === 'function') {
+      if (layer.isOpen()) {
+        layer.fn();
+        return;
+      }
+      continue;
+    }
     const el = document.getElementById(layer.id);
     if (el && !el.classList.contains('hidden')) {
       layer.fn();

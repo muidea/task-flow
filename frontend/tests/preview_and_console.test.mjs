@@ -538,7 +538,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feSelectPath, feStartInlineEditor, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feStartInlineEditor, feResetScopeBrowseState, feIsVirtualQuickJumpDir, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1379,4 +1379,330 @@ test('HTML hydration handles minified attrs, defer scripts, @import/srcset/root 
   await dispatchDocKeydown('Escape');
   assert.equal(domById.get('confirm-modal').classList.contains('hidden'), true, 'Escape must dismiss higher-z confirm-modal first');
   assert.equal(domById.get('ws-file-preview-modal').classList.contains('hidden'), false, 'underlying ws-file-preview-modal must stay open');
+});
+
+test('P0/P1 HTML sandbox CSP, script breakout + Tailwind syntax, ReDoS guard, dual SVG image attrs, ON->OFF termination & SVG zoom', async () => {
+  const { t, domById, createEl, apiState } = createHarness();
+
+  // 1. P0 injectSandboxedHtmlCsp resists spoofed <head> in comments/script/template
+  const spoofHtml = '<!-- <head> --><script>const h = "<head>";</script><template><head></head></template><div>Body</div>';
+  const cspSpoof = t.injectSandboxedHtmlCsp(spoofHtml, false);
+  assert.equal(cspSpoof.startsWith('<meta http-equiv="Content-Security-Policy"'), true);
+
+  const doctypeHtml = '\uFEFF<!DOCTYPE html><!-- <head> --><html><body>ok</body></html>';
+  const cspDoc = t.injectSandboxedHtmlCsp(doctypeHtml, true);
+  assert.match(cspDoc, /^\uFEFF<!DOCTYPE html><meta http-equiv="Content-Security-Policy"/);
+  assert.match(cspDoc, /script-src 'unsafe-inline'/);
+
+  // 2. P0 escapeInlineScriptContent prevents HTML5 script double-escaped breakout & preserves valid Tailwind bundle
+  const breakoutJs = 'const x = "<!-- <script>alert(1)</script> -->"; const y = 1;';
+  const escapedBreakout = t.escapeInlineScriptContent(breakoutJs);
+  assert.equal(escapedBreakout.includes('<!--'), false);
+  assert.equal(/<script/i.test(escapedBreakout), false);
+  assert.equal(/<\/script/i.test(escapedBreakout), false);
+  assert.doesNotThrow(() => new vm.Script(escapedBreakout));
+
+  const tailwindRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'vendor/tailwindcss.js'), 'utf8');
+  const escapedTw = t.escapeInlineScriptContent(tailwindRaw);
+  assert.doesNotThrow(() => new vm.Script(escapedTw));
+
+  // 3. P1 HTML/CSS leak coverage: @import breakout, same-scheme http:/, duplicate attrs first-wins, dual SVG href/xlink:href, video/input/preload/style/background/image-set/data srcset/self-closing
+  const advHtml = [
+    '<!doctype html><html><head>',
+    '<link rel="preload" as="style" href="./pre.css">',
+    '<style>@import "*/evil.css"; @import url("./eof.css")</style>',
+    '</head><body>',
+    '<script>const fake = "</body>";</script><!-- </body> -->',
+    '<script defer src="./deferred.js"></script>',
+    '<img src="./shot.png" src="https://safe.example/ok.png">',
+    '<img src=./shot.png/>',
+    '<img srcset="data:image/png;base64,AAA,BBB 1x, ./shot.png 2x">',
+    '<video poster="./shot.png"></video>',
+    '<input type="image" src="http:/api/v1/workspaces">',
+    '<div style="background:image-set(url(\x27./shot.png\x27) 1x, url(\x27https://ok.example/a.png\x27) 2x)"></div>',
+    '<table background="./shot.png"></table>',
+    '<svg><image href="./shot.png" xlink:href="/root-leak.png"><feImage xlink:href="https:leak.css"/></image></svg>',
+    '<div id="dom-end"></div>',
+    '</body></html>',
+  ].join('\n');
+  apiState.files['site/shot.png'] = {
+    binaryBody: 'PNGDATA',
+    mime_type: 'image/png',
+    size_bytes: 7,
+    mtime: '2026-12-12T08:00:00Z',
+  };
+  apiState.files['site/deferred.js'] = {
+    content: 'window.__def = 1;',
+    mime_type: 'application/javascript',
+    sha256: 'sha-def',
+    mtime: '2026-12-12T08:00:00Z',
+  };
+
+  // Sync neutralization guarantees zero parent leaks even without hydration
+  const syncNeutral = t.neutralizeRelativeHtmlAssetsSync(advHtml, 'site');
+  assert.equal(syncNeutral.includes('src="./shot.png"'), false);
+  assert.equal(syncNeutral.includes('href="./pre.css"'), false);
+  assert.equal(syncNeutral.includes('poster="./shot.png"'), false);
+  assert.equal(syncNeutral.includes('http:/api/v1/workspaces'), false);
+  assert.equal(syncNeutral.includes('xlink:href="/root-leak.png"'), false);
+  assert.equal(syncNeutral.includes('https:leak.css'), false);
+  assert.equal(syncNeutral.includes('background="./shot.png"'), false);
+  assert.match(syncNeutral, /\* \/evil\.css/);
+  // data: URI containing comma inside srcset must not be destroyed
+  const dataSrcsetOnly = '<img srcset="data:image/png;base64,AAA,BBB 1x">';
+  assert.equal(t.neutralizeRelativeHtmlAssetsSync(dataSrcsetOnly, ''), dataSrcsetOnly);
+
+  // Hydrated placement of <script defer>: must land after #dom-end and before real closing </body>
+  const hydAdv = await t.hydrateSandboxedHtmlWorkspaceAssets(advHtml, {
+    wsId: 'WS-1',
+    scope: 'workspace',
+    filePath: 'site/index.html',
+    source: 'auto',
+    allowScripts: true,
+  });
+  const realBodyCloseIdx = hydAdv.html.lastIndexOf('</body>');
+  const domEndIdx = hydAdv.html.indexOf('<div id="dom-end"></div>');
+  const hydratedDefIdx = hydAdv.html.indexOf('<script data-taskflow-inlined="site/deferred.js">');
+  assert.ok(hydratedDefIdx > domEndIdx && hydratedDefIdx < realBodyCloseIdx);
+  assert.equal(hydAdv.html.includes('href="./shot.png"'), false);
+  assert.equal(hydAdv.html.includes('xlink:href="/root-leak.png"'), false);
+
+  // 4. Linear ReDoS guard (< 200ms on 20KB pathological inputs)
+  const redosHtml = `${'<!-- '.repeat(2500)}<style>${'@import '.repeat(2500)}${'url("'.repeat(2500)}</style>`;
+  const t0 = Date.now();
+  t.inspectHtmlLocalReferences(redosHtml, '');
+  t.neutralizeRelativeHtmlAssetsSync(redosHtml, '');
+  assert.ok(Date.now() - t0 < 200, 'linear HTML/CSS scanner must finish within 200ms on adversarial input');
+
+  // 5. applySandboxedHtmlIframe ON -> OFF immediately terminates active scripts and rejects safely
+  const iframeEl = createEl('iframe', 'toggle-frame');
+  const origBlob = t.apiStateRef.fetchWorkspaceFileBlob;
+  let releaseSlowBlob;
+  t.apiStateRef.fetchWorkspaceFileBlob = () =>
+    new Promise((_res, rej) => {
+      releaseSlowBlob = () => rej(new Error('network abort'));
+    });
+  const pendingOn = t.applySandboxedHtmlIframe(iframeEl, '<html><body><img src="./shot.png"><script src="./a.js"></script></body></html>', true, {
+    wsId: 'WS-1',
+    scope: 'workspace',
+    filePath: 'site/slow.html',
+    source: 'auto',
+  });
+  assert.equal(iframeEl.getAttribute('sandbox'), 'allow-scripts');
+  const pendingOff = t.applySandboxedHtmlIframe(iframeEl, '<html><body><img src="./shot.png"><script src="./a.js"></script></body></html>', false, {
+    wsId: 'WS-1',
+    scope: 'workspace',
+    filePath: 'site/slow.html',
+    source: 'auto',
+  });
+  assert.equal(iframeEl.getAttribute('sandbox'), '');
+  assert.equal(iframeEl.srcdoc.includes('src="./shot.png"'), false, 'ON->OFF must synchronously write neutralized srcdoc');
+  if (releaseSlowBlob) releaseSlowBlob();
+  await Promise.allSettled([pendingOn, pendingOff]);
+  t.apiStateRef.fetchWorkspaceFileBlob = origBlob;
+  assert.equal(iframeEl.srcdoc.includes('src="./shot.png"'), false, 'rejection fallback must stay neutralized');
+
+  // 6. Intrinsic-sizeless SVG zoom computes explicit pixel dimensions when exiting fit mode
+  t.qfpState.open = true;
+  t.qfpState.mediaFitMode = false;
+  t.qfpState.mediaZoom = 200;
+  domById.get('qfp-body').innerHTML = t.buildMediaPreviewHtml({
+    url: 'blob:mock/svg-zoom',
+    alt: 'artifacts/chart.svg',
+    sizeBytes: 50,
+    isSvg: true,
+    prefix: 'qfp',
+  });
+  const zoomImg = domById.get('qfp-media-img');
+  zoomImg.naturalWidth = 0;
+  zoomImg.naturalHeight = 0;
+  zoomImg.complete = true;
+  t.bindMediaImageHandlers('qfp', t.qfpState);
+  assert.equal(zoomImg.style.width, '1280px');
+  assert.equal(zoomImg.style.minHeight, '480px');
+  assert.equal(zoomImg.classList.contains('svg-no-intrinsic-size'), false);
+});
+
+test('P1/P2 scope resolution: Windows paths, rejected explicit non-fallthrough, bare $TASKFLOW_ARTIFACTS_DIR, %20 attachments, ACL parity & formatAcpExecTarget', () => {
+  const { t, domById } = createHarness();
+  const winCtx = {
+    wsId: 'WS-1',
+    workDir: 'WS-1',
+    activeDataDir: 'D:\\custom\\WS-1',
+    baseDir: 'docs',
+  };
+
+  // 1. Windows D:\ activeDataDir resolution
+  const winRes = t.resolveRelativeScopedPath('D:\\custom\\WS-1\\sub\\note.md', winCtx);
+  assert.deepEqual(JSON.parse(JSON.stringify({ s: winRes.scope, p: winRes.relPath, src: winRes.source })), {
+    s: 'data',
+    p: 'sub/note.md',
+    src: 'live',
+  });
+
+  // 2. Rejected explicit paths must return null (no baseDir fallthrough)
+  assert.equal(t.resolveRelativeScopedPath('D:\\outside\\secret.txt', winCtx), null);
+  assert.equal(t.resolveRelativeScopedPath('../../.workdata/WS-1/../escape.txt', winCtx), null);
+  assert.equal(t.resolveRelativeScopedPath('workspaces/WS-1/.taskflow/runtime_state.json', winCtx), null);
+  const artDirLink = t.resolveWorkspaceFileLink('$TASKFLOW_ARTIFACTS_DIR', winCtx);
+  assert.equal(artDirLink.isDir, true);
+  assert.equal(artDirLink.relPath, 'artifacts');
+  assert.equal(t.resolveRelativeScopedPath('$TASKFLOW_ARTIFACTS_DIR', winCtx), null);
+  // Genuine relative Markdown link with baseDir still resolves
+  const legRel = t.resolveRelativeScopedPath('../artifacts/shot.png', winCtx);
+  assert.deepEqual(JSON.parse(JSON.stringify({ s: legRel.scope, p: legRel.relPath })), {
+    s: 'workspace',
+    p: 'artifacts/shot.png',
+  });
+
+  // 3. ACL parity case-insensitive & staging/old paths
+  assert.equal(t.isRestrictedWorkspaceRelPath('.TASKFLOW/RUNTIME_STATE.JSON', 'workspace'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime.staging/tmp.json', 'workspace'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime.old/x', 'workspace'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('Runtime.Staging/cfg', 'tmp'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('Runtime.Old/cfg', 'tmp'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow-runtime/ssh/key', 'tmp'), true);
+
+  // 4. %20/CJK and trailing-slash chat-attachments
+  const encAtt = t.resolveTurnAttachmentTarget('chat-attachments/att%201/%E5%9B%BE%201.png');
+  assert.deepEqual(JSON.parse(JSON.stringify(encAtt)), {
+    scope: 'tmp',
+    path: 'chat-attachments/att 1/图 1.png',
+    source: 'live',
+  });
+  const encRelAtt = t.resolveRelativeScopedPath('chat-attachments/att%201/%E5%9B%BE%201.png', { baseDir: 'docs' });
+  assert.equal(encRelAtt.scope, 'tmp');
+  assert.equal(encRelAtt.relPath, 'chat-attachments/att 1/图 1.png');
+  assert.equal(t.resolveTurnAttachmentTarget('chat-attachments/'), null);
+  assert.equal(t.resolveTurnAttachmentTarget('chat-attachments/att-1/'), null);
+  assert.equal(t.resolveRelativeScopedPath('chat-attachments/', winCtx), null);
+  assert.equal(t.resolveRelativeScopedPath('chat-attachments', winCtx), null);
+  assert.equal(t.resolveRelativeScopedPath('tmp/chat-attachments/', winCtx), null);
+
+  // 5. formatAcpExecTarget & renderAcpTurnCard keep commands & traversal intact
+  assert.equal(t.formatAcpExecTarget('cat /home/u/.workdata/WS-1/a.txt', winCtx), 'cat /home/u/.workdata/WS-1/a.txt');
+  assert.equal(t.formatAcpExecTarget('  /home/u/.workdata/WS-1/a.txt', winCtx), '/home/u/.workdata/WS-1/a.txt');
+  assert.equal(t.formatAcpExecTarget('../../.workdata/WS-1/../secret.txt', winCtx), '../../.workdata/WS-1/../secret.txt');
+  assert.equal(t.formatAcpExecTarget('/home/u/My Dir/.workdata/WS-1/a b.txt', winCtx), '[data] a b.txt');
+
+  // Render turn card with command target vs tool target
+  t.state.liveConsole = {
+    ...t.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    channel: 'acp',
+    sessionKey: 'main',
+    executions: [
+      { exec_id: 'EX-CMD', kind: 'command', name: 'Bash', target: 'cat /data/ws1-repo/README.md', status: 'completed', turn: 1 },
+      { exec_id: 'EX-TOOL', kind: 'tool', name: 'Read', target: '/data/ws1-repo/README.md', status: 'completed', turn: 1 },
+    ],
+  };
+  const cardHtml = t.renderAcpTurnCard({ turnIndex: 1, promptText: 'hi', execIds: ['EX-CMD', 'EX-TOOL'], completed: true });
+  assert.ok(cardHtml.includes('cat /data/ws1-repo/README.md'));
+  assert.ok(cardHtml.includes('[data] README.md'));
+
+  // Exact (scope, path, source) tuples in renderToolsPane
+  t.state.liveConsole.toolsPaneOpen = true;
+  t.state.liveConsole.selectedExecId = 'EX-TOOL';
+  t.renderToolsPane();
+  const toolDetail = domById.get('wc-tool-detail').innerHTML;
+  assert.match(toolDetail, /data-scope="data"/);
+  assert.match(toolDetail, /data-path="README\.md"/);
+  assert.match(toolDetail, /data-source="live"/);
+  // Command execution never shows file quick-preview button
+  t.state.liveConsole.selectedExecId = 'EX-CMD';
+  t.renderToolsPane();
+  assert.doesNotMatch(domById.get('wc-tool-detail').innerHTML, /data-action="wc-open-ws-file"/);
+});
+
+test('P1/P2 File Explorer: modal cleanup, scope reset, feSelectPath race guard & dir 500 error card retry', async () => {
+  const { t, domById, apiState, revokedUrls, dispatchDocClick } = createHarness();
+
+  // 1. openWorkspaceFilesView closes md-preview-modal and ws-file-preview-modal
+  t.openModal('md-preview-modal');
+  await t.openQuickFilePreview('WS-1', { path: 'artifacts/report.html', scope: 'workspace' });
+  assert.equal(domById.get('md-preview-modal').classList.contains('hidden'), false);
+  assert.equal(domById.get('ws-file-preview-modal').classList.contains('hidden'), false);
+  await t.openWorkspaceFilesView('WS-1');
+  assert.equal(domById.get('md-preview-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('ws-file-preview-modal').classList.contains('hidden'), true);
+  assert.equal(t.qfpState.open, false);
+
+  // 2. #fe-scope-switch-wrap resets htmlAllowScripts, treeData, and revokes active media URL
+  t.feState.htmlAllowScripts = true;
+  const testBlobUrl = 'blob:mock/scope-switch-revoke';
+  t.feState.imgObjectUrl = testBlobUrl;
+  const scopeBtn = {
+    getAttribute: k => (k === 'data-fe-scope' ? 'data' : null),
+    closest: s => (s === '#fe-scope-switch-wrap [data-fe-scope]' ? scopeBtn : null),
+  };
+  await dispatchDocClick(scopeBtn);
+  assert.equal(t.feState.scope, 'data');
+  assert.equal(t.feState.htmlAllowScripts, false);
+  assert.ok(revokedUrls.includes(testBlobUrl));
+
+  // 3. Virtual chat-attachments deep-link in tmp scope avoids content 404
+  const origTreeFn = t.apiStateRef.getWorkspaceFileTree;
+  t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => {
+    if (opts.dir === 'chat-attachments') {
+      const e = new Error('[ERR_NOT_FOUND] resource not found');
+      e.code = 'ERR_NOT_FOUND';
+      throw e;
+    }
+    return origTreeFn(wsId, opts);
+  };
+  apiState.contentCalls.length = 0;
+  await t.openWorkspaceFilesView('WS-1', { scope: 'tmp', path: 'chat-attachments' });
+  assert.equal(apiState.contentCalls.some(c => c.filePath === 'chat-attachments'), false);
+  assert.match(domById.get('fe-content-scroll').innerHTML, /目录 <code[^>]*>chat-attachments<\/code> 当前为空/);
+
+  // 4. Dir HTTP 500 surfaces retry card instead of empty folder, and retry succeeds
+  let failDir500 = true;
+  t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => {
+    if (opts.dir === 'broken-dir' && failDir500) {
+      throw new Error('HTTP 500 Internal Server Error');
+    }
+    if (opts.dir === 'broken-dir') {
+      return {
+        workspace_id: wsId,
+        scope: opts.scope || 'workspace',
+        source: 'AGENT_LIVE',
+        can_live: true,
+        entries: [],
+        total_in_dir: 0,
+        has_more: false,
+      };
+    }
+    return origTreeFn(wsId, opts);
+  };
+  await t.openWorkspaceFilesView('WS-1', { scope: 'workspace' });
+  await t.feSelectPath('broken-dir', true, true, { forceDir: true });
+  assert.match(domById.get('fe-content-scroll').innerHTML, /加载目录失败/);
+  assert.match(domById.get('fe-content-scroll').innerHTML, /500 Internal Server Error/);
+  assert.match(domById.get('fe-content-scroll').innerHTML, /id="fe-retry-dir-btn"/);
+  failDir500 = false;
+  const retryBtn = domById.get('fe-retry-dir-btn');
+  await dispatchDocClick(retryBtn);
+  assert.match(domById.get('fe-content-scroll').innerHTML, /目录 <code[^>]*>broken-dir<\/code> 当前为空/);
+  t.apiStateRef.getWorkspaceFileTree = origTreeFn;
+
+  // 5. feSelectPath stale-await race guard preserves newer preview and revokes stale blob
+  const origBlobFn = t.apiStateRef.fetchWorkspaceFileBlob;
+  let resolveSlowShot;
+  t.apiStateRef.fetchWorkspaceFileBlob = async (wsId, filePath, opts) => {
+    if (filePath === 'artifacts/shot.png') {
+      await new Promise(r => { resolveSlowShot = r; });
+    }
+    return origBlobFn(wsId, filePath, opts);
+  };
+  const pSlow = t.feSelectPath('artifacts/shot.png');
+  await new Promise(r => setTimeout(r, 0));
+  await t.feSelectPath('artifacts/report.html');
+  assert.equal(t.feState.selectedPath, 'artifacts/report.html');
+  assert.equal(t.feState.contentData.path, 'artifacts/report.html');
+  if (resolveSlowShot) resolveSlowShot();
+  await pSlow;
+  t.apiStateRef.fetchWorkspaceFileBlob = origBlobFn;
+  assert.equal(t.feState.selectedPath, 'artifacts/report.html');
+  assert.equal(t.feState.contentData.path, 'artifacts/report.html');
 });
