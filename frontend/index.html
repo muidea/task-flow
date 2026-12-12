@@ -1564,6 +1564,48 @@
             </div>
           </div>
         </div>
+        <div id="pm-ctx-manifest-section" class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <details id="pm-ctx-manifest-details" class="group">
+            <summary class="flex items-center justify-between gap-2 cursor-pointer select-none list-none">
+              <div>
+                <span class="font-bold text-slate-800">上下文分级与目标锚定配置（T0–T3）</span>
+                <p class="text-[11px] text-slate-500 mt-0.5">配置 T0 宪法文档、T2 记忆索引、长会话周期重锚与 T1 特性映射</p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span id="pm-ctx-meta-ver-badge" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[11px] font-mono text-slate-700">v1</span>
+                <span class="text-[11px] text-slate-500 group-open:hidden">展开配置 ▾</span>
+                <span class="text-[11px] text-slate-500 hidden group-open:inline">收起 ▴</span>
+              </div>
+            </summary>
+            <div class="pt-3 mt-2.5 border-t border-slate-200 space-y-3">
+              <div>
+                <label for="pm-ctx-tier0" class="block font-medium text-slate-700 mb-1">T0 核心宪法文档列表（权重 100，逗号分隔，相对路径）</label>
+                <input id="pm-ctx-tier0" placeholder="artifacts/product_spec_and_ui_invariants.md" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+              <div>
+                <label for="pm-ctx-tier2" class="block font-medium text-slate-700 mb-1">T2 活跃记忆索引文档（权重 50，逗号分隔，相对路径）</label>
+                <input id="pm-ctx-tier2" placeholder="README.md, artifacts/delivery_status_and_release_checklist.md" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label for="pm-ctx-reanchor-turns" class="block font-medium text-slate-700 mb-1">长会话重锚轮次间隔（轮，0 表示关闭）</label>
+                  <input id="pm-ctx-reanchor-turns" type="number" min="0" value="10" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label for="pm-ctx-reanchor-kb" class="block font-medium text-slate-700 mb-1">重锚日志增量阈值（KiB，0 表示关闭）</label>
+                  <input id="pm-ctx-reanchor-kb" type="number" min="0" value="128" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+              </div>
+              <div class="space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium text-slate-700">T1 特性上下文映射（<code class="text-[11px]">feature_context_map</code>）</span>
+                  <button type="button" id="pm-ctx-add-feature-btn" class="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold">+ 新增特性映射</button>
+                </div>
+                <div id="pm-ctx-features-list" class="space-y-2"></div>
+              </div>
+            </div>
+          </details>
+        </div>
         <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>

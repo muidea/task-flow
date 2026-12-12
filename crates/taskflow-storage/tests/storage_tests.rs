@@ -11334,3 +11334,440 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
         "apply_task_item_action status change must invalidate harvest audit"
     );
 }
+
+#[tokio::test]
+async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-mv".into()),
+        name: "Node MV".into(),
+        endpoint: "http://127.0.0.1:9901".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10_000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-mv".into()),
+                name: "MV Drift".into(),
+                owner_group: "core".into(),
+                common_goal: "v1".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("node-mv".into()),
+                work_dir: Some("ws-mv".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-mv".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "initial bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-mv"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tok = ws.instance_token.clone().unwrap_or_default();
+    repo.patch_workspace(
+        "ws-mv",
+        PatchWorkspaceRequest {
+            common_goal: Some("v2 goal".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace("ws-mv").await.unwrap().metadata_version,
+        2
+    );
+
+    // Legacy agent without metadata_version (None) must NOT report drift.
+    let hb_none = repo
+        .record_heartbeat(
+            "node-mv",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 10_000,
+                disk_used_mb: 100,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: "ws-mv".into(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Idle,
+                    active_item_id: None,
+                    local_context_revision: 0,
+                    has_active_execution: false,
+                    metadata_version: None,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(hb_none.metadata_drift_workspace_ids.is_empty());
+
+    // Stale reported metadata_version (1 < 2) MUST be flagged in metadata_drift_workspace_ids.
+    let hb_stale = repo
+        .record_heartbeat(
+            "node-mv",
+            NodeHeartbeatRequest {
+                report_seq: 2,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 10_000,
+                disk_used_mb: 100,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: "ws-mv".into(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Idle,
+                    active_item_id: None,
+                    local_context_revision: 0,
+                    has_active_execution: false,
+                    metadata_version: Some(1),
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_stale.metadata_drift_workspace_ids,
+        vec!["ws-mv".to_string()]
+    );
+
+    // Matching reported metadata_version (2 == 2) reports zero drift.
+    let hb_ok = repo
+        .record_heartbeat(
+            "node-mv",
+            NodeHeartbeatRequest {
+                report_seq: 3,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 10_000,
+                disk_used_mb: 100,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: "ws-mv".into(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok,
+                    status: WorkspaceStatus::Idle,
+                    active_item_id: None,
+                    local_context_revision: 0,
+                    has_active_execution: false,
+                    metadata_version: Some(2),
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(hb_ok.metadata_drift_workspace_ids.is_empty());
+}
+
+#[tokio::test]
+async fn dispatched_data_repo_head_sha_capture_backfill_followup_and_reset() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            workspace_id: Some("ws-dsha".into()),
+            name: "WS DSHA".into(),
+            owner_group: "core".into(),
+            common_goal: "track data sha".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-dsha".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    repo.update_workspace_data_repo_state(
+        "ws-dsha",
+        None,
+        Some("master"),
+        Some("11223344556677889900aabbccddeeff00112233"),
+        0,
+        12,
+    )
+    .await
+    .unwrap();
+
+    let draft1 = repo
+        .create_draft(taskflow_storage::CreateDraftRecord {
+            draft_id: None,
+            raw_content: "feature A".into(),
+            source: taskflow_proto::DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Feature A".into()),
+            domain: Some(taskflow_proto::DraftDomain::Work),
+            kind: Some(taskflow_proto::DraftKind::Todo),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let res = repo
+        .dispatch_draft_work_task_atomic(taskflow_storage::AtomicWorkTaskDraftDispatch {
+            draft_id: draft1.draft_id.clone(),
+            dispatched_mode: taskflow_proto::DraftDispatchMode::WorkTask,
+            workspace_id: "ws-dsha".into(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Task A".into(),
+                goal_description: "Goal A".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Item A".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "draft-1", "prompt": "go" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-1".into()),
+            commit_sha: Some("aaaabbbb".into()),
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        res.draft.dispatched_data_repo_head_sha.as_deref(),
+        Some("11223344556677889900aabbccddeeff00112233")
+    );
+
+    // Follow-up preserves original dispatched_data_repo_head_sha
+    repo.update_workspace_data_repo_state(
+        "ws-dsha",
+        None,
+        Some("master"),
+        Some("9999888877776666"),
+        0,
+        12,
+    )
+    .await
+    .unwrap();
+    let fu = repo
+        .create_draft_followup_atomic(taskflow_storage::AtomicDraftFollowupInput {
+            draft_id: draft1.draft_id.clone(),
+            expected_item_id: Some(res.item.item_id.clone()),
+            workspace_id: "ws-dsha".into(),
+            existing_task_id: Some(res.task.task_id.clone()),
+            create_task_req: None,
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![res.item.item_id.clone()],
+                name: "Item A followup".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "draft-1", "prompt": "followup" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: "draft-1".into(),
+            review_status: Some("AUTO_FOLLOWUP_TRIGGERED".into()),
+            review_note: Some("note".into()),
+            supersede_failed_item_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fu.draft.dispatched_data_repo_head_sha.as_deref(),
+        Some("11223344556677889900aabbccddeeff00112233")
+    );
+
+    // Reopen clears dispatched_data_repo_head_sha
+    let reopened = repo.reopen_draft(&draft1.draft_id).await.unwrap();
+    assert!(reopened.dispatched_data_repo_head_sha.is_none());
+
+    // Backfill fills when missing (and rejects invalid hex), does not overwrite existing.
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            workspace_id: Some("ws-dsha-2".into()),
+            name: "WS DSHA 2".into(),
+            owner_group: "core".into(),
+            common_goal: "track missing data sha backfill".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-dsha-2".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let disp_none = repo
+        .dispatch_draft_work_task_atomic(taskflow_storage::AtomicWorkTaskDraftDispatch {
+            draft_id: draft1.draft_id.clone(),
+            dispatched_mode: taskflow_proto::DraftDispatchMode::WorkTask,
+            workspace_id: "ws-dsha-2".into(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Task B".into(),
+                goal_description: "Goal B".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Item B".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "draft-2", "prompt": "go2" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-2".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(disp_none.draft.dispatched_data_repo_head_sha.is_none());
+    assert_eq!(
+        repo.backfill_draft_dispatched_data_sha_if_missing(
+            "ws-dsha-2",
+            &disp_none.item.item_id,
+            "not-a-sha!"
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.backfill_draft_dispatched_data_sha_if_missing(
+            "ws-dsha-2",
+            &disp_none.item.item_id,
+            "abcdef123456"
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        repo.backfill_draft_dispatched_data_sha_if_missing(
+            "ws-dsha-2",
+            &disp_none.item.item_id,
+            "fedcba987654"
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.get_draft(&draft1.draft_id)
+            .await
+            .unwrap()
+            .dispatched_data_repo_head_sha
+            .as_deref(),
+        Some("abcdef123456")
+    );
+}

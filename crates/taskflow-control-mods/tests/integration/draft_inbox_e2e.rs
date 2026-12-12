@@ -11704,3 +11704,725 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_sha() {
+    use std::sync::atomic::AtomicI64;
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, ActivateWorkspaceResponse, CreateNodeRequest, DataRepoSyncPolicy,
+        DraftSource, DraftStatus, FeatureContextEntry, HostedWorkspaceReport, NodeHeartbeatRequest,
+        PatchWorkspaceRequest, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
+        ProcessDataStoreConfig, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
+        Workspace, WorkspaceContextManifest, WorkspaceGitStatusResponse,
+    };
+
+    // Part A: Stale Agent metadata_version reported in heartbeat triggers automatic catch-up /metadata/sync.
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let adm = "adm-v25-catchup";
+    let cls = "cls-v25-catchup";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    let agent_mv = Arc::new(AtomicI64::new(1));
+    let fail_first_sync = Arc::new(AtomicBool::new(true));
+    let synced_goal: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let synced_manifest_feat: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let reports: Arc<std::sync::Mutex<Vec<HostedWorkspaceReport>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rep_act = Arc::clone(&reports);
+    let mv_sync = Arc::clone(&agent_mv);
+    let fail_sync = Arc::clone(&fail_first_sync);
+    let goal_sync = Arc::clone(&synced_goal);
+    let feat_sync = Arc::clone(&synced_manifest_feat);
+
+    let mock_agent = Router::new()
+        .route(
+            "/agent/v1/workspaces/prefetch",
+            post(|Json(req): Json<PrefetchWorkspaceRequest>| async move {
+                Json(PrefetchWorkspaceResponse {
+                    workspace_id: req.workspace_id,
+                    fetched_sha: req.target_sha,
+                    duration_ms: 1,
+                    selected_data_root: None,
+                    fetched_data_sha: None,
+                })
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/activate",
+            post(move |Json(req): Json<ActivateWorkspaceRequest>| {
+                let state = Arc::clone(&rep_act);
+                async move {
+                    let sha = req.checkout_sha.unwrap_or_else(|| "0".repeat(40));
+                    let rev = req.expected_context_revision.unwrap_or(1);
+                    let digest = req
+                        .expected_context_digest
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let mut guard = state.lock().unwrap();
+                    guard.retain(|w| w.workspace_id != req.workspace_id);
+                    guard.push(HostedWorkspaceReport {
+                        workspace_id: req.workspace_id.clone(),
+                        epoch: req.new_epoch,
+                        instance_token: req.instance_token.clone(),
+                        status: WorkspaceStatus::Idle,
+                        local_context_revision: rev,
+                        local_head_sha: Some(sha.clone()),
+                        synced_commit_sha: Some(sha.clone()),
+                        metadata_version: Some(req.runtime_spec.metadata_version.max(1)),
+                        ..Default::default()
+                    });
+                    Json(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: req.source_branch.unwrap_or_else(|| "main".into()),
+                        checked_out_sha: sha,
+                        context_digest_sha256: digest,
+                        context_revision: rev,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/metadata/sync",
+            post(
+                move |axum::extract::Path(ws_id): axum::extract::Path<String>,
+                      Json(req): Json<SyncWorkspaceMetadataRequest>| {
+                    let fail = Arc::clone(&fail_sync);
+                    let mv = Arc::clone(&mv_sync);
+                    let g = Arc::clone(&goal_sync);
+                    let f = Arc::clone(&feat_sync);
+                    async move {
+                        if fail.swap(false, Ordering::SeqCst) {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "error": "transient failure during initial PATCH" })),
+                            );
+                        }
+                        mv.store(req.metadata_version, Ordering::SeqCst);
+                        *g.lock().unwrap() = req.common_goal.clone();
+                        *f.lock().unwrap() = req
+                            .context_manifest
+                            .as_ref()
+                            .and_then(|m| m.feature_context_map.first())
+                            .map(|e| e.feature_key.clone());
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!(SyncWorkspaceMetadataResponse {
+                                workspace_id: ws_id,
+                                synced: true,
+                                goal_changed: true,
+                                checkpoint_triggered: false,
+                                synced_at: "2026-12-12T00:00:00Z".into(),
+                            })),
+                        )
+                    }
+                },
+            ),
+        );
+    let agent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = agent_listener.local_addr().unwrap();
+    let _agent_srv = tokio::spawn(async move {
+        let _ = axum::serve(agent_listener, mock_agent).await;
+    });
+
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&CreateNodeRequest {
+            node_id: Some("mock-node-mv".into()),
+            name: "Mock MV Node".into(),
+            endpoint: format!("http://{agent_addr}"),
+            zone: "local".into(),
+            capability_tags: vec![],
+            max_slots: 2,
+            disk_total_mb: 100_000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let ws_mv: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-e2e-mv".into()),
+            name: "mv-catchup".into(),
+            owner_group: "core".into(),
+            common_goal: "initial goal v1".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-e2e-mv".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord_mv: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_mv.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("mock-node-mv".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind mock".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // `start_control` defaults `wait_for_heartbeat = true`, so wait until `/activate`
+    // populates `reports` and send the initial heartbeat to close `ACTIVATING_TARGET -> SUCCEEDED`.
+    let act_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let init_report = loop {
+        if let Some(r) = reports.lock().unwrap().first().cloned() {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < act_deadline,
+            "timed out waiting for mock agent /activate report"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/nodes/mock-node-mv/heartbeat"
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 100_000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![init_report],
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord_mv.order_id).await;
+
+    // PATCH bumps metadata_version=2, but first /metadata/sync fails transiently.
+    let patched_mv: Workspace = client
+        .patch(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_mv.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PatchWorkspaceRequest {
+            common_goal: Some("catchup goal v2".into()),
+            context_manifest: Some(WorkspaceContextManifest {
+                feature_context_map: vec![FeatureContextEntry {
+                    feature_key: "catchup-feat".into(),
+                    match_keywords: vec!["catchup".into()],
+                    spec_files: vec!["README.md".into()],
+                    test_commands: vec!["cargo test".into()],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_mv.metadata_version, 2);
+    assert_eq!(agent_mv.load(Ordering::SeqCst), 1);
+
+    // Send heartbeat reporting stale metadata_version=1 -> Control must asynchronously catch up!
+    let mut hb_report = reports.lock().unwrap()[0].clone();
+    hb_report.metadata_version = Some(1);
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/nodes/mock-node-mv/heartbeat"
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&NodeHeartbeatRequest {
+            report_seq: 10,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 100_000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![hb_report],
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < catchup_deadline {
+        if agent_mv.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(agent_mv.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        synced_goal.lock().unwrap().as_deref(),
+        Some("catchup goal v2")
+    );
+    assert_eq!(
+        synced_manifest_feat.lock().unwrap().as_deref(),
+        Some("catchup-feat")
+    );
+
+    shutdown_app(ctrl_h).await;
+
+    // Part B: Real Agent + clean committed $DATA change + LLM_API auto_review receives base_sha & diff_stat_summary!
+    let tmp_b = tempfile::tempdir().unwrap();
+    let ctrl_root_b = tmp_b.path().join("ctrl");
+    let node_ws_b = tmp_b.path().join("node-ws");
+    let node_scratch_b = tmp_b.path().join("node-scratch");
+    let data_remote = tmp_b.path().join("data-remote.git");
+    let data_seed = tmp_b.path().join("data-seed");
+    std::fs::create_dir_all(&data_remote).unwrap();
+    std::fs::create_dir_all(&data_seed).unwrap();
+    v25_run_git(&data_remote, &["init", "--bare", "-b", "main"]);
+    v25_run_git(&data_seed, &["init", "-b", "main"]);
+    v25_run_git(&data_seed, &["config", "user.name", "Seed Bot"]);
+    v25_run_git(&data_seed, &["config", "user.email", "seed@localhost"]);
+    let remote_url = format!("file://{}", data_remote.to_string_lossy());
+    v25_run_git(&data_seed, &["remote", "add", "origin", &remote_url]);
+    std::fs::write(data_seed.join("README.md"), "# Seed Data\n").unwrap();
+    v25_run_git(&data_seed, &["add", "-A"]);
+    v25_run_git(&data_seed, &["commit", "-m", "initial commit"]);
+    v25_run_git(&data_seed, &["push", "-u", "origin", "main"]);
+    let initial_data_sha = v25_run_git(&data_seed, &["rev-parse", "HEAD"]);
+
+    // Mock ACP commits a new file cleanly inside $TASKFLOW_DATA_DIR!
+    let mock_script_b = tmp_b.path().join("mock_commit_acp.py");
+    let script_code_b = r#"#!/usr/bin/env python3
+import sys, json, os, subprocess
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}", "configOptions": []}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        data_dir = os.environ.get("TASKFLOW_DATA_DIR")
+        os.makedirs(os.path.join(data_dir, "src"), exist_ok=True)
+        with open(os.path.join(data_dir, "src", "committed_feature.rs"), "w", encoding="utf-8") as f:
+            f.write("pub fn feature_ok() -> bool { true }\n")
+        subprocess.run(["git", "-C", data_dir, "config", "user.name", "Worker"], check=True)
+        subprocess.run(["git", "-C", data_dir, "config", "user.email", "w@localhost"], check=True)
+        subprocess.run(["git", "-C", data_dir, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", data_dir, "commit", "-m", "feat: add committed_feature"], check=True)
+        sha = subprocess.check_output(["git", "-C", data_dir, "rev-parse", "--short", "HEAD"], text=True).strip()
+        reply = (
+            "已完成代码修改并干净提交。\n\n"
+            "```taskflow-harvest\n"
+            + json.dumps({
+                "goal_alignment": "PASS",
+                "summary": "已新增 committed_feature.rs 并干净提交至主线",
+                "deliverables": {"data_repo_commit": sha},
+                "verification": ["git status clean"],
+                "open_items": []
+            })
+            + "\n```"
+        )
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script_b, script_code_b).unwrap();
+    let profiles_toml_b = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script_b)
+    );
+
+    let adm_b = "adm-v25-bsha";
+    let cls_b = "cls-v25-bsha";
+    let (ctrl_h_b, ctrl_url_b) =
+        start_control_with_scheduler(&ctrl_root_b, Some(adm_b), Some(cls_b), true).await;
+    let (agent_h_b, _) = start_agent(
+        "node-v25-bsha",
+        &node_ws_b,
+        &node_scratch_b,
+        &ctrl_url_b,
+        Some(cls_b),
+        &profiles_toml_b,
+    )
+    .await;
+    wait_for_node(&client, &ctrl_url_b, adm_b, "node-v25-bsha").await;
+
+    let captured_review_prompt: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let cap_ref = Arc::clone(&captured_review_prompt);
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let cap = Arc::clone(&cap_ref);
+            async move {
+                let user_msg = body["messages"]
+                    .as_array()
+                    .and_then(|arr| arr.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                *cap.lock().unwrap() = Some(user_msg);
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"passed\":true,\"missing_points\":[],\"summary\":\"已核对 diff_stat 含 committed_feature.rs，等待人工终验。\",\"followup_instruction\":null}"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let _llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    client
+        .post(format!("{ctrl_url_b}/api/v1/credentials"))
+        .bearer_auth(adm_b)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-BSHA".into()),
+            name: "Mock Key".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-bsha".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut extra_meta = BTreeMap::new();
+    extra_meta.insert("api_style".into(), "openai".into());
+    extra_meta.insert("model".into(), "gpt-4.1-mini".into());
+    client
+        .post(format!("{ctrl_url_b}/api/v1/resources"))
+        .bearer_auth(adm_b)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("RES-BSHA".into()),
+            name: "Mock EP".into(),
+            default_alias: "res_bsha".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "http".into(),
+                endpoint_url: format!("http://{llm_addr}/v1/chat/completions"),
+                environment: Some("test".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_key".into(),
+                    credential_id: "CRED-BSHA".into(),
+                    note: String::new(),
+                }],
+                extra_meta,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    client
+        .put(format!("{ctrl_url_b}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm_b)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::LlmApi,
+            llm_endpoint_resource_id: Some("RES-BSHA".into()),
+            llm_timeout_secs: Some(10),
+            auto_review_enabled: Some(true),
+            auto_review_max_followups: Some(1),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let ws_b: Workspace = client
+        .post(format!("{ctrl_url_b}/api/v1/workspaces"))
+        .bearer_auth(adm_b)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-bsha".into()),
+            name: "v25-base-sha".into(),
+            owner_group: "core".into(),
+            common_goal: "verify committed data diff_stat in auto_review".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v25-bsha".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: remote_url,
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                required_disk_mb: 0,
+                storage_tags: Vec::new(),
+                clone_depth: None,
+                credential_ref: None,
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord_b: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url_b}/api/v1/workspaces/{}/migrate",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(adm_b)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v25-bsha".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind bsha".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url_b, adm_b, &ord_b.order_id).await;
+
+    // Create & dispatch draft after initial workspace data_repo_head_sha is settled.
+    let draft_b: DraftEntry = client
+        .post(format!("{ctrl_url_b}/api/v1/drafts"))
+        .bearer_auth(adm_b)
+        .json(&CreateDraftRequest {
+            raw_content: "Implement committed_feature.rs cleanly".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("Committed Data Diff Test".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_b: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url_b}/api/v1/drafts/{}/dispatch",
+            draft_b.draft_id
+        ))
+        .bearer_auth(adm_b)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws_b.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("Committed Diff Task".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        disp_b.draft.dispatched_data_repo_head_sha.as_deref(),
+        Some(initial_data_sha.as_str())
+    );
+
+    let rev_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url_b}/api/v1/drafts/{}", draft_b.draft_id))
+            .bearer_auth(adm_b)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.last_review_status.as_deref() == Some("PASSED") {
+            assert_eq!(cur.status, DraftStatus::Dispatched);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rev_deadline,
+            "timed out waiting for LLM auto_review PASSED: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let gs_clean: WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{ctrl_url_b}/api/v1/workspaces/{}/git-status?scope=data",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(adm_b)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        gs_clean.data_repo.dirty_count, 0,
+        "working tree must be completely clean after ACP commit"
+    );
+
+    let review_json = captured_review_prompt
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("LLM auto_review must have been invoked");
+    assert!(
+        review_json.contains("committed_feature.rs"),
+        "LLM auto_review diff_stat_summary must contain committed_feature.rs via dispatched_data_repo_head_sha base_sha even when dirty=0: {review_json}"
+    );
+    let _det_check: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url_b}/api/v1/workspaces/{}",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(adm_b)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    shutdown_app(agent_h_b).await;
+    shutdown_app(ctrl_h_b).await;
+}

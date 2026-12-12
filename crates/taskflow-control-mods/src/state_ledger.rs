@@ -1790,6 +1790,11 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     if ep.starts_with("sim://") {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
+    if let Some(ref data_sha) = ws.data_repo_head_sha {
+        let _ = lease
+            .backfill_draft_dispatched_data_sha_if_missing(workspace_id, &item.item_id, data_sha)
+            .await;
+    }
     let req = ExecuteWorkspaceItemRequest {
         epoch: ws.current_epoch,
         instance_token: ws.instance_token.clone().unwrap_or_default(),
@@ -2198,6 +2203,15 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             && !node.node.endpoint.starts_with("sim://")
             && let Some(gh) = git_handle
         {
+            let pds_enabled = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
+            let review_base_sha = if pds_enabled {
+                draft.dispatched_data_repo_head_sha.as_deref()
+            } else {
+                draft.dispatched_commit_sha.as_deref()
+            }
+            .map(str::trim)
+            .filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string);
             crate::control_http::fetch_live_workspace_git_status(
                 repo_handle,
                 gh,
@@ -2208,14 +2222,14 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                 &node,
                 &taskflow_proto::WorkspaceGitStatusQuery {
                     refresh_remote: false,
-                    scope: if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
+                    scope: if pds_enabled {
                         taskflow_proto::GitStatusScopeFilter::All
                     } else {
                         taskflow_proto::GitStatusScopeFilter::Workspace
                     },
                     force: false,
                     include_diff_stat: true,
-                    base_sha: None,
+                    base_sha: review_base_sha,
                 },
                 std::time::Duration::from_secs(3),
             )

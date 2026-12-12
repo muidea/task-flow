@@ -234,6 +234,7 @@ struct DraftEntryRow {
     dispatched_item_id: Option<String>,
     dispatched_session_key: Option<String>,
     dispatched_commit_sha: Option<String>,
+    dispatched_data_repo_head_sha: Option<String>,
     dispatched_at: Option<String>,
     dispatch_history_json: String,
     completed_at: Option<String>,
@@ -368,6 +369,7 @@ impl DraftEntryRow {
             dispatched_item_id: self.dispatched_item_id,
             dispatched_session_key: self.dispatched_session_key,
             dispatched_commit_sha: self.dispatched_commit_sha,
+            dispatched_data_repo_head_sha: self.dispatched_data_repo_head_sha,
             dispatched_at: self.dispatched_at,
             dispatch_history,
             completed_at: self.completed_at,
@@ -567,7 +569,7 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            matched_workspace_id, match_confidence, match_reason, match_candidates_json,
            suggested_dispatch_mode, matched_catalog_rev, merged_from_ids_json, merged_into_draft_id,
            dispatched_mode, dispatched_workspace_id, dispatched_task_id, dispatched_item_id,
-           dispatched_session_key, dispatched_commit_sha, dispatched_at, dispatch_history_json,
+           dispatched_session_key, dispatched_commit_sha, dispatched_data_repo_head_sha, dispatched_at, dispatch_history_json,
            completed_at, completed_by, resolution_summary, reopen_count,
            followup_count, last_review_status, last_review_note, last_reviewed_at,
            subsession_reclaim_status, subsession_reclaimed_at, subsession_destroyed_at,
@@ -2452,6 +2454,7 @@ impl TaskFlowRepo {
                 dispatched_item_id = NULL,
                 dispatched_session_key = NULL,
                 dispatched_commit_sha = NULL,
+                dispatched_data_repo_head_sha = NULL,
                 dispatched_at = NULL,
                 dispatch_history_json = ?,
                 subsession_reclaim_status = NULL,
@@ -4170,6 +4173,7 @@ impl TaskFlowRepo {
                 delivered_release_tag = NULL,
                 delivery_md_pending = 0,
                 delivery_sync_note = NULL,
+                dispatched_data_repo_head_sha = NULL,
                 reopen_count = reopen_count + ?,
                 updated_at = ?
             WHERE draft_id = ?
@@ -5496,11 +5500,58 @@ async fn ensure_draft_dispatchable_tx(
     Ok(())
 }
 
+impl TaskFlowRepo {
+    pub async fn backfill_draft_dispatched_data_sha_if_missing(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        data_sha: &str,
+    ) -> TaskFlowResult<u64> {
+        let Some(clean_sha) = normalize_git_commit_sha_opt(Some(data_sha)) else {
+            return Ok(0);
+        };
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_data_repo_head_sha = ?
+            WHERE dispatched_workspace_id = ?
+              AND dispatched_item_id = ?
+              AND status = 'DISPATCHED'
+              AND (dispatched_data_repo_head_sha IS NULL OR TRIM(dispatched_data_repo_head_sha) = '')
+            "#,
+        )
+        .bind(&clean_sha)
+        .bind(workspace_id)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+}
+
+fn normalize_git_commit_sha_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_string)
+}
+
 async fn apply_mark_draft_dispatched_tx(
     conn: &mut SqliteConnection,
     input: DraftDispatchRecord,
 ) -> TaskFlowResult<(DraftEntry, Vec<String>)> {
     ensure_draft_dispatchable_tx(conn, &input.draft_id).await?;
+
+    let ws_data_sha: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT data_repo_head_sha FROM workspaces WHERE workspace_id = ?")
+            .bind(&input.workspace_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    let dispatched_data_sha =
+        normalize_git_commit_sha_opt(ws_data_sha.and_then(|r| r.0).as_deref());
 
     let now = now_utc_str();
     let initial_reclaim_status = input
@@ -5518,6 +5569,7 @@ async fn apply_mark_draft_dispatched_tx(
             dispatched_item_id = ?,
             dispatched_session_key = ?,
             dispatched_commit_sha = ?,
+            dispatched_data_repo_head_sha = ?,
             dispatched_at = ?,
             completed_at = NULL,
             completed_by = NULL,
@@ -5546,6 +5598,7 @@ async fn apply_mark_draft_dispatched_tx(
     .bind(&input.item_id)
     .bind(&input.session_key)
     .bind(&input.commit_sha)
+    .bind(&dispatched_data_sha)
     .bind(&now)
     .bind(&initial_reclaim_status)
     .bind(&now)

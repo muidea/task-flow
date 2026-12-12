@@ -51,6 +51,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
       attributes: {},
       dataset: {},
       style: {},
+      _listeners: {},
       value: '',
       checked: false,
       disabled: false,
@@ -74,8 +75,14 @@ function createV25ConsoleHarness(apiOverrides = {}) {
       remove() {},
       getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
       setAttribute(k, v) { this.attributes[k] = String(v); },
-      addEventListener() {},
-      dispatchEvent() {},
+      addEventListener(type, fn) {
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
+      dispatchEvent(ev = {}) {
+        const evt = { preventDefault() {}, target: this, ...ev };
+        for (const fn of this._listeners[evt.type] || []) fn(evt);
+      },
       closest() { return null; },
       contains() { return false; },
       querySelector() { return null; },
@@ -189,7 +196,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -683,4 +690,102 @@ test('openDispatchedForWorkspace clears selection batch bar, resets attachment f
   assert.equal(batchBar.classList.contains('hidden'), true);
   assert.equal(wsSelect.value, 'WS-NEW');
   assert.ok(wsSelect.innerHTML.includes('<option value="WS-NEW">New Workspace</option>'));
+});
+
+test('patch workspace context_manifest form populates, detects unchanged vs changed, validates safe paths, and submits patch', async () => {
+  const patchCalls = [];
+  const { app, domById, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    patchWorkspace: async (wsId, payload) => {
+      patchCalls.push({ wsId, payload });
+      return { workspace_id: wsId, ...payload };
+    },
+  });
+
+  const wsExisting = {
+    workspace_id: 'WS-CTX-1',
+    name: 'TaskFlow Dev',
+    priority: 'P1',
+    common_goal: 'Ship v2.5 safely',
+    affinity_tags: ['rust'],
+    routing_keywords: ['v2.5'],
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 4,
+    context_manifest: {
+      tier0_charter_files: ['artifacts/charter.md'],
+      tier2_index_files: ['README.md', 'artifacts/checklist.md'],
+      reanchor_turn_interval: 12,
+      reanchor_delta_bytes: 262144,
+      feature_context_map: [
+        {
+          feature_key: 'console-ui',
+          match_keywords: ['console', 'queue'],
+          spec_files: ['artifacts/console.md'],
+          test_commands: ['node frontend/tests/run.mjs'],
+        },
+      ],
+    },
+  };
+  app.state.allWorkspaces = [wsExisting];
+  app.openPatchWorkspaceModal('WS-CTX-1');
+
+  assert.equal(domById.get('pm-ctx-meta-ver-badge').textContent, 'v4');
+  assert.equal(domById.get('pm-ctx-tier0').value, 'artifacts/charter.md');
+  assert.equal(domById.get('pm-ctx-tier2').value, 'README.md, artifacts/checklist.md');
+  assert.equal(domById.get('pm-ctx-reanchor-turns').value, '12');
+  assert.equal(domById.get('pm-ctx-reanchor-kb').value, '256');
+  assert.ok(domById.get('pm-ctx-features-list').innerHTML.includes('console-ui'));
+
+  // 1) Unchanged context_manifest must NOT be sent on submit
+  const form = domById.get('patch-workspace-form');
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, 1);
+  assert.equal('context_manifest' in patchCalls[0].payload, false);
+
+  // 2) Re-open, add feature & edit fields -> context_manifest must be sent with exact bytes conversion
+  app.openPatchWorkspaceModal('WS-CTX-1');
+  domById.get('pm-ctx-reanchor-turns').value = '8';
+  domById.get('pm-ctx-reanchor-kb').value = '128';
+  domById.get('pm-ctx-add-feature-btn').dispatchEvent({ type: 'click' });
+  app.state.patchCtxFeatures[1].feature_key = 'harvest-audit';
+  app.state.patchCtxFeatures[1].match_keywords = ['harvest', 'audit'];
+  app.state.patchCtxFeatures[1].spec_files = ['docs/design_v2.5_goal_alignment_and_turn_harvest.md'];
+  app.state.patchCtxFeatures[1].test_commands = ['cargo test e2e_v25'];
+
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, 2);
+  const sentManifest = patchCalls[1].payload.context_manifest;
+  assert.ok(sentManifest, 'expected context_manifest when edited');
+  assert.equal(sentManifest.reanchor_turn_interval, 8);
+  assert.equal(sentManifest.reanchor_delta_bytes, 131072);
+  assert.equal(sentManifest.feature_context_map.length, 2);
+  assert.equal(sentManifest.feature_context_map[1].feature_key, 'harvest-audit');
+
+  // 3) Invalid path traversal must block submit and emit error toast
+  app.openPatchWorkspaceModal('WS-CTX-1');
+  domById.get('pm-ctx-tier0').value = '../secrets/key.md';
+  const beforeInvalidCalls = patchCalls.length;
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, beforeInvalidCalls);
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('不合法')));
+
+  // 4) Unsafe feature spec_files (/etc/passwd) must also fail validation
+  domById.get('pm-ctx-tier0').value = 'artifacts/charter.md';
+  app.state.patchCtxFeatures[0].spec_files = ['/etc/passwd'];
+  const badRes = app.readContextManifestForm();
+  assert.equal(badRes.ok, false);
 });

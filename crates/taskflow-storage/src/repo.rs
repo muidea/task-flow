@@ -42,6 +42,7 @@ pub struct HeartbeatOutcome {
     pub response: NodeHeartbeatResponse,
     pub gc_targets: Vec<CompletedMigrationGc>,
     pub resource_drift_workspace_ids: Vec<String>,
+    pub metadata_drift_workspace_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1143,6 +1144,7 @@ impl TaskFlowRepo {
                 },
                 gc_targets: vec![],
                 resource_drift_workspace_ids: vec![],
+                metadata_drift_workspace_ids: vec![],
             });
         }
 
@@ -1197,6 +1199,7 @@ impl TaskFlowRepo {
         let mut completed_migrations = Vec::new();
         let mut gc_targets = Vec::new();
         let mut resource_drift_workspace_ids = Vec::new();
+        let mut metadata_drift_workspace_ids = Vec::new();
 
         for report in &req.hosted_workspaces {
             type WsHeartbeatRow = (
@@ -1208,9 +1211,10 @@ impl TaskFlowRepo {
                 Option<String>,
                 String,
                 i64,
+                i64,
             );
             let ws_info: Option<WsHeartbeatRow> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq FROM workspaces WHERE workspace_id = ?",
+                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq, metadata_version FROM workspaces WHERE workspace_id = ?",
             )
             .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
@@ -1226,6 +1230,7 @@ impl TaskFlowRepo {
                 db_node_synced_resource_digest,
                 ws_updated_at,
                 raw_runtime_seq,
+                db_metadata_version,
             )) = ws_info
             else {
                 fenced_workspace_ids.push(report.workspace_id.clone());
@@ -1359,6 +1364,17 @@ impl TaskFlowRepo {
                 resource_drift_workspace_ids.push(report.workspace_id.clone());
             }
 
+            let has_metadata_drift = report
+                .metadata_version
+                .is_some_and(|reported_mv| reported_mv < db_metadata_version);
+            if !matches!(
+                status.as_str(),
+                "UNBOUND" | "PAUSED" | "COMPLETED" | "MIGRATING"
+            ) && has_metadata_drift
+            {
+                metadata_drift_workspace_ids.push(report.workspace_id.clone());
+            }
+
             // Heartbeat never directly mutates `task_items.status` or forces `IDLE -> ACTIVE`;
             // when the runtime reports no active execution while DB still shows ACTIVE, heal rollup.
             if status == "ACTIVE"
@@ -1397,6 +1413,7 @@ impl TaskFlowRepo {
             },
             gc_targets,
             resource_drift_workspace_ids,
+            metadata_drift_workspace_ids,
         })
     }
 

@@ -225,6 +225,8 @@ impl Module for NodeRegistryModule {
         let http = self.http.clone();
         let cfg = self.config.clone();
         let git_handle = self.git_handle.clone();
+        let metadata_sync_inflight =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
         let target = ComponentRef::module("node-registry");
         Ok(Some(HandlerRegistration::Partitioned {
             shards: NonZeroUsize::new(16).expect("non-zero"),
@@ -235,6 +237,7 @@ impl Module for NodeRegistryModule {
                     tasks: tasks.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
+                    metadata_sync_inflight: metadata_sync_inflight.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
             subscriptions: vec![
@@ -252,6 +255,7 @@ struct NodeRegistryHandler {
     tasks: TaskScheduler,
     http: reqwest::Client,
     config: NodeRegistryConfig,
+    metadata_sync_inflight: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 #[async_trait]
@@ -466,6 +470,45 @@ impl SerialHandler for NodeRegistryHandler {
                                             &drift_ids,
                                         )
                                         .await;
+                                }
+                                Ok(())
+                            });
+                        }
+                        if !outcome.metadata_drift_workspace_ids.is_empty() {
+                            let candidates: std::collections::BTreeSet<String> = outcome
+                                .metadata_drift_workspace_ids
+                                .iter()
+                                .cloned()
+                                .collect();
+                            let inflight = self.metadata_sync_inflight.clone();
+                            let repo_handle = self.repo_handle.clone();
+                            let http = self.http.clone();
+                            let cluster_token = self.config.cluster_token.clone();
+                            let _ = self.tasks.spawn(move |_cancel| async move {
+                                let mut to_sync = Vec::new();
+                                {
+                                    let mut guard = inflight.lock().await;
+                                    for ws_id in candidates {
+                                        if guard.insert(ws_id.clone()) {
+                                            to_sync.push(ws_id);
+                                        }
+                                    }
+                                }
+                                if to_sync.is_empty() {
+                                    return Ok(());
+                                }
+                                let lease_opt = repo_handle.acquire().ok();
+                                for ws_id in to_sync {
+                                    if let Some(ref lease) = lease_opt {
+                                        let _ = crate::control_http::push_workspace_metadata_sync(
+                                            lease,
+                                            &http,
+                                            &cluster_token,
+                                            &ws_id,
+                                        )
+                                        .await;
+                                    }
+                                    inflight.lock().await.remove(&ws_id);
                                 }
                                 Ok(())
                             });

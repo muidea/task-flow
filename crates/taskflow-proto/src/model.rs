@@ -1585,4 +1585,6 @@ pub struct HostedWorkspaceReport {
     pub local_resource_digest: Option<String>,
     #[serde(default)]
     pub runtime_seq: u64,
+    #[serde(default)]
+    pub metadata_version: Option<i64>,
 }

@@ -709,6 +709,7 @@ impl HostedWorkspaceRuntime {
             synced_commit_sha: self.synced_commit_sha.clone(),
             local_resource_digest: self.synced_resource_digest.clone(),
             runtime_seq: self.runtime_seq,
+            metadata_version: Some(self.metadata_version),
         }
     }
 
@@ -6048,24 +6049,82 @@ fn match_feature_contexts<'a>(
     scored.into_iter().take(2).map(|(_, _, e)| e).collect()
 }
 
+fn is_valid_safe_ws_segment(seg: &str, prefix: &str, max_len: usize) -> bool {
+    let s = seg.trim();
+    s.starts_with(prefix)
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn read_safe_ws_text_file(workspace_dir: &Path, rel: &Path, max_bytes: u64) -> Option<String> {
+    let canon_root = std::fs::canonicalize(workspace_dir).ok()?;
+    let candidate = workspace_dir.join(rel);
+    let canon_cand = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_cand.starts_with(&canon_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon_cand).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(&canon_cand).ok()
+}
+
+fn read_subsession_brief_excerpt(
+    workspace_dir: &Path,
+    session_key: &str,
+    max_chars: usize,
+) -> Option<String> {
+    let clean_key = session_key.trim();
+    if !is_valid_safe_ws_segment(clean_key, "sub-", 64) {
+        return None;
+    }
+    let rel = Path::new("subsessions").join(clean_key).join("BRIEF.md");
+    let raw = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(clip_chars_budget(trimmed, max_chars))
+    }
+}
+
+fn read_draft_md_context_excerpt(
+    workspace_dir: &Path,
+    draft_id: Option<&str>,
+    max_chars: usize,
+) -> Option<String> {
+    let did = draft_id
+        .map(str::trim)
+        .filter(|s| is_valid_safe_ws_segment(s, "DRF-", 48))?;
+    let rel = Path::new("drafts").join(did).join("DRAFT.md");
+    let raw = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024)?;
+    let header_part = raw
+        .split("<!-- taskflow:execution-status:start -->")
+        .next()
+        .unwrap_or("")
+        .trim();
+    if header_part.is_empty() {
+        None
+    } else {
+        Some(clip_chars_budget(header_part, max_chars))
+    }
+}
+
 fn read_first_unchecked_items(
     workspace_dir: &Path,
     draft_id: Option<&str>,
     max_items: usize,
 ) -> Vec<String> {
-    let Some(did) = draft_id.map(str::trim).filter(|s| {
-        s.starts_with("DRF-")
-            && s.len() <= 48
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    }) else {
+    let Some(did) = draft_id
+        .map(str::trim)
+        .filter(|s| is_valid_safe_ws_segment(s, "DRF-", 48))
+    else {
         return Vec::new();
     };
-    let path = workspace_dir.join("drafts").join(did).join("DRAFT.md");
-    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) {
-        return Vec::new();
-    }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let rel = Path::new("drafts").join(did).join("DRAFT.md");
+    let Some(raw) = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024) else {
         return Vec::new();
     };
     let mut items = Vec::new();
@@ -6163,11 +6222,15 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
 
     let draft_id = extract_draft_id_from_text(inp.prompt_text)
         .or_else(|| extract_draft_id_from_text(inp.item_name));
+    let brief_excerpt = read_subsession_brief_excerpt(inp.workspace_dir, inp.session_key, 8192);
+    let draft_excerpt = read_draft_md_context_excerpt(inp.workspace_dir, draft_id.as_deref(), 4096);
     let haystack = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         inp.item_name,
         inp.prompt_text,
-        draft_id.as_deref().unwrap_or("")
+        draft_id.as_deref().unwrap_or(""),
+        brief_excerpt.as_deref().unwrap_or(""),
+        draft_excerpt.as_deref().unwrap_or(""),
     );
     let matched = match_feature_contexts(inp.manifest, &haystack);
     let feat_desc = if matched.is_empty() {
@@ -7247,6 +7310,53 @@ fn extract_turn_harvest(
         open_items: Vec::new(),
         source_kind: "FINAL_SEGMENT".to_string(),
     }
+}
+
+fn is_substantive_t2_delivery(harvest: &TurnHarvestRecord) -> bool {
+    if harvest
+        .deliverables
+        .workspace_docs
+        .iter()
+        .any(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if harvest.open_items.iter().any(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    if matches!(
+        harvest
+            .goal_alignment
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .as_deref(),
+        Some("INTENTIONAL_CHANGE" | "PARTIAL" | "BLOCKED")
+    ) {
+        return true;
+    }
+    if let Some(raw_commit) = harvest.deliverables.data_repo_commit.as_deref() {
+        let clean = raw_commit.trim();
+        let lower = clean.to_ascii_lowercase();
+        let empty_marker =
+            clean.is_empty() || matches!(lower.as_str(), "none" | "n/a" | "null" | "-");
+        let readonly_marker = [
+            "unchanged",
+            "read-only",
+            "readonly",
+            "no change",
+            "no-change",
+            "无改动",
+            "无变更",
+            "未修改",
+            "只读",
+        ]
+        .iter()
+        .any(|m| lower.contains(m));
+        if !empty_marker && !readonly_marker {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8910,7 +9020,8 @@ async fn launch_acp_turn(
                                 &session_key,
                             );
                             if session_mode == SessionMode::SingleTurn
-                                || harvest.source_kind == "STRUCTURED_BLOCK"
+                                || (harvest.source_kind == "STRUCTURED_BLOCK"
+                                    && is_substantive_t2_delivery(&harvest))
                             {
                                 record_recent_delivery_in_shared_facts(
                                     &mut g.shared_facts_pending,
@@ -15545,5 +15656,139 @@ while True:
         .await
         .unwrap_err();
         assert!(matches!(err_neg, TaskFlowError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn t2_delivery_filter_skips_readonly_qa_and_keeps_substantive_changes() {
+        let qa_unchanged = taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-1 / ITM-1".into()),
+            goal_alignment: Some("PASS".into()),
+            summary: "Answered architecture question cleanly.".into(),
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("52486cd (unchanged, read-only query)".into()),
+                release_tag: None,
+            },
+            verification: vec!["Read files".into()],
+            open_items: vec![],
+            source_kind: "STRUCTURED_BLOCK".into(),
+        };
+        assert!(!super::is_substantive_t2_delivery(&qa_unchanged));
+
+        let qa_none = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("无改动 (只读盘点)".into()),
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(!super::is_substantive_t2_delivery(&qa_none));
+
+        let doc_delivery = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec!["README.md".into()],
+                data_repo_commit: None,
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(&doc_delivery));
+
+        let code_delivery = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("deadbeef".into()),
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(&code_delivery));
+
+        let partial_qa = taskflow_proto::TurnHarvestRecord {
+            goal_alignment: Some("PARTIAL".into()),
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(&partial_qa));
+
+        let open_qa = taskflow_proto::TurnHarvestRecord {
+            open_items: vec!["Follow up on gap #1".into()],
+            ..qa_unchanged
+        };
+        assert!(super::is_substantive_t2_delivery(&open_qa));
+    }
+
+    #[test]
+    fn compose_anchor_matches_subsession_brief_and_draft_header_ignoring_footer() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("subsessions/sub-brief1")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("drafts/DRF-20261212-111111")).unwrap();
+        std::fs::write(
+            tmp.path().join("subsessions/sub-brief1/BRIEF.md"),
+            "# Brief\nInvestigate builtin_git pack compaction safety.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("drafts/DRF-20261212-111111/DRAFT.md"),
+            "# [DRF-20261212-111111] Preview fix\nTags: file-preview\n\n<!-- taskflow:execution-status:start -->\n- Stale footer mentioning unrelated_secret_kw\n<!-- taskflow:execution-status:end -->\n",
+        )
+        .unwrap();
+
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "git-sync".into(),
+                    match_keywords: vec!["builtin_git".into()],
+                    spec_files: vec!["docs/git.md".into()],
+                    test_commands: vec!["cargo test builtin_git".into()],
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "preview-sandbox".into(),
+                    match_keywords: vec!["file-preview".into()],
+                    spec_files: vec!["artifacts/preview.md".into()],
+                    test_commands: vec!["node tests/run.mjs".into()],
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "stale-footer".into(),
+                    match_keywords: vec!["unrelated_secret_kw".into()],
+                    spec_files: vec!["docs/stale.md".into()],
+                    test_commands: vec!["echo stale".into()],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let anchor_sub = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "sub-brief1",
+            common_goal: "Goal",
+            manifest: &manifest,
+            task_id: "TSK-1",
+            item_id: "ITM-1",
+            item_name: "Generic subsession step",
+            prompt_text: "Execute step",
+            workspace_dir: tmp.path(),
+            shared_facts: &json!({}),
+        });
+        assert!(anchor_sub.contains("git-sync(docs/git.md)"), "{anchor_sub}");
+
+        let anchor_draft = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: "Goal",
+            manifest: &manifest,
+            task_id: "TSK-2",
+            item_id: "ITM-2",
+            item_name: "Handle DRF-20261212-111111",
+            prompt_text: "Work on DRF-20261212-111111",
+            workspace_dir: tmp.path(),
+            shared_facts: &json!({}),
+        });
+        assert!(
+            anchor_draft.contains("preview-sandbox(artifacts/preview.md)"),
+            "{anchor_draft}"
+        );
+        assert!(
+            !anchor_draft.contains("stale-footer"),
+            "execution-status footer must NOT trigger T1 features: {anchor_draft}"
+        );
     }
 }

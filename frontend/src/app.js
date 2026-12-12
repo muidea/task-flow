@@ -184,6 +184,8 @@ const state = {
   cwLastExtract: '',
   cwSubmitting: false,
   patchWsId: null,
+  patchCtxFeatures: [],
+  patchInitialContextManifestJson: '',
   openRowMenuWsId: null,
   confirmCallback: null,
   _applyingRoute: false,
@@ -371,6 +373,8 @@ function closeModal(id) {
   } else if (id === 'ws-file-preview-modal') {
     closeQuickFilePreview();
   } else if (id === 'patch-workspace-modal') {
+    state.patchCtxFeatures = [];
+    state.patchInitialContextManifestJson = '';
     const inp = document.getElementById('pm-pds-cred');
     if (inp) {
       inp.value = '';
@@ -1238,6 +1242,255 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
   if (tagsEl) tagsEl.value = (pds?.storage_tags || []).join(',');
 }
 
+const DEFAULT_TIER0_CHARTER_FILES = ['artifacts/product_spec_and_ui_invariants.md'];
+const DEFAULT_TIER2_INDEX_FILES = [
+  'README.md',
+  'artifacts/delivery_status_and_release_checklist.md',
+];
+const MAX_MANIFEST_FILES_PER_TIER = 32;
+const MAX_MANIFEST_FEATURE_ENTRIES = 64;
+const MAX_MANIFEST_FEATURE_ITEMS = 16;
+
+function isSafeManifestRelPath(raw) {
+  const s = String(raw ?? '');
+  if (/[\x00-\x1f\x7f]/.test(s)) return false;
+  const trimmed = s.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  const norm = trimmed.replace(/\\/g, '/');
+  if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) return false;
+  if (norm.split('/').some(seg => seg === '..')) return false;
+  return true;
+}
+
+function splitManifestLines(str) {
+  return String(str || '')
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function normalizeContextManifest(raw) {
+  const src = raw && typeof raw === 'object' ? raw : null;
+  const tier0 = Array.isArray(src?.tier0_charter_files)
+    ? src.tier0_charter_files.map(s => String(s || '').trim()).filter(Boolean)
+    : [...DEFAULT_TIER0_CHARTER_FILES];
+  const tier2 = Array.isArray(src?.tier2_index_files)
+    ? src.tier2_index_files.map(s => String(s || '').trim()).filter(Boolean)
+    : [...DEFAULT_TIER2_INDEX_FILES];
+  const rawTurns = Number(src?.reanchor_turn_interval);
+  const reanchorTurns =
+    src && src.reanchor_turn_interval != null && Number.isFinite(rawTurns) && rawTurns >= 0
+      ? Math.floor(rawTurns)
+      : 10;
+  const rawBytes = Number(src?.reanchor_delta_bytes);
+  const reanchorBytes =
+    src && src.reanchor_delta_bytes != null && Number.isFinite(rawBytes) && rawBytes >= 0
+      ? Math.floor(rawBytes)
+      : 131072;
+  const features = Array.isArray(src?.feature_context_map)
+    ? src.feature_context_map.map(e => ({
+        feature_key: String(e?.feature_key || '').trim(),
+        match_keywords: Array.isArray(e?.match_keywords)
+          ? e.match_keywords.map(s => String(s || '').trim()).filter(Boolean)
+          : [],
+        spec_files: Array.isArray(e?.spec_files)
+          ? e.spec_files.map(s => String(s || '').trim()).filter(Boolean)
+          : [],
+        test_commands: Array.isArray(e?.test_commands)
+          ? e.test_commands.map(s => String(s || '').trim()).filter(Boolean)
+          : [],
+      }))
+    : [];
+  return {
+    tier0_charter_files: tier0,
+    tier2_index_files: tier2,
+    feature_context_map: features,
+    reanchor_turn_interval: reanchorTurns,
+    reanchor_delta_bytes: reanchorBytes,
+  };
+}
+
+function contextManifestFeatureDraftRowsFromDom() {
+  const listEl = document.getElementById('pm-ctx-features-list');
+  const domRows = Array.from(listEl?.querySelectorAll?.('[data-ctx-feature-row]') || []);
+  if (domRows.length > 0) {
+    return domRows.map(row => ({
+      feature_key: String(row.querySelector('[data-ctx-field="feature_key"]')?.value || ''),
+      match_keywords: splitCsv(row.querySelector('[data-ctx-field="match_keywords"]')?.value),
+      spec_files: splitCsv(row.querySelector('[data-ctx-field="spec_files"]')?.value),
+      test_commands: splitManifestLines(
+        row.querySelector('[data-ctx-field="test_commands"]')?.value
+      ),
+    }));
+  }
+  return (Array.isArray(state.patchCtxFeatures) ? state.patchCtxFeatures : []).map(r => ({
+    feature_key: String(r?.feature_key || ''),
+    match_keywords: Array.isArray(r?.match_keywords) ? [...r.match_keywords] : splitCsv(r?.match_keywords),
+    spec_files: Array.isArray(r?.spec_files) ? [...r.spec_files] : splitCsv(r?.spec_files),
+    test_commands: Array.isArray(r?.test_commands)
+      ? [...r.test_commands]
+      : splitManifestLines(r?.test_commands),
+  }));
+}
+
+function renderContextManifestFeatureRows() {
+  const listEl = document.getElementById('pm-ctx-features-list');
+  if (!listEl) return;
+  const rows = Array.isArray(state.patchCtxFeatures) ? state.patchCtxFeatures : [];
+  if (!rows.length) {
+    listEl.innerHTML =
+      '<div class="text-[11px] text-slate-400 py-1.5">暂未配置特性上下文映射，点击右上角「+ 新增特性映射」添加。</div>';
+    return;
+  }
+  listEl.innerHTML = rows
+    .map(
+      (entry, idx) => `
+      <div data-ctx-feature-row="${idx}" class="p-2.5 rounded-lg border border-slate-200 bg-white space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <input data-ctx-idx="${idx}" data-ctx-field="feature_key" value="${esc(entry.feature_key)}" placeholder="feature_key（如 console-ui）" class="flex-1 min-w-0 px-2 py-1 border border-slate-200 rounded bg-slate-50/40 font-mono text-[11px]" />
+          <button type="button" data-ctx-remove-feature="${idx}" class="px-2 py-1 rounded border border-rose-200 text-rose-700 hover:bg-rose-50 text-[11px] shrink-0">移除</button>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div>
+            <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔）</label>
+            <input data-ctx-idx="${idx}" data-ctx-field="match_keywords" value="${esc((entry.match_keywords || []).join(', '))}" placeholder="console, queue, sse" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          </div>
+          <div>
+            <label class="block text-[10px] text-slate-500 mb-0.5">参考文档相对路径（逗号分隔）</label>
+            <input data-ctx-idx="${idx}" data-ctx-field="spec_files" value="${esc((entry.spec_files || []).join(', '))}" placeholder="artifacts/design_xxx.md" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
+          <textarea data-ctx-idx="${idx}" data-ctx-field="test_commands" rows="2" placeholder="node frontend/tests/run.mjs" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]">${esc((entry.test_commands || []).join('\n'))}</textarea>
+        </div>
+      </div>`
+    )
+    .join('');
+}
+
+function populateContextManifestForm(ws) {
+  const norm = normalizeContextManifest(ws?.context_manifest);
+  const tier0El = document.getElementById('pm-ctx-tier0');
+  if (tier0El) tier0El.value = norm.tier0_charter_files.join(', ');
+  const tier2El = document.getElementById('pm-ctx-tier2');
+  if (tier2El) tier2El.value = norm.tier2_index_files.join(', ');
+  const turnsEl = document.getElementById('pm-ctx-reanchor-turns');
+  if (turnsEl) turnsEl.value = String(norm.reanchor_turn_interval);
+  const kbEl = document.getElementById('pm-ctx-reanchor-kb');
+  if (kbEl) kbEl.value = String(Math.round(norm.reanchor_delta_bytes / 1024));
+  const verEl = document.getElementById('pm-ctx-meta-ver-badge');
+  if (verEl) verEl.textContent = `v${Number(ws?.metadata_version || 1)}`;
+  const detailsEl = document.getElementById('pm-ctx-manifest-details');
+  if (detailsEl) detailsEl.open = false;
+  state.patchCtxFeatures = norm.feature_context_map.map(e => ({
+    feature_key: e.feature_key,
+    match_keywords: [...e.match_keywords],
+    spec_files: [...e.spec_files],
+    test_commands: [...e.test_commands],
+  }));
+  renderContextManifestFeatureRows();
+  return JSON.stringify(norm);
+}
+
+function readContextManifestForm() {
+  const tier0 = splitCsv(document.getElementById('pm-ctx-tier0')?.value);
+  const tier2 = splitCsv(document.getElementById('pm-ctx-tier2')?.value);
+  if (tier0.length > MAX_MANIFEST_FILES_PER_TIER) {
+    return { ok: false, error: `T0 核心宪法文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项` };
+  }
+  if (tier2.length > MAX_MANIFEST_FILES_PER_TIER) {
+    return { ok: false, error: `T2 活跃记忆索引文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项` };
+  }
+  for (const p of tier0) {
+    if (!isSafeManifestRelPath(p)) {
+      return { ok: false, error: `T0 文档路径不合法或存在越界风险：${p}` };
+    }
+  }
+  for (const p of tier2) {
+    if (!isSafeManifestRelPath(p)) {
+      return { ok: false, error: `T2 文档路径不合法或存在越界风险：${p}` };
+    }
+  }
+
+  const rawTurns = document.getElementById('pm-ctx-reanchor-turns')?.value ?? '10';
+  const turns = Number(rawTurns);
+  if (!Number.isFinite(turns) || turns < 0) {
+    return { ok: false, error: '重锚轮次间隔必须为大于等于 0 的数字' };
+  }
+  const rawKb = document.getElementById('pm-ctx-reanchor-kb')?.value ?? '128';
+  const kb = Number(rawKb);
+  if (!Number.isFinite(kb) || kb < 0) {
+    return { ok: false, error: '重锚日志增量阈值（KiB）必须为大于等于 0 的数字' };
+  }
+
+  const rawRows = contextManifestFeatureDraftRowsFromDom();
+  const featureContextMap = [];
+  for (const row of rawRows) {
+    const key = String(row.feature_key || '').trim();
+    const kws = (row.match_keywords || []).map(s => String(s || '').trim()).filter(Boolean);
+    const specs = (row.spec_files || []).map(s => String(s || '').trim()).filter(Boolean);
+    const cmds = (row.test_commands || []).map(s => String(s || '').trim()).filter(Boolean);
+    if (!key && kws.length === 0 && specs.length === 0 && cmds.length === 0) {
+      continue;
+    }
+    if (!key) {
+      return { ok: false, error: '特性映射行中 feature_key 不能为空' };
+    }
+    if (key.length > 256 || /[\x00-\x1f\x7f]/.test(key)) {
+      return { ok: false, error: `特性标识格式非法：${key}` };
+    }
+    if (
+      kws.length > MAX_MANIFEST_FEATURE_ITEMS ||
+      specs.length > MAX_MANIFEST_FEATURE_ITEMS ||
+      cmds.length > MAX_MANIFEST_FEATURE_ITEMS
+    ) {
+      return {
+        ok: false,
+        error: `特性 ${key} 的关键词/文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+      };
+    }
+    for (const kw of kws) {
+      if (kw.length > 256 || /[\x00-\x1f\x7f]/.test(kw)) {
+        return { ok: false, error: `特性 ${key} 关键词格式非法或过长` };
+      }
+    }
+    for (const sp of specs) {
+      if (!isSafeManifestRelPath(sp)) {
+        return { ok: false, error: `特性 ${key} 参考文档路径不合法或越界：${sp}` };
+      }
+    }
+    for (const cmd of cmds) {
+      if (cmd.length > 256 || /[\x00-\x1f\x7f]/.test(cmd)) {
+        return { ok: false, error: `特性 ${key} 测试命令格式非法或过长` };
+      }
+    }
+    featureContextMap.push({
+      feature_key: key,
+      match_keywords: kws,
+      spec_files: specs,
+      test_commands: cmds,
+    });
+  }
+  if (featureContextMap.length > MAX_MANIFEST_FEATURE_ENTRIES) {
+    return {
+      ok: false,
+      error: `特性映射条目数不能超过 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`,
+    };
+  }
+
+  return {
+    ok: true,
+    manifest: {
+      tier0_charter_files: tier0,
+      tier2_index_files: tier2,
+      feature_context_map: featureContextMap,
+      reanchor_turn_interval: Math.floor(turns),
+      reanchor_delta_bytes: Math.floor(kb) * 1024,
+    },
+  };
+}
+
 function openPatchWorkspaceModal(wsId) {
   const ws =
     state.wsDetail?.workspace?.workspace_id === wsId
@@ -1301,6 +1554,7 @@ function openPatchWorkspaceModal(wsId) {
     ws.default_acp_model || '',
     ws.default_acp_thought_level || ''
   );
+  state.patchInitialContextManifestJson = populateContextManifestForm(ws);
   renderPatchDryRun();
   renderPatchResSummary(wsId);
   openModal('patch-workspace-modal');
@@ -10702,6 +10956,46 @@ document.getElementById('pm-test-btn')?.addEventListener('click', renderPatchDry
 document.getElementById('pm-timeout')?.addEventListener('change', e => {
   document.getElementById('pm-timeout-secs-wrap')?.classList.toggle('hidden', e.target.value === 'KEEP_WAITING');
 });
+document.getElementById('pm-ctx-add-feature-btn')?.addEventListener('click', () => {
+  state.patchCtxFeatures = contextManifestFeatureDraftRowsFromDom();
+  if (state.patchCtxFeatures.length >= MAX_MANIFEST_FEATURE_ENTRIES) {
+    toast(`特性映射最多配置 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`, true);
+    return;
+  }
+  state.patchCtxFeatures.push({
+    feature_key: '',
+    match_keywords: [],
+    spec_files: [],
+    test_commands: [],
+  });
+  renderContextManifestFeatureRows();
+});
+document.getElementById('pm-ctx-features-list')?.addEventListener('input', e => {
+  const target = e.target;
+  const idx = Number(target?.getAttribute?.('data-ctx-idx'));
+  const field = target?.getAttribute?.('data-ctx-field');
+  if (!Number.isInteger(idx) || idx < 0 || !state.patchCtxFeatures[idx] || !field) return;
+  if (field === 'feature_key') {
+    state.patchCtxFeatures[idx].feature_key = String(target.value || '');
+  } else if (field === 'match_keywords') {
+    state.patchCtxFeatures[idx].match_keywords = splitCsv(target.value);
+  } else if (field === 'spec_files') {
+    state.patchCtxFeatures[idx].spec_files = splitCsv(target.value);
+  } else if (field === 'test_commands') {
+    state.patchCtxFeatures[idx].test_commands = splitManifestLines(target.value);
+  }
+});
+document.getElementById('pm-ctx-features-list')?.addEventListener('click', e => {
+  const btn = e.target?.closest?.('[data-ctx-remove-feature]');
+  if (!btn) return;
+  const idx = Number(btn.getAttribute('data-ctx-remove-feature'));
+  const rows = contextManifestFeatureDraftRowsFromDom();
+  if (Number.isInteger(idx) && idx >= 0 && idx < rows.length) {
+    rows.splice(idx, 1);
+    state.patchCtxFeatures = rows;
+    renderContextManifestFeatureRows();
+  }
+});
 document.getElementById('patch-workspace-form')?.addEventListener('submit', async e => {
   e.preventDefault();
   const wsId = state.patchWsId;
@@ -10770,6 +11064,13 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   const pmAcpThought = isOrchestratorModel(pmAcpModel, '')
     ? ''
     : (document.getElementById('pm-acp-thought-level')?.value.trim() ?? '');
+  const ctxFormRes = readContextManifestForm();
+  if (!ctxFormRes.ok) {
+    toast(ctxFormRes.error, true);
+    return;
+  }
+  const ctxChanged =
+    JSON.stringify(ctxFormRes.manifest) !== state.patchInitialContextManifestJson;
   try {
     await api.patchWorkspace(wsId, {
       name: pmName,
@@ -10782,6 +11083,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       default_input_timeout: timeoutPolicy,
       allow_auto_plan_mutation: Boolean(document.getElementById('pm-auto-plan')?.checked),
       ...(includePds ? { process_data_store: pdsPayload } : {}),
+      ...(ctxChanged ? { context_manifest: ctxFormRes.manifest } : {}),
       default_acp_model: pmAcpModel,
       default_acp_thought_level: pmAcpThought,
     });

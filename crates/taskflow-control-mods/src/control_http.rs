@@ -1503,51 +1503,96 @@ async fn patch_workspace(
     }
 
     if metadata_patched && let Some(ref ep) = online_node_ep {
-        let meta_req = SyncWorkspaceMetadataRequest {
-            workspace_id: updated.workspace_id.clone(),
-            epoch: updated.current_epoch,
-            instance_token: updated.instance_token.clone().unwrap_or_default(),
-            name: Some(updated.name.clone()),
-            common_goal: Some(updated.common_goal.clone()),
-            retention_policy: Some(updated.retention_policy.clone()),
-            context_manifest: updated.context_manifest.clone(),
-            metadata_version: updated.metadata_version,
-        };
-        let url_path = format!(
-            "/agent/v1/workspaces/{}/metadata/sync",
-            updated.workspace_id
-        );
-        match agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
-            .timeout(Duration::from_secs(5))
-            .json(&meta_req)
-            .send()
-            .await
-        {
-            Ok(resp) if !resp.status().is_success() => {
-                let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                tracing::warn!(
-                    workspace_id = %updated.workspace_id,
-                    status = %st,
-                    body = %body,
-                    "best-effort workspace metadata/sync returned non-2xx"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    workspace_id = %updated.workspace_id,
-                    error = %err,
-                    "best-effort workspace metadata/sync push failed"
-                );
-            }
-            _ => {}
-        }
+        let _ =
+            send_workspace_metadata_sync_to_endpoint(&s.int_http, &s.cluster_token, ep, &updated)
+                .await;
     }
     if catalog_relevant {
         s.triage_coord
             .notify_workspace_catalog_changed("workspace_patched");
     }
     Ok(Json(updated))
+}
+
+async fn send_workspace_metadata_sync_to_endpoint(
+    http: &reqwest::Client,
+    cluster_token: &str,
+    ep: &str,
+    ws: &Workspace,
+) -> bool {
+    let meta_req = SyncWorkspaceMetadataRequest {
+        workspace_id: ws.workspace_id.clone(),
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        name: Some(ws.name.clone()),
+        common_goal: Some(ws.common_goal.clone()),
+        retention_policy: Some(ws.retention_policy.clone()),
+        context_manifest: ws.context_manifest.clone(),
+        metadata_version: ws.metadata_version,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/metadata/sync", ws.workspace_id);
+    match agent_files_post_with(http, cluster_token, ep, &url_path)
+        .timeout(Duration::from_secs(5))
+        .json(&meta_req)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                status = %st,
+                body = %body,
+                "best-effort workspace metadata/sync returned non-2xx"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "best-effort workspace metadata/sync push failed"
+            );
+            false
+        }
+    }
+}
+
+pub(crate) async fn push_workspace_metadata_sync(
+    repo: &TaskFlowRepo,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    ws_id: &str,
+) -> bool {
+    let Ok(ws) = repo.get_workspace(ws_id).await else {
+        return false;
+    };
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Unbound
+            | WorkspaceStatus::Paused
+            | WorkspaceStatus::Completed
+            | WorkspaceStatus::Migrating
+    ) || ws.current_epoch <= 0
+    {
+        return false;
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return false;
+    };
+    let Ok(node) = repo.get_node(node_id).await else {
+        return false;
+    };
+    if node.node.admin_status != NodeAdminStatus::Online
+        || node.node.health_status != NodeHealthStatus::Healthy
+        || node.node.endpoint.trim().is_empty()
+        || node.node.endpoint.starts_with("sim://")
+    {
+        return false;
+    }
+    send_workspace_metadata_sync_to_endpoint(http, cluster_token, &node.node.endpoint, &ws).await
 }
 
 async fn delete_workspace(

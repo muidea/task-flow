@@ -447,6 +447,8 @@ pub struct DraftEntry {
     #[serde(default)]
     pub dispatched_commit_sha: Option<String>,
     #[serde(default)]
+    pub dispatched_data_repo_head_sha: Option<String>,
+    #[serde(default)]
     pub dispatched_at: Option<String>,
     #[serde(default)]
     pub dispatch_history: Vec<DraftDispatchAudit>,
