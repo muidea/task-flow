@@ -238,9 +238,8 @@ const state = {
     _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
     _pendingSubmit: null,
-    _submitAbortCtrl: null,
-    _submitAbortTurnKey: null,
-    _submitAbortRecalled: false,
+    _submitSeq: 0,
+    _activeSubmitReq: null,
     _recalledTurnsBySession: {},
     _pendingFlushUploadPromise: null,
     _urgentInterrupting: false,
@@ -4628,6 +4627,7 @@ function revokeAttachmentPreviewUrls(atts) {
   for (const a of atts) {
     if (a?.previewUrl) {
       try { URL.revokeObjectURL(a.previewUrl); } catch (_) {}
+      a.previewUrl = null;
     }
   }
 }
@@ -4643,14 +4643,15 @@ function uploadedRefsToPendingAtts(refs) {
   }));
 }
 
-function restorePromptIntoComposer(text, pendingAtts = []) {
+function restorePromptIntoComposer(text, pendingAtts = [], opts = {}) {
   const lc = state.liveConsole;
   const inp = document.getElementById('wc-composer-input');
   const nextText = String(text || '');
+  const append = Boolean(opts?.append);
   if (inp) {
     const curVal = String(inp.value || '');
     if (nextText && curVal.trim()) {
-      inp.value = `${nextText}\n${curVal}`;
+      inp.value = append ? `${curVal}\n${nextText}` : `${nextText}\n${curVal}`;
     } else if (nextText || !curVal) {
       inp.value = nextText;
     }
@@ -4661,15 +4662,24 @@ function restorePromptIntoComposer(text, pendingAtts = []) {
   if (incoming.length > 0 && lc) {
     const existing = Array.isArray(lc.pendingAttachments) ? lc.pendingAttachments : [];
     const merged = [...existing];
+    let totalBytes = merged.reduce(
+      (sum, a) => sum + (Number(a?.file?.size ?? a?.uploadedRef?.size_bytes ?? 0) || 0),
+      0
+    );
     const overflow = [];
     for (const item of incoming) {
-      if (merged.length < 5) {
+      const itemBytes = Number(item?.file?.size ?? item?.uploadedRef?.size_bytes ?? 0) || 0;
+      if (merged.length < 5 && totalBytes + itemBytes <= 20 * 1024 * 1024) {
         merged.push(item);
+        totalBytes += itemBytes;
       } else {
         overflow.push(item);
       }
     }
-    revokeAttachmentPreviewUrls(overflow);
+    if (overflow.length > 0) {
+      revokeAttachmentPreviewUrls(overflow);
+      toast(`已恢复文本，但有 ${overflow.length} 个附件因超过 5 个或 20MB 总大小上限未合并`, true);
+    }
     lc.pendingAttachments = merged;
   }
   renderConsoleComposerAttachments();
@@ -4693,9 +4703,13 @@ function getTurnRecallInfo(lc, sessionKey, turnIndex) {
   return sessMap[turnIndex] || sessMap[String(turnIndex)] || null;
 }
 
+function isTurnRecallCommitted(info) {
+  return Boolean(info && !info.pending);
+}
+
 function isTurnHiddenAsEmptyRecall(turn, lc, sessionKey) {
   if (!turn) return false;
-  return Boolean(getTurnRecallInfo(lc, sessionKey, turn.turnIndex)) && !turnHasSubstantiveOutputOrTools(turn);
+  return isTurnRecallCommitted(getTurnRecallInfo(lc, sessionKey, turn.turnIndex)) && !turnHasSubstantiveOutputOrTools(turn);
 }
 
 function showAttachmentUploadErrorToast(err) {
@@ -4844,12 +4858,16 @@ function renderConsoleComposerAttachments() {
   setInnerHtmlIfChanged(bar, html);
 }
 
+const ACP_BUFFER_PILL_CLS =
+  'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-indigo-200 bg-indigo-50 text-indigo-700';
+const ACP_BUFFER_PILL_TITLE = '发送缓冲倒计时中，可点击「↩ 撤销」或按 Esc 撤回';
+
 function updatePendingSubmitCountdownDom() {
   const lc = state.liveConsole;
   const hintBar = document.getElementById('wc-composer-buffer-hint');
   const pending =
     lc?.open &&
-    lc.channel !== 'pty' &&
+    lc.channel === 'acp' &&
     lc._pendingSubmit &&
     lc._pendingSubmit.wsId === lc.wsId &&
     lc._pendingSubmit.sessionKey === lc.sessionKey
@@ -4870,9 +4888,12 @@ function updatePendingSubmitCountdownDom() {
       : 0;
   if (hintBar) {
     hintBar.classList.remove('hidden');
+    const escCopy = lc.fullscreen
+      ? '按两次 <b>Esc</b>（先退出全屏）或点击「↩ 撤销」可立即撤回刚才发送的指令'
+      : '按 <b>Esc</b> 或点击「↩ 撤销」可立即撤回刚才发送的指令';
     setInnerHtmlIfChanged(
       hintBar,
-      `<span>⌨ 按 <b>Esc</b> 或点击「↩ 撤销」可立即撤回刚才发送的指令（剩余 <b class="badge-mono">${remSec}s</b>，尚未消耗 Token）</span><span class="text-indigo-600/90">继续发送下一条将自动先发出本条</span>`
+      `<span>⌨ ${escCopy}（剩余 <b class="badge-mono">${remSec}s</b>，尚未消耗 Token）</span><span class="text-indigo-600/90">继续发送下一条将自动先发出本条</span>`
     );
   }
   const vp = document.getElementById('wc-primary-viewport');
@@ -4885,6 +4906,8 @@ function updatePendingSubmitCountdownDom() {
   const pill = document.getElementById('wc-acp-status-pill');
   if (pill && !st.isBusy) {
     pill.classList.remove('hidden');
+    if (pill.className !== ACP_BUFFER_PILL_CLS) pill.className = ACP_BUFFER_PILL_CLS;
+    if (pill.title !== ACP_BUFFER_PILL_TITLE) pill.title = ACP_BUFFER_PILL_TITLE;
     setInnerHtmlIfChanged(
       pill,
       `<span class="w-1.5 h-1.5 rounded-full bg-indigo-500"></span><span>⏳ 缓冲 ${remSec}s</span>`
@@ -4900,6 +4923,7 @@ function cancelPendingAcpSubmit(opts = {}) {
   clearTimeout(pending.timerId);
   clearInterval(pending.tickId);
   lc._pendingSubmit = null;
+  updatePendingSubmitCountdownDom();
   if (restore) {
     restorePromptIntoComposer(pending.text, pending.pendingAtts);
   } else {
@@ -4932,7 +4956,8 @@ async function dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts = [
       const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
       uploadedRefs = [...uploadedRefs, ...freshRefs];
     } catch (err) {
-      if (state.liveConsole.open && state.liveConsole.wsId === wsId && state.liveConsole.sessionKey === sessionKey) {
+      const cur = state.liveConsole;
+      if (cur === lc && cur.open && cur.channel === 'acp' && cur.wsId === wsId && cur.sessionKey === sessionKey) {
         restorePromptIntoComposer(text, atts);
       } else {
         revokeAttachmentPreviewUrls(atts);
@@ -4941,18 +4966,23 @@ async function dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts = [
       if (typeof opts.onUploadSettled === 'function') opts.onUploadSettled({ ok: false });
       return { ok: false };
     } finally {
-      state.liveConsole._uploadingAttachments = false;
-      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
-        renderWorkspaceConsoleControls();
+      if (state.liveConsole === lc) {
+        lc._uploadingAttachments = false;
+        if (lc.open && lc.wsId === wsId) {
+          renderWorkspaceConsoleControls();
+        }
       }
     }
-    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId || state.liveConsole.sessionKey !== sessionKey) {
+    const curAfter = state.liveConsole;
+    if (curAfter !== lc || !curAfter.open || curAfter.channel !== 'acp' || curAfter.wsId !== wsId || curAfter.sessionKey !== sessionKey) {
       revokeAttachmentPreviewUrls(atts);
       if (typeof opts.onUploadSettled === 'function') opts.onUploadSettled({ ok: false });
       return { ok: false };
     }
   }
   revokeAttachmentPreviewUrls(atts);
+  lc.autoFollow = true;
+  lc.hasUnreadBelow = false;
   if (String(text || '').trim()) {
     recordConsoleInputHistory(wsId, text);
   }
@@ -4965,22 +4995,33 @@ async function dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts = [
 function flushPendingAcpSubmit() {
   const lc = state.liveConsole;
   const pending = lc?._pendingSubmit;
-  if (!pending) return null;
+  if (!pending) return lc?._pendingFlushUploadPromise || null;
   clearTimeout(pending.timerId);
   clearInterval(pending.tickId);
   lc._pendingSubmit = null;
-  if (!lc.open || lc.wsId !== pending.wsId || lc.sessionKey !== pending.sessionKey) {
+  updatePendingSubmitCountdownDom();
+  if (!lc.open || lc.channel !== 'acp' || lc.wsId !== pending.wsId || lc.sessionKey !== pending.sessionKey) {
     revokeAttachmentPreviewUrls(pending.pendingAtts);
     renderWorkspaceConsoleControls();
     return Promise.resolve({ ok: false });
+  }
+  const hasLocalFiles = Array.isArray(pending.pendingAtts) && pending.pendingAtts.some(a => a && a.file);
+  renderWorkspaceConsoleControls();
+  renderConsoleOutput();
+  if (!hasLocalFiles) {
+    void dispatchPreparedAcpSubmit(
+      pending.wsId,
+      pending.sessionKey,
+      pending.text,
+      pending.pendingAtts
+    );
+    return null;
   }
   let resolveUpload;
   const uploadPromise = new Promise(resolve => {
     resolveUpload = resolve;
   });
   lc._pendingFlushUploadPromise = uploadPromise;
-  renderWorkspaceConsoleControls();
-  renderConsoleOutput();
   void dispatchPreparedAcpSubmit(
     pending.wsId,
     pending.sessionKey,
@@ -5000,6 +5041,15 @@ function flushPendingAcpSubmit() {
 
 function startPendingAcpSubmit(wsId, sessionKey, text, pendingAtts = [], bufferMs) {
   const lc = state.liveConsole;
+  if (lc._pendingSubmit) {
+    clearTimeout(lc._pendingSubmit.timerId);
+    clearInterval(lc._pendingSubmit.tickId);
+    revokeAttachmentPreviewUrls(lc._pendingSubmit.pendingAtts);
+    lc._pendingSubmit = null;
+  }
+  lc.channel = 'acp';
+  lc.autoFollow = true;
+  lc.hasUnreadBelow = false;
   const effectiveMs =
     typeof bufferMs === 'number'
       ? bufferMs
@@ -5010,9 +5060,6 @@ function startPendingAcpSubmit(wsId, sessionKey, text, pendingAtts = [], bufferM
     void dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts);
     return;
   }
-  lc.channel = 'acp';
-  lc.autoFollow = true;
-  lc.hasUnreadBelow = false;
   const deadlineAt = Date.now() + effectiveMs;
   lc._pendingSubmit = {
     id: makeKey('buf'),
@@ -5033,40 +5080,43 @@ function startPendingAcpSubmit(wsId, sessionKey, text, pendingAtts = [], bufferM
 
 async function recallActiveAcpTurn(turnNum) {
   const lc = state.liveConsole;
-  if (!lc?.open || lc.channel === 'pty') return;
+  if (!lc?.open || lc.channel !== 'acp') return;
+  const startWsId = lc.wsId;
   const skey = lc.sessionKey || 'main';
   const bucket = ensureSessionBucket(skey);
   const turn = bucket.turns[turnNum];
-  if (!turn || turn.completed || turn._recalling) return;
+  if (!turn || turn.completed || turn._recalling || getTurnRecallInfo(lc, skey, turnNum)) return;
 
   const { userText: cleanText } = splitAcpUserPrompt(turn.userText, turn.systemContext);
   const attRefs = Array.isArray(turn.attachments) ? turn.attachments : [];
   const hadSideFx = turnHasSubstantiveOutputOrTools(turn);
 
+  const activeReq = lc._activeSubmitReq;
   const isInFlightPost = Boolean(
     lc._sendingTurn &&
-      lc._submitAbortCtrl &&
-      lc._submitAbortTurnKey?.sessionKey === skey &&
-      Number(lc._submitAbortTurnKey?.turnIndex) === Number(turnNum)
+      activeReq &&
+      activeReq.sessionKey === skey &&
+      Number(activeReq.turnIndex) === Number(turnNum)
   );
 
   if (isInFlightPost) {
-    lc._submitAbortRecalled = true;
-    try { lc._submitAbortCtrl.abort(); } catch (_) {}
-    lc._submitAbortCtrl = null;
-    lc._submitAbortTurnKey = null;
+    activeReq.recalled = true;
+    try { activeReq.ctrl?.abort(); } catch (_) {}
+    if (lc._activeSubmitReq === activeReq) {
+      lc._activeSubmitReq = null;
+    }
     lc._sendingTurn = false;
     lc.turnStreaming = false;
     turn.completed = true;
     turn.stopReason = 'cancelled';
-    if (!hadSideFx) {
-      delete bucket.turns[turnNum];
-      bucket.turnOrder = bucket.turnOrder.filter(n => n !== turnNum);
-    } else {
-      lc._recalledTurnsBySession = lc._recalledTurnsBySession || {};
-      lc._recalledTurnsBySession[skey] = lc._recalledTurnsBySession[skey] || {};
-      lc._recalledTurnsBySession[skey][turnNum] = { recalledAt: Date.now(), hadSideFx: true };
-    }
+    lc._recalledTurnsBySession = lc._recalledTurnsBySession || {};
+    lc._recalledTurnsBySession[skey] = lc._recalledTurnsBySession[skey] || {};
+    lc._recalledTurnsBySession[skey][turnNum] = {
+      recalledAt: Date.now(),
+      hadSideFx,
+      pending: false,
+      fromInFlightAbort: true,
+    };
     if (lc.interactive) {
       sendConsoleCommand({ action: 'INTERRUPT', item_id: lc.activeItemId || null }).catch(() => {});
     }
@@ -5081,32 +5131,51 @@ async function recallActiveAcpTurn(turnNum) {
     return;
   }
 
+  const preSt = deriveAcpExecutionStatus();
+  if (['busy_other_session', 'busy_other_item', 'migrating'].includes(preSt.code)) {
+    toast('当前正在运行其他会话或迁移中，暂无法撤回本轮', true);
+    return;
+  }
+
   lc._recalledTurnsBySession = lc._recalledTurnsBySession || {};
   lc._recalledTurnsBySession[skey] = lc._recalledTurnsBySession[skey] || {};
-  lc._recalledTurnsBySession[skey][turnNum] = { recalledAt: Date.now(), hadSideFx };
+  lc._recalledTurnsBySession[skey][turnNum] = { recalledAt: Date.now(), hadSideFx, pending: true };
   turn._recalling = true;
+  renderConsoleOutput();
 
   try {
-    const st = deriveAcpExecutionStatus();
-    await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || lc.activeItemId });
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: preSt.itemId || lc.activeItemId });
   } catch (err) {
     if (lc._recalledTurnsBySession[skey]) {
       delete lc._recalledTurnsBySession[skey][turnNum];
     }
+    turn._recalling = false;
+    renderConsoleOutput();
     toast(`撤回中止失败: ${err.message}`, true);
     return;
   } finally {
     turn._recalling = false;
   }
 
+  const finalHadSideFx = turnHasSubstantiveOutputOrTools(turn);
+  lc._recalledTurnsBySession[skey][turnNum] = {
+    recalledAt: Date.now(),
+    hadSideFx: finalHadSideFx,
+    pending: false,
+  };
   turn.completed = true;
-  turn.stopReason = 'cancelled';
+  if (!turn.hasCompletionEvent) {
+    turn.stopReason = 'cancelled';
+  }
   lc.turnStreaming = false;
+  if (state.liveConsole !== lc || !lc.open || lc.wsId !== startWsId || lc.sessionKey !== skey) {
+    return;
+  }
   restorePromptIntoComposer(cleanText, uploadedRefsToPendingAtts(attRefs));
   renderWorkspaceConsoleControls();
   renderConsoleOutput();
   toast(
-    hadSideFx
+    finalHadSideFx
       ? '已中止本轮并将原指令回填输入框；该轮含工具或输出，历史记录已保留（未自动回滚）'
       : '已中止本轮并撤回，空轮已从主视图隐藏，原指令已回填输入框'
   );
@@ -5117,6 +5186,8 @@ function drainQueuedAcpPromptIfReady() {
   if (!lc?.open || lc.channel !== 'acp' || lc._sendingTurn || lc._pendingSubmit) return;
   if (!lc.queuedPrompts || lc.queuedPrompts.length === 0) return;
   if (deriveAcpExecutionStatus().isBusy) return;
+  const wsId = lc.wsId;
+  const skey = lc.sessionKey;
   const wasUrgent = Boolean(lc._urgentInterrupting);
   const nextPrompt = lc.queuedPrompts.shift();
   lc.selectedQueueIdx = Math.max(0, (lc.selectedQueueIdx || 0) - 1);
@@ -5125,7 +5196,27 @@ function drainQueuedAcpPromptIfReady() {
   if (nextPrompt) {
     const norm = normalizeQueuedPromptItem(nextPrompt);
     setTimeout(
-      () => submitAcpWorkspaceTurn(norm.text, { fromQueue: true, urgent: wasUrgent, attachments: norm.attachments }),
+      () => {
+        if (
+          state.liveConsole !== lc ||
+          !lc.open ||
+          lc.channel !== 'acp' ||
+          lc.wsId !== wsId ||
+          lc.sessionKey !== skey ||
+          lc._pendingSubmit ||
+          lc._sendingTurn ||
+          deriveAcpExecutionStatus().isBusy
+        ) {
+          if (state.liveConsole === lc && Array.isArray(lc.queuedPrompts)) {
+            lc.queuedPrompts.unshift(nextPrompt);
+            if (lc.open && lc.wsId === wsId && lc.sessionKey === skey) {
+              renderConsolePromptQueueBar();
+            }
+          }
+          return;
+        }
+        submitAcpWorkspaceTurn(norm.text, { fromQueue: true, urgent: wasUrgent, attachments: norm.attachments });
+      },
       wasUrgent ? 80 : 120
     );
   }
@@ -5133,6 +5224,9 @@ function drainQueuedAcpPromptIfReady() {
 
 async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
   const lc = state.liveConsole;
+  if (lc._pendingSubmit) {
+    cancelPendingAcpSubmit({ restore: false, silent: false });
+  }
   const wsId = lc.wsId;
   const norm = normalizeQueuedPromptItem(promptItem);
   const txt = norm.text.trim();
@@ -6695,28 +6789,62 @@ function ingestSessionUpdate(rec, opts = {}) {
   }
 
   if (kind === 'USER_PROMPT') {
-    if (
+    const existingRecall = getTurnRecallInfo(lc, skey, turnIdx);
+    const hasPendingNewerOptimistic = bucket.turnOrder.some(
+      n => n > turnIdx && bucket.turns[n] && !bucket.turns[n].itemId && !bucket.turns[n].hasCompletionEvent
+    );
+    const isReusedTurnSlot = Boolean(
       !fromHistory &&
-      rec.item_id &&
-      turn.itemId &&
-      rec.item_id !== turn.itemId &&
-      lc._recalledTurnsBySession?.[skey]
-    ) {
+        existingRecall &&
+        (turn.hasCompletionEvent ||
+          (rec.item_id && turn.itemId && rec.item_id !== turn.itemId) ||
+          hasPendingNewerOptimistic)
+    );
+    if (isReusedTurnSlot && lc._recalledTurnsBySession?.[skey]) {
       delete lc._recalledTurnsBySession[skey][turnIdx];
       delete lc._recalledTurnsBySession[skey][String(turnIdx)];
+      turn.thoughtText = '';
+      turn.assistantText = '';
+      turn.planEntries = [];
+      turn.execIds = [];
+      turn.attachments = [];
+      turn.systemContext = '';
+      turn.stopReason = '';
+      turn.completed = false;
+      turn.hasCompletionEvent = false;
+      turn.optimisticFailed = false;
+      for (const n of [...bucket.turnOrder]) {
+        const gt = bucket.turns[n];
+        if (
+          n > turnIdx &&
+          gt &&
+          !gt.itemId &&
+          !gt.hasCompletionEvent &&
+          !gt.assistantText &&
+          !(gt.execIds && gt.execIds.length)
+        ) {
+          delete bucket.turns[n];
+          bucket.turnOrder = bucket.turnOrder.filter(x => x !== n);
+        }
+      }
     }
     if (rec.item_id) {
       turn.itemId = rec.item_id;
+    }
+    const activeRecall = getTurnRecallInfo(lc, skey, turnIdx);
+    if (!fromHistory && activeRecall?.fromInFlightAbort && !activeRecall.interruptCompensated && rec.item_id) {
+      activeRecall.interruptCompensated = true;
+      sendConsoleCommand({ action: 'INTERRUPT', item_id: rec.item_id }).catch(() => {});
     }
     if (turn.optimisticFailed) {
       turn.optimisticFailed = false;
       turn.assistantText = '';
     }
-    if (!getTurnRecallInfo(lc, skey, turnIdx)) {
+    if (!activeRecall) {
       turn.completed = false;
       turn.hasCompletionEvent = false;
     }
-    if (!fromHistory && skey === lc.sessionKey) {
+    if (!fromHistory && skey === lc.sessionKey && !activeRecall) {
       lc._localTurnEndedAt = null;
       lc._localTurnEndedItemId = null;
     }
@@ -6738,7 +6866,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       hasModelMeta,
       fromHistory ? null : skey
     );
-    if (!fromHistory && rec.item_id) {
+    if (!fromHistory && rec.item_id && !activeRecall) {
       if (skey === lc.sessionKey || !lc.activeItemId) {
         lc.activeItemId = rec.item_id;
       }
@@ -6751,7 +6879,7 @@ function ingestSessionUpdate(rec, opts = {}) {
         scheduleConsoleDetailRefresh(lc.wsId, 300);
       }
     }
-    if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
+    if (!fromHistory && skey === lc.sessionKey && rec.seq > 0 && !activeRecall) {
       lc.turnStreaming = true;
       lc.activeTurnStartedAt = turn.startedAt || new Date().toISOString();
     }
@@ -6871,7 +6999,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       ex.status = 'awaiting_approval';
     }
     if (!turn.execIds.includes(reqId)) turn.execIds.push(reqId);
-    if (!fromHistory && skey === lc.sessionKey) {
+    if (!fromHistory && skey === lc.sessionKey && !getTurnRecallInfo(lc, skey, turnIdx)) {
       turn.completed = false;
       lc.turnStreaming = true;
     }
@@ -7659,7 +7787,7 @@ function reconcileActiveAcpRuntimeState() {
     lc._turnSubmittedAt = null;
     if (curActiveItem?.item_id) lc.activeItemId = curActiveItem.item_id;
     if (curSessSummary?.active_item_id) lc.activeItemId = curSessSummary.active_item_id;
-    if (lastTurn && !lastTurn.hasCompletionEvent) {
+    if (lastTurn && !lastTurn.hasCompletionEvent && !getTurnRecallInfo(lc, lc.sessionKey, lastIdx)) {
       lastTurn.completed = false;
       lc.turnStreaming = true;
       lc.activeTurnStartedAt =
@@ -7849,11 +7977,15 @@ function stripConsolePreviewMarkdown(raw) {
 function resolveSessionDisplayTurnCount(sessionKey) {
   const lc = state.liveConsole;
   const sk = String(sessionKey || 'main').trim() || 'main';
-  const bucketCount = Number(lc.turnsBySession?.[sk]?.turnOrder?.length || 0) || 0;
+  const bucket = lc.turnsBySession?.[sk];
+  const hiddenCount = bucket
+    ? (bucket.turnOrder || []).filter(idx => isTurnHiddenAsEmptyRecall(bucket.turns[idx], lc, sk)).length
+    : 0;
+  const bucketCount = Math.max(0, Number(bucket?.turnOrder?.length || 0) - hiddenCount);
   const snapSess = Array.isArray(lc.snapshot?.sessions)
     ? lc.snapshot.sessions.find(s => s.session_key === sk)
     : null;
-  const snapCount = Number(snapSess?.turn_count || 0) || 0;
+  const snapCount = Math.max(0, Number(snapSess?.turn_count || 0) - hiddenCount);
   return Math.max(bucketCount, snapCount);
 }
 
@@ -8426,16 +8558,21 @@ function renderAcpStatusIndicators() {
             : 'border-slate-200 bg-white text-slate-600';
 
   if (pill) {
-    if (!st.isBusy && lc._pendingSubmit && lc._pendingSubmit.wsId === lc.wsId && lc._pendingSubmit.sessionKey === lc.sessionKey) {
+    if (
+      !st.isBusy &&
+      lc.channel === 'acp' &&
+      lc._pendingSubmit &&
+      lc._pendingSubmit.wsId === lc.wsId &&
+      lc._pendingSubmit.sessionKey === lc.sessionKey
+    ) {
       const remSec = Math.max(0, (lc._pendingSubmit.deadlineAt - Date.now()) / 1000).toFixed(1);
       pill.classList.remove('hidden');
-      const bufPillCls = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-indigo-200 bg-indigo-50 text-indigo-700';
-      if (pill.className !== bufPillCls) pill.className = bufPillCls;
+      if (pill.className !== ACP_BUFFER_PILL_CLS) pill.className = ACP_BUFFER_PILL_CLS;
       setInnerHtmlIfChanged(
         pill,
         `<span class="w-1.5 h-1.5 rounded-full bg-indigo-500"></span><span>⏳ 缓冲 ${remSec}s</span>`
       );
-      pill.title = '发送缓冲倒计时中，可点击「↩ 撤销」或按 Esc 撤回';
+      if (pill.title !== ACP_BUFFER_PILL_TITLE) pill.title = ACP_BUFFER_PILL_TITLE;
     } else if (!st.isBusy) {
       pill.classList.add('hidden');
       setInnerHtmlIfChanged(pill, '');
@@ -8983,7 +9120,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     w?.active_data_dir || '',
     turn.turnIndex,
     turn.optimisticFailed ? 1 : 0,
-    getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex) ? 1 : 0,
+    isTurnRecallCommitted(getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex)) ? 1 : 0,
     turn.stopReason || '',
     turn.timestamp || '',
     turn.modelId || '',
@@ -9045,12 +9182,20 @@ function renderAcpTurnCard(turn) {
         .join('')}</div>`
     : '';
   const bucketForTurn = ensureSessionBucket(lc.sessionKey);
-  const recallInfo = getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex);
-  const isLatestOpenTurn = !turn.completed && turn.turnIndex === bucketForTurn.turnOrder.at(-1);
+  const rawRecallInfo = getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex);
+  const recallInfo = isTurnRecallCommitted(rawRecallInfo) ? rawRecallInfo : null;
+  const visibleOrder = bucketForTurn.turnOrder.filter(
+    idx => !isTurnHiddenAsEmptyRecall(bucketForTurn.turns[idx], lc, lc.sessionKey)
+  );
+  const isLatestOpenTurn = !turn.completed && turn.turnIndex === visibleOrder.at(-1);
+  const recallStatus = isLatestOpenTurn ? deriveAcpExecutionStatus() : null;
   const canRecallActive =
     isLatestOpenTurn &&
+    !rawRecallInfo &&
+    !turn._recalling &&
     !turn.optimisticFailed &&
     lc.channel === 'acp' &&
+    !['busy_other_session', 'busy_other_item', 'migrating'].includes(recallStatus?.code || '') &&
     (lc.interactive || lc._sendingTurn);
   const userHtml = cleanUserText || turnAtts.length ? `
     <div class="flex justify-end">
@@ -9216,6 +9361,9 @@ function renderAcpTurnCard(turn) {
     Boolean(turn.completed),
     { quiet: isQuietHarvest }
   );
+  const isCancelledBadge =
+    Boolean(turn.completed) &&
+    (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
   const proseHtml = trimmedAssistantBody
     ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
     : lastHarvest
@@ -9228,18 +9376,21 @@ function renderAcpTurnCard(turn) {
           : (!turn.completed
               ? '<span class="text-slate-400">已生成结构化收割记录，正在等待本轮结束...</span>'
               : '<span class="text-slate-500">本轮已完成，展开下方结构化收割记录查看详情。</span>')
-      : '<span class="text-slate-400">正在等待智能体响应...</span>';
+      : !turn.completed
+        ? '<span class="text-slate-400">正在等待智能体响应...</span>'
+        : isCancelledBadge
+          ? (recallInfo ? '' : '<span class="text-slate-500">已停止执行</span>')
+          : '';
   const hasAssistantBody = Boolean(
     turn.thoughtText ||
       turn.planEntries?.length ||
       execRefs.length ||
+      turn.execIds?.length ||
       trimmedAssistantBody ||
       lastHarvest ||
+      recallInfo ||
       !turn.completed
   );
-  const isCancelledBadge =
-    Boolean(turn.completed) &&
-    (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
   const recallSideFxNotice = recallInfo
     ? `<div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50/90 text-amber-900 text-[11px] leading-relaxed">⚠ <b>已中止本轮并将原指令回填输入框</b>：由于本轮已产生工具调用或局部输出，为防掩盖已发生的改动，历史记录予以保留（未自动回滚工作区文件）。</div>`
     : '';
@@ -9265,7 +9416,7 @@ function renderAcpTurnCard(turn) {
           ${thoughtHtml}
           ${planHtml}
           ${execHtml}
-          <div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>
+          ${proseHtml ? `<div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>` : ''}
           ${recallSideFxNotice}
           ${activeFooterHtml}
         </div>
@@ -9605,19 +9756,13 @@ function renderConsoleOutput() {
         }
         let pendingBufHtml = '';
         if (pendingBuf) {
-          const remMs = Math.max(0, pendingBuf.deadlineAt - Date.now());
-          const remSec = (remMs / 1000).toFixed(1);
-          const pct =
-            pendingBuf.totalMs > 0
-              ? Math.max(0, Math.min(100, (remMs / pendingBuf.totalMs) * 100))
-              : 0;
           const attChipsHtml =
             Array.isArray(pendingBuf.pendingAtts) && pendingBuf.pendingAtts.length > 0
               ? `<div class="flex flex-wrap gap-1 mt-1.5">${pendingBuf.pendingAtts
                   .map(a => {
                     const fname = a.file?.name || a.uploadedRef?.filename || 'attachment';
-                    const sizeBytes = a.file?.size ?? a.uploadedRef?.size_bytes ?? 0;
-                    return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-indigo-200 bg-white text-indigo-800 text-[10.5px] max-w-[220px]"><span>${a.isImg ? '🖼' : '📄'}</span><span class="truncate badge-mono">${esc(fname)}</span><span class="text-[10px] text-indigo-500 shrink-0">${Math.max(1, Math.round(sizeBytes / 1024))}KB</span></span>`;
+                    const sizeBytes = Number(a.file?.size ?? a.uploadedRef?.size_bytes ?? 0) || 0;
+                    return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-indigo-200 bg-white text-indigo-800 text-[10.5px] max-w-[220px]" title="${esc(fname)}"><span>${a.isImg ? '🖼' : '📄'}</span><span class="truncate badge-mono">${esc(fname)}</span><span class="text-[10px] text-indigo-500 shrink-0">${Math.max(1, Math.round(sizeBytes / 1024))}KB</span></span>`;
                   })
                   .join('')}</div>`
               : '';
@@ -9626,7 +9771,7 @@ function renderConsoleOutput() {
               <div class="max-w-[82%] space-y-1">
                 <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-500 badge-mono">
                   <span>我 · 准备发送 · ${esc(lc.sessionKey)}</span>
-                  <span data-wc-buf-countdown="1" class="px-1.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">⏳ ${remSec}s 后发送 · 尚未发出请求</span>
+                  <span data-wc-buf-countdown="1" class="px-1.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">⏳ 准备发送 · 尚未发出请求</span>
                   <button type="button" data-action="wc-flush-pending-submit" class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">立即发送</button>
                   <button type="button" data-action="wc-undo-pending-submit" class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">↩ 撤销</button>
                 </div>
@@ -9634,7 +9779,7 @@ function renderConsoleOutput() {
                   ${pendingBuf.text ? `<div class="leading-relaxed whitespace-pre-wrap break-words">${esc(pendingBuf.text)}</div>` : ''}
                   ${attChipsHtml}
                   <div class="mt-2 h-1 w-full rounded-full bg-indigo-200/60 overflow-hidden">
-                    <div data-wc-buf-bar="1" class="h-full rounded-full bg-indigo-600 transition-all duration-100" style="width:${pct.toFixed(1)}%"></div>
+                    <div data-wc-buf-bar="1" class="h-full rounded-full bg-indigo-600 transition-all duration-100" style="width:100%"></div>
                   </div>
                 </div>
               </div>
@@ -9667,6 +9812,9 @@ function renderConsoleOutput() {
         const hostHtml = [pendingBufHtml, queuedHtml].filter(Boolean).join('');
         qHost.classList.toggle('hidden', !hostHtml);
         setInnerHtmlIfChanged(qHost, hostHtml);
+        if (pendingBuf) {
+          updatePendingSubmitCountdownDom();
+        }
       }
       if (lc.autoFollow !== false || wasNearBottom) {
         vp.scrollTop = vp.scrollHeight;
@@ -9749,7 +9897,7 @@ function reconcileConsoleWorkspaceState(curWs) {
         !(t.planEntries && t.planEntries.length) &&
         !(t.execIds && t.execIds.length);
       t.completed = true;
-      if (hadNoAgentOutput) {
+      if (hadNoAgentOutput && !getTurnRecallInfo(lc, lc.sessionKey, lastIdx)) {
         const errTxt = String(curWs?.last_error || '').trim();
         t.assistantText = errTxt
           ? `**执行未启动或已中断**：\`${errTxt.replace(/`/g, "'")}\``
@@ -10670,7 +10818,7 @@ async function connectConsoleSse(isRetry = false) {
           const b = ensureSessionBucket(state.liveConsole.sessionKey);
           const lastIdx = b.turnOrder.at(-1);
           const lastTurn = lastIdx ? b.turns[lastIdx] : null;
-          if (lastTurn && !lastTurn.completed && !lastTurn.assistantText && isFailureState) {
+          if (lastTurn && !lastTurn.completed && !lastTurn.assistantText && isFailureState && !getTurnRecallInfo(state.liveConsole, state.liveConsole.sessionKey, lastIdx)) {
             lastTurn.assistantText = '**当前轮执行失败或已阻断，请查看右侧工具输出或重新发送指令。**';
           }
           closeOpenTurnsInSessionBucket(state.liveConsole, state.liveConsole.sessionKey, {
@@ -10787,7 +10935,8 @@ async function openLiveConsole(wsId, opts = {}) {
   }
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
   teardownWorkspaceFilesView();
-  cancelPendingAcpSubmit({ restore: false, silent: true });
+  const switchedDifferentOpenWs = Boolean(state.liveConsole?.open && state.liveConsole.wsId && state.liveConsole.wsId !== wsId);
+  cancelPendingAcpSubmit({ restore: false, silent: !switchedDifferentOpenWs });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
   closeWsDetail();
@@ -10835,9 +10984,8 @@ async function openLiveConsole(wsId, opts = {}) {
     _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
     _pendingSubmit: null,
-    _submitAbortCtrl: null,
-    _submitAbortTurnKey: null,
-    _submitAbortRecalled: false,
+    _submitSeq: 0,
+    _activeSubmitReq: null,
     _recalledTurnsBySession: {},
     _pendingFlushUploadPromise: null,
     _urgentInterrupting: false,
@@ -11133,6 +11281,7 @@ function refreshConsoleDetailAsync(wsId) {
         return;
       }
       const prevBusy = deriveAcpExecutionStatus().isBusy;
+      const prevInteractive = Boolean(state.liveConsole.interactive);
       const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
       const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
       if (detail || snap) {
@@ -11141,7 +11290,7 @@ function refreshConsoleDetailAsync(wsId) {
       reconcileActiveAcpRuntimeState();
       syncLiveConsoleInteractiveState();
       const nextBusy = deriveAcpExecutionStatus().isBusy;
-      if (prevBusy !== nextBusy) {
+      if (prevBusy !== nextBusy || prevInteractive !== Boolean(state.liveConsole.interactive)) {
         renderConsoleOutput();
       } else {
         renderWorkspaceConsoleControls();
@@ -11216,8 +11365,15 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   const bucket = ensureSessionBucket(lc.sessionKey);
   const lastIdx = bucket.turnOrder.at(-1);
   const lastTurn = lastIdx ? bucket.turns[lastIdx] : null;
+  const lastRecall = lastTurn ? getTurnRecallInfo(lc, lc.sessionKey, lastIdx) : null;
+  const canReuseRecalledSlot = Boolean(
+    lastTurn &&
+      isTurnHiddenAsEmptyRecall(lastTurn, lc, lc.sessionKey) &&
+      lastRecall?.fromInFlightAbort &&
+      !lastTurn.itemId
+  );
   let nextLocalTurn;
-  if (lastTurn && lastTurn.optimisticFailed) {
+  if (lastTurn && (lastTurn.optimisticFailed || canReuseRecalledSlot)) {
     nextLocalTurn = lastIdx;
     lastTurn.userText = txt;
     lastTurn.attachments = attachments;
@@ -11225,6 +11381,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     lastTurn.assistantText = '';
     lastTurn.planEntries = [];
     lastTurn.execIds = [];
+    lastTurn.itemId = '';
     lastTurn.timestamp = nowIso;
     lastTurn.startedAt = nowIso;
     lastTurn.lastEventAt = nowIso;
@@ -11262,9 +11419,17 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     delete lc._recalledTurnsBySession[lc.sessionKey][String(nextLocalTurn)];
   }
   const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  lc._submitAbortCtrl = abortCtrl;
-  lc._submitAbortTurnKey = { sessionKey: lc.sessionKey, turnIndex: nextLocalTurn };
-  lc._submitAbortRecalled = false;
+  const submitSeq = (lc._submitSeq = (lc._submitSeq || 0) + 1);
+  const submitSessionKey = lc.sessionKey;
+  const submitReq = {
+    seq: submitSeq,
+    ctrl: abortCtrl,
+    wsId,
+    sessionKey: submitSessionKey,
+    turnIndex: nextLocalTurn,
+    recalled: false,
+  };
+  lc._activeSubmitReq = submitReq;
   renderConsoleOutput();
 
   try {
@@ -11274,7 +11439,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       wsId,
       {
         prompt: txt,
-        session_key: lc.sessionKey,
+        session_key: submitSessionKey,
         agent_profile: lc.agentProfile,
         permission_mode: lc.permissionMode,
         model: selectedModel,
@@ -11284,14 +11449,33 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       },
       { signal: abortCtrl?.signal }
     );
-    if (lc._submitAbortCtrl === abortCtrl) {
-      lc._submitAbortCtrl = null;
-      lc._submitAbortTurnKey = null;
-      lc._submitAbortRecalled = false;
+    const isOwner = state.liveConsole === lc && lc._submitSeq === submitSeq;
+    const wasAborted = Boolean(submitReq.recalled || abortCtrl?.signal?.aborted);
+    if (isOwner && lc._activeSubmitReq === submitReq) {
+      lc._activeSubmitReq = null;
     }
+    if (wasAborted) {
+      if (isOwner) lc._sendingTurn = false;
+      if (state.liveConsole === lc && lc.wsId === wsId) {
+        const recallSlot = getTurnRecallInfo(lc, submitSessionKey, nextLocalTurn);
+        if (resp?.item_id && recallSlot && bucket.turns[nextLocalTurn] && !bucket.turns[nextLocalTurn].itemId) {
+          bucket.turns[nextLocalTurn].itemId = resp.item_id;
+        }
+        if (resp?.item_id) {
+          if (recallSlot) recallSlot.interruptCompensated = true;
+          api.sendWorkspaceInput(wsId, {
+            expected_epoch: resp?.epoch || lc.epoch,
+            idempotency_key: makeKey('inp'),
+            payload: { action: 'INTERRUPT', item_id: resp.item_id },
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+    if (!isOwner) return;
     lc._sendingTurn = false;
     lc._turnSubmittedAt = Date.now();
-    if (state.liveConsole.wsId !== wsId) return;
+    if (state.liveConsole !== lc || state.liveConsole.wsId !== wsId) return;
     if (resp?.epoch) lc.epoch = resp.epoch;
     if (resp?.item_id) {
       lc.activeItemId = resp.item_id;
@@ -11303,12 +11487,12 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     lc.wsStatus = 'ACTIVE';
     lc.interactive = true;
     await api.getWorkspaceDetail(wsId).then(d => {
-      if (state.liveConsole.wsId === wsId) {
+      if (state.liveConsole === lc && state.liveConsole.wsId === wsId) {
         applyFetchedConsoleState(wsId, d, null);
       }
     }).catch(() => {});
     scheduleRefreshData(200);
-    if (state.liveConsole.wsId !== wsId) return;
+    if (state.liveConsole !== lc || state.liveConsole.wsId !== wsId) return;
     const curWs = getConsoleWorkspace();
     if (curWs && ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(curWs.status)) {
       lc.wsStatus = curWs.status;
@@ -11325,19 +11509,23 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       scheduleConsoleRender();
     }
   } catch (err) {
-    const wasAbortedRecall = Boolean(lc._submitAbortRecalled || err?.name === 'AbortError');
-    if (lc._submitAbortCtrl === abortCtrl) {
-      lc._submitAbortCtrl = null;
-      lc._submitAbortTurnKey = null;
-      lc._submitAbortRecalled = false;
+    const isOwner = state.liveConsole === lc && lc._submitSeq === submitSeq;
+    const wasAbortedRecall = Boolean(submitReq.recalled || err?.name === 'AbortError');
+    if (isOwner) {
+      if (lc._activeSubmitReq === submitReq) {
+        lc._activeSubmitReq = null;
+      }
+      lc._sendingTurn = false;
     }
-    lc._sendingTurn = false;
     if (wasAbortedRecall) {
-      lc._turnSubmittedAt = null;
-      lc.turnStreaming = false;
-      renderConsoleOutput();
+      if (isOwner) {
+        lc._turnSubmittedAt = null;
+        lc.turnStreaming = false;
+        renderConsoleOutput();
+      }
       return;
     }
+    if (!isOwner) return;
     const msg = String(err?.message || err || '');
     const isActiveConflict =
       err?.status === 409 && /already has active item|Running|AwaitingInput/i.test(msg);
@@ -11449,6 +11637,7 @@ async function launchOnDemandPtyShell(commandText) {
 }
 
 async function releaseWorkspaceHost() {
+  cancelPendingAcpSubmit({ restore: true, silent: false });
   const lc = state.liveConsole;
   if (!lc.wsId) return;
   try {
@@ -13874,7 +14063,9 @@ document.getElementById('wc-more-refresh-status')?.addEventListener('click', asy
 });
 document.getElementById('wc-more-switch-pty')?.addEventListener('click', () => {
   setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+  cancelPendingAcpSubmit({ restore: true, silent: false });
   state.liveConsole.channel = 'pty';
+  renderWorkspaceConsoleControls();
   renderConsoleOutput();
 });
 document.getElementById('wc-more-switch-acp')?.addEventListener('click', () => {
@@ -14097,7 +14288,8 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
   });
   form?.addEventListener('submit', async e => {
     e.preventDefault();
-    if (state.liveConsole._uploadingAttachments) return;
+    if (state.liveConsole._uploadingAttachments || state.liveConsole._pendingFlushUploadPromise) return;
+    const submitLc = state.liveConsole;
     const submitWsId = state.liveConsole.wsId;
     if (!submitWsId) return;
     const submitSessionKey = state.liveConsole.sessionKey;
@@ -14146,12 +14338,19 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
       renderConsoleComposerAttachments();
       const uploadWait = flushPendingAcpSubmit();
       const flushRes = uploadWait ? await uploadWait : { ok: true };
-      if (!state.liveConsole.open || state.liveConsole.wsId !== submitWsId || state.liveConsole.sessionKey !== submitSessionKey) {
+      const cur = state.liveConsole;
+      if (
+        cur !== submitLc ||
+        !cur.open ||
+        cur.channel !== 'acp' ||
+        cur.wsId !== submitWsId ||
+        cur.sessionKey !== submitSessionKey
+      ) {
         revokeAttachmentPreviewUrls(pendingAtts);
         return;
       }
       if (flushRes && flushRes.ok === false) {
-        restorePromptIntoComposer(txt, pendingAtts);
+        restorePromptIntoComposer(txt, pendingAtts, { append: true });
         return;
       }
       const nextSt = deriveAcpExecutionStatus();
@@ -14177,45 +14376,15 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
       return;
     }
 
-    let uploadedRefs = pendingAtts.filter(a => a.uploadedRef && !a.file).map(a => a.uploadedRef);
-    const toUpload = pendingAtts.filter(a => a.file);
-    if (toUpload.length > 0) {
-      state.liveConsole._uploadingAttachments = true;
-      renderWorkspaceConsoleControls();
-      try {
-        const fd = new FormData();
-        toUpload.forEach(a => fd.append('files', a.file, a.file.name || 'attachment'));
-        const up = await api.uploadWorkspaceChatAttachments(submitWsId, fd);
-        const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
-        uploadedRefs = [...uploadedRefs, ...freshRefs];
-      } catch (err) {
-        showAttachmentUploadErrorToast(err);
-        return;
-      } finally {
-        state.liveConsole._uploadingAttachments = false;
-        if (state.liveConsole.open && state.liveConsole.wsId === submitWsId) {
-          renderWorkspaceConsoleControls();
-        }
-      }
-      if (!state.liveConsole.open || state.liveConsole.wsId !== submitWsId) {
-        return;
-      }
-    }
-    if (pendingAtts.length > 0) {
-      clearConsolePendingAttachments();
-    }
-    if (txt.trim()) {
-      recordConsoleInputHistory(submitWsId, txt);
-    }
+    state.liveConsole.pendingAttachments = [];
     state.liveConsole.inputHistoryIdx = -1;
     state.liveConsole.inputHistoryDraft = '';
     if (inp) {
       inp.value = '';
       resizeTa();
     }
-    state.liveConsole.autoFollow = true;
-    state.liveConsole.hasUnreadBelow = false;
-    await submitAcpWorkspaceTurn(txt, { attachments: uploadedRefs });
+    renderConsoleComposerAttachments();
+    await dispatchPreparedAcpSubmit(submitWsId, submitSessionKey, txt, pendingAtts);
   });
 
   const vp = document.getElementById('wc-primary-viewport');
@@ -14606,6 +14775,9 @@ document.addEventListener('click', async e => {
       state.wdEditingItemId = null;
       renderWsDetail({ preserveForm: true });
     } else if (action === 'wc-retry-turn') {
+      if (state.liveConsole._pendingSubmit) {
+        cancelPendingAcpSubmit({ restore: false, silent: false });
+      }
       const prompt = btn.dataset.prompt || '';
       if (prompt) await submitAcpWorkspaceTurn(prompt);
     } else if (action === 'wc-open-ws-file') {
@@ -14748,6 +14920,7 @@ document.addEventListener('click', async e => {
         }
         state.liveConsole.selectedQueueIdx = Math.min(state.liveConsole.selectedQueueIdx || 0, Math.max(0, q.length - 1));
         renderConsoleOutput();
+        toast('已撤销该排队指令');
       }
     } else if (action === 'open-files') {
       await openWorkspaceFilesView(btn.dataset.id);
@@ -14784,6 +14957,7 @@ document.addEventListener('click', async e => {
         toast('已同步最新 ACP 执行状态');
       }
     } else if (action === 'wc-switch-running-session') {
+      cancelPendingAcpSubmit({ restore: true, silent: false });
       const targetSess = btn.dataset.session || 'main';
       resetAcpTurnTimingState();
       state.liveConsole._openThoughts = {};
@@ -18621,6 +18795,7 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
     closeModal('ws-file-preview-modal');
   }
   if (state.liveConsole?.open) {
+    cancelPendingAcpSubmit({ restore: false, silent: false });
     clearConsolePendingAttachments();
     clearConsoleDetailDelayTimer();
     if (_consoleRenderTimerId) {
@@ -21199,8 +21374,10 @@ document.addEventListener('keydown', e => {
     renderWorkspaceFilesView();
   } else if (
     state.liveConsole?.open &&
-    state.liveConsole.channel !== 'pty' &&
-    state.liveConsole._pendingSubmit
+    state.liveConsole.channel === 'acp' &&
+    state.liveConsole._pendingSubmit &&
+    state.liveConsole._pendingSubmit.wsId === state.liveConsole.wsId &&
+    state.liveConsole._pendingSubmit.sessionKey === state.liveConsole.sessionKey
   ) {
     e.preventDefault();
     undoPendingAcpSubmit();
