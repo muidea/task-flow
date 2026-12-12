@@ -2408,6 +2408,12 @@ async fn execute_workspace_item(
     )
     .await?;
 
+    if rt.lock().await.status == WorkspaceStatus::Paused {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {workspace_id} is paused"
+        )));
+    }
+
     let pid = spawn_item_into_runtime(
         rt,
         workspaces.clone(),
@@ -2461,6 +2467,12 @@ async fn spawn_item_into_runtime(
         .await;
     }
     let mut guard = rt.lock().await;
+    if guard.status == WorkspaceStatus::Paused {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {} is paused",
+            guard.workspace_id
+        )));
+    }
     if guard.is_busy_for_new_execution() {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {} enforces strict serial execution (1 active item max)",
@@ -3772,6 +3784,17 @@ async fn quiesce_workspace_inner(
         } else {
             Vec::new()
         };
+        if !preserve_quiescent
+            && matches!(
+                reason,
+                CommitReason::PreMigrateFinal
+                    | CommitReason::NodeQuiesce
+                    | CommitReason::InteractionTimeout
+            )
+        {
+            g.status = WorkspaceStatus::Paused;
+            g.pending_interaction = None;
+        }
 
         (
             finished_rx,
@@ -8595,6 +8618,12 @@ async fn launch_acp_turn(
         start_runtime_seq,
     ) = {
         let mut g = rt.lock().await;
+        if g.status == WorkspaceStatus::Paused {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {} is paused",
+                g.workspace_id
+            )));
+        }
         if g.is_busy_for_new_execution() {
             return Err(TaskFlowError::Conflict(format!(
                 "workspace {} already executing a turn",
@@ -10710,6 +10739,11 @@ async fn handle_acp_send_turn(
         let g = rt.lock().await;
         if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
             return Ok(ack);
+        }
+        if g.status == WorkspaceStatus::Paused {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is paused"
+            )));
         }
         if g.is_busy_for_new_execution() {
             return Err(TaskFlowError::Conflict(format!(
@@ -15486,6 +15520,102 @@ while True:
         assert!(
             matches!(post_grace_err, TaskFlowError::InvalidRequest(_)),
             "after OutcomeCommitGuard drops within grace window, execute_workspace_item should pass barrier and reach profile validation, got {post_grace_err:?}"
+        );
+
+        drop(git_lease);
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn execute_workspace_item_rejects_paused_workspace() {
+        use super::execute_workspace_item;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-paused-guard".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let (rt, workspaces) = make_test_runtime(
+            "WS-PAUSED-GUARD",
+            &ws_dir,
+            None,
+            None,
+            WorkspaceStatus::Paused,
+        );
+        let _ = rt;
+
+        let (task, acp_item) = make_test_task_and_item(
+            "WS-PAUSED-GUARD",
+            AcpDriverConfig {
+                agent_profile: "missing-profile".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::SingleTurn,
+                prompt: "hello".into(),
+                ..Default::default()
+            },
+        );
+        let acp_err = execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-PAUSED-GUARD",
+            &task,
+            &acp_item,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(acp_err, TaskFlowError::Conflict(ref msg) if msg.contains("paused")),
+            "expected Conflict mentioning paused for ACP item, got {acp_err:?}"
+        );
+
+        let mut pty_item = acp_item.clone();
+        pty_item.item_id = "ITEM-UNIT-PTY".to_string();
+        pty_item.exec_type = "PTY_CONSOLE".to_string();
+        pty_item.driver_mode = ExecutionDriverMode::PtyConsole;
+        pty_item.driver_config = None;
+        pty_item.exec_command = "echo SHOULD_NOT_RUN".to_string();
+        let pty_err = execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-PAUSED-GUARD",
+            &task,
+            &pty_item,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(pty_err, TaskFlowError::Conflict(ref msg) if msg.contains("paused")),
+            "expected Conflict mentioning paused for PTY item, got {pty_err:?}"
         );
 
         drop(git_lease);

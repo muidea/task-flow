@@ -703,7 +703,29 @@ impl SerialHandler for StateLedgerHandler {
                                 }
 
                                 let http = self.http.clone();
+                                let repo_handle = self.repo_handle.clone();
+                                let dispatch_locks = self.dispatch_locks.clone();
                                 let _ = self.tasks.spawn(move |_cancel| async move {
+                                    {
+                                        // Wait for any in-flight item dispatch to finish sending /items/execute, then release
+                                        // BEFORE sending Agent Pause RPC (Agent Pause calls back into StateLedger via
+                                        // STATE_COMMIT, whereas Resume acquires dispatch_locks inside StateLedger — holding
+                                        // _dispatch_guard across the Pause HTTP call would risk an AB-BA deadlock).
+                                        let _dispatch_guard = acquire_workspace_dispatch_lock(
+                                            &dispatch_locks,
+                                            &ws_id,
+                                        )
+                                        .await;
+                                    }
+                                    if let Ok(lease) = repo_handle.acquire()
+                                        && let Ok(cur_ws) = lease.get_workspace(&ws_id).await
+                                        && (cur_ws.status != WorkspaceStatus::Paused
+                                            || cur_ws.current_epoch != rpc_req.epoch
+                                            || cur_ws.instance_token.as_deref()
+                                                != Some(rpc_req.instance_token.as_str()))
+                                    {
+                                        return Ok(());
+                                    }
                                     let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
                                     let mut b = http.post(&url).json(&rpc_req);
                                     if !cluster_token.trim().is_empty() {
@@ -1762,6 +1784,17 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         &node.node.endpoint,
     )
     .await;
+    let Ok(fresh_ws) = lease.get_workspace(workspace_id).await else {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    };
+    if !matches!(
+        fresh_ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+    ) || fresh_ws.current_epoch != ws.current_epoch
+        || fresh_ws.instance_token != ws.instance_token
+    {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
     let next_candidate = if preferred_item_id.is_some() {
         lease
             .next_runnable_item_preferring(workspace_id, preferred_item_id)
@@ -1790,14 +1823,14 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     if ep.starts_with("sim://") {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
-    if let Some(ref data_sha) = ws.data_repo_head_sha {
+    if let Some(ref data_sha) = fresh_ws.data_repo_head_sha {
         let _ = lease
             .sync_draft_dispatched_data_sha_on_first_start(workspace_id, &item.item_id, data_sha)
             .await;
     }
     let req = ExecuteWorkspaceItemRequest {
-        epoch: ws.current_epoch,
-        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        epoch: fresh_ws.current_epoch,
+        instance_token: fresh_ws.instance_token.clone().unwrap_or_default(),
         task,
         item,
     };
@@ -1809,7 +1842,11 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     match builder.send().await {
         Ok(resp) if resp.status().is_success() => {
             let _ = lease
-                .mark_item_dispatched_running(workspace_id, &req.item.item_id, ws.current_epoch)
+                .mark_item_dispatched_running(
+                    workspace_id,
+                    &req.item.item_id,
+                    fresh_ws.current_epoch,
+                )
                 .await;
             if let Ok(Some(sub)) = lease
                 .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)

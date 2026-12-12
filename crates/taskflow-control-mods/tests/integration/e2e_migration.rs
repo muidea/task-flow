@@ -5197,6 +5197,19 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     .await;
     wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
 
+    let mut state_removed = false;
+    for _ in 0..50 {
+        if !state_path.exists() {
+            state_removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        state_removed,
+        "runtime_state.json must be removed after HEAD mismatch discard"
+    );
+
     let rt_after_mismatch = client
         .get(format!(
             "{url_a3}/agent/v1/workspaces/{}/runtime",
@@ -5210,10 +5223,6 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         rt_after_mismatch.status(),
         reqwest::StatusCode::NOT_FOUND,
         "HEAD mismatch must discard warm reattach and fall back to Scheme A lazy reactivation"
-    );
-    assert!(
-        !state_path.exists(),
-        "runtime_state.json must be removed after HEAD mismatch discard"
     );
 
     // Submitting Turn 3 lazily reactivates ws1 via Control /activate -> succeeds!

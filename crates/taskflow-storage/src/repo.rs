@@ -2472,20 +2472,22 @@ impl TaskFlowRepo {
             return self.get_workspace(workspace_id).await;
         }
 
-        if status_str == "COMPLETED" && req.status.is_some_and(|s| s != WorkspaceStatus::Completed)
+        let protected_control_status = matches!(
+            status_str.as_str(),
+            "COMPLETED" | "PAUSED" | "MIGRATING" | "UNBOUND"
+        );
+        if protected_control_status
+            && (req.status.is_some_and(|s| s.as_str() != status_str)
+                || (req.status.is_none() && req.item_status == Some(TaskItemStatus::Running)))
         {
             tx.commit().await.map_err(db_err)?;
             return self.get_workspace(workspace_id).await;
         }
 
-        let next_status =
-            if status_str == "COMPLETED" && req.status == Some(WorkspaceStatus::Active) {
-                status_str.clone()
-            } else {
-                req.status
-                    .map(|s| s.as_str().to_string())
-                    .unwrap_or_else(|| status_str.clone())
-            };
+        let next_status = req
+            .status
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_else(|| status_str.clone());
         let err_msg = if req.disk_quota_exceeded && req.last_error.is_none() {
             Some("workspace disk quota exceeded".to_string())
         } else {

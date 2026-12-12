@@ -12389,3 +12389,212 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
     assert_eq!(arch2.status, taskflow_proto::DraftStatus::Archived);
     assert!(!arch2.delivery_md_pending);
 }
+
+#[tokio::test]
+async fn report_workspace_status_protects_paused_and_migrating_from_stale_active_reports() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-pause-protect".into()),
+        name: "node-pause-protect".into(),
+        endpoint: "http://127.0.0.1:19997".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-pause-protect".into()),
+                name: "Pause Protect Test".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-pause-protect".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-pause-protect"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    let (task, item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "hello",
+        )
+        .await
+        .unwrap();
+
+    let ws_paused = repo
+        .apply_workspace_action(&ws.workspace_id, WorkspaceAction::Pause, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ws_paused.status, WorkspaceStatus::Paused);
+
+    // Delayed async Active/Running report after Pause must NOT flip PAUSED -> ACTIVE or Ready -> RUNNING.
+    let after_stale_active = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(0),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+                runtime_seq: 10,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_stale_active.status, WorkspaceStatus::Paused);
+    assert_ne!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+
+    // Status-less Running item report while PAUSED must also be ignored.
+    let after_statusless_running = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: None,
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(0),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+                runtime_seq: 10,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_statusless_running.status, WorkspaceStatus::Paused);
+    assert_ne!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+
+    // Recovery report preserving PAUSED with last_error & Paused item status MUST still apply.
+    let after_paused_recovery = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Paused),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Paused),
+                item_progress_pct: None,
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                disk_quota_exceeded: false,
+                last_error: Some(
+                    "node restarted; non-resumable item paused for confirmation".into(),
+                ),
+                runtime_seq: 11,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_paused_recovery.status, WorkspaceStatus::Paused);
+    assert_eq!(
+        after_paused_recovery.last_error.as_deref(),
+        Some("node restarted; non-resumable item paused for confirmation")
+    );
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+
+    // Migrating status must likewise be protected from stale Active reports.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    let after_migrating_active = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok,
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: None,
+                active_item_id: None,
+                item_status: None,
+                item_progress_pct: None,
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+                runtime_seq: 12,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_migrating_active.status, WorkspaceStatus::Migrating);
+}
