@@ -263,7 +263,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -997,4 +997,171 @@ test('patch workspace context_manifest form populates, detects unchanged vs chan
   assert.equal(app.state.patchCtxFeatures.length, 0);
   assert.equal(listEl.innerHTML, '');
   assert.equal(domById.get('pm-ctx-manifest-details').open, false);
+});
+
+test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-harvest and variant JSON while guarding regular code fences & XSS', () => {
+  const { app } = createV25ConsoleHarness();
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main'],
+    agentProfile: 'agy',
+    turnsBySession: {},
+    executions: [],
+    _openThoughts: {},
+    _openSysCtx: {},
+    _openHarvest: {},
+    _expandedExecTurns: {},
+  };
+
+  // 1. Standard ```taskflow-harvest block stripped from prose and folded into default-closed <details data-turn-harvest>
+  const stdMd = [
+    '已完成根因排查。',
+    '',
+    '```taskflow-harvest',
+    JSON.stringify({
+      scope: 'TSK-10',
+      goal_alignment: 'PASS',
+      summary: 'Located harvest JSON leak root cause',
+      deliverables: { workspace_docs: ['artifacts/spec.md'], data_repo_commit: 'abc1234', release_tag: null },
+      verification: ['node frontend/tests/run.mjs -> 39 passed'],
+      open_items: [],
+    }),
+    '```',
+  ].join('\n');
+  const cardStd = app.renderAcpTurnCard({
+    turnIndex: 1,
+    completed: true,
+    assistantText: stdMd,
+  });
+  assert.ok(cardStd.includes('已完成根因排查。'));
+  assert.ok(cardStd.includes('data-turn-harvest="1"'));
+  assert.ok(!cardStd.includes('data-turn-harvest="1" open'), 'harvest details must be collapsed by default');
+  assert.ok(cardStd.includes('>PASS<'));
+  // Prose section itself must not include raw harvest JSON
+  const prosePartStd = cardStd.split('acp-msg-prose')[1].split('</div>')[0];
+  assert.ok(!prosePartStd.includes('goal_alignment'));
+  assert.ok(cardStd.includes('data-copy="已完成根因排查。"'));
+
+  // Re-render preserves _openHarvest open state
+  app.state.liveConsole._openHarvest[1] = true;
+  const cardStdOpen = app.renderAcpTurnCard({
+    turnIndex: 1,
+    completed: true,
+    assistantText: stdMd,
+  });
+  assert.ok(cardStdOpen.includes('data-turn-harvest="1" open'));
+  app.state.liveConsole._openHarvest[1] = false;
+
+  // 2. Wrapped ```json {"taskflow-harvest": {...}} exact shape from pasted-1797061438275.png
+  const wrappedText = [
+    '已完成发版与全量门禁检查。',
+    '',
+    '```json',
+    JSON.stringify(
+      {
+        'taskflow-harvest': {
+          scope: 'TSK-5390CFDF',
+          goal_alignment: 'Aligned with T0 invariants: zero changes to third-party dependencies',
+          summary: 'Bumped workspace versions to v0.2.0-rc.52',
+          deliverables: ['Cargo.toml', 'README.md'],
+          verification: {
+            frontend_tests: '39 passed, 0 failed',
+            cargo_fmt_clippy: 'CLIPPY_OK',
+          },
+          open_items: ['待人工确认 release workflow 状态'],
+        },
+      },
+      null,
+      2
+    ),
+    '```',
+  ].join('\n');
+  const splitWrapped = app.splitAcpAssistantHarvest(wrappedText, true);
+  assert.equal(splitWrapped.bodyText, '已完成发版与全量门禁检查。');
+  assert.equal(splitWrapped.harvestBlocks.length, 1);
+  assert.equal(splitWrapped.harvestBlocks[0].parsed.goalAlignment, 'PASS');
+  assert.deepEqual(Array.from(splitWrapped.harvestBlocks[0].parsed.deliverables), ['Cargo.toml', 'README.md']);
+  assert.equal(splitWrapped.harvestBlocks[0].parsed.verification.length, 2);
+  const cardWrapped = app.renderAcpTurnCard({ turnIndex: 2, completed: true, assistantText: wrappedText });
+  assert.ok(cardWrapped.includes('待闭环 1'));
+  assert.ok(!cardWrapped.split('acp-msg-prose')[1].split('</div>')[0].includes('"taskflow-harvest"'));
+
+  // 3. Direct ```json with object scope and object goal_alignment
+  const directVariantText = [
+    '根因说明见下文。',
+    '',
+    '```json',
+    JSON.stringify({
+      scope: { task_id: 'TSK-9', item_id: 'ITM-9' },
+      goal_alignment: { status: 'ALIGNED' },
+      summary: 'Explained two-round auto follow-up',
+      deliverables: { docs: ['artifacts/checklist.md'], commit: 'deadbeef' },
+      verification: [{ cmd: 'cargo test', result: 'ok' }],
+      open_items: 'none',
+    }),
+    '```',
+  ].join('\n');
+  const splitDirect = app.splitAcpAssistantHarvest(directVariantText, true);
+  assert.equal(splitDirect.bodyText, '根因说明见下文。');
+  assert.equal(splitDirect.harvestBlocks[0].parsed.scope, 'ITM-9 TSK-9');
+  assert.equal(splitDirect.harvestBlocks[0].parsed.goalAlignment, 'PASS');
+  assert.equal(splitDirect.harvestBlocks[0].parsed.openItems.length, 0);
+
+  // 4. Streaming unclosed ```taskflow-harvest and wrapped ```json {"taskflow-harvest": hidden from prose with 生成中…
+  const streamA = '正在收尾…\n```taskflow-harvest\n{"scope":"TSK-1","summary":"in progress';
+  const cardStreamA = app.renderAcpTurnCard({ turnIndex: 3, completed: false, assistantText: streamA });
+  assert.ok(cardStreamA.includes('生成中…'));
+  assert.ok(!cardStreamA.split('acp-msg-prose')[1].split('</div>')[0].includes('"scope"'));
+
+  const streamB = '总结如下：\n```json\n{"taskflow-harvest": {\n  "scope": "TSK-1"';
+  const cardStreamB = app.renderAcpTurnCard({ turnIndex: 4, completed: false, assistantText: streamB });
+  assert.ok(cardStreamB.includes('生成中…'));
+  assert.ok(!cardStreamB.split('acp-msg-prose')[1].split('</div>')[0].includes('taskflow-harvest'));
+
+  // 5. Regular ```json snippet and 4-backtick nested ```taskflow-harvest example stay untouched in prose
+  const regularAndNested = [
+    '普通代码示例：',
+    '```json',
+    '{"status":"ok","summary":"demo"}',
+    '```',
+    '',
+    '写法说明：',
+    '````markdown',
+    '```taskflow-harvest',
+    '{"scope":"TSK-1","goal_alignment":"PASS","summary":"example"}',
+    '```',
+    '````',
+  ].join('\n');
+  const splitNested = app.splitAcpAssistantHarvest(regularAndNested, true);
+  assert.equal(splitNested.harvestBlocks.length, 0);
+  assert.ok(splitNested.bodyText.includes('{"status":"ok","summary":"demo"}'));
+  assert.ok(splitNested.bodyText.includes('```taskflow-harvest'));
+
+  // 6. Harvest-only turn never renders empty prose & XSS payloads are escaped with zero inline handlers
+  const xssOnly = [
+    '```taskflow-harvest',
+    JSON.stringify({
+      scope: '<img src=x onerror=alert(1)>',
+      goal_alignment: 'PARTIAL',
+      summary: '<script>alert(2)</script> 摘要内容',
+      deliverables: { workspace_docs: ['<svg onload=alert(3)>'] },
+      verification: ['<b>check</b>'],
+      open_items: ['<script>xss</script>'],
+    }),
+    '```',
+  ].join('\n');
+  const cardXss = app.renderAcpTurnCard({ turnIndex: 5, completed: true, assistantText: xssOnly });
+  assert.ok(cardXss.includes('摘要内容'));
+  assert.ok(!cardXss.includes('<script>alert(2)</script>'));
+  assert.ok(!cardXss.includes('<img src=x onerror='));
+  assert.ok(!cardXss.includes('<svg onload='));
+  assert.equal(/<[a-z][^>]*\bon[a-z]+\s*=/i.test(cardXss), false);
+  // Even raw unescaped sequences cannot appear outside &lt;img/&lt;svg escaping:
+  assert.ok(cardXss.includes('&lt;img'));
+  assert.ok(cardXss.includes('&lt;svg'));
+  assert.doesNotMatch(cardXss, /<(img|svg|script)\b/i);
 });

@@ -862,9 +862,22 @@ fn build_draft_handover_markdown(
         out.push_str(summary);
         out.push_str("\n\n");
     }
-    if !draft.action_items.is_empty() {
+    let real_action_items: Vec<(usize, &str)> = draft
+        .action_items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let clean = item.trim();
+            if !clean.is_empty() && !crate::draft_triage::is_synthetic_l1_dispatch_hint(clean) {
+                Some((idx, clean))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !real_action_items.is_empty() {
         out.push_str("## 行动项\n\n");
-        for (idx, item) in draft.action_items.iter().enumerate() {
+        for (idx, item) in real_action_items {
             let mark = if draft.action_items_done.get(idx).copied().unwrap_or(false) {
                 "x"
             } else {
@@ -900,9 +913,16 @@ fn build_dispatched_prompt(
     if let Some(ref summary) = draft.organized_summary {
         p.push_str(&format!("整理摘要：{summary}\n"));
     }
-    if !draft.action_items.is_empty() {
+    let real_action_items: Vec<&str> = draft
+        .action_items
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !crate::draft_triage::is_synthetic_l1_dispatch_hint(s))
+        .collect();
+    if !real_action_items.is_empty() {
         p.push_str("建议行动项：\n");
-        for (i, item) in draft.action_items.iter().enumerate() {
+        for (i, item) in real_action_items.iter().enumerate() {
             p.push_str(&format!("{}. {item}\n", i + 1));
         }
     }
@@ -3294,8 +3314,12 @@ pub(crate) async fn create_draft_followup_item(
             .enumerate()
             .filter_map(|(idx, text)| {
                 let done = draft.action_items_done.get(idx).copied().unwrap_or(false);
-                if !done && !text.trim().is_empty() {
-                    Some(text.trim().to_string())
+                let clean = text.trim();
+                if !done
+                    && !clean.is_empty()
+                    && !crate::draft_triage::is_synthetic_l1_dispatch_hint(clean)
+                {
+                    Some(clean.to_string())
                 } else {
                     None
                 }

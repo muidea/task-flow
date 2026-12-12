@@ -6354,7 +6354,7 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
     };
 
     let header = "[TaskFlow Goal & Contract Anchor]";
-    let footer = "[Harvest Contract] End task/step completion with a `taskflow-harvest` JSON block (scope, goal_alignment, summary, deliverables, verification, open_items).";
+    let footer = "[Harvest Contract] End with a ```taskflow-harvest fenced JSON object (scope, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables{workspace_docs,data_repo_commit,release_tag}, verification[], open_items[] — open_items ONLY for unclosed execution gaps, not human approval).";
 
     // Fixed non-trimmable budget: header + T0 + footer + newlines.
     let fixed_len =
@@ -7066,39 +7066,162 @@ impl AssistantTextRing {
     }
 }
 
+fn parse_fence_open(line_no_cr: &str) -> Option<(usize, String)> {
+    let bytes = line_no_cr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i < 3 && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let mut tick_count = 0usize;
+    while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
+        tick_count += 1;
+    }
+    if tick_count < 3 {
+        return None;
+    }
+    let info = line_no_cr[i + tick_count..].trim();
+    if info.contains('`') {
+        return None;
+    }
+    Some((tick_count, info.to_ascii_lowercase()))
+}
+
+fn is_fence_close(line_no_cr: &str, open_len: usize) -> bool {
+    let bytes = line_no_cr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i < 3 && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let mut tick_count = 0usize;
+    while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
+        tick_count += 1;
+    }
+    if tick_count < open_len {
+        return false;
+    }
+    line_no_cr[i + tick_count..].trim().is_empty()
+}
+
+fn looks_like_harvest_json_body(body: &str) -> bool {
+    const KNOWN_KEYS: [&str; 6] = [
+        "scope",
+        "goal_alignment",
+        "summary",
+        "deliverables",
+        "verification",
+        "open_items",
+    ];
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if map.len() == 1
+        && let Some(Value::Object(inner)) = map
+            .get("taskflow-harvest")
+            .or_else(|| map.get("taskflow_harvest"))
+    {
+        return KNOWN_KEYS
+            .iter()
+            .filter(|k| inner.contains_key(**k))
+            .count()
+            >= 2;
+    }
+    if map.len() > 10 || !map.contains_key("goal_alignment") || !map.contains_key("summary") {
+        return false;
+    }
+    ["scope", "deliverables", "verification", "open_items"]
+        .iter()
+        .filter(|k| map.contains_key(**k))
+        .count()
+        >= 2
+}
+
 fn find_fenced_harvest_span(
     text: &str,
     from: usize,
     allow_unclosed: bool,
 ) -> Option<(usize, usize, usize, usize)> {
-    let mut search_from = from;
-    while let Some(rel) = text[search_from..].find("```") {
-        let open_pos = search_from + rel;
-        let after_ticks = &text[open_pos + 3..];
-        let nl_rel = after_ticks.find('\n')?;
-        let lang = after_ticks[..nl_rel].trim().to_ascii_lowercase();
-        let body_start = open_pos + 3 + nl_rel + 1;
-        if lang == "taskflow-harvest" {
-            let rest = &text[body_start..];
-            if let Some(close_rel) = rest.find("\n```") {
-                return Some((
-                    open_pos,
-                    body_start,
-                    body_start + close_rel,
-                    body_start + close_rel + 4,
-                ));
-            } else if let Some(close_rel) = rest.find("```") {
-                return Some((
-                    open_pos,
-                    body_start,
-                    body_start + close_rel,
-                    body_start + close_rel + 3,
-                ));
-            } else if allow_unclosed {
-                return Some((open_pos, body_start, text.len(), text.len()));
+    let mut pos = from;
+    while pos < text.len() {
+        let (line_end, next_pos) = if let Some(rel) = text[pos..].find('\n') {
+            (pos + rel, pos + rel + 1)
+        } else {
+            (text.len(), text.len())
+        };
+        let line_no_cr = text[pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&text[pos..line_end]);
+
+        if let Some((fence_len, lang)) = parse_fence_open(line_no_cr) {
+            let open_pos = pos;
+            let body_start = next_pos;
+            let mut inner_pos = body_start;
+            let mut closed: Option<(usize, usize)> = None;
+
+            while inner_pos < text.len() {
+                let (inner_line_end, inner_next_pos) =
+                    if let Some(rel) = text[inner_pos..].find('\n') {
+                        (inner_pos + rel, inner_pos + rel + 1)
+                    } else {
+                        (text.len(), text.len())
+                    };
+                let inner_no_cr = text[inner_pos..inner_line_end]
+                    .strip_suffix('\r')
+                    .unwrap_or(&text[inner_pos..inner_line_end]);
+
+                if is_fence_close(inner_no_cr, fence_len) {
+                    let body_end = if inner_pos > body_start
+                        && text.as_bytes().get(inner_pos - 1) == Some(&b'\n')
+                    {
+                        let without_lf = inner_pos - 1;
+                        if without_lf > body_start
+                            && text.as_bytes().get(without_lf - 1) == Some(&b'\r')
+                        {
+                            without_lf - 1
+                        } else {
+                            without_lf
+                        }
+                    } else {
+                        inner_pos.max(body_start)
+                    };
+                    closed = Some((body_end, inner_line_end));
+                    break;
+                }
+
+                if inner_next_pos <= inner_pos {
+                    break;
+                }
+                inner_pos = inner_next_pos;
+            }
+
+            if let Some((body_end, close_end)) = closed {
+                let is_harvest_lang = lang == "taskflow-harvest";
+                let is_json_harvest = (lang.is_empty() || lang == "json" || lang == "jsonc")
+                    && looks_like_harvest_json_body(&text[body_start..body_end]);
+                if is_harvest_lang || is_json_harvest {
+                    return Some((open_pos, body_start, body_end, close_end));
+                }
+                if close_end < text.len() && text.as_bytes().get(close_end) == Some(&b'\n') {
+                    pos = close_end + 1;
+                } else {
+                    pos = close_end;
+                }
+                continue;
+            } else {
+                if allow_unclosed && lang == "taskflow-harvest" {
+                    return Some((open_pos, body_start, text.len(), text.len()));
+                }
+                return None;
             }
         }
-        search_from = body_start;
+
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
     }
     None
 }
@@ -7310,6 +7433,293 @@ fn clean_final_segment_summary(
     clip_tail_chars(&chosen, 1200)
 }
 
+fn normalize_goal_alignment_str(raw: &str) -> Option<String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    if matches!(
+        upper.as_str(),
+        "PASS" | "INTENTIONAL_CHANGE" | "PARTIAL" | "BLOCKED"
+    ) {
+        return Some(upper);
+    }
+    if upper.starts_with("INTENTIONAL_CHANGE") || upper.starts_with("INTENTIONAL CHANGE") {
+        return Some("INTENTIONAL_CHANGE".to_string());
+    }
+    if upper.starts_with("PARTIAL") {
+        return Some("PARTIAL".to_string());
+    }
+    if upper.starts_with("BLOCKED") {
+        return Some("BLOCKED".to_string());
+    }
+    if (upper.starts_with("PASS") || upper.starts_with("ALIGNED"))
+        && !upper.contains("PARTIAL")
+        && !upper.contains("BLOCKED")
+        && !upper.contains("DRIFT")
+        && !upper.contains("MISALIGNED")
+        && !upper.contains("NOT ALIGNED")
+        && !upper.contains("UNALIGNED")
+        && !upper.contains("FAIL")
+    {
+        return Some("PASS".to_string());
+    }
+    None
+}
+
+fn is_empty_open_item_placeholder(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "n/a" | "na" | "null" | "nil" | "-" | "无" | "暂无" | "[]"
+    )
+}
+
+fn format_json_value_compact(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.trim().to_string(),
+        Value::Null => String::new(),
+        _ => serde_json::to_string(val).unwrap_or_default(),
+    }
+}
+
+fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
+    let Ok(Value::Object(root_map)) = serde_json::from_str::<Value>(raw.trim()) else {
+        return None;
+    };
+    let map = if root_map.len() == 1
+        && let Some(Value::Object(inner)) = root_map
+            .get("taskflow-harvest")
+            .or_else(|| root_map.get("taskflow_harvest"))
+    {
+        inner
+    } else {
+        &root_map
+    };
+
+    let scope = match map.get("scope") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(Value::Object(obj)) => {
+            let mut parts = Vec::new();
+            for key in [
+                "draft_id",
+                "item_id",
+                "task_id",
+                "session_key",
+                "workspace_id",
+                "scope",
+                "id",
+            ] {
+                if let Some(Value::String(v)) = obj.get(key) {
+                    let clean = v.trim();
+                    if !clean.is_empty() {
+                        parts.push(clean.to_string());
+                    }
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+        _ => None,
+    };
+
+    let goal_alignment = match map.get("goal_alignment") {
+        Some(Value::String(s)) => normalize_goal_alignment_str(s),
+        Some(Value::Object(obj)) => obj
+            .get("status")
+            .or_else(|| obj.get("level"))
+            .or_else(|| obj.get("result"))
+            .and_then(Value::as_str)
+            .and_then(normalize_goal_alignment_str),
+        _ => None,
+    };
+
+    let summary = map
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let mut deliverables = TurnHarvestDeliverables::default();
+    match map.get("deliverables") {
+        Some(Value::Object(obj)) => {
+            if let Some(docs_val) = obj
+                .get("workspace_docs")
+                .or_else(|| obj.get("docs"))
+                .or_else(|| obj.get("files"))
+            {
+                match docs_val {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            let s_opt = match item {
+                                Value::String(s) => Some(s.trim().to_string()),
+                                Value::Object(doc_obj) => doc_obj
+                                    .get("path")
+                                    .or_else(|| doc_obj.get("file"))
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_string()),
+                                _ => None,
+                            };
+                            if let Some(clean) = s_opt.filter(|s| !s.is_empty()) {
+                                deliverables.workspace_docs.push(clean);
+                            }
+                        }
+                    }
+                    Value::String(s) => {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            deliverables.workspace_docs.push(clean.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            deliverables.data_repo_commit = obj
+                .get("data_repo_commit")
+                .or_else(|| obj.get("commit"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            deliverables.release_tag = obj
+                .get("release_tag")
+                .or_else(|| obj.get("tag"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let s_opt = match item {
+                    Value::String(s) => Some(s.trim().to_string()),
+                    Value::Object(doc_obj) => doc_obj
+                        .get("path")
+                        .or_else(|| doc_obj.get("file"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string()),
+                    _ => None,
+                };
+                if let Some(clean) = s_opt.filter(|s| !s.is_empty()) {
+                    deliverables.workspace_docs.push(clean);
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let clean = s.trim();
+            if !clean.is_empty() {
+                deliverables.workspace_docs.push(clean.to_string());
+            }
+        }
+        _ => {}
+    }
+
+    let mut verification = Vec::new();
+    match map.get("verification") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item {
+                    Value::String(s) => {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            verification.push(clean.to_string());
+                        }
+                    }
+                    Value::Object(obj) => {
+                        let cmd = obj
+                            .get("command")
+                            .or_else(|| obj.get("cmd"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let res = obj
+                            .get("result")
+                            .or_else(|| obj.get("status"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let (Some(c), Some(r)) = (cmd, res) {
+                            verification.push(format!("{c}: {r}"));
+                        } else {
+                            let compact = format_json_value_compact(item);
+                            if !compact.is_empty() {
+                                verification.push(compact);
+                            }
+                        }
+                    }
+                    _ => {
+                        let compact = format_json_value_compact(item);
+                        if !compact.is_empty() {
+                            verification.push(compact);
+                        }
+                    }
+                }
+            }
+        }
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                let val_str = format_json_value_compact(v);
+                if !val_str.is_empty() {
+                    verification.push(format!("{}: {val_str}", k.trim()));
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let clean = s.trim();
+            if !clean.is_empty() {
+                verification.push(clean.to_string());
+            }
+        }
+        _ => {}
+    }
+
+    let mut open_items = Vec::new();
+    match map.get("open_items") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let s_opt = match item {
+                    Value::String(s) => Some(s.trim().to_string()),
+                    Value::Object(obj) => obj
+                        .get("title")
+                        .or_else(|| obj.get("summary"))
+                        .or_else(|| obj.get("description"))
+                        .or_else(|| obj.get("text"))
+                        .or_else(|| obj.get("item"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string()),
+                    _ => None,
+                };
+                if let Some(clean) = s_opt.filter(|s| !is_empty_open_item_placeholder(s)) {
+                    open_items.push(clean);
+                }
+            }
+        }
+        Some(Value::String(s)) if !is_empty_open_item_placeholder(s) => {
+            open_items.push(s.trim().to_string());
+        }
+        _ => {}
+    }
+
+    Some(TurnHarvestRecord {
+        scope,
+        goal_alignment,
+        summary,
+        deliverables,
+        verification,
+        open_items,
+        source_kind: String::new(),
+    })
+}
+
 fn extract_turn_harvest(
     segments: &[String],
     full_fallback_text: &str,
@@ -7329,7 +7739,7 @@ fn extract_turn_harvest(
     if let Some(raw_block) = find_last_fenced_harvest_block(&joined_redacted) {
         let redacted_block = redactor.redact_str(raw_block);
         if redacted_block.len() <= MAX_HARVEST_BLOCK_BYTES
-            && let Ok(mut parsed) = serde_json::from_str::<TurnHarvestRecord>(&redacted_block)
+            && let Some(mut parsed) = parse_tolerant_turn_harvest(&redacted_block)
             && !contains_harvest_template_placeholder(&redacted_block, &parsed)
             && harvest_scope_is_compatible(
                 parsed.scope.as_deref(),
@@ -7343,13 +7753,8 @@ fn extract_turn_harvest(
             parsed.scope = parsed.scope.map(|s| clip_chars_budget(&s, 120));
             parsed.goal_alignment = parsed
                 .goal_alignment
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| {
-                    matches!(
-                        s.as_str(),
-                        "PASS" | "INTENTIONAL_CHANGE" | "PARTIAL" | "BLOCKED"
-                    )
-                });
+                .as_deref()
+                .and_then(normalize_goal_alignment_str);
             parsed.deliverables.workspace_docs.truncate(12);
             parsed.verification.truncate(12);
             parsed.open_items.truncate(12);
@@ -16099,5 +16504,115 @@ while True:
                 "symlink pointing into .taskflow must be blocked"
             );
         }
+    }
+
+    #[test]
+    fn extract_turn_harvest_tolerates_wrapped_and_variant_json_without_stripping_regular_code_fences()
+     {
+        let redactor = crate::runtime_resources::SecretRedactor::default();
+
+        // 1. Wrapped ```json {"taskflow-harvest": {...}} with deliverables array and verification object.
+        let wrapped = vec![
+            "已完成 v0.2.0-rc.52 提交与发布检查。".to_string(),
+            "```json\n{\n  \"taskflow-harvest\": {\n    \"scope\": \"TSK-5390CFDF\",\n    \"goal_alignment\": \"Aligned with T0 invariants\",\n    \"summary\": \"Bumped workspace versions to rc.52\",\n    \"deliverables\": [\"Cargo.toml\", \"README.md\"],\n    \"verification\": {\"frontend_tests\": \"39 passed\", \"cargo_fmt\": \"FMT_OK\"},\n    \"open_items\": [\"待人工确认发布结果\"]\n  }\n}\n```".to_string(),
+        ];
+        let h_wrapped = super::extract_turn_harvest(
+            &wrapped,
+            "",
+            &redactor,
+            "TSK-5390CFDF",
+            "ITM-1",
+            &[],
+            "main",
+        );
+        assert_eq!(h_wrapped.source_kind, "STRUCTURED_BLOCK");
+        assert_eq!(h_wrapped.goal_alignment.as_deref(), Some("PASS"));
+        assert_eq!(
+            h_wrapped.deliverables.workspace_docs,
+            vec!["Cargo.toml".to_string(), "README.md".to_string()]
+        );
+        assert_eq!(h_wrapped.verification.len(), 2);
+        assert_eq!(h_wrapped.open_items, vec!["待人工确认发布结果".to_string()]);
+
+        // 2. Direct ```json with object scope and object goal_alignment.
+        let direct_variant = vec![
+            "```json\n{\n  \"scope\": {\"task_id\": \"TSK-77\", \"item_id\": \"ITM-88\"},\n  \"goal_alignment\": {\"status\": \"ALIGNED\", \"notes\": \"clean\"},\n  \"summary\": \"Diagnosed root cause cleanly\",\n  \"deliverables\": {\"docs\": \"artifacts/spec.md\", \"commit\": \"deadbeef\", \"tag\": \"v0.2.0\"},\n  \"verification\": [{\"cmd\": \"cargo test\", \"result\": \"ok\"}],\n  \"open_items\": \"none\"\n}\n```".to_string(),
+        ];
+        let h_direct = super::extract_turn_harvest(
+            &direct_variant,
+            "",
+            &redactor,
+            "TSK-77",
+            "ITM-88",
+            &[],
+            "main",
+        );
+        assert_eq!(h_direct.source_kind, "STRUCTURED_BLOCK");
+        assert_eq!(h_direct.goal_alignment.as_deref(), Some("PASS"));
+        assert_eq!(
+            h_direct.deliverables.workspace_docs,
+            vec!["artifacts/spec.md".to_string()]
+        );
+        assert_eq!(
+            h_direct.deliverables.data_repo_commit.as_deref(),
+            Some("deadbeef")
+        );
+        assert_eq!(h_direct.deliverables.release_tag.as_deref(), Some("v0.2.0"));
+        assert_eq!(h_direct.verification, vec!["cargo test: ok".to_string()]);
+        assert!(h_direct.open_items.is_empty());
+
+        // 3. Prose-scoped wrapped harvest block fails scope guard -> downgraded to FINAL_SEGMENT AND stripped from preview.
+        let mismatched_wrapped = vec![
+            "这是给用户的最终根因结论，已核对完成。".to_string(),
+            "```json\n{\"taskflow-harvest\":{\"scope\":\"prose summary only\",\"goal_alignment\":\"PASS\",\"summary\":\"ignored\",\"deliverables\":[\"a.md\"],\"verification\":[],\"open_items\":[]}}\n```".to_string(),
+        ];
+        let h_mismatched = super::extract_turn_harvest(
+            &mismatched_wrapped,
+            "",
+            &redactor,
+            "TSK-77",
+            "ITM-88",
+            &[],
+            "main",
+        );
+        assert_eq!(h_mismatched.source_kind, "FINAL_SEGMENT");
+        assert!(h_mismatched.summary.contains("这是给用户的最终根因结论"));
+        assert!(!h_mismatched.summary.contains("taskflow-harvest"));
+
+        // 4. Regular ```json snippet & 4-backtick nested ```taskflow-harvest example must NOT be stripped.
+        let regular_and_nested = [
+            "接口返回示例：",
+            "```json",
+            "{\"status\":\"ok\",\"summary\":\"demo\"}",
+            "```",
+            "格式示例：",
+            "````markdown",
+            "```taskflow-harvest",
+            "{\"scope\":\"TSK-1\",\"goal_alignment\":\"PASS\",\"summary\":\"example\"}",
+            "```",
+            "````",
+        ]
+        .join("\n");
+        assert!(super::find_last_fenced_harvest_block(&regular_and_nested).is_none());
+        let stripped = super::strip_fenced_harvest_blocks(&regular_and_nested);
+        assert!(stripped.contains("{\"status\":\"ok\",\"summary\":\"demo\"}"));
+        assert!(stripped.contains("```taskflow-harvest"));
+
+        // 5. Tighten [Harvest Contract] footer still stays within 1600-char TOTAL_BUDGET.
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = taskflow_proto::WorkspaceContextManifest::default();
+        let anchor = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: &"CoreGoal ".repeat(40),
+            manifest: &manifest,
+            task_id: "TSK-1",
+            item_id: "ITM-1",
+            item_name: "Check budget",
+            prompt_text: "Verify",
+            workspace_dir: tmp.path(),
+            shared_facts: &json!({}),
+        });
+        assert!(anchor.chars().count() <= 1600);
+        assert!(anchor.contains("open_items ONLY for unclosed execution gaps"));
     }
 }

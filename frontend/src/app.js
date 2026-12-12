@@ -5151,6 +5151,332 @@ function summarizeInjectedContextTags(sysCtx) {
   return tags.length ? tags : ['运行上下文'];
 }
 
+const HARVEST_KNOWN_KEYS_FE = ['scope', 'goal_alignment', 'summary', 'deliverables', 'verification', 'open_items'];
+
+function parseJsonObjectSafeFe(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
+  try {
+    const val = JSON.parse(trimmed);
+    return val && typeof val === 'object' && !Array.isArray(val) ? val : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function normalizeGoalAlignmentFe(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const upper = clean.toUpperCase();
+  if (upper === 'PASS' || upper === 'INTENTIONAL_CHANGE' || upper === 'PARTIAL' || upper === 'BLOCKED') {
+    return upper;
+  }
+  if (upper.startsWith('INTENTIONAL_CHANGE') || upper.startsWith('INTENTIONAL CHANGE')) {
+    return 'INTENTIONAL_CHANGE';
+  }
+  if (upper.startsWith('PARTIAL')) return 'PARTIAL';
+  if (upper.startsWith('BLOCKED')) return 'BLOCKED';
+  if (
+    (upper.startsWith('PASS') || upper.startsWith('ALIGNED')) &&
+    !upper.includes('PARTIAL') &&
+    !upper.includes('BLOCKED') &&
+    !upper.includes('DRIFT') &&
+    !upper.includes('MISALIGNED') &&
+    !upper.includes('NOT ALIGNED') &&
+    !upper.includes('UNALIGNED') &&
+    !upper.includes('FAIL')
+  ) {
+    return 'PASS';
+  }
+  return clean;
+}
+
+function isEmptyOpenItemPlaceholderFe(raw) {
+  const low = String(raw || '').trim().toLowerCase();
+  return !low || low === 'none' || low === 'n/a' || low === 'na' || low === 'null' || low === 'nil' || low === '-' || low === '无' || low === '暂无' || low === '[]';
+}
+
+function looksLikeHarvestJsonBodyFe(bodyText) {
+  const obj = parseJsonObjectSafeFe(bodyText);
+  if (!obj) return false;
+  const keys = Object.keys(obj);
+  if (keys.length === 1) {
+    const inner = obj['taskflow-harvest'] || obj.taskflow_harvest;
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return false;
+    return HARVEST_KNOWN_KEYS_FE.filter(k => Object.prototype.hasOwnProperty.call(inner, k)).length >= 2;
+  }
+  if (keys.length > 10) return false;
+  if (!Object.prototype.hasOwnProperty.call(obj, 'goal_alignment') || !Object.prototype.hasOwnProperty.call(obj, 'summary')) {
+    return false;
+  }
+  return ['scope', 'deliverables', 'verification', 'open_items'].filter(k =>
+    Object.prototype.hasOwnProperty.call(obj, k)
+  ).length >= 2;
+}
+
+function normalizeHarvestDisplayObjFe(rawText) {
+  const rootObj = parseJsonObjectSafeFe(rawText);
+  if (!rootObj) return null;
+  const rootKeys = Object.keys(rootObj);
+  const obj =
+    rootKeys.length === 1 &&
+    (rootObj['taskflow-harvest'] || rootObj.taskflow_harvest) &&
+    typeof (rootObj['taskflow-harvest'] || rootObj.taskflow_harvest) === 'object' &&
+    !Array.isArray(rootObj['taskflow-harvest'] || rootObj.taskflow_harvest)
+      ? rootObj['taskflow-harvest'] || rootObj.taskflow_harvest
+      : rootObj;
+
+  let scope = '';
+  if (typeof obj.scope === 'string') {
+    scope = obj.scope.trim();
+  } else if (obj.scope && typeof obj.scope === 'object' && !Array.isArray(obj.scope)) {
+    const parts = [];
+    for (const k of ['draft_id', 'item_id', 'task_id', 'session_key', 'workspace_id', 'scope', 'id']) {
+      if (typeof obj.scope[k] === 'string' && obj.scope[k].trim()) {
+        parts.push(obj.scope[k].trim());
+      }
+    }
+    scope = parts.join(' ');
+  }
+
+  let goalAlignment = '';
+  if (typeof obj.goal_alignment === 'string') {
+    goalAlignment = normalizeGoalAlignmentFe(obj.goal_alignment);
+  } else if (obj.goal_alignment && typeof obj.goal_alignment === 'object' && !Array.isArray(obj.goal_alignment)) {
+    const rawVal = obj.goal_alignment.status || obj.goal_alignment.level || obj.goal_alignment.result;
+    if (typeof rawVal === 'string') goalAlignment = normalizeGoalAlignmentFe(rawVal);
+  }
+
+  const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
+
+  const deliverables = [];
+  const deliv = obj.deliverables;
+  const pushDocItem = item => {
+    if (typeof item === 'string' && item.trim()) deliverables.push(item.trim());
+    else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const p = item.path || item.file;
+      if (typeof p === 'string' && p.trim()) deliverables.push(p.trim());
+    }
+  };
+  if (Array.isArray(deliv)) {
+    deliv.forEach(pushDocItem);
+  } else if (deliv && typeof deliv === 'object') {
+    const docs = deliv.workspace_docs ?? deliv.docs ?? deliv.files;
+    if (Array.isArray(docs)) docs.forEach(pushDocItem);
+    else if (typeof docs === 'string' && docs.trim()) deliverables.push(docs.trim());
+    const commit = deliv.data_repo_commit ?? deliv.commit;
+    if (typeof commit === 'string' && commit.trim()) deliverables.push(`commit: ${commit.trim()}`);
+    const tag = deliv.release_tag ?? deliv.tag;
+    if (typeof tag === 'string' && tag.trim()) deliverables.push(`release: ${tag.trim()}`);
+  } else if (typeof deliv === 'string' && deliv.trim()) {
+    deliverables.push(deliv.trim());
+  }
+
+  const verification = [];
+  const ver = obj.verification;
+  if (Array.isArray(ver)) {
+    for (const item of ver) {
+      if (typeof item === 'string' && item.trim()) {
+        verification.push(item.trim());
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const cmd = typeof (item.command || item.cmd) === 'string' ? (item.command || item.cmd).trim() : '';
+        const res = typeof (item.result || item.status) === 'string' ? (item.result || item.status).trim() : '';
+        if (cmd && res) verification.push(`${cmd}: ${res}`);
+        else verification.push(JSON.stringify(item));
+      } else if (item != null) {
+        verification.push(String(item));
+      }
+    }
+  } else if (ver && typeof ver === 'object') {
+    for (const [k, v] of Object.entries(ver)) {
+      if (v == null) continue;
+      const valStr = typeof v === 'string' ? v.trim() : JSON.stringify(v);
+      if (valStr) verification.push(`${String(k).trim()}: ${valStr}`);
+    }
+  } else if (typeof ver === 'string' && ver.trim()) {
+    verification.push(ver.trim());
+  }
+
+  const openItems = [];
+  const oi = obj.open_items;
+  if (Array.isArray(oi)) {
+    for (const item of oi) {
+      let s = '';
+      if (typeof item === 'string') s = item.trim();
+      else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const cand = item.title ?? item.summary ?? item.description ?? item.text ?? item.item;
+        if (typeof cand === 'string') s = cand.trim();
+      }
+      if (!isEmptyOpenItemPlaceholderFe(s)) openItems.push(s);
+    }
+  } else if (typeof oi === 'string' && !isEmptyOpenItemPlaceholderFe(oi)) {
+    openItems.push(oi.trim());
+  }
+
+  return { scope, goalAlignment, summary, deliverables, verification, openItems };
+}
+
+function splitAcpAssistantHarvest(rawText, isCompleted = true) {
+  const raw = String(rawText || '');
+  if (!raw || !raw.includes('```')) {
+    return { bodyText: raw, harvestBlocks: [] };
+  }
+  const harvestBlocks = [];
+  const len = raw.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const nlIdx = raw.indexOf('\n', pos);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const nextPos = nlIdx === -1 ? len : nlIdx + 1;
+    const lineNoCr = raw.slice(pos, lineEnd).replace(/\r$/, '');
+    const mOpen = /^[ \t]{0,3}(`{3,})(.*)$/.exec(lineNoCr);
+    if (mOpen && !mOpen[2].includes('`')) {
+      const fenceLen = mOpen[1].length;
+      const lang = mOpen[2].trim().toLowerCase();
+      const openPos = pos;
+      const bodyStart = nextPos;
+      let innerPos = bodyStart;
+      let closed = null;
+
+      while (innerPos < len) {
+        const innerNl = raw.indexOf('\n', innerPos);
+        const innerLineEnd = innerNl === -1 ? len : innerNl;
+        const innerNextPos = innerNl === -1 ? len : innerNl + 1;
+        const innerNoCr = raw.slice(innerPos, innerLineEnd).replace(/\r$/, '');
+        const mClose = /^[ \t]{0,3}(`{3,})[ \t]*$/.exec(innerNoCr);
+        if (mClose && mClose[1].length >= fenceLen) {
+          let bodyEnd = innerPos;
+          if (bodyEnd > bodyStart && raw.charCodeAt(bodyEnd - 1) === 10) {
+            bodyEnd -= 1;
+            if (bodyEnd > bodyStart && raw.charCodeAt(bodyEnd - 1) === 13) bodyEnd -= 1;
+          }
+          closed = { bodyEnd, closeEnd: innerLineEnd, innerNextPos };
+          break;
+        }
+        if (innerNextPos <= innerPos) break;
+        innerPos = innerNextPos;
+      }
+
+      if (closed) {
+        const blockRaw = raw.slice(bodyStart, closed.bodyEnd).trim();
+        const isHarvestLang = lang === 'taskflow-harvest';
+        const isJsonHarvest =
+          (lang === '' || lang === 'json' || lang === 'jsonc') && looksLikeHarvestJsonBodyFe(blockRaw);
+        if (isHarvestLang || isJsonHarvest) {
+          harvestBlocks.push({
+            openPos,
+            closeEnd: closed.closeEnd,
+            lang,
+            raw: blockRaw,
+            parsed: normalizeHarvestDisplayObjFe(blockRaw),
+            unclosed: false,
+          });
+        }
+        if (closed.innerNextPos <= pos) break;
+        pos = closed.innerNextPos;
+        continue;
+      } else {
+        const blockRaw = raw.slice(bodyStart).trim();
+        const isUnclosedTaskflow = lang === 'taskflow-harvest';
+        const isUnclosedWrapped =
+          !isCompleted &&
+          (lang === '' || lang === 'json' || lang === 'jsonc') &&
+          /^\{\s*"taskflow[-_]harvest"\s*:/.test(blockRaw);
+        if (isUnclosedTaskflow || isUnclosedWrapped) {
+          harvestBlocks.push({
+            openPos,
+            closeEnd: len,
+            lang,
+            raw: blockRaw,
+            parsed: normalizeHarvestDisplayObjFe(blockRaw),
+            unclosed: true,
+          });
+        }
+        break;
+      }
+    }
+    if (nextPos <= pos) break;
+    pos = nextPos;
+  }
+
+  if (!harvestBlocks.length) {
+    return { bodyText: raw, harvestBlocks: [] };
+  }
+  let bodyOut = '';
+  let cursor = 0;
+  for (const b of harvestBlocks) {
+    bodyOut += raw.slice(cursor, b.openPos);
+    cursor = b.closeEnd;
+  }
+  bodyOut += raw.slice(cursor);
+  bodyOut = bodyOut.replace(/\n{3,}/g, '\n\n').trimEnd();
+  return { bodyText: bodyOut, harvestBlocks };
+}
+
+function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isCompleted = true) {
+  if (!Array.isArray(harvestBlocks) || !harvestBlocks.length) return '';
+  const last = harvestBlocks[harvestBlocks.length - 1];
+  const parsed = last.parsed;
+  const align = String(parsed?.goalAlignment || '');
+  const alignCls =
+    align === 'PASS'
+      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+      : align === 'INTENTIONAL_CHANGE'
+        ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+        : align === 'PARTIAL'
+          ? 'bg-amber-50 border-amber-200 text-amber-800'
+          : align === 'BLOCKED'
+            ? 'bg-rose-50 border-rose-200 text-rose-700'
+            : 'bg-slate-100 border-slate-200 text-slate-700';
+
+  const statusChip = last.unclosed
+    ? `<span class="px-1.5 py-0.5 rounded border font-medium ${!isCompleted ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-amber-50 border-amber-200 text-amber-800'}">${!isCompleted ? '生成中…' : '未闭合'}</span>`
+    : align
+      ? `<span class="px-1.5 py-0.5 rounded border font-semibold ${alignCls}">${esc(align)}</span>`
+      : '';
+  const openCountChip =
+    parsed?.openItems?.length > 0
+      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">待闭环 ${parsed.openItems.length}</span>`
+      : '';
+
+  const rowsHtml = parsed
+    ? [
+        parsed.scope
+          ? `<div><span class="font-semibold text-slate-700">Scope：</span><span class="badge-mono">${esc(parsed.scope)}</span></div>`
+          : '',
+        parsed.summary
+          ? `<div><span class="font-semibold text-slate-700">摘要：</span><span>${esc(parsed.summary)}</span></div>`
+          : '',
+        parsed.deliverables?.length
+          ? `<div><span class="font-semibold text-slate-700">交付物：</span><span class="badge-mono">${parsed.deliverables.map(d => esc(d)).join(' · ')}</span></div>`
+          : '',
+        parsed.verification?.length
+          ? `<div><span class="font-semibold text-slate-700">验证：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5">${parsed.verification.map(v => `<li class="badge-mono">${esc(v)}</li>`).join('')}</ul></div>`
+          : '',
+        parsed.openItems?.length
+          ? `<div><span class="font-semibold text-amber-800">待闭环：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5 text-amber-900">${parsed.openItems.map(o => `<li>${esc(o)}</li>`).join('')}</ul></div>`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('')
+    : '';
+
+  return `
+    <details data-turn-harvest="${esc(String(turnIndex))}" ${isOpen ? 'open' : ''} class="text-left">
+      <summary class="inline-flex items-center gap-1.5 cursor-pointer select-none text-[10px] text-slate-500 hover:text-slate-700 px-2 py-0.5 rounded-full bg-slate-100/80 border border-slate-200/80">
+        <span class="font-medium">结构化收割</span>
+        ${statusChip}
+        ${openCountChip}
+      </summary>
+      <div class="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-1.5">
+        ${rowsHtml}
+        <pre class="mt-1 p-2 rounded-lg bg-slate-900 text-slate-100 badge-mono text-[10px] overflow-x-auto whitespace-pre-wrap break-words">${esc(last.raw)}</pre>
+      </div>
+    </details>
+  `;
+}
+
 function isRestrictedWorkspaceRelPath(relPath, scope = 'workspace') {
   const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!clean) return false;
@@ -8032,6 +8358,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     turn.thoughtLevelName || '',
     lc._openThoughts?.[turn.turnIndex] ? 1 : 0,
     lc._openSysCtx?.[turn.turnIndex] ? 1 : 0,
+    lc._openHarvest?.[turn.turnIndex] ? 1 : 0,
     lc._expandedExecTurns?.[turn.turnIndex] ? 1 : 0,
     (turn.userText || '').length,
     (turn.systemContext || '').length,
@@ -8224,6 +8551,29 @@ function renderAcpTurnCard(turn) {
         thoughtLevelName: turn.thoughtLevelName,
       })
     : null;
+  const { bodyText: cleanAssistantText, harvestBlocks } = splitAcpAssistantHarvest(
+    turn.assistantText,
+    Boolean(turn.completed)
+  );
+  const lastHarvest = harvestBlocks.length ? harvestBlocks[harvestBlocks.length - 1] : null;
+  const copyAssistantText =
+    cleanAssistantText || lastHarvest?.parsed?.summary || String(turn.assistantText || '');
+  const isHarvestOpen = Boolean(lc._openHarvest?.[turn.turnIndex]);
+  const harvestHtml = renderAcpTurnHarvestDetails(
+    harvestBlocks,
+    turn.turnIndex,
+    isHarvestOpen,
+    Boolean(turn.completed)
+  );
+  const proseHtml = cleanAssistantText
+    ? feRenderMarkdownSafe(cleanAssistantText, wsCtx)
+    : lastHarvest
+      ? lastHarvest.parsed?.summary
+        ? feRenderMarkdownSafe(lastHarvest.parsed.summary, wsCtx)
+        : lastHarvest.unclosed
+          ? '<span class="text-slate-400">正在生成结构化收割摘要...</span>'
+          : '<span class="text-slate-500">本轮已完成，展开下方结构化收割记录查看详情。</span>'
+      : '<span class="text-slate-400">正在等待智能体响应...</span>';
   const hasAssistantBody = Boolean(turn.thoughtText || turn.planEntries?.length || execRefs.length || turn.assistantText || !turn.completed);
   const assistantHtml = hasAssistantBody ? `
     <div class="flex justify-start">
@@ -8237,7 +8587,7 @@ function renderAcpTurnCard(turn) {
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
-            ${turn.assistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(turn.assistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
+            ${turn.assistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
             ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
         </div>
@@ -8245,9 +8595,10 @@ function renderAcpTurnCard(turn) {
           ${thoughtHtml}
           ${planHtml}
           ${execHtml}
-          <div class="acp-msg-prose text-slate-800 leading-relaxed">${turn.assistantText ? feRenderMarkdownSafe(turn.assistantText, wsCtx) : '<span class="text-slate-400">正在等待智能体响应...</span>'}</div>
+          <div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>
           ${activeFooterHtml}
         </div>
+        ${harvestHtml}
       </div>
     </div>
   ` : '';
@@ -8456,6 +8807,10 @@ function renderConsoleOutput() {
     lc._openSysCtx = lc._openSysCtx || {};
     vp.querySelectorAll('details[data-turn-sysctx]').forEach(d => {
       lc._openSysCtx[d.getAttribute('data-turn-sysctx')] = d.open;
+    });
+    lc._openHarvest = lc._openHarvest || {};
+    vp.querySelectorAll('details[data-turn-harvest]').forEach(d => {
+      lc._openHarvest[d.getAttribute('data-turn-harvest')] = d.open;
     });
     const prevScrollHeight = vp.scrollHeight;
     const prevScrollTop = vp.scrollTop;
@@ -8821,6 +9176,7 @@ async function switchConsoleSession(sessionKey) {
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
   resetAcpTurnTimingState();
   state.liveConsole._openSysCtx = {};
+  state.liveConsole._openHarvest = {};
   state.liveConsole._expandedExecTurns = {};
   state.liveConsole._urgentInterrupting = false;
   state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
@@ -9728,6 +10084,7 @@ async function openLiveConsole(wsId, opts = {}) {
     autoFollow: true,
     _openThoughts: {},
     _openSysCtx: {},
+    _openHarvest: {},
     _expandedExecTurns: {},
     turnStreaming: false,
     _sendingTurn: false,
@@ -13541,6 +13898,7 @@ document.addEventListener('click', async e => {
       const targetSess = btn.dataset.session || 'main';
       resetAcpTurnTimingState();
       state.liveConsole._openSysCtx = {};
+      state.liveConsole._openHarvest = {};
       state.liveConsole._expandedExecTurns = {};
       state.liveConsole._urgentInterrupting = false;
       state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;

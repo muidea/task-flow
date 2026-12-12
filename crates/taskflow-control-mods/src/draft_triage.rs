@@ -996,47 +996,47 @@ pub fn run_l1_rules_triage(
             .unwrap_or_else(|| "临时草案记录".to_string());
     }
 
-    let summary = format!(
-        "[L1 规则整理] 按 {}/{} 分类{}",
-        domain.as_str(),
-        kind.as_str(),
-        if draft.attachments.is_empty() {
-            String::new()
-        } else {
-            format!("，含 {} 份附件", draft.attachments.len())
-        }
-    );
-
     let locked_ws_id = locked_matched_workspace_id(draft);
     let locked_ws_entry =
         locked_ws_id.and_then(|lid| workspaces.iter().find(|w| w.workspace_id == lid));
 
     let has_bound_ws = matched_workspace_id.is_some() || locked_ws_id.is_some();
 
-    let mut action_items = Vec::new();
+    let mut summary_notes = Vec::new();
     if let Some(ws) = locked_ws_entry {
-        action_items.push(format!(
-            "已绑定目标工作区「{}」，可直接确认分派执行",
-            ws.name
-        ));
+        summary_notes.push(format!("已绑定目标工作区「{}」", ws.name));
     } else if has_bound_ws {
         if let Some(c) = candidates
             .first()
             .filter(|c| Some(&c.workspace_id) == matched_workspace_id.as_ref())
         {
-            action_items.push(format!("核对推荐工作区「{}」后确认分派", c.workspace_name));
+            summary_notes.push(format!("推荐目标工作区「{}」", c.workspace_name));
         } else {
-            action_items.push("已绑定目标工作区，可直接确认分派执行".to_string());
+            summary_notes.push("已绑定目标工作区".to_string());
         }
     } else {
-        action_items.push("确认保留备忘或手动选择归属工作区".to_string());
+        summary_notes.push("未命中研发工作区，可保留备忘或手动选择归属工作区".to_string());
     }
     if !draft.attachments.is_empty() {
-        action_items.push(format!(
-            "正式分派时同步交接附件至目标工作区 drafts/{}/",
+        summary_notes.push(format!(
+            "正式分派时同步交接附件至 drafts/{}/",
             draft.draft_id
         ));
     }
+
+    let summary = format!(
+        "[L1 规则整理] 按 {}/{} 分类{}（{}）",
+        domain.as_str(),
+        kind.as_str(),
+        if draft.attachments.is_empty() {
+            String::new()
+        } else {
+            format!("，含 {} 份附件", draft.attachments.len())
+        },
+        summary_notes.join("；")
+    );
+
+    let action_items = Vec::new();
 
     let suggested_dispatch_mode = Some(
         if parsed.command_dispatch_mode == Some(DraftDispatchMode::AcpTurn) {
@@ -1173,7 +1173,7 @@ fn build_llm_triage_messages_with_hint(
 整理要求：\
 1) title：提炼精炼中文标题（不超过 40 个汉字）；\
 2) summary：输出结构化中文摘要，保留关键报错信息/错误码、关键指标数字、环境约束与上下文边界；若包含多个要点或子议题，请用分条 `- ...` 清晰列出，不要一句话笼统概括；若 content_truncated 为 true，仅基于可见首尾内容归纳，禁止臆测被省略的中间细节；\
-3) action_items：按子任务拆解具体可执行的行动项数组；\
+3) action_items：仅按用户的真实子任务拆解具体可执行的行动项数组（不要写入“绑定工作区/确认分派/交接附件”等系统流程提示；简单单步或纯问答核对任务可返回 []）；\
 4) 准确判断 domain(WORK|LIFE|PERSONAL|OTHER)、kind(IDEA|ISSUE|TODO|NOTE)、tags(string[])、priority(P0|P1|P2|P3)；\
 5) matches：结合 Workspace 目录的名称、目标和 routing_keywords 给出匹配数组 [{workspace_id, confidence, reason}]（confidence 取 0~1，无明确匹配时返回 []）；\
 6) suggested_dispatch_mode(WORK_TASK|ACP_TURN|KEEP_NOTE)。\
@@ -1224,6 +1224,7 @@ fn merge_l2_json_with_l1(
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(str::to_string)
+                    .filter(|s| !is_synthetic_l1_dispatch_hint(s))
                     .collect(),
             )
         })
@@ -2662,9 +2663,85 @@ fn extract_item_outcome_text(item: &TaskItem) -> String {
     parts.join("\n")
 }
 
+pub(crate) fn is_synthetic_l1_dispatch_hint(item: &str) -> bool {
+    let s = item.trim();
+    s.starts_with("已绑定目标工作区")
+        || (s.starts_with("核对推荐工作区「") && s.ends_with("后确认分派"))
+        || s == "确认保留备忘或手动选择归属工作区"
+        || s.starts_with("正式分派时同步交接附件至目标工作区 drafts/")
+}
+
+fn is_human_confirmation_open_item(item: &str) -> bool {
+    let clean = item.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+
+    let zh_actor = [
+        "待用户",
+        "等待用户",
+        "请用户",
+        "需用户",
+        "由用户",
+        "待人工",
+        "等待人工",
+        "请人工",
+        "需人工",
+        "由人工",
+        "待你",
+        "请你",
+    ]
+    .iter()
+    .any(|p| clean.contains(p));
+    let zh_action = [
+        "确认", "批准", "审批", "拍板", "决定", "决策", "验收", "选择", "回复", "授权", "升级",
+        "操作",
+    ]
+    .iter()
+    .any(|k| clean.contains(k));
+    let zh_phrase = [
+        "等待确认",
+        "待确认是否",
+        "确认后再",
+        "待人工复核",
+        "待人工终验",
+    ]
+    .iter()
+    .any(|p| clean.contains(p));
+    if (zh_actor && zh_action) || zh_phrase {
+        return true;
+    }
+
+    let en_actor = ["user", "human", "manual"]
+        .iter()
+        .any(|p| lower.contains(p));
+    let en_action = [
+        "confirm",
+        "approv",
+        "decision",
+        "sign-off",
+        "signoff",
+        "review",
+        "acknowledge",
+        "input",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let en_phrase = [
+        "awaiting confirmation",
+        "pending confirmation",
+        "pending approval",
+        "awaiting approval",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    (en_actor && en_action) || en_phrase
+}
+
 /// Deterministic fallback completeness check used when `LLM_API` is unavailable or disabled.
 /// Conservative by design so normal completed executions pass without triggering loops, while
-/// flagging structured `TurnHarvestRecord` `PARTIAL`/`BLOCKED`/non-empty `open_items` or explicit gaps.
+/// flagging structured `TurnHarvestRecord` `PARTIAL`/`BLOCKED`/actionable `open_items` or explicit gaps.
 pub fn run_rules_execution_review_with_evidence(
     draft: &DraftEntry,
     completed_item: &TaskItem,
@@ -2676,14 +2753,16 @@ pub fn run_rules_execution_review_with_evidence(
         .enumerate()
         .filter_map(|(idx, item)| {
             let done = draft.action_items_done.get(idx).copied().unwrap_or(false);
-            if !done && !item.trim().is_empty() {
-                Some(item.trim().to_string())
+            let clean = item.trim();
+            if !done && !clean.is_empty() && !is_synthetic_l1_dispatch_hint(clean) {
+                Some(clean.to_string())
             } else {
                 None
             }
         })
         .collect();
 
+    let mut human_confirmation_items: Vec<String> = Vec::new();
     let turn_harvest = evidence
         .and_then(|e| e.turn_harvest.as_ref())
         .or(completed_item.turn_harvest.as_ref());
@@ -2694,31 +2773,47 @@ pub fn run_rules_execution_review_with_evidence(
             .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
-        let has_open_items = th.open_items.iter().any(|it| !it.trim().is_empty());
-        if status_upper == "PARTIAL" || status_upper == "BLOCKED" || has_open_items {
+        let all_open: Vec<String> = th
+            .open_items
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut actionable_open = Vec::new();
+        for item in &all_open {
+            if is_human_confirmation_open_item(item) {
+                human_confirmation_items.push(item.clone());
+            } else {
+                actionable_open.push(item.clone());
+            }
+        }
+        let alignment_blocked = status_upper == "PARTIAL" || status_upper == "BLOCKED";
+        if alignment_blocked || !actionable_open.is_empty() {
             let status_label = if status_upper.is_empty() {
                 "UNSET"
             } else {
                 status_upper.as_str()
             };
+            let source_items = if alignment_blocked {
+                &all_open
+            } else {
+                &actionable_open
+            };
             let mut missing = Vec::new();
-            if status_upper == "PARTIAL" || status_upper == "BLOCKED" {
+            if alignment_blocked {
                 missing.push(format!("结构化目标对齐状态为 {status_upper}"));
             }
-            for item in &th.open_items {
-                let clean = item.trim();
-                if !clean.is_empty() && missing.len() < 6 {
-                    missing.push(clean.to_string());
+            for item in source_items {
+                if missing.len() < 6 {
+                    missing.push(item.clone());
                 }
             }
             if missing.is_empty() {
                 missing.push("存在未闭环条目（open_items）".to_string());
             }
-            let detail_list = th
-                .open_items
+            let detail_list = source_items
                 .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
                 .enumerate()
                 .map(|(i, s)| format!("{}. {}", i + 1, s))
                 .collect::<Vec<_>>();
@@ -2814,7 +2909,11 @@ pub fn run_rules_execution_review_with_evidence(
     DraftExecutionReviewVerdict {
         passed: true,
         missing_points: vec![],
-        summary: "规则核验通过（已产出有效结果且未发现明显未闭环标记），请人工终验确认。".into(),
+        summary: if human_confirmation_items.is_empty() {
+            "规则核验通过（已产出有效结果且未发现明显未闭环标记），请人工终验确认。".into()
+        } else {
+            "规则核验通过（已产出有效结果，含待人工确认项，已转人工终验）。".into()
+        },
         followup_instruction: None,
         provider: "RULES".into(),
     }
@@ -2851,9 +2950,13 @@ fn build_bounded_review_user_prompt(
             .action_items
             .iter()
             .enumerate()
-            .map(|(i, text)| {
+            .filter_map(|(i, text)| {
+                let clean = text.trim();
+                if clean.is_empty() || is_synthetic_l1_dispatch_hint(clean) {
+                    return None;
+                }
                 let done = draft.action_items_done.get(i).copied().unwrap_or(false);
-                json!({ "index": i + 1, "item": clip_head_tail_chars(text, 300).0, "checked": done })
+                Some(json!({ "index": i + 1, "item": clip_head_tail_chars(clean, 300).0, "checked": done }))
             })
             .collect();
         let (raw_clipped, _) = clip_head_tail_chars(&draft.raw_content, raw_lim);
@@ -2942,11 +3045,15 @@ fn build_bounded_review_user_prompt(
             .action_items
             .iter()
             .enumerate()
-            .take(action_n)
-            .map(|(i, text)| {
+            .filter_map(|(i, text)| {
+                let clean = text.trim();
+                if clean.is_empty() || is_synthetic_l1_dispatch_hint(clean) {
+                    return None;
+                }
                 let done = draft.action_items_done.get(i).copied().unwrap_or(false);
-                json!({ "index": i + 1, "item": clip_head_tail_bytes(text, action_b), "checked": done })
+                Some(json!({ "index": i + 1, "item": clip_head_tail_bytes(clean, action_b), "checked": done }))
             })
+            .take(action_n)
             .collect();
         let min_harvest = effective_harvest.map(|th| {
             json!({
@@ -3050,11 +3157,20 @@ fn parse_llm_execution_review_with_harvest_veto(
                 .collect()
         })
         .unwrap_or_default();
+    let mut actionable_open_items: Vec<String> = Vec::new();
+    let mut human_confirmation_items: Vec<String> = Vec::new();
+    for item in &harvest_open_items {
+        if is_human_confirmation_open_item(item) {
+            human_confirmation_items.push(item.clone());
+        } else {
+            actionable_open_items.push(item.clone());
+        }
+    }
     let hard_veto_alignment = matches!(
         harvest_alignment.as_deref(),
         Some("PARTIAL") | Some("BLOCKED")
     );
-    let hard_veto = hard_veto_alignment || !harvest_open_items.is_empty();
+    let hard_veto = hard_veto_alignment || !actionable_open_items.is_empty();
     let final_passed = passed && !hard_veto;
 
     if hard_veto {
@@ -3069,9 +3185,16 @@ fn parse_llm_execution_review_with_harvest_veto(
         {
             missing_points.push(format!("TurnHarvest 目标对齐为 {ga}（尚未完整闭环）"));
         }
-        for item in &harvest_open_items {
+        for item in &actionable_open_items {
             if !missing_points.iter().any(|p| p == item) {
                 missing_points.push(item.clone());
+            }
+        }
+        if hard_veto_alignment {
+            for item in &harvest_open_items {
+                if !missing_points.iter().any(|p| p == item) {
+                    missing_points.push(item.clone());
+                }
             }
         }
         for item in llm_points {
@@ -3082,7 +3205,7 @@ fn parse_llm_execution_review_with_harvest_veto(
         missing_points.truncate(8);
     }
 
-    let summary = if passed && hard_veto {
+    let mut summary = if passed && hard_veto {
         format!(
             "结构化收割存在未闭环项（{}），触发硬阻断",
             missing_points.join("；")
@@ -3106,6 +3229,14 @@ fn parse_llm_execution_review_with_harvest_veto(
                 }
             })
     };
+    if final_passed && !human_confirmation_items.is_empty() {
+        let suffix = "（含待人工确认项，已转人工终验）";
+        if !summary.contains("待人工确认") && !summary.contains("人工终验") {
+            let max_prefix = 200usize.saturating_sub(suffix.chars().count());
+            let prefix: String = summary.chars().take(max_prefix).collect();
+            summary = format!("{prefix}{suffix}");
+        }
+    }
 
     let followup_instruction = if final_passed {
         None
@@ -3160,9 +3291,9 @@ pub async fn review_completed_draft_execution(
 Evaluate against the tiered workspace context: \
 Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0; \
 Tier-2 historical summaries/soft guidance are advisory only and NEVER justify false blocking when Tier-0 invariants and Tier-1 requirements are met. \
+Distinguish pure investigation/diagnosis/analysis/confirmation drafts (where empty `data_repo_diff_stat_summary` is expected and NOT an omission) from code-delivery drafts. \
 Use objective evidence first (`turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
-Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` is non-empty, changes violate Tier-0 invariants, or required implementation/verification is clearly missing. \
-Note that passing auto-review only clears `PASSED` for human final inspection and NEVER auto-completes the draft. \
+Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` contains unclosed execution/verification gaps, changes violate Tier-0 invariants, or required implementation/verification is clearly missing — NOT merely because the agent completed the requested analysis/proposal and is awaiting human confirmation/approval (since `PASSED` still goes to human final inspection and NEVER auto-completes the draft). \
 Do NOT invent nitpicks when evidence supports completion. \
 Return ONLY a single JSON object with keys: \
 `passed` (boolean), `missing_points` (array of concise Chinese strings, empty when passed=true), \
@@ -4562,18 +4693,23 @@ mod tests {
             }
         }
 
-        // 6. When matched_workspace_id is user-locked to WS-A while body cites @WS-B, action_items must target WS-A.
+        // 6. When matched_workspace_id is user-locked to WS-A while body cites @WS-B, L1 produces empty action_items and summary cites WS-A.
         let mut override_draft = mk_draft("@WS-20261208-632979 检查冲突");
         override_draft.matched_workspace_id = Some("WS-20261208-30A0A3".into());
         override_draft.user_locked_fields = vec!["matched_workspace_id".into()];
         let l1_locked = run_l1_rules_triage(&override_draft, &workspaces, None);
         assert!(
-            l1_locked
-                .action_items
-                .first()
-                .is_some_and(|it| it.contains("taskflow 软件开发") && !it.contains("magicPlatform")),
-            "locked workspace action item must cite locked workspace: {:?}",
+            l1_locked.action_items.is_empty(),
+            "L1 triage must not emit synthetic system action_items: {:?}",
             l1_locked.action_items
+        );
+        assert!(
+            l1_locked
+                .organized_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("taskflow 软件开发") && !s.contains("magicPlatform")),
+            "locked workspace summary must cite locked workspace: {:?}",
+            l1_locked.organized_summary
         );
 
         // 7. Unlocked explicit `#taskflow` (0.97) must outrank L2 0.99 guess on another workspace.
@@ -4877,6 +5013,170 @@ mod tests {
             rules_v.summary.contains("open_items=1"),
             "unexpected rules summary: {}",
             rules_v.summary
+        );
+    }
+
+    #[test]
+    fn l1_no_synthetic_action_items_and_human_confirmation_open_items_do_not_auto_followup() {
+        let workspaces = vec![mk_ws(
+            "WS-20261208-30A0A3",
+            "taskflow 软件开发",
+            vec!["taskflow"],
+            vec!["rust"],
+        )];
+
+        // 1. L1 triage with locked workspace and attachments leaves action_items empty and moves notes into summary.
+        let mut draft_with_att = mk_draft("核对任务执行完后为什么输出原始 JSON");
+        draft_with_att.matched_workspace_id = Some("WS-20261208-30A0A3".into());
+        draft_with_att.user_locked_fields = vec!["matched_workspace_id".into()];
+        draft_with_att
+            .attachments
+            .push(taskflow_proto::DraftAttachment {
+                attachment_id: "ATT-1".into(),
+                draft_id: draft_with_att.draft_id.clone(),
+                original_filename: "shot.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: 123,
+                sha256: "abc".into(),
+                handover_status: taskflow_proto::AttachmentHandoverStatus::ControlLocal,
+                handover_workspace_id: None,
+                handover_rel_path: None,
+                handover_commit_sha: None,
+                created_at: String::new(),
+            });
+        let l1_att = run_l1_rules_triage(&draft_with_att, &workspaces, None);
+        assert!(l1_att.action_items.is_empty());
+        assert!(
+            l1_att
+                .organized_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("已绑定目标工作区「taskflow 软件开发」")
+                    && s.contains("正式分派时同步交接附件至 drafts/"))
+        );
+
+        // 2. Legacy synthetic L1 hints in draft.action_items are stripped from bounded review prompts and rules review.
+        let mut legacy_draft = mk_draft("核对原因");
+        legacy_draft.action_items = vec![
+            "已绑定目标工作区「taskflow 软件开发」，可直接确认分派执行".into(),
+            "正式分派时同步交接附件至目标工作区 drafts/DRF-20261212-EC4D02/".into(),
+            "核对根因并给出方案".into(),
+        ];
+        legacy_draft.action_items_done = vec![false, false, false];
+
+        let confirm_harvest = taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-1".into()),
+            goal_alignment: Some("PASS".into()),
+            summary: "已完成根因定位并输出修复方案".into(),
+            deliverables: taskflow_proto::TurnHarvestDeliverables::default(),
+            verification: vec!["Read-only source audit".into()],
+            open_items: vec![
+                "待用户确认是否实施前端收割块自动折叠剥离 + 后端契约/容错解析修复方案".into(),
+            ],
+            source_kind: "STRUCTURED_BLOCK".into(),
+        };
+        let mut item = TaskItem {
+            item_id: "ITM-C".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(
+                json!({"response_preview": "已完成根因核对并等待用户确认方案。"}),
+            ),
+            turn_harvest: Some(confirm_harvest.clone()),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+
+        let bounded = build_bounded_review_user_prompt(&legacy_draft, &item, None);
+        let bounded_val: Value = serde_json::from_str(&bounded).unwrap();
+        let prompt_actions = bounded_val
+            .pointer("/action_items")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(prompt_actions.len(), 1);
+        assert_eq!(
+            prompt_actions[0].get("item").and_then(Value::as_str),
+            Some("核对根因并给出方案")
+        );
+
+        // 3. PASS harvest with Chinese & English human-confirmation open_items passes without false follow-up.
+        let rules_zh = run_rules_execution_review_with_evidence(&legacy_draft, &item, None);
+        assert!(
+            rules_zh.passed,
+            "expected human confirmation to pass rules review: {rules_zh:?}"
+        );
+        assert!(rules_zh.summary.contains("待人工确认"));
+
+        let llm_pass = json!({
+            "passed": true,
+            "missing_points": [],
+            "summary": "排查已完成，待人工确认后实施。",
+            "followup_instruction": null
+        });
+        let llm_zh =
+            parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&confirm_harvest))
+                .unwrap();
+        assert!(llm_zh.passed);
+
+        let en_confirm_harvest = taskflow_proto::TurnHarvestRecord {
+            open_items: vec!["Awaiting human sign-off on migration approach".into()],
+            ..confirm_harvest.clone()
+        };
+        item.turn_harvest = Some(en_confirm_harvest.clone());
+        let rules_en = run_rules_execution_review_with_evidence(&legacy_draft, &item, None);
+        assert!(rules_en.passed);
+        let llm_en =
+            parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&en_confirm_harvest))
+                .unwrap();
+        assert!(llm_en.passed);
+        assert!(llm_en.summary.contains("待人工确认"));
+
+        // 4. Mixed open_items (human confirmation + real execution gap) STILL triggers hard veto on the real gap only.
+        let mixed_harvest = taskflow_proto::TurnHarvestRecord {
+            open_items: vec!["待用户确认发布".into(), "补齐 E2E 回归测试".into()],
+            ..confirm_harvest.clone()
+        };
+        item.turn_harvest = Some(mixed_harvest.clone());
+        let rules_mixed = run_rules_execution_review_with_evidence(&legacy_draft, &item, None);
+        assert!(!rules_mixed.passed);
+        assert_eq!(
+            rules_mixed.missing_points,
+            vec!["补齐 E2E 回归测试".to_string()]
+        );
+        let llm_mixed =
+            parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&mixed_harvest)).unwrap();
+        assert!(!llm_mixed.passed);
+        assert_eq!(
+            llm_mixed.missing_points,
+            vec!["补齐 E2E 回归测试".to_string()]
+        );
+
+        // 5. PARTIAL / BLOCKED STILL triggers hard veto even if open_items only asks for user confirmation.
+        let partial_confirm = taskflow_proto::TurnHarvestRecord {
+            goal_alignment: Some("PARTIAL".into()),
+            open_items: vec!["待用户确认".into()],
+            ..confirm_harvest
+        };
+        item.turn_harvest = Some(partial_confirm.clone());
+        assert!(!run_rules_execution_review_with_evidence(&legacy_draft, &item, None).passed);
+        assert!(
+            !parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&partial_confirm))
+                .unwrap()
+                .passed
         );
     }
 }

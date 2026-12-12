@@ -8587,12 +8587,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     assert!(
-        override_l1
-            .action_items
-            .first()
-            .is_some_and(|it| it.contains(&ws_a.name) && !it.contains(&ws_b.name)),
-        "L1 action items for locked override must point to ws_a: {:?}",
+        override_l1.action_items.is_empty(),
+        "L1 triage must not emit synthetic system action items: {:?}",
         override_l1.action_items
+    );
+    assert!(
+        override_l1
+            .organized_summary
+            .as_deref()
+            .is_some_and(|s| s.contains(&ws_a.name) && !s.contains(&ws_b.name)),
+        "L1 summary for locked override must point to ws_a: {:?}",
+        override_l1.organized_summary
     );
     client
         .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
