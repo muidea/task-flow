@@ -1367,10 +1367,7 @@ impl TaskFlowRepo {
             let has_metadata_drift = report
                 .metadata_version
                 .is_some_and(|reported_mv| reported_mv < db_metadata_version);
-            if !matches!(
-                status.as_str(),
-                "UNBOUND" | "PAUSED" | "COMPLETED" | "MIGRATING"
-            ) && has_metadata_drift
+            if !matches!(status.as_str(), "UNBOUND" | "PAUSED" | "MIGRATING") && has_metadata_drift
             {
                 metadata_drift_workspace_ids.push(report.workspace_id.clone());
             }
@@ -6646,6 +6643,7 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
     for p in &manifest.tier2_index_files {
         validate_safe_rel_path(p, "context_manifest.tier2_index_files")?;
     }
+    let mut seen_feature_keys = std::collections::HashSet::new();
     for entry in &manifest.feature_context_map {
         if entry.feature_key.trim().is_empty() {
             return Err(TaskFlowError::InvalidRequest(
@@ -6653,6 +6651,13 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
             ));
         }
         validate_manifest_string(&entry.feature_key, "context_manifest.feature_key")?;
+        let norm_key = entry.feature_key.trim().to_ascii_lowercase();
+        if !seen_feature_keys.insert(norm_key) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest duplicate feature_key '{}'",
+                entry.feature_key.trim()
+            )));
+        }
         if entry.match_keywords.len() > MAX_FEATURE_ITEMS {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "context_manifest match_keywords exceeds {MAX_FEATURE_ITEMS} entries"

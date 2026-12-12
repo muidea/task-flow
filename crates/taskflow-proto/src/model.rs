@@ -1417,6 +1417,10 @@ pub struct WorkspaceRuntimeStateFile {
     pub process_data_store: Option<ProcessDataStoreConfig>,
     #[serde(default)]
     pub runtime_seq: u64,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default)]
+    pub metadata_version: Option<i64>,
     pub status: WorkspaceStatus,
     pub saved_at: String,
 }

@@ -1024,6 +1024,7 @@ async fn activate_on_target(
         preferred_item_id,
     )
     .await;
+    let active_item_id = active_item.as_ref().map(|i| i.item_id.clone());
 
     let source_branch = if updated_order.from_epoch > 0 {
         Some(format!(
@@ -1195,6 +1196,21 @@ async fn activate_on_target(
                         act_resp.checked_out_data_sha.as_deref(),
                         act_resp.data_repo_dirty_count,
                         act_resp.data_disk_used_mb,
+                    )
+                    .await;
+            }
+            if let (Some(iid), Some(data_sha)) = (
+                active_item_id.as_deref(),
+                act_resp
+                    .checked_out_data_sha
+                    .as_deref()
+                    .or(ws_after.data_repo_head_sha.as_deref()),
+            ) {
+                let _ = lease
+                    .sync_draft_dispatched_data_sha_on_first_start(
+                        &ws_after.workspace_id,
+                        iid,
+                        data_sha,
                     )
                     .await;
             }

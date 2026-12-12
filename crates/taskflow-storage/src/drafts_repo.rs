@@ -5530,12 +5530,53 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
+
+    pub async fn sync_draft_dispatched_data_sha_on_first_start(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        data_sha: &str,
+    ) -> TaskFlowResult<u64> {
+        let Some(clean_sha) = normalize_git_commit_sha_opt(Some(data_sha)) else {
+            return Ok(0);
+        };
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_data_repo_head_sha = ?
+            WHERE dispatched_workspace_id = ?
+              AND dispatched_item_id = ?
+              AND status = 'DISPATCHED'
+              AND (
+                (dispatched_data_repo_head_sha IS NULL OR TRIM(dispatched_data_repo_head_sha) = '')
+                OR (
+                  followup_count = 0
+                  AND EXISTS (
+                    SELECT 1 FROM task_items ti
+                    WHERE ti.item_id = draft_entries.dispatched_item_id
+                      AND ti.workspace_id = draft_entries.dispatched_workspace_id
+                      AND ti.started_at IS NULL
+                  )
+                )
+              )
+            "#,
+        )
+        .bind(&clean_sha)
+        .bind(workspace_id)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
 }
 
 fn normalize_git_commit_sha_opt(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_string)
+        .map(|s| s.to_ascii_lowercase())
 }
 
 async fn apply_mark_draft_dispatched_tx(

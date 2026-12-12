@@ -1571,10 +1571,7 @@ pub(crate) async fn push_workspace_metadata_sync(
     };
     if matches!(
         ws.status,
-        WorkspaceStatus::Unbound
-            | WorkspaceStatus::Paused
-            | WorkspaceStatus::Completed
-            | WorkspaceStatus::Migrating
+        WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
     ) || ws.current_epoch <= 0
     {
         return false;
@@ -1585,7 +1582,7 @@ pub(crate) async fn push_workspace_metadata_sync(
     let Ok(node) = repo.get_node(node_id).await else {
         return false;
     };
-    if node.node.admin_status != NodeAdminStatus::Online
+    if node.node.admin_status == NodeAdminStatus::Offline
         || node.node.health_status != NodeHealthStatus::Healthy
         || node.node.endpoint.trim().is_empty()
         || node.node.endpoint.starts_with("sim://")
@@ -2297,6 +2294,8 @@ pub(crate) async fn fetch_live_workspace_git_status(
         data_expected_branch,
         include_diff_stat: q.include_diff_stat,
         base_sha: q.base_sha.clone(),
+        workspace_base_sha: q.workspace_base_sha.clone(),
+        data_base_sha: q.data_base_sha.clone(),
     };
 
     let url_path = format!("/agent/v1/workspaces/{}/git-status", ws.workspace_id);
@@ -4647,6 +4646,7 @@ async fn get_workspace_harvest_audit(
                 force: false,
                 include_diff_stat: true,
                 base_sha: None,
+                ..Default::default()
             },
             Duration::from_secs(3),
         )
@@ -6466,6 +6466,16 @@ pub(crate) async fn execute_prepared_workspace_turn(
             }
         }
 
+        if let Some(ref data_sha) = ws.data_repo_head_sha {
+            let _ = lease
+                .backfill_draft_dispatched_data_sha_if_missing(
+                    &ws.workspace_id,
+                    &item.item_id,
+                    data_sha,
+                )
+                .await;
+        }
+
         let marked_running = lease
             .mark_session_idle_item_running(&ws_id, &item.item_id)
             .await
@@ -6774,6 +6784,15 @@ async fn fallback_execute_acp_turn(
         ))
         .into());
     };
+    if let Some(ref data_sha) = ws.data_repo_head_sha {
+        let _ = lease
+            .backfill_draft_dispatched_data_sha_if_missing(
+                &ws.workspace_id,
+                &updated_item.item_id,
+                data_sha,
+            )
+            .await;
+    }
     let nv = lease.get_node(nid).await?;
     let ep = nv.node.endpoint.trim_end_matches('/');
     let exec_url = format!("{ep}/agent/v1/workspaces/{}/items/execute", ws.workspace_id);

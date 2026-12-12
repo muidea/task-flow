@@ -11707,7 +11707,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
 #[tokio::test]
 async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_sha() {
-    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
     use taskflow_proto::{
         ActivateWorkspaceRequest, ActivateWorkspaceResponse, CreateNodeRequest, DataRepoSyncPolicy,
         DraftSource, DraftStatus, FeatureContextEntry, HostedWorkspaceReport, NodeHeartbeatRequest,
@@ -11725,6 +11725,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
     let client = no_proxy_client();
 
     let agent_mv = Arc::new(AtomicI64::new(1));
+    let sync_calls = Arc::new(AtomicUsize::new(0));
     let fail_first_sync = Arc::new(AtomicBool::new(true));
     let synced_goal: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let synced_manifest_feat: Arc<std::sync::Mutex<Option<String>>> =
@@ -11734,6 +11735,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let rep_act = Arc::clone(&reports);
     let mv_sync = Arc::clone(&agent_mv);
+    let calls_sync = Arc::clone(&sync_calls);
     let fail_sync = Arc::clone(&fail_first_sync);
     let goal_sync = Arc::clone(&synced_goal);
     let feat_sync = Arc::clone(&synced_manifest_feat);
@@ -11798,10 +11800,12 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
                 move |axum::extract::Path(ws_id): axum::extract::Path<String>,
                       Json(req): Json<SyncWorkspaceMetadataRequest>| {
                     let fail = Arc::clone(&fail_sync);
+                    let calls = Arc::clone(&calls_sync);
                     let mv = Arc::clone(&mv_sync);
                     let g = Arc::clone(&goal_sync);
                     let f = Arc::clone(&feat_sync);
                     async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
                         if fail.swap(false, Ordering::SeqCst) {
                             return (
                                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -11831,7 +11835,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         );
     let agent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent_addr = agent_listener.local_addr().unwrap();
-    let _agent_srv = tokio::spawn(async move {
+    let agent_srv = tokio::spawn(async move {
         let _ = axum::serve(agent_listener, mock_agent).await;
     });
 
@@ -12011,6 +12015,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert_eq!(agent_mv.load(Ordering::SeqCst), 2);
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         synced_goal.lock().unwrap().as_deref(),
         Some("catchup goal v2")
@@ -12020,6 +12025,32 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         Some("catchup-feat")
     );
 
+    // Converged heartbeat reporting metadata_version=2 must NOT trigger additional /metadata/sync calls.
+    let mut converged_report = reports.lock().unwrap()[0].clone();
+    converged_report.metadata_version = Some(2);
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/nodes/mock-node-mv/heartbeat"
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&NodeHeartbeatRequest {
+            report_seq: 11,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 100_000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![converged_report],
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+
+    agent_srv.abort();
     shutdown_app(ctrl_h).await;
 
     // Part B: Real Agent + clean committed $DATA change + LLM_API auto_review receives base_sha & diff_stat_summary!
@@ -12077,19 +12108,23 @@ for line in sys.stdin:
         sid = params.get("sessionId")
         data_dir = os.environ.get("TASKFLOW_DATA_DIR")
         os.makedirs(os.path.join(data_dir, "src"), exist_ok=True)
-        with open(os.path.join(data_dir, "src", "committed_feature.rs"), "w", encoding="utf-8") as f:
-            f.write("pub fn feature_ok() -> bool { true }\n")
         subprocess.run(["git", "-C", data_dir, "config", "user.name", "Worker"], check=True)
         subprocess.run(["git", "-C", data_dir, "config", "user.email", "w@localhost"], check=True)
+        with open(os.path.join(data_dir, "src", "alpha_impl.rs"), "w", encoding="utf-8") as f:
+            f.write("pub fn alpha_ok() -> bool { true }\n")
         subprocess.run(["git", "-C", data_dir, "add", "-A"], check=True)
-        subprocess.run(["git", "-C", data_dir, "commit", "-m", "feat: add committed_feature"], check=True)
+        subprocess.run(["git", "-C", data_dir, "commit", "-m", "feat: add module one"], check=True)
+        with open(os.path.join(data_dir, "src", "beta_impl.rs"), "w", encoding="utf-8") as f:
+            f.write("pub fn beta_ok() -> bool { true }\n")
+        subprocess.run(["git", "-C", data_dir, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", data_dir, "commit", "-m", "feat: add module two"], check=True)
         sha = subprocess.check_output(["git", "-C", data_dir, "rev-parse", "--short", "HEAD"], text=True).strip()
         reply = (
-            "已完成代码修改并干净提交。\n\n"
+            "已完成两项模块实现并干净提交。\n\n"
             "```taskflow-harvest\n"
             + json.dumps({
                 "goal_alignment": "PASS",
-                "summary": "已新增 committed_feature.rs 并干净提交至主线",
+                "summary": "已新增两项 PDS 模块并干净提交至主线",
                 "deliverables": {"data_repo_commit": sha},
                 "verification": ["git status clean"],
                 "open_items": []
@@ -12158,7 +12193,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             }
         }),
     );
-    let _llm_srv = tokio::spawn(async move {
+    let llm_srv = tokio::spawn(async move {
         let _ = axum::serve(llm_listener, llm_app).await;
     });
 
@@ -12307,7 +12342,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .post(format!("{ctrl_url_b}/api/v1/drafts"))
         .bearer_auth(adm_b)
         .json(&CreateDraftRequest {
-            raw_content: "Implement committed_feature.rs cleanly".into(),
+            raw_content: "Implement multi-commit PDS modules cleanly".into(),
             source: Some(DraftSource::WebQuick),
             title: Some("Committed Data Diff Test".into()),
             domain: Some(DraftDomain::Work),
@@ -12398,31 +12433,32 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         gs_clean.data_repo.dirty_count, 0,
         "working tree must be completely clean after ACP commit"
     );
+    assert!(
+        gs_clean.data_repo.head_sha.is_some(),
+        "data_repo.head_sha must be populated"
+    );
+    assert_ne!(
+        gs_clean.data_repo.head_sha.as_deref(),
+        Some(initial_data_sha.as_str()),
+        "data_repo.head_sha must advance after ACP commits"
+    );
 
     let review_json = captured_review_prompt
         .lock()
         .unwrap()
         .clone()
         .expect("LLM auto_review must have been invoked");
+    let parsed_review: Value =
+        serde_json::from_str(&review_json).expect("auto_review user prompt must be valid JSON");
+    let stat_summary = parsed_review["data_repo_diff_stat_summary"]
+        .as_str()
+        .expect("data_repo_diff_stat_summary must be populated string when dirty=0");
     assert!(
-        review_json.contains("committed_feature.rs"),
-        "LLM auto_review diff_stat_summary must contain committed_feature.rs via dispatched_data_repo_head_sha base_sha even when dirty=0: {review_json}"
+        stat_summary.contains("alpha_impl.rs") && stat_summary.contains("beta_impl.rs"),
+        "multi-commit diff_stat_summary must contain BOTH alpha_impl.rs and beta_impl.rs (proving dispatched_data_repo_head_sha base_sha is used instead of git show -n 1 HEAD): {stat_summary}"
     );
-    let _det_check: WorkspaceDetailResponse = client
-        .get(format!(
-            "{ctrl_url_b}/api/v1/workspaces/{}",
-            ws_b.workspace_id
-        ))
-        .bearer_auth(adm_b)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
 
+    llm_srv.abort();
     shutdown_app(agent_h_b).await;
     shutdown_app(ctrl_h_b).await;
 }

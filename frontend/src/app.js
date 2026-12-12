@@ -186,6 +186,12 @@ const state = {
   patchWsId: null,
   patchCtxFeatures: [],
   patchInitialContextManifestJson: '',
+  patchInitialReanchorDeltaBytes: 131072,
+  patchInitialReanchorKbText: '128',
+  patchInitialTier0Text: '',
+  patchInitialTier0List: [],
+  patchInitialTier2Text: '',
+  patchInitialTier2List: [],
   openRowMenuWsId: null,
   confirmCallback: null,
   _applyingRoute: false,
@@ -375,6 +381,16 @@ function closeModal(id) {
   } else if (id === 'patch-workspace-modal') {
     state.patchCtxFeatures = [];
     state.patchInitialContextManifestJson = '';
+    state.patchInitialReanchorDeltaBytes = 131072;
+    state.patchInitialReanchorKbText = '';
+    state.patchInitialTier0Text = '';
+    state.patchInitialTier0List = [];
+    state.patchInitialTier2Text = '';
+    state.patchInitialTier2List = [];
+    const listEl = document.getElementById('pm-ctx-features-list');
+    if (listEl) listEl.innerHTML = '';
+    const detailsEl = document.getElementById('pm-ctx-manifest-details');
+    if (detailsEl) detailsEl.open = false;
     const inp = document.getElementById('pm-pds-cred');
     if (inp) {
       inp.value = '';
@@ -1250,16 +1266,37 @@ const DEFAULT_TIER2_INDEX_FILES = [
 const MAX_MANIFEST_FILES_PER_TIER = 32;
 const MAX_MANIFEST_FEATURE_ENTRIES = 64;
 const MAX_MANIFEST_FEATURE_ITEMS = 16;
+const MAX_MANIFEST_REANCHOR_TURNS = 4294967295;
+const MAX_MANIFEST_REANCHOR_KB = 9007199254740;
+const MANIFEST_CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
+
+function unicodeCharLen(raw) {
+  return Array.from(String(raw ?? '')).length;
+}
+
+function isSafeManifestString(raw) {
+  const s = String(raw ?? '');
+  if (MANIFEST_CTRL_RE.test(s)) return false;
+  const trimmed = s.trim();
+  return Boolean(trimmed) && unicodeCharLen(trimmed) <= 256;
+}
 
 function isSafeManifestRelPath(raw) {
   const s = String(raw ?? '');
-  if (/[\x00-\x1f\x7f]/.test(s)) return false;
+  if (MANIFEST_CTRL_RE.test(s)) return false;
   const trimmed = s.trim();
-  if (!trimmed || trimmed.length > 256) return false;
+  if (!trimmed || unicodeCharLen(trimmed) > 256) return false;
   const norm = trimmed.replace(/\\/g, '/');
-  if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) return false;
+  if (norm.startsWith('/') || Array.from(norm)[1] === ':') return false;
   if (norm.split('/').some(seg => seg === '..')) return false;
   return true;
+}
+
+function formatReanchorBytesAsKb(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n % 1024 === 0) return String(n / 1024);
+  return String(Number((n / 1024).toFixed(3)));
 }
 
 function splitManifestLines(str) {
@@ -1314,14 +1351,29 @@ function contextManifestFeatureDraftRowsFromDom() {
   const listEl = document.getElementById('pm-ctx-features-list');
   const domRows = Array.from(listEl?.querySelectorAll?.('[data-ctx-feature-row]') || []);
   if (domRows.length > 0) {
-    return domRows.map(row => ({
-      feature_key: String(row.querySelector('[data-ctx-field="feature_key"]')?.value || ''),
-      match_keywords: splitCsv(row.querySelector('[data-ctx-field="match_keywords"]')?.value),
-      spec_files: splitCsv(row.querySelector('[data-ctx-field="spec_files"]')?.value),
-      test_commands: splitManifestLines(
-        row.querySelector('[data-ctx-field="test_commands"]')?.value
-      ),
-    }));
+    return domRows.map((row, idx) => {
+      const prev = Array.isArray(state.patchCtxFeatures) ? state.patchCtxFeatures[idx] : null;
+      const rawKw = String(row.querySelector('[data-ctx-field="match_keywords"]')?.value ?? '');
+      const rawSp = String(row.querySelector('[data-ctx-field="spec_files"]')?.value ?? '');
+      const kwPreserved =
+        prev && typeof prev._origKwText === 'string' && rawKw === prev._origKwText;
+      const spPreserved =
+        prev && typeof prev._origSpecsText === 'string' && rawSp === prev._origSpecsText;
+      return {
+        feature_key: String(row.querySelector('[data-ctx-field="feature_key"]')?.value || ''),
+        match_keywords: kwPreserved ? [...(prev._origKwList || [])] : splitCsv(rawKw),
+        spec_files: spPreserved ? [...(prev._origSpecsList || [])] : splitCsv(rawSp),
+        test_commands: splitManifestLines(
+          row.querySelector('[data-ctx-field="test_commands"]')?.value
+        ),
+        ...(prev && typeof prev._origKwText === 'string'
+          ? { _origKwText: prev._origKwText, _origKwList: [...(prev._origKwList || [])] }
+          : {}),
+        ...(prev && typeof prev._origSpecsText === 'string'
+          ? { _origSpecsText: prev._origSpecsText, _origSpecsList: [...(prev._origSpecsList || [])] }
+          : {}),
+      };
+    });
   }
   return (Array.isArray(state.patchCtxFeatures) ? state.patchCtxFeatures : []).map(r => ({
     feature_key: String(r?.feature_key || ''),
@@ -1330,6 +1382,12 @@ function contextManifestFeatureDraftRowsFromDom() {
     test_commands: Array.isArray(r?.test_commands)
       ? [...r.test_commands]
       : splitManifestLines(r?.test_commands),
+    ...(typeof r?._origKwText === 'string'
+      ? { _origKwText: r._origKwText, _origKwList: [...(r._origKwList || [])] }
+      : {}),
+    ...(typeof r?._origSpecsText === 'string'
+      ? { _origSpecsText: r._origSpecsText, _origSpecsList: [...(r._origSpecsList || [])] }
+      : {}),
   }));
 }
 
@@ -1371,14 +1429,26 @@ function renderContextManifestFeatureRows() {
 
 function populateContextManifestForm(ws) {
   const norm = normalizeContextManifest(ws?.context_manifest);
+  const tier0Text = norm.tier0_charter_files.join(', ');
   const tier0El = document.getElementById('pm-ctx-tier0');
-  if (tier0El) tier0El.value = norm.tier0_charter_files.join(', ');
+  if (tier0El) tier0El.value = tier0Text;
+  state.patchInitialTier0Text = tier0Text;
+  state.patchInitialTier0List = [...norm.tier0_charter_files];
+
+  const tier2Text = norm.tier2_index_files.join(', ');
   const tier2El = document.getElementById('pm-ctx-tier2');
-  if (tier2El) tier2El.value = norm.tier2_index_files.join(', ');
+  if (tier2El) tier2El.value = tier2Text;
+  state.patchInitialTier2Text = tier2Text;
+  state.patchInitialTier2List = [...norm.tier2_index_files];
+
   const turnsEl = document.getElementById('pm-ctx-reanchor-turns');
   if (turnsEl) turnsEl.value = String(norm.reanchor_turn_interval);
+  const kbText = formatReanchorBytesAsKb(norm.reanchor_delta_bytes);
   const kbEl = document.getElementById('pm-ctx-reanchor-kb');
-  if (kbEl) kbEl.value = String(Math.round(norm.reanchor_delta_bytes / 1024));
+  if (kbEl) kbEl.value = kbText;
+  state.patchInitialReanchorDeltaBytes = norm.reanchor_delta_bytes;
+  state.patchInitialReanchorKbText = kbText;
+
   const verEl = document.getElementById('pm-ctx-meta-ver-badge');
   if (verEl) verEl.textContent = `v${Number(ws?.metadata_version || 1)}`;
   const detailsEl = document.getElementById('pm-ctx-manifest-details');
@@ -1388,44 +1458,95 @@ function populateContextManifestForm(ws) {
     match_keywords: [...e.match_keywords],
     spec_files: [...e.spec_files],
     test_commands: [...e.test_commands],
+    _origKwText: e.match_keywords.join(', '),
+    _origKwList: [...e.match_keywords],
+    _origSpecsText: e.spec_files.join(', '),
+    _origSpecsList: [...e.spec_files],
   }));
   renderContextManifestFeatureRows();
   return JSON.stringify(norm);
 }
 
 function readContextManifestForm() {
-  const tier0 = splitCsv(document.getElementById('pm-ctx-tier0')?.value);
-  const tier2 = splitCsv(document.getElementById('pm-ctx-tier2')?.value);
+  const rawTier0Val = String(document.getElementById('pm-ctx-tier0')?.value ?? '');
+  const tier0 =
+    rawTier0Val === state.patchInitialTier0Text
+      ? [...state.patchInitialTier0List]
+      : splitCsv(rawTier0Val);
+  const rawTier2Val = String(document.getElementById('pm-ctx-tier2')?.value ?? '');
+  const tier2 =
+    rawTier2Val === state.patchInitialTier2Text
+      ? [...state.patchInitialTier2List]
+      : splitCsv(rawTier2Val);
   if (tier0.length > MAX_MANIFEST_FILES_PER_TIER) {
-    return { ok: false, error: `T0 核心宪法文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项` };
+    return {
+      ok: false,
+      error: `T0 核心宪法文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项`,
+      focusId: 'pm-ctx-tier0',
+    };
   }
   if (tier2.length > MAX_MANIFEST_FILES_PER_TIER) {
-    return { ok: false, error: `T2 活跃记忆索引文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项` };
+    return {
+      ok: false,
+      error: `T2 活跃记忆索引文档不能超过 ${MAX_MANIFEST_FILES_PER_TIER} 项`,
+      focusId: 'pm-ctx-tier2',
+    };
   }
   for (const p of tier0) {
     if (!isSafeManifestRelPath(p)) {
-      return { ok: false, error: `T0 文档路径不合法或存在越界风险：${p}` };
+      return {
+        ok: false,
+        error: `T0 文档路径不合法或存在越界风险：${p}`,
+        focusId: 'pm-ctx-tier0',
+      };
     }
   }
   for (const p of tier2) {
     if (!isSafeManifestRelPath(p)) {
-      return { ok: false, error: `T2 文档路径不合法或存在越界风险：${p}` };
+      return {
+        ok: false,
+        error: `T2 文档路径不合法或存在越界风险：${p}`,
+        focusId: 'pm-ctx-tier2',
+      };
     }
   }
 
-  const rawTurns = document.getElementById('pm-ctx-reanchor-turns')?.value ?? '10';
-  const turns = Number(rawTurns);
-  if (!Number.isFinite(turns) || turns < 0) {
-    return { ok: false, error: '重锚轮次间隔必须为大于等于 0 的数字' };
+  const rawTurnsStr = String(document.getElementById('pm-ctx-reanchor-turns')?.value ?? '').trim();
+  const turns = rawTurnsStr ? Number(rawTurnsStr) : NaN;
+  if (!rawTurnsStr || !Number.isInteger(turns) || turns < 0 || turns > MAX_MANIFEST_REANCHOR_TURNS) {
+    return {
+      ok: false,
+      error: `重锚轮次间隔必须为 0 至 ${MAX_MANIFEST_REANCHOR_TURNS} 的整数`,
+      focusId: 'pm-ctx-reanchor-turns',
+    };
   }
-  const rawKb = document.getElementById('pm-ctx-reanchor-kb')?.value ?? '128';
-  const kb = Number(rawKb);
-  if (!Number.isFinite(kb) || kb < 0) {
-    return { ok: false, error: '重锚日志增量阈值（KiB）必须为大于等于 0 的数字' };
+
+  const rawKbStr = String(document.getElementById('pm-ctx-reanchor-kb')?.value ?? '').trim();
+  if (!rawKbStr) {
+    return {
+      ok: false,
+      error: '重锚日志增量阈值（KiB）不能为空，请填写 0 或正整数',
+      focusId: 'pm-ctx-reanchor-kb',
+    };
+  }
+  let reanchorDeltaBytes;
+  if (rawKbStr === state.patchInitialReanchorKbText) {
+    reanchorDeltaBytes = state.patchInitialReanchorDeltaBytes;
+  } else {
+    const kb = Number(rawKbStr);
+    if (!Number.isInteger(kb) || kb < 0 || kb > MAX_MANIFEST_REANCHOR_KB) {
+      return {
+        ok: false,
+        error: `重锚日志增量阈值（KiB）必须为 0 至 ${MAX_MANIFEST_REANCHOR_KB} 的整数`,
+        focusId: 'pm-ctx-reanchor-kb',
+      };
+    }
+    reanchorDeltaBytes = kb * 1024;
   }
 
   const rawRows = contextManifestFeatureDraftRowsFromDom();
   const featureContextMap = [];
+  const seenKeys = new Set();
   for (const row of rawRows) {
     const key = String(row.feature_key || '').trim();
     const kws = (row.match_keywords || []).map(s => String(s || '').trim()).filter(Boolean);
@@ -1437,9 +1558,14 @@ function readContextManifestForm() {
     if (!key) {
       return { ok: false, error: '特性映射行中 feature_key 不能为空' };
     }
-    if (key.length > 256 || /[\x00-\x1f\x7f]/.test(key)) {
-      return { ok: false, error: `特性标识格式非法：${key}` };
+    if (!isSafeManifestString(key)) {
+      return { ok: false, error: `特性标识格式非法或过长：${key}` };
     }
+    const normKey = key.toLowerCase();
+    if (seenKeys.has(normKey)) {
+      return { ok: false, error: `特性映射存在重复 feature_key：${key}` };
+    }
+    seenKeys.add(normKey);
     if (
       kws.length > MAX_MANIFEST_FEATURE_ITEMS ||
       specs.length > MAX_MANIFEST_FEATURE_ITEMS ||
@@ -1451,7 +1577,7 @@ function readContextManifestForm() {
       };
     }
     for (const kw of kws) {
-      if (kw.length > 256 || /[\x00-\x1f\x7f]/.test(kw)) {
+      if (!isSafeManifestString(kw)) {
         return { ok: false, error: `特性 ${key} 关键词格式非法或过长` };
       }
     }
@@ -1461,7 +1587,7 @@ function readContextManifestForm() {
       }
     }
     for (const cmd of cmds) {
-      if (cmd.length > 256 || /[\x00-\x1f\x7f]/.test(cmd)) {
+      if (!isSafeManifestString(cmd)) {
         return { ok: false, error: `特性 ${key} 测试命令格式非法或过长` };
       }
     }
@@ -1485,8 +1611,8 @@ function readContextManifestForm() {
       tier0_charter_files: tier0,
       tier2_index_files: tier2,
       feature_context_map: featureContextMap,
-      reanchor_turn_interval: Math.floor(turns),
-      reanchor_delta_bytes: Math.floor(kb) * 1024,
+      reanchor_turn_interval: turns,
+      reanchor_delta_bytes: reanchorDeltaBytes,
     },
   };
 }
@@ -10972,23 +11098,36 @@ document.getElementById('pm-ctx-add-feature-btn')?.addEventListener('click', () 
 });
 document.getElementById('pm-ctx-features-list')?.addEventListener('input', e => {
   const target = e.target;
-  const idx = Number(target?.getAttribute?.('data-ctx-idx'));
+  const rawIdx = target?.getAttribute?.('data-ctx-idx');
+  if (rawIdx === null || rawIdx === undefined || String(rawIdx).trim() === '') return;
+  const idx = Number(rawIdx);
   const field = target?.getAttribute?.('data-ctx-field');
-  if (!Number.isInteger(idx) || idx < 0 || !state.patchCtxFeatures[idx] || !field) return;
+  const entry = Number.isInteger(idx) && idx >= 0 ? state.patchCtxFeatures[idx] : null;
+  if (!entry || !field) return;
   if (field === 'feature_key') {
-    state.patchCtxFeatures[idx].feature_key = String(target.value || '');
+    entry.feature_key = String(target.value || '');
   } else if (field === 'match_keywords') {
-    state.patchCtxFeatures[idx].match_keywords = splitCsv(target.value);
+    const val = String(target.value || '');
+    entry.match_keywords =
+      typeof entry._origKwText === 'string' && val === entry._origKwText
+        ? [...(entry._origKwList || [])]
+        : splitCsv(val);
   } else if (field === 'spec_files') {
-    state.patchCtxFeatures[idx].spec_files = splitCsv(target.value);
+    const val = String(target.value || '');
+    entry.spec_files =
+      typeof entry._origSpecsText === 'string' && val === entry._origSpecsText
+        ? [...(entry._origSpecsList || [])]
+        : splitCsv(val);
   } else if (field === 'test_commands') {
-    state.patchCtxFeatures[idx].test_commands = splitManifestLines(target.value);
+    entry.test_commands = splitManifestLines(target.value);
   }
 });
 document.getElementById('pm-ctx-features-list')?.addEventListener('click', e => {
   const btn = e.target?.closest?.('[data-ctx-remove-feature]');
   if (!btn) return;
-  const idx = Number(btn.getAttribute('data-ctx-remove-feature'));
+  const rawIdx = btn.getAttribute('data-ctx-remove-feature');
+  if (rawIdx === null || rawIdx === undefined || String(rawIdx).trim() === '') return;
+  const idx = Number(rawIdx);
   const rows = contextManifestFeatureDraftRowsFromDom();
   if (Number.isInteger(idx) && idx >= 0 && idx < rows.length) {
     rows.splice(idx, 1);
@@ -11066,7 +11205,12 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     : (document.getElementById('pm-acp-thought-level')?.value.trim() ?? '');
   const ctxFormRes = readContextManifestForm();
   if (!ctxFormRes.ok) {
+    const detailsEl = document.getElementById('pm-ctx-manifest-details');
+    if (detailsEl) detailsEl.open = true;
     toast(ctxFormRes.error, true);
+    if (ctxFormRes.focusId) {
+      document.getElementById(ctxFormRes.focusId)?.focus?.();
+    }
     return;
   }
   const ctxChanged =

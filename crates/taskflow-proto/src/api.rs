@@ -1118,6 +1118,10 @@ pub struct WorkspaceGitStatusQuery {
     pub include_diff_stat: bool,
     #[serde(default)]
     pub base_sha: Option<String>,
+    #[serde(default)]
+    pub workspace_base_sha: Option<String>,
+    #[serde(default)]
+    pub data_base_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -4012,7 +4012,10 @@ impl GitWorkspaceService {
                     git_repo_url_for_auth: req.workspace_git_repo_url.clone(),
                     scoped_git_token: req.workspace_scoped_git_token.clone(),
                     include_diff_stat: req.include_diff_stat,
-                    base_sha: req.base_sha.clone(),
+                    base_sha: req
+                        .workspace_base_sha
+                        .clone()
+                        .or_else(|| req.base_sha.clone()),
                 };
                 self.inspect_repo_git_status(&ws_dir, &opts).await
             } else {
@@ -4042,7 +4045,7 @@ impl GitWorkspaceService {
                             git_repo_url_for_auth: Some(pds.git_repo_url.clone()),
                             scoped_git_token: pds.credential_ref.clone(),
                             include_diff_stat: req.include_diff_stat,
-                            base_sha: req.base_sha.clone(),
+                            base_sha: req.data_base_sha.clone().or_else(|| req.base_sha.clone()),
                         };
                         self.inspect_repo_git_status(&data_dir, &opts).await
                     }
@@ -9890,6 +9893,102 @@ mod tests {
         assert!(
             stat.contains("dirty_wip.rs"),
             "missing dirty WIP file in diff_stat: {stat}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_workspace_git_status_uses_per_repo_base_shas_without_cross_contamination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_id = "WS-SPLIT-SHA";
+        let ws_dir = tmp.path().join("workspaces").join(ws_id);
+        let data_dir = tmp.path().join(".workdata").join(ws_id);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let git_in = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_in(&ws_dir, &["init", "-b", "main"]);
+        git_in(&ws_dir, &["config", "user.name", "Tester"]);
+        git_in(&ws_dir, &["config", "user.email", "t@localhost"]);
+        std::fs::write(ws_dir.join("README.md"), "# Init\n").unwrap();
+        git_in(&ws_dir, &["add", "README.md"]);
+        git_in(&ws_dir, &["commit", "-m", "ws init"]);
+        let ws_base_sha = git_in(&ws_dir, &["rev-parse", "HEAD"]);
+
+        git_in(&data_dir, &["init", "-b", "main"]);
+        git_in(&data_dir, &["config", "user.name", "Tester"]);
+        git_in(&data_dir, &["config", "user.email", "t@localhost"]);
+        std::fs::write(data_dir.join("lib.rs"), "pub fn init() {}\n").unwrap();
+        git_in(&data_dir, &["add", "lib.rs"]);
+        git_in(&data_dir, &["commit", "-m", "data init"]);
+        let data_base_sha = git_in(&data_dir, &["rev-parse", "HEAD"]);
+
+        // Modify & cleanly commit ONLY workspace repo; data repo remains clean at data_base_sha.
+        std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+        std::fs::write(ws_dir.join("artifacts/doc_only.md"), "updated spec\n").unwrap();
+        git_in(&ws_dir, &["add", "-A"]);
+        git_in(&ws_dir, &["commit", "-m", "docs: add doc_only"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let resp = svc
+            .inspect_workspace_git_status(&AgentWorkspaceGitStatusRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: taskflow_proto::GitStatusScopeFilter::All,
+                refresh_remote: false,
+                force: false,
+                workspace_git_repo_url: None,
+                workspace_base_ref: Some("main".into()),
+                workspace_expected_branch: Some("main".into()),
+                workspace_scoped_git_token: None,
+                process_data_store: Some(taskflow_proto::ProcessDataStoreConfig {
+                    enabled: true,
+                    git_repo_url: "https://example.com/data.git".into(),
+                    base_ref: "main".into(),
+                    work_branch: Some("main".into()),
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                    required_disk_mb: 0,
+                    storage_tags: vec![],
+                    clone_depth: None,
+                    credential_ref: None,
+                }),
+                data_expected_branch: Some("main".into()),
+                include_diff_stat: true,
+                base_sha: None,
+                workspace_base_sha: Some(ws_base_sha),
+                data_base_sha: Some(data_base_sha),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            resp.data_repo.diff_stat_summary.is_none(),
+            "unchanged data repo must NOT fall back to git show -n 1 HEAD when data_base_sha == HEAD: {:?}",
+            resp.data_repo.diff_stat_summary
+        );
+        let ws_stat = resp
+            .workspace_repo
+            .diff_stat_summary
+            .expect("workspace repo must produce diff_stat against workspace_base_sha");
+        assert!(
+            ws_stat.contains("doc_only.md"),
+            "missing doc_only.md in workspace diff_stat: {ws_stat}"
         );
     }
 }

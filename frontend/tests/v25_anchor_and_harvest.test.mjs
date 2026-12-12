@@ -43,6 +43,57 @@ function createV25ConsoleHarness(apiOverrides = {}) {
     };
   }
 
+  function unescapeHtmlEntities(s) {
+    return String(s || '')
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+  }
+
+  function parseCtxFeatureRows(htmlStr) {
+    const blocks = String(htmlStr || '').split(/(?=<div\s+data-ctx-feature-row=")/g);
+    const rows = [];
+    for (const block of blocks) {
+      const rm = /data-ctx-feature-row="(\d+)"/.exec(block);
+      if (!rm) continue;
+      const idx = rm[1];
+      const fields = {};
+      const inputRe = /<input[^>]*data-ctx-field="([^"]+)"[^>]*value="([^"]*)"[^>]*>/g;
+      let m;
+      while ((m = inputRe.exec(block)) !== null) {
+        const inp = createEl('input');
+        inp.setAttribute('data-ctx-idx', idx);
+        inp.setAttribute('data-ctx-field', m[1]);
+        inp.value = unescapeHtmlEntities(m[2]);
+        fields[m[1]] = inp;
+      }
+      const taRe = /<textarea[^>]*data-ctx-field="([^"]+)"[^>]*>([\s\S]*?)<\/textarea>/g;
+      while ((m = taRe.exec(block)) !== null) {
+        const ta = createEl('textarea');
+        ta.setAttribute('data-ctx-idx', idx);
+        ta.setAttribute('data-ctx-field', m[1]);
+        ta.value = unescapeHtmlEntities(m[2]);
+        fields[m[1]] = ta;
+      }
+      const removeBtn = createEl('button');
+      removeBtn.setAttribute('data-ctx-remove-feature', idx);
+      removeBtn.closest = sel => (sel === '[data-ctx-remove-feature]' ? removeBtn : null);
+      const rowEl = createEl('div');
+      rowEl.setAttribute('data-ctx-feature-row', idx);
+      rowEl._fields = fields;
+      rowEl._removeBtn = removeBtn;
+      rowEl.querySelector = sel => {
+        const fm = /^\[data-ctx-field="([^"]+)"\]$/.exec(sel);
+        return fm ? fields[fm[1]] || null : null;
+      };
+      rowEl.querySelectorAll = sel => (sel === '[data-ctx-remove-feature]' ? [removeBtn] : []);
+      rows.push(rowEl);
+    }
+    return rows;
+  }
+
   function createEl(tagName = 'div', id = '') {
     const el = {
       tagName: String(tagName).toUpperCase(),
@@ -56,10 +107,16 @@ function createV25ConsoleHarness(apiOverrides = {}) {
       checked: false,
       disabled: false,
       children: [],
+      _ctxRows: [],
       _innerHTML: '',
       _textContent: '',
       get innerHTML() { return this._innerHTML; },
-      set innerHTML(v) { this._innerHTML = String(v ?? ''); },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        if (this.id === 'pm-ctx-features-list') {
+          this._ctxRows = parseCtxFeatureRows(this._innerHTML);
+        }
+      },
       get textContent() { return this._textContent; },
       set textContent(v) { this._textContent = String(v ?? ''); },
       appendChild(child) {
@@ -85,8 +142,18 @@ function createV25ConsoleHarness(apiOverrides = {}) {
       },
       closest() { return null; },
       contains() { return false; },
-      querySelector() { return null; },
-      querySelectorAll() { return []; },
+      querySelector(sel) {
+        if (this.id === 'pm-ctx-features-list' && sel === '[data-ctx-feature-row]') {
+          return this._ctxRows[0] || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (this.id === 'pm-ctx-features-list' && sel === '[data-ctx-feature-row]') {
+          return this._ctxRows;
+        }
+        return [];
+      },
     };
     el.classList = makeClassList(el);
     return el;
@@ -737,9 +804,71 @@ test('patch workspace context_manifest form populates, detects unchanged vs chan
       ],
     },
   };
-  app.state.allWorkspaces = [wsExisting];
-  app.openPatchWorkspaceModal('WS-CTX-1');
+  // 1) ws.context_manifest == null unchanged save must omit context_manifest
+  const wsNull = {
+    workspace_id: 'WS-CTX-NULL',
+    name: 'Null Manifest',
+    priority: 'P2',
+    common_goal: 'Default goal',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 1,
+    context_manifest: null,
+  };
+  app.state.allWorkspaces = [wsExisting, wsNull];
+  app.openPatchWorkspaceModal('WS-CTX-NULL');
+  const form = domById.get('patch-workspace-form');
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, 1);
+  assert.equal('context_manifest' in patchCalls[0].payload, false);
 
+  // 2) Non-1024-multiple reanchor_delta_bytes (e.g. 40000 and 256) must NOT corrupt or toggle ctxChanged on unrelated save
+  const wsOddBytes = {
+    ...wsExisting,
+    workspace_id: 'WS-CTX-ODD',
+    context_manifest: {
+      tier0_charter_files: ['artifacts/charter.md'],
+      tier2_index_files: ['README.md'],
+      reanchor_turn_interval: 10,
+      reanchor_delta_bytes: 256,
+      feature_context_map: [
+        {
+          feature_key: 'comma-kw',
+          match_keywords: ['alpha, beta', 'gamma'],
+          spec_files: ['docs/spec.md'],
+          test_commands: ['cargo test --features a,b'],
+        },
+      ],
+    },
+  };
+  app.state.allWorkspaces = [wsExisting, wsNull, wsOddBytes];
+  app.openPatchWorkspaceModal('WS-CTX-ODD');
+  assert.equal(domById.get('pm-ctx-reanchor-kb').value, '0.25');
+  assert.equal(app.readContextManifestForm().manifest.reanchor_delta_bytes, 256);
+  domById.get('pm-name').value = 'Renamed Only';
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, 2);
+  assert.equal('context_manifest' in patchCalls[1].payload, false);
+
+  const ws40k = {
+    ...wsOddBytes,
+    workspace_id: 'WS-CTX-40K',
+    context_manifest: { ...wsOddBytes.context_manifest, reanchor_delta_bytes: 40000 },
+  };
+  app.state.allWorkspaces = [wsExisting, wsNull, wsOddBytes, ws40k];
+  app.openPatchWorkspaceModal('WS-CTX-40K');
+  assert.equal(domById.get('pm-ctx-reanchor-kb').value, '39.063');
+  assert.equal(app.readContextManifestForm().manifest.reanchor_delta_bytes, 40000);
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, 3);
+  assert.equal('context_manifest' in patchCalls[2].payload, false);
+
+  // 3) Re-open WS-CTX-1, test unchanged skip, then real DOM row edits + add/remove delegation
+  app.openPatchWorkspaceModal('WS-CTX-1');
   assert.equal(domById.get('pm-ctx-meta-ver-badge').textContent, 'v4');
   assert.equal(domById.get('pm-ctx-tier0').value, 'artifacts/charter.md');
   assert.equal(domById.get('pm-ctx-tier2').value, 'README.md, artifacts/checklist.md');
@@ -747,45 +876,125 @@ test('patch workspace context_manifest form populates, detects unchanged vs chan
   assert.equal(domById.get('pm-ctx-reanchor-kb').value, '256');
   assert.ok(domById.get('pm-ctx-features-list').innerHTML.includes('console-ui'));
 
-  // 1) Unchanged context_manifest must NOT be sent on submit
-  const form = domById.get('patch-workspace-form');
   form.dispatchEvent({ type: 'submit' });
   await new Promise(r => setTimeout(r, 10));
-  assert.equal(patchCalls.length, 1);
-  assert.equal('context_manifest' in patchCalls[0].payload, false);
+  assert.equal(patchCalls.length, 4);
+  assert.equal('context_manifest' in patchCalls[3].payload, false);
 
-  // 2) Re-open, add feature & edit fields -> context_manifest must be sent with exact bytes conversion
   app.openPatchWorkspaceModal('WS-CTX-1');
   domById.get('pm-ctx-reanchor-turns').value = '8';
   domById.get('pm-ctx-reanchor-kb').value = '128';
+  const listEl = domById.get('pm-ctx-features-list');
+  // Edit row 0 keyword via real DOM input + add row 1 + add row 2 + remove row 1 via delegated click
+  const row0Before = listEl.querySelectorAll('[data-ctx-feature-row]')[0];
+  const row0Cmds = row0Before.querySelector('[data-ctx-field="test_commands"]');
+  row0Cmds.value = 'node frontend/tests/run.mjs --grep a,b';
+  listEl.dispatchEvent({ type: 'input', target: row0Cmds });
+
   domById.get('pm-ctx-add-feature-btn').dispatchEvent({ type: 'click' });
-  app.state.patchCtxFeatures[1].feature_key = 'harvest-audit';
-  app.state.patchCtxFeatures[1].match_keywords = ['harvest', 'audit'];
-  app.state.patchCtxFeatures[1].spec_files = ['docs/design_v2.5_goal_alignment_and_turn_harvest.md'];
-  app.state.patchCtxFeatures[1].test_commands = ['cargo test e2e_v25'];
+  domById.get('pm-ctx-add-feature-btn').dispatchEvent({ type: 'click' });
+  const rowsMid = listEl.querySelectorAll('[data-ctx-feature-row]');
+  assert.equal(rowsMid.length, 3);
+  const row2Key = rowsMid[2].querySelector('[data-ctx-field="feature_key"]');
+  const row2Kw = rowsMid[2].querySelector('[data-ctx-field="match_keywords"]');
+  const row2Spec = rowsMid[2].querySelector('[data-ctx-field="spec_files"]');
+  const row2Cmd = rowsMid[2].querySelector('[data-ctx-field="test_commands"]');
+  row2Key.value = 'harvest-audit';
+  row2Kw.value = 'harvest, audit';
+  row2Spec.value = 'docs/design_v2.5_goal_alignment_and_turn_harvest.md';
+  row2Cmd.value = 'cargo test e2e_v25 --features f1,f2\ncargo fmt --check';
+  // Remove blank middle row (idx 1) via click delegation; row 0 unsaved DOM edit & row 2 must survive
+  listEl.dispatchEvent({ type: 'click', target: rowsMid[1]._removeBtn });
+  assert.equal(listEl.querySelectorAll('[data-ctx-feature-row]').length, 2);
 
   form.dispatchEvent({ type: 'submit' });
   await new Promise(r => setTimeout(r, 10));
-  assert.equal(patchCalls.length, 2);
-  const sentManifest = patchCalls[1].payload.context_manifest;
+  assert.equal(patchCalls.length, 5);
+  const sentManifest = patchCalls[4].payload.context_manifest;
   assert.ok(sentManifest, 'expected context_manifest when edited');
   assert.equal(sentManifest.reanchor_turn_interval, 8);
   assert.equal(sentManifest.reanchor_delta_bytes, 131072);
   assert.equal(sentManifest.feature_context_map.length, 2);
+  assert.deepEqual(Array.from(sentManifest.feature_context_map[0].test_commands), [
+    'node frontend/tests/run.mjs --grep a,b',
+  ]);
   assert.equal(sentManifest.feature_context_map[1].feature_key, 'harvest-audit');
+  assert.deepEqual(Array.from(sentManifest.feature_context_map[1].test_commands), [
+    'cargo test e2e_v25 --features f1,f2',
+    'cargo fmt --check',
+  ]);
 
-  // 3) Invalid path traversal must block submit and emit error toast
+  // 4) Validation checks: empty turns/kb auto-opens <details>, decimal/overflow/dup key/C1/colon/traversal
   app.openPatchWorkspaceModal('WS-CTX-1');
-  domById.get('pm-ctx-tier0').value = '../secrets/key.md';
-  const beforeInvalidCalls = patchCalls.length;
+  const detailsEl = domById.get('pm-ctx-manifest-details');
+  assert.equal(detailsEl.open, false);
+  domById.get('pm-ctx-reanchor-turns').value = '';
+  const callsBeforeErr = patchCalls.length;
   form.dispatchEvent({ type: 'submit' });
   await new Promise(r => setTimeout(r, 10));
-  assert.equal(patchCalls.length, beforeInvalidCalls);
+  assert.equal(patchCalls.length, callsBeforeErr);
+  assert.equal(detailsEl.open, true);
+
+  app.openPatchWorkspaceModal('WS-CTX-1');
+  domById.get('pm-ctx-reanchor-kb').value = '';
+  assert.equal(app.readContextManifestForm().ok, false);
+  domById.get('pm-ctx-reanchor-kb').value = '1.5';
+  assert.equal(app.readContextManifestForm().ok, false);
+  domById.get('pm-ctx-reanchor-kb').value = '128';
+  domById.get('pm-ctx-reanchor-turns').value = '5000000000';
+  assert.equal(app.readContextManifestForm().ok, false);
+  domById.get('pm-ctx-reanchor-turns').value = '10';
+
+  domById.get('pm-ctx-tier0').value = '1:foo.md';
+  assert.equal(app.readContextManifestForm().ok, false);
+  domById.get('pm-ctx-tier0').value = '../secrets/key.md';
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, callsBeforeErr);
   assert.ok(toasts.some(t => t.isError && t.msg.includes('不合法')));
 
-  // 4) Unsafe feature spec_files (/etc/passwd) must also fail validation
+  // Unsafe feature spec_files (/etc/passwd), C1 control char, and duplicate feature_key
   domById.get('pm-ctx-tier0').value = 'artifacts/charter.md';
-  app.state.patchCtxFeatures[0].spec_files = ['/etc/passwd'];
-  const badRes = app.readContextManifestForm();
-  assert.equal(badRes.ok, false);
+  const curRows = listEl.querySelectorAll('[data-ctx-feature-row]');
+  curRows[0].querySelector('[data-ctx-field="spec_files"]').value = '/etc/passwd';
+  assert.equal(app.readContextManifestForm().ok, false);
+  curRows[0].querySelector('[data-ctx-field="spec_files"]').value = 'artifacts/console.md';
+  curRows[0].querySelector('[data-ctx-field="match_keywords"]').value = 'bad\x85ctrl';
+  assert.equal(app.readContextManifestForm().ok, false);
+  curRows[0].querySelector('[data-ctx-field="match_keywords"]').value = 'console';
+  domById.get('pm-ctx-add-feature-btn').dispatchEvent({ type: 'click' });
+  const dupRows = listEl.querySelectorAll('[data-ctx-feature-row]');
+  dupRows[1].querySelector('[data-ctx-field="feature_key"]').value = 'CONSOLE-UI';
+  assert.equal(app.readContextManifestForm().ok, false);
+
+  // 5) XSS escaping when rendering unsafe feature_key + clearing entire manifest to []
+  app.openPatchWorkspaceModal('WS-CTX-1');
+  app.state.patchCtxFeatures = [
+    { feature_key: '"><img src=x onerror=alert(1)>', match_keywords: [], spec_files: [], test_commands: [] },
+  ];
+  app.populateContextManifestForm({
+    ...wsExisting,
+    context_manifest: { ...wsExisting.context_manifest, feature_context_map: app.state.patchCtxFeatures },
+  });
+  assert.ok(!listEl.innerHTML.includes('<img src=x'));
+  assert.ok(listEl.innerHTML.includes('&lt;img'));
+
+  listEl.dispatchEvent({ type: 'click', target: listEl.querySelectorAll('[data-ctx-feature-row]')[0]._removeBtn });
+  domById.get('pm-ctx-tier0').value = '';
+  domById.get('pm-ctx-tier2').value = '';
+  form.dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(patchCalls.length, callsBeforeErr + 1);
+  const clearedManifest = patchCalls[patchCalls.length - 1].payload.context_manifest;
+  assert.deepEqual(Array.from(clearedManifest.tier0_charter_files), []);
+  assert.deepEqual(Array.from(clearedManifest.tier2_index_files), []);
+  assert.deepEqual(Array.from(clearedManifest.feature_context_map), []);
+
+  // 6) closeModal('patch-workspace-modal') resets DOM and state cleanly
+  app.openPatchWorkspaceModal('WS-CTX-1');
+  domById.get('pm-ctx-manifest-details').open = true;
+  app.closeModal('patch-workspace-modal');
+  assert.equal(app.state.patchCtxFeatures.length, 0);
+  assert.equal(listEl.innerHTML, '');
+  assert.equal(domById.get('pm-ctx-manifest-details').open, false);
 });

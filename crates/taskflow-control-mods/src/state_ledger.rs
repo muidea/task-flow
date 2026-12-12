@@ -1792,7 +1792,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     }
     if let Some(ref data_sha) = ws.data_repo_head_sha {
         let _ = lease
-            .backfill_draft_dispatched_data_sha_if_missing(workspace_id, &item.item_id, data_sha)
+            .sync_draft_dispatched_data_sha_on_first_start(workspace_id, &item.item_id, data_sha)
             .await;
     }
     let req = ExecuteWorkspaceItemRequest {
@@ -2062,6 +2062,21 @@ pub(crate) async fn reactivate_fenced_workspace(
                         )
                         .await;
                 }
+                if let (Some(iid), Some(data_sha)) = (
+                    active_item_id.as_deref(),
+                    act_resp
+                        .checked_out_data_sha
+                        .as_deref()
+                        .or(ws.data_repo_head_sha.as_deref()),
+                ) {
+                    let _ = lease
+                        .backfill_draft_dispatched_data_sha_if_missing(
+                            &ws.workspace_id,
+                            iid,
+                            data_sha,
+                        )
+                        .await;
+                }
                 tracing::info!(
                     workspace_id = %workspace_id,
                     epoch = act_resp.epoch,
@@ -2203,15 +2218,20 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             && !node.node.endpoint.starts_with("sim://")
             && let Some(gh) = git_handle
         {
+            let sanitize_sha = |raw: Option<&str>| -> Option<String> {
+                raw.map(str::trim)
+                    .filter(|s| {
+                        (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .map(|s| s.to_ascii_lowercase())
+            };
             let pds_enabled = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
-            let review_base_sha = if pds_enabled {
-                draft.dispatched_data_repo_head_sha.as_deref()
+            let ws_review_base_sha = sanitize_sha(draft.dispatched_commit_sha.as_deref());
+            let data_review_base_sha = if pds_enabled {
+                sanitize_sha(draft.dispatched_data_repo_head_sha.as_deref())
             } else {
-                draft.dispatched_commit_sha.as_deref()
-            }
-            .map(str::trim)
-            .filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_string);
+                None
+            };
             crate::control_http::fetch_live_workspace_git_status(
                 repo_handle,
                 gh,
@@ -2229,16 +2249,26 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                     },
                     force: false,
                     include_diff_stat: true,
-                    base_sha: review_base_sha,
+                    base_sha: None,
+                    workspace_base_sha: ws_review_base_sha,
+                    data_base_sha: data_review_base_sha,
                 },
-                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(6),
             )
             .await
             .ok()
             .and_then(|res| {
-                res.data_repo
-                    .diff_stat_summary
-                    .or(res.workspace_repo.diff_stat_summary)
+                match (
+                    res.data_repo.diff_stat_summary,
+                    res.workspace_repo.diff_stat_summary,
+                ) {
+                    (Some(d), Some(w)) => {
+                        Some(format!("[Data Repo]\n{d}\n\n[Workspace Repo]\n{w}"))
+                    }
+                    (Some(d), None) => Some(d),
+                    (None, Some(w)) => Some(w),
+                    (None, None) => None,
+                }
             })
         } else {
             None

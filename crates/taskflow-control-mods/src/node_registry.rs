@@ -225,8 +225,7 @@ impl Module for NodeRegistryModule {
         let http = self.http.clone();
         let cfg = self.config.clone();
         let git_handle = self.git_handle.clone();
-        let metadata_sync_inflight =
-            Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        let metadata_sync_tracker = Arc::new(std::sync::Mutex::new(MetadataSyncTracker::default()));
         let target = ComponentRef::module("node-registry");
         Ok(Some(HandlerRegistration::Partitioned {
             shards: NonZeroUsize::new(16).expect("non-zero"),
@@ -237,7 +236,7 @@ impl Module for NodeRegistryModule {
                     tasks: tasks.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
-                    metadata_sync_inflight: metadata_sync_inflight.clone(),
+                    metadata_sync_tracker: metadata_sync_tracker.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
             subscriptions: vec![
@@ -249,13 +248,55 @@ impl Module for NodeRegistryModule {
     }
 }
 
+#[derive(Default)]
+struct MetadataSyncTracker {
+    inflight: std::collections::HashSet<String>,
+    backoff: std::collections::HashMap<String, (std::time::Instant, u32)>,
+}
+
+struct MetadataSyncInflightGuard {
+    tracker: Arc<std::sync::Mutex<MetadataSyncTracker>>,
+    ws_id: String,
+    succeeded: Option<bool>,
+}
+
+impl MetadataSyncInflightGuard {
+    fn new(tracker: Arc<std::sync::Mutex<MetadataSyncTracker>>, ws_id: String) -> Self {
+        Self {
+            tracker,
+            ws_id,
+            succeeded: None,
+        }
+    }
+}
+
+impl Drop for MetadataSyncInflightGuard {
+    fn drop(&mut self) {
+        let mut g = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        g.inflight.remove(&self.ws_id);
+        if self.succeeded == Some(true) {
+            g.backoff.remove(&self.ws_id);
+        } else {
+            let failures = g
+                .backoff
+                .get(&self.ws_id)
+                .map(|(_, f)| f.saturating_add(1))
+                .unwrap_or(1);
+            let cooldown_secs = std::cmp::min(30u64, 2u64 << failures.min(4));
+            let retry_at =
+                std::time::Instant::now() + std::time::Duration::from_secs(cooldown_secs);
+            g.backoff.insert(self.ws_id.clone(), (retry_at, failures));
+        }
+    }
+}
+
 struct NodeRegistryHandler {
     repo_handle: ServiceHandle<TaskFlowRepo>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
     http: reqwest::Client,
     config: NodeRegistryConfig,
-    metadata_sync_inflight: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    metadata_sync_tracker: Arc<std::sync::Mutex<MetadataSyncTracker>>,
 }
 
 #[async_trait]
@@ -480,38 +521,51 @@ impl SerialHandler for NodeRegistryHandler {
                                 .iter()
                                 .cloned()
                                 .collect();
-                            let inflight = self.metadata_sync_inflight.clone();
-                            let repo_handle = self.repo_handle.clone();
-                            let http = self.http.clone();
-                            let cluster_token = self.config.cluster_token.clone();
-                            let _ = self.tasks.spawn(move |_cancel| async move {
-                                let mut to_sync = Vec::new();
-                                {
-                                    let mut guard = inflight.lock().await;
-                                    for ws_id in candidates {
-                                        if guard.insert(ws_id.clone()) {
-                                            to_sync.push(ws_id);
-                                        }
+                            let now_inst = std::time::Instant::now();
+                            let mut to_sync = Vec::new();
+                            {
+                                let mut g = self
+                                    .metadata_sync_tracker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                for ws_id in candidates {
+                                    if g.inflight.contains(&ws_id) {
+                                        continue;
+                                    }
+                                    if g.backoff
+                                        .get(&ws_id)
+                                        .is_some_and(|(retry_at, _)| now_inst < *retry_at)
+                                    {
+                                        continue;
+                                    }
+                                    if g.inflight.insert(ws_id.clone()) {
+                                        to_sync.push(ws_id);
                                     }
                                 }
-                                if to_sync.is_empty() {
-                                    return Ok(());
-                                }
-                                let lease_opt = repo_handle.acquire().ok();
-                                for ws_id in to_sync {
-                                    if let Some(ref lease) = lease_opt {
-                                        let _ = crate::control_http::push_workspace_metadata_sync(
-                                            lease,
+                            }
+                            for ws_id in to_sync {
+                                let guard = MetadataSyncInflightGuard::new(
+                                    self.metadata_sync_tracker.clone(),
+                                    ws_id.clone(),
+                                );
+                                let repo_handle = self.repo_handle.clone();
+                                let http = self.http.clone();
+                                let cluster_token = self.config.cluster_token.clone();
+                                let _ = self.tasks.spawn(move |_cancel| async move {
+                                    let mut guard = guard;
+                                    if let Ok(lease) = repo_handle.acquire() {
+                                        let ok = crate::control_http::push_workspace_metadata_sync(
+                                            &lease,
                                             &http,
                                             &cluster_token,
                                             &ws_id,
                                         )
                                         .await;
+                                        guard.succeeded = Some(ok);
                                     }
-                                    inflight.lock().await.remove(&ws_id);
-                                }
-                                Ok(())
-                            });
+                                    Ok(())
+                                });
+                            }
                         }
                         reply_result(Ok(outcome.response))
                     }

@@ -733,6 +733,8 @@ impl HostedWorkspaceRuntime {
                 safe
             }),
             runtime_seq: self.runtime_seq,
+            context_manifest: Some(self.context_manifest.clone()),
+            metadata_version: Some(self.metadata_version),
             status: self.status,
             saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         }
@@ -5208,8 +5210,17 @@ async fn recover_workspace_after_restart(
                 .map(|c| c.retention_policy.clone())
                 .unwrap_or_default()
         }),
-        context_manifest: recovered_context_manifest.unwrap_or_default(),
-        metadata_version: recovered_metadata_version.unwrap_or(1).max(1),
+        context_manifest: if confirmed_by_control {
+            recovered_context_manifest.unwrap_or_default()
+        } else {
+            rec.context_manifest.clone().unwrap_or_default()
+        },
+        metadata_version: if confirmed_by_control {
+            recovered_metadata_version.unwrap_or(1).max(1)
+        } else {
+            // Force catch-up /metadata/sync on first heartbeat once Control reconnects.
+            0
+        },
         pending_goal_anchor_refresh: false,
         session_anchor_cursors: HashMap::new(),
         default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
@@ -6020,25 +6031,35 @@ fn compute_t0_fingerprint(
     format!("{:x}", h.finalize())
 }
 
-fn match_feature_contexts<'a>(
+fn match_feature_contexts_weighted<'a>(
     manifest: &'a WorkspaceContextManifest,
-    haystack: &str,
+    primary_haystack: &str,
+    secondary_haystack: &str,
 ) -> Vec<&'a FeatureContextEntry> {
-    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_primary = primary_haystack.to_ascii_lowercase();
+    let lower_secondary = secondary_haystack.to_ascii_lowercase();
     let mut scored: Vec<(usize, usize, &FeatureContextEntry)> = manifest
         .feature_context_map
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
             let mut score = 0usize;
-            if !entry.feature_key.trim().is_empty()
-                && lower_hay.contains(&entry.feature_key.trim().to_ascii_lowercase())
-            {
-                score += 2;
+            let key = entry.feature_key.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                if lower_primary.contains(&key) {
+                    score += 6;
+                } else if lower_secondary.contains(&key) {
+                    score += 2;
+                }
             }
             for kw in &entry.match_keywords {
                 let k = kw.trim().to_ascii_lowercase();
-                if !k.is_empty() && lower_hay.contains(&k) {
+                if k.is_empty() {
+                    continue;
+                }
+                if lower_primary.contains(&k) {
+                    score += 3;
+                } else if lower_secondary.contains(&k) {
                     score += 1;
                 }
             }
@@ -6046,58 +6067,91 @@ fn match_feature_contexts<'a>(
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().take(2).map(|(_, _, e)| e).collect()
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, entry) in scored {
+        let norm_key = entry.feature_key.trim().to_ascii_lowercase();
+        if seen_keys.insert(norm_key) {
+            out.push(entry);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn is_valid_safe_ws_segment(seg: &str, prefix: &str, max_len: usize) -> bool {
     let s = seg.trim();
-    s.starts_with(prefix)
+    s.len() > prefix.len()
+        && s.starts_with(prefix)
         && s.len() <= max_len
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn read_safe_ws_text_file(workspace_dir: &Path, rel: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+
     let canon_root = std::fs::canonicalize(workspace_dir).ok()?;
     let candidate = workspace_dir.join(rel);
     let canon_cand = std::fs::canonicalize(&candidate).ok()?;
-    if !canon_cand.starts_with(&canon_root) {
+    let rel_canon = canon_cand.strip_prefix(&canon_root).ok()?;
+    // Guard against in-repo symlinks targeting runtime internals (.git / .taskflow).
+    if rel_canon.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(os)
+                if os
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(".git")
+                        || s.eq_ignore_ascii_case(".taskflow"))
+        )
+    }) {
         return None;
     }
-    let meta = std::fs::metadata(&canon_cand).ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
+    let file = std::fs::File::open(&canon_cand).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    std::fs::read_to_string(&canon_cand).ok()
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn read_subsession_brief_excerpt(
     workspace_dir: &Path,
     session_key: &str,
     max_chars: usize,
-) -> Option<String> {
-    let clean_key = session_key.trim();
-    if !is_valid_safe_ws_segment(clean_key, "sub-", 64) {
+) -> Option<(String, String)> {
+    let clean_lower = session_key.trim().to_ascii_lowercase();
+    if !is_valid_safe_ws_segment(&clean_lower, "sub-", 64) {
         return None;
     }
-    let rel = Path::new("subsessions").join(clean_key).join("BRIEF.md");
-    let raw = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024)?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(clip_chars_budget(trimmed, max_chars))
+    let upper_dir = format!("SUB-{}", clean_lower[4..].to_ascii_uppercase());
+    let candidates = [upper_dir, clean_lower];
+    for dir_name in candidates {
+        let rel = Path::new("subsessions").join(&dir_name).join("BRIEF.md");
+        if let Some(raw) = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some((
+                    format!("subsessions/{dir_name}/BRIEF.md"),
+                    clip_chars_budget(trimmed, max_chars),
+                ));
+            }
+        }
     }
+    None
 }
 
-fn read_draft_md_context_excerpt(
-    workspace_dir: &Path,
-    draft_id: Option<&str>,
-    max_chars: usize,
-) -> Option<String> {
-    let did = draft_id
-        .map(str::trim)
-        .filter(|s| is_valid_safe_ws_segment(s, "DRF-", 48))?;
+fn normalize_draft_id_upper(draft_id: Option<&str>) -> Option<String> {
+    let upper = draft_id.map(str::trim)?.to_ascii_uppercase();
+    is_valid_safe_ws_segment(&upper, "DRF-", 48).then_some(upper)
+}
+
+fn read_draft_md_header(workspace_dir: &Path, draft_id: Option<&str>) -> Option<String> {
+    let did = normalize_draft_id_upper(draft_id)?;
     let rel = Path::new("drafts").join(did).join("DRAFT.md");
     let raw = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024)?;
     let header_part = raw
@@ -6105,28 +6159,10 @@ fn read_draft_md_context_excerpt(
         .next()
         .unwrap_or("")
         .trim();
-    if header_part.is_empty() {
-        None
-    } else {
-        Some(clip_chars_budget(header_part, max_chars))
-    }
+    (!header_part.is_empty()).then(|| header_part.to_string())
 }
 
-fn read_first_unchecked_items(
-    workspace_dir: &Path,
-    draft_id: Option<&str>,
-    max_items: usize,
-) -> Vec<String> {
-    let Some(did) = draft_id
-        .map(str::trim)
-        .filter(|s| is_valid_safe_ws_segment(s, "DRF-", 48))
-    else {
-        return Vec::new();
-    };
-    let rel = Path::new("drafts").join(did).join("DRAFT.md");
-    let Some(raw) = read_safe_ws_text_file(workspace_dir, &rel, 256 * 1024) else {
-        return Vec::new();
-    };
+fn extract_first_unchecked_items_from_text(raw: &str, max_items: usize) -> Vec<String> {
     let mut items = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -6220,19 +6256,30 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
     };
     let t0_line = clip_chars_budget(&t0_raw, T0_BUDGET);
 
+    let brief_info = read_subsession_brief_excerpt(inp.workspace_dir, inp.session_key, 8192);
     let draft_id = extract_draft_id_from_text(inp.prompt_text)
-        .or_else(|| extract_draft_id_from_text(inp.item_name));
-    let brief_excerpt = read_subsession_brief_excerpt(inp.workspace_dir, inp.session_key, 8192);
-    let draft_excerpt = read_draft_md_context_excerpt(inp.workspace_dir, draft_id.as_deref(), 4096);
-    let haystack = format!(
-        "{}\n{}\n{}\n{}\n{}",
+        .or_else(|| extract_draft_id_from_text(inp.item_name))
+        .or_else(|| {
+            brief_info
+                .as_ref()
+                .and_then(|(_, b)| extract_draft_id_from_text(b))
+        })
+        .and_then(|d| normalize_draft_id_upper(Some(&d)));
+    let draft_header = read_draft_md_header(inp.workspace_dir, draft_id.as_deref());
+    let draft_excerpt = draft_header.as_deref().map(|h| clip_chars_budget(h, 4096));
+    let primary_haystack = format!(
+        "{}\n{}\n{}",
         inp.item_name,
         inp.prompt_text,
         draft_id.as_deref().unwrap_or(""),
-        brief_excerpt.as_deref().unwrap_or(""),
+    );
+    let secondary_haystack = format!(
+        "{}\n{}",
+        brief_info.as_ref().map(|(_, b)| b.as_str()).unwrap_or(""),
         draft_excerpt.as_deref().unwrap_or(""),
     );
-    let matched = match_feature_contexts(inp.manifest, &haystack);
+    let matched =
+        match_feature_contexts_weighted(inp.manifest, &primary_haystack, &secondary_haystack);
     let feat_desc = if matched.is_empty() {
         "-".to_string()
     } else {
@@ -6257,16 +6304,27 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
     } else {
         guards.join("; ")
     };
-    let unchecked = read_first_unchecked_items(inp.workspace_dir, draft_id.as_deref(), 3);
+    let unchecked = draft_header
+        .as_deref()
+        .map(|h| extract_first_unchecked_items_from_text(h, 3))
+        .unwrap_or_default();
     let accept_desc = if unchecked.is_empty() {
         "-".to_string()
     } else {
         unchecked.join("; ")
     };
-    let scope_focus = if inp.session_key.starts_with("sub-") {
-        format!(" brief=subsessions/{}/BRIEF.md", inp.session_key)
+    let scope_focus = if let Some((ref rel, _)) = brief_info {
+        format!(" brief={rel}")
     } else {
-        String::new()
+        let lower_key = inp.session_key.trim().to_ascii_lowercase();
+        if is_valid_safe_ws_segment(&lower_key, "sub-", 64) {
+            format!(
+                " brief=subsessions/SUB-{}/BRIEF.md",
+                lower_key[4..].to_ascii_uppercase()
+            )
+        } else {
+            String::new()
+        }
     };
     let t1_raw = format!(
         "[T1 Scope (Weight 80)] task={} item={} draft={}{} | Features: {} | Guard: {} | Accept: {}",
@@ -7312,16 +7370,123 @@ fn extract_turn_harvest(
     }
 }
 
-fn is_substantive_t2_delivery(harvest: &TurnHarvestRecord) -> bool {
+fn is_real_harvest_token(raw: &str) -> bool {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "none"
+            | "n/a"
+            | "na"
+            | "null"
+            | "nil"
+            | "-"
+            | "无"
+            | "暂无"
+            | "无改动"
+            | "无变更"
+            | "未修改"
+            | "未改动"
+            | "无修改"
+    )
+}
+
+fn note_indicates_uncommitted_change(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("no uncommitted")
+        || lower.contains("0 uncommitted")
+        || lower.contains("no dirty")
+    {
+        return false;
+    }
+    lower.contains("uncommitted") || lower.contains("dirty") || lower.contains("未提交")
+}
+
+fn note_indicates_readonly_or_no_change(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('（')
+                .and_then(|s| s.strip_suffix('）'))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = stripped.to_ascii_lowercase();
+    if !is_real_harvest_token(&lower) {
+        return true;
+    }
+    if lower.starts_with("read-only")
+        || lower.starts_with("readonly")
+        || lower.starts_with("read only")
+    {
+        return true;
+    }
+    if lower == "unchanged"
+        || lower.starts_with("unchanged")
+        || lower.contains(", unchanged")
+        || lower.contains("; unchanged")
+    {
+        return true;
+    }
+    [
+        "no change",
+        "no-change",
+        "no changes",
+        "no commits",
+        "no commit",
+        "无改动",
+        "无变更",
+        "未修改",
+        "未改动",
+        "无修改",
+        "只读",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+fn sha_matches_prev(sha: &str, prev: &str) -> bool {
+    let a = sha.trim().to_ascii_lowercase();
+    let b = prev.trim().to_ascii_lowercase();
+    if a.len() < 7 || b.len() < 7 {
+        return false;
+    }
+    a == b || b.starts_with(&a) || a.starts_with(&b)
+}
+
+fn is_substantive_t2_delivery(
+    harvest: &TurnHarvestRecord,
+    pre_turn_data_head_sha: Option<&str>,
+) -> bool {
     if harvest
         .deliverables
         .workspace_docs
         .iter()
-        .any(|s| !s.trim().is_empty())
+        .any(|s| is_real_harvest_token(s))
     {
         return true;
     }
-    if harvest.open_items.iter().any(|s| !s.trim().is_empty()) {
+    if harvest
+        .deliverables
+        .release_tag
+        .as_deref()
+        .is_some_and(is_real_harvest_token)
+    {
+        return true;
+    }
+    if harvest.open_items.iter().any(|s| is_real_harvest_token(s)) {
         return true;
     }
     if matches!(
@@ -7336,25 +7501,29 @@ fn is_substantive_t2_delivery(harvest: &TurnHarvestRecord) -> bool {
     }
     if let Some(raw_commit) = harvest.deliverables.data_repo_commit.as_deref() {
         let clean = raw_commit.trim();
-        let lower = clean.to_ascii_lowercase();
-        let empty_marker =
-            clean.is_empty() || matches!(lower.as_str(), "none" | "n/a" | "null" | "-");
-        let readonly_marker = [
-            "unchanged",
-            "read-only",
-            "readonly",
-            "no change",
-            "no-change",
-            "无改动",
-            "无变更",
-            "未修改",
-            "只读",
-        ]
-        .iter()
-        .any(|m| lower.contains(m));
-        if !empty_marker && !readonly_marker {
-            return true;
+        if !is_real_harvest_token(clean) {
+            return false;
         }
+        let leading_tok = clean
+            .split(|c: char| c.is_whitespace() || c == '(' || c == '（')
+            .next()
+            .unwrap_or("");
+        let leading_sha = ((7..=40).contains(&leading_tok.len())
+            && leading_tok.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(leading_tok);
+        if let Some(sha) = leading_sha {
+            let rest = clean[sha.len()..].trim();
+            if pre_turn_data_head_sha.is_some_and(|prev| sha_matches_prev(sha, prev)) {
+                return note_indicates_uncommitted_change(rest);
+            }
+            if pre_turn_data_head_sha.is_some() {
+                return rest.is_empty() || !note_indicates_readonly_or_no_change(rest);
+            }
+            return note_indicates_uncommitted_change(rest)
+                || !note_indicates_readonly_or_no_change(rest);
+        }
+        return note_indicates_uncommitted_change(clean)
+            || !note_indicates_readonly_or_no_change(clean);
     }
     false
 }
@@ -8200,6 +8369,7 @@ async fn launch_acp_turn(
                 pending_refresh_snap,
                 cursor_snap,
                 shared_facts_snap,
+                pre_turn_data_head_sha_snap,
             ) = {
                 let g = rt.lock().await;
                 (
@@ -8212,6 +8382,7 @@ async fn launch_acp_turn(
                         .cloned()
                         .unwrap_or_default(),
                     g.shared_facts_pending.clone(),
+                    g.data_repo_head_sha.clone(),
                 )
             };
             let ws_dir_anchor = workspace_dir.clone();
@@ -9021,7 +9192,10 @@ async fn launch_acp_turn(
                             );
                             if session_mode == SessionMode::SingleTurn
                                 || (harvest.source_kind == "STRUCTURED_BLOCK"
-                                    && is_substantive_t2_delivery(&harvest))
+                                    && is_substantive_t2_delivery(
+                                        &harvest,
+                                        pre_turn_data_head_sha_snap.as_deref(),
+                                    ))
                             {
                                 record_recent_delivery_in_shared_facts(
                                     &mut g.shared_facts_pending,
@@ -15302,7 +15476,7 @@ while True:
         });
         assert!(anchor_sub.chars().count() <= 1600);
         assert!(anchor_sub.contains("[T0 Charter (Weight 100)]"));
-        assert!(anchor_sub.contains("brief=subsessions/sub-abcdef12/BRIEF.md"));
+        assert!(anchor_sub.contains("brief=subsessions/SUB-ABCDEF12/BRIEF.md"));
         assert!(!anchor_sub.contains("[T2 Memory (Weight 50)]"));
 
         // 5 trigger conditions check
@@ -15673,7 +15847,11 @@ while True:
             open_items: vec![],
             source_kind: "STRUCTURED_BLOCK".into(),
         };
-        assert!(!super::is_substantive_t2_delivery(&qa_unchanged));
+        assert!(!super::is_substantive_t2_delivery(&qa_unchanged, None));
+        assert!(!super::is_substantive_t2_delivery(
+            &qa_unchanged,
+            Some("52486cdabcdef0123456789")
+        ));
 
         let qa_none = taskflow_proto::TurnHarvestRecord {
             deliverables: taskflow_proto::TurnHarvestDeliverables {
@@ -15683,7 +15861,87 @@ while True:
             },
             ..qa_unchanged.clone()
         };
-        assert!(!super::is_substantive_t2_delivery(&qa_none));
+        assert!(!super::is_substantive_t2_delivery(&qa_none, None));
+
+        // Bare unchanged HEAD SHA matching pre-turn HEAD must be skipped (read-only turn)
+        let qa_bare_same_sha = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("52486cd".into()),
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(!super::is_substantive_t2_delivery(
+            &qa_bare_same_sha,
+            Some("52486cd00112233")
+        ));
+
+        // Uncommitted note on unchanged HEAD SHA must still be treated as substantive
+        let wip_same_sha = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("uncommitted on master (based on 52486cd)".into()),
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(
+            &wip_same_sha,
+            Some("52486cd00112233")
+        ));
+
+        // Placeholder docs / open_items like "none", "N/A", "无" must NOT pollute T2
+        let qa_placeholders = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec!["none".into(), "N/A".into()],
+                data_repo_commit: Some("无".into()),
+                release_tag: Some("-".into()),
+            },
+            open_items: vec!["无".into()],
+            ..qa_unchanged.clone()
+        };
+        assert!(!super::is_substantive_t2_delivery(&qa_placeholders, None));
+
+        // Release-only turn with release_tag MUST be kept
+        let release_only = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("unchanged".into()),
+                release_tag: Some("v0.2.0-rc.51".into()),
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(
+            &release_only,
+            Some("52486cd")
+        ));
+
+        // Commit descriptions mentioning "read-only" or "keep API unchanged" in bugfix context MUST be kept
+        let readonly_bugfix = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("a1b2c3d (fix read-only preview bug)".into()),
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(
+            &readonly_bugfix,
+            Some("52486cd")
+        ));
+        let keep_unchanged_refactor = taskflow_proto::TurnHarvestRecord {
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec![],
+                data_repo_commit: Some("a1b2c3d (keep API unchanged, refactor storage)".into()),
+                release_tag: None,
+            },
+            ..qa_unchanged.clone()
+        };
+        assert!(super::is_substantive_t2_delivery(
+            &keep_unchanged_refactor,
+            Some("52486cd")
+        ));
 
         let doc_delivery = taskflow_proto::TurnHarvestRecord {
             deliverables: taskflow_proto::TurnHarvestDeliverables {
@@ -15693,7 +15951,7 @@ while True:
             },
             ..qa_unchanged.clone()
         };
-        assert!(super::is_substantive_t2_delivery(&doc_delivery));
+        assert!(super::is_substantive_t2_delivery(&doc_delivery, None));
 
         let code_delivery = taskflow_proto::TurnHarvestRecord {
             deliverables: taskflow_proto::TurnHarvestDeliverables {
@@ -15703,34 +15961,38 @@ while True:
             },
             ..qa_unchanged.clone()
         };
-        assert!(super::is_substantive_t2_delivery(&code_delivery));
+        assert!(super::is_substantive_t2_delivery(
+            &code_delivery,
+            Some("52486cd")
+        ));
 
         let partial_qa = taskflow_proto::TurnHarvestRecord {
             goal_alignment: Some("PARTIAL".into()),
             ..qa_unchanged.clone()
         };
-        assert!(super::is_substantive_t2_delivery(&partial_qa));
+        assert!(super::is_substantive_t2_delivery(&partial_qa, None));
 
         let open_qa = taskflow_proto::TurnHarvestRecord {
             open_items: vec!["Follow up on gap #1".into()],
             ..qa_unchanged
         };
-        assert!(super::is_substantive_t2_delivery(&open_qa));
+        assert!(super::is_substantive_t2_delivery(&open_qa, None));
     }
 
     #[test]
     fn compose_anchor_matches_subsession_brief_and_draft_header_ignoring_footer() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("subsessions/sub-brief1")).unwrap();
+        // Control writes uppercase `subsessions/SUB-XXXXXXXX/BRIEF.md` while runtime uses lowercase `sub-xxxxxxxx`.
+        std::fs::create_dir_all(tmp.path().join("subsessions/SUB-BRIEF1")).unwrap();
         std::fs::create_dir_all(tmp.path().join("drafts/DRF-20261212-111111")).unwrap();
         std::fs::write(
-            tmp.path().join("subsessions/sub-brief1/BRIEF.md"),
-            "# Brief\nInvestigate builtin_git pack compaction safety.\n",
+            tmp.path().join("subsessions/SUB-BRIEF1/BRIEF.md"),
+            "# Brief\nInvestigate builtin_git pack compaction safety.\nBackground notes also mention console.\n",
         )
         .unwrap();
         std::fs::write(
             tmp.path().join("drafts/DRF-20261212-111111/DRAFT.md"),
-            "# [DRF-20261212-111111] Preview fix\nTags: file-preview\n\n<!-- taskflow:execution-status:start -->\n- Stale footer mentioning unrelated_secret_kw\n<!-- taskflow:execution-status:end -->\n",
+            "# [DRF-20261212-111111] Preview fix\nTags: file-preview\n- [ ] header accept item\n\n<!-- taskflow:execution-status:start -->\n- [ ] stale footer task\n- Stale footer mentioning unrelated_secret_kw\n<!-- taskflow:execution-status:end -->\n",
         )
         .unwrap();
 
@@ -15749,6 +16011,18 @@ while True:
                     test_commands: vec!["node tests/run.mjs".into()],
                 },
                 taskflow_proto::FeatureContextEntry {
+                    feature_key: "ui-noise".into(),
+                    match_keywords: vec!["console".into()],
+                    spec_files: vec!["docs/ui.md".into()],
+                    test_commands: vec![],
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "primary-hotfix".into(),
+                    match_keywords: vec!["urgent_hotfix".into()],
+                    spec_files: vec!["docs/hotfix.md".into()],
+                    test_commands: vec![],
+                },
+                taskflow_proto::FeatureContextEntry {
                     feature_key: "stale-footer".into(),
                     match_keywords: vec!["unrelated_secret_kw".into()],
                     spec_files: vec!["docs/stale.md".into()],
@@ -15765,20 +16039,31 @@ while True:
             task_id: "TSK-1",
             item_id: "ITM-1",
             item_name: "Generic subsession step",
-            prompt_text: "Execute step",
+            prompt_text: "Execute step urgent_hotfix",
             workspace_dir: tmp.path(),
             shared_facts: &json!({}),
         });
+        assert!(
+            anchor_sub.contains("brief=subsessions/SUB-BRIEF1/BRIEF.md"),
+            "{anchor_sub}"
+        );
+        // Primary prompt (`urgent_hotfix` +3) and direct BRIEF feature (`git-sync`, key/kw) outrank incidental keyword
+        assert!(
+            anchor_sub.contains("primary-hotfix(docs/hotfix.md)"),
+            "{anchor_sub}"
+        );
         assert!(anchor_sub.contains("git-sync(docs/git.md)"), "{anchor_sub}");
+        assert!(!anchor_sub.contains("ui-noise"), "{anchor_sub}");
 
+        // Lowercase draft ID in prompt still resolves uppercase drafts/DRF-.../DRAFT.md on Linux
         let anchor_draft = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
             session_key: "main",
             common_goal: "Goal",
             manifest: &manifest,
             task_id: "TSK-2",
             item_id: "ITM-2",
-            item_name: "Handle DRF-20261212-111111",
-            prompt_text: "Work on DRF-20261212-111111",
+            item_name: "Handle drf-20261212-111111",
+            prompt_text: "Work on drf-20261212-111111",
             workspace_dir: tmp.path(),
             shared_facts: &json!({}),
         });
@@ -15787,8 +16072,32 @@ while True:
             "{anchor_draft}"
         );
         assert!(
+            anchor_draft.contains("Accept: header accept item"),
+            "{anchor_draft}"
+        );
+        assert!(
+            !anchor_draft.contains("stale footer task"),
+            "footer unchecked item must NOT leak into Accept: {anchor_draft}"
+        );
+        assert!(
             !anchor_draft.contains("stale-footer"),
             "execution-status footer must NOT trigger T1 features: {anchor_draft}"
         );
+
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(tmp.path().join(".taskflow")).unwrap();
+            std::fs::write(tmp.path().join(".taskflow/secret.txt"), "topsecret").unwrap();
+            std::fs::create_dir_all(tmp.path().join("subsessions/SUB-SYM1")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join(".taskflow/secret.txt"),
+                tmp.path().join("subsessions/SUB-SYM1/BRIEF.md"),
+            )
+            .unwrap();
+            assert!(
+                super::read_subsession_brief_excerpt(tmp.path(), "sub-sym1", 4096).is_none(),
+                "symlink pointing into .taskflow must be blocked"
+            );
+        }
     }
 }
