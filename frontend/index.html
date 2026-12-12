@@ -61,7 +61,7 @@
       </nav>
 
       <div class="p-3 border-t border-slate-800 flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5 min-w-0 flex-1">
+        <div class="sb-label flex items-center gap-1.5 min-w-0 flex-1">
           <div id="conn-badge" class="sb-label px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-800 text-slate-300 truncate">正在连接服务</div>
           <button id="sidebar-auth-btn" type="button" class="sb-label px-1.5 py-0.5 rounded border border-slate-700 bg-slate-800/80 hover:bg-slate-800 text-[10px] text-slate-300 shrink-0" title="配置控制面访问鉴权">免密模式</button>
         </div>
@@ -599,7 +599,7 @@
                 <button id="wc-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">任务编排</button>
 
                 <div class="relative">
-                  <button id="wc-ws-manage-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium">管理 ▾</button>
+                  <button id="wc-ws-manage-btn" type="button" aria-haspopup="menu" aria-expanded="false" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium">管理 ▾</button>
                   <div id="wc-ws-manage-menu" class="hidden absolute right-0 mt-1.5 w-52 rounded-xl border border-slate-200 bg-white shadow-xl p-1.5 space-y-0.5 z-40 text-xs">
                     <div class="px-2.5 py-1 text-[10px] font-semibold text-slate-400">工作区运维</div>
                     <div id="wc-manage-pause-slot" class="empty:hidden"></div>
@@ -682,7 +682,7 @@
                 <button id="wc-complete-session-btn" type="button" class="hidden px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold">结束会话</button>
 
                 <div class="relative">
-                  <button id="wc-more-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">更多 ▾</button>
+                  <button id="wc-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">更多 ▾</button>
                   <div id="wc-more-menu" class="hidden absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-2 z-40 text-xs">
                     <div class="px-2 py-1">
                       <label class="block text-[11px] font-semibold text-slate-500 mb-1">权限策略</label>

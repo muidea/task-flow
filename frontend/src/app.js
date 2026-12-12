@@ -242,6 +242,7 @@ const state = {
     _lastStatusSig: '',
     sseLabel: '',
     sseTone: 'slate',
+    ssePhase: 'offline',
     activeTurnStartedAt: null,
     lastEventAt: null,
     lastEventKind: '',
@@ -1923,13 +1924,20 @@ async function applyHashRoute() {
   }
 }
 
+function setConsoleMenuOpen(menuId, btnId, open) {
+  const menu = document.getElementById(menuId);
+  const btn = document.getElementById(btnId);
+  if (menu) menu.classList.toggle('hidden', !open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
 function syncConsoleImmersiveChrome(tabName) {
   const isConsole = tabName === 'workspace-console';
   document.getElementById('app-global-header')?.classList.toggle('hidden', isConsole);
   document.getElementById('app-main-content')?.classList.toggle('console-immersive-main', isConsole);
   if (!isConsole) {
-    document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
-    document.getElementById('wc-more-menu')?.classList.add('hidden');
+    setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+    setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   }
 }
 
@@ -4075,17 +4083,20 @@ function renderWsDetail(opts = {}) {
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作目录 (work_dir)</div><div class="badge-mono font-semibold text-slate-800 truncate">workspaces/${esc(w.work_dir || w.workspace_id)}</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">临时目录 (tmp/)</div><div class="badge-mono text-slate-700 truncate">tmp/ (仅本机，不迁移)</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">中间数据目录 (data_dir)</div><div class="badge-mono text-cyan-900 truncate" title="${esc(pdsSummary)}">${esc(pdsSummary)}</div></div>
-        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">默认 ACP 模型</div><div class="badge-mono font-semibold ${w.default_acp_model ? 'text-indigo-800' : 'text-slate-500'} truncate" title="${esc(w.default_acp_model || '跟随全局默认')}">${esc((() => {
-          if (!w.default_acp_model) return '跟随全局默认';
-          const modelObj = AGY_FALLBACK_MODEL_OPTIONS.find(m => m.value === w.default_acp_model);
-          const modelDisplay = modelObj?.name || w.default_acp_model;
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">默认 ACP 模型</div>${(() => {
+          if (!w.default_acp_model) {
+            return '<div class="badge-mono font-semibold text-slate-500 truncate" title="跟随全局默认">跟随全局默认</div>';
+          }
+          const modelDisplay = resolveAcpModelDisplayName(w.default_acp_model);
           const effMeta = resolveEffortDisplayMeta({
             modelId: w.default_acp_model,
             modelName: modelDisplay,
             thoughtLevel: w.default_acp_thought_level || '',
           });
-          return `${modelDisplay} · Effort: ${effMeta.label}`;
-        })())}</div></div>
+          const summary = `${modelDisplay} · Effort: ${effMeta.label}`;
+          const fullTitle = `${modelDisplay} (${w.default_acp_model}) · Effort: ${effMeta.label}`;
+          return `<div class="badge-mono font-semibold text-indigo-800 truncate" title="${esc(fullTitle)}">${esc(summary)}</div>`;
+        })()}</div>
       </div>
       ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
     </div>
@@ -4775,6 +4786,37 @@ async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
 
 const ACP_STALLED_SILENCE_SEC = 180;
 
+function isCurrentSessionStalled(st) {
+  return Boolean(
+    st?.isBusy &&
+      !['busy_other_session', 'busy_other_item', 'migrating', 'awaiting_approval'].includes(
+        st.code
+      ) &&
+      st.silentSec != null &&
+      st.silentSec >= ACP_STALLED_SILENCE_SEC
+  );
+}
+
+function isSseDegradedState(lc) {
+  if (!lc?.interactive || !lc.sseLabel) return false;
+  if (lc.ssePhase === 'degraded') return true;
+  if (!lc.ssePhase && lc.sseTone && lc.sseTone !== 'emerald') return true;
+  return false;
+}
+
+function shouldShowConditionalAcpBar(lc, st, isStalled, sseWarn) {
+  if (!lc?.open || lc.channel !== 'acp') return false;
+  return Boolean(
+    st.code === 'busy_other_session' ||
+      st.code === 'busy_other_item' ||
+      st.code === 'migrating' ||
+      st.code === 'blocked' ||
+      st.code === 'awaiting_approval' ||
+      isStalled ||
+      sseWarn
+  );
+}
+
 function renderWorkspaceConsoleHostAndSsePill() {
   const hostEl = document.getElementById('wc-hosting-badge');
   if (!hostEl) return;
@@ -4783,12 +4825,28 @@ function renderWorkspaceConsoleHostAndSsePill() {
   const w = getConsoleWorkspace();
   const nodeId = w?.assigned_node_id || lc.snapshot?.node_id || null;
   const epoch = w?.current_epoch ?? lc.epoch ?? 1;
-  const degraded = Boolean(nodeId && lc.interactive && lc.sseTone && lc.sseTone !== 'emerald');
+  const isConnecting = Boolean(nodeId && lc.interactive && lc.ssePhase === 'connecting');
+  const degraded = Boolean(
+    nodeId &&
+      lc.interactive &&
+      !isConnecting &&
+      (lc.ssePhase === 'degraded' || (!lc.ssePhase && lc.sseTone && lc.sseTone !== 'emerald'))
+  );
   if (!nodeId) {
     hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
     if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
     hostEl.title = '未托管，发送指令时按需调度';
     setInnerHtmlIfChanged(hostEl, '<span>未托管</span>');
+    return;
+  }
+  if (isConnecting) {
+    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-200';
+    if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
+    hostEl.title = `正在建立实时流连接 (Epoch ${epoch}) · ${lc.sseLabel || '连接中'}`;
+    setInnerHtmlIfChanged(
+      hostEl,
+      `<span class="w-1.5 h-1.5 rounded-full bg-amber-500 acp-pulse-dot"></span><span>${esc(nodeId)} · 连接中...</span>`
+    );
     return;
   }
   if (degraded) {
@@ -4815,8 +4873,9 @@ function renderWorkspaceConsoleHostAndSsePill() {
   setInnerHtmlIfChanged(hostEl, `<span class="${dotCls}"></span><span>${esc(nodeId)}</span>`);
 }
 
-function setSseBadge(label, cls) {
+function setSseBadge(label, cls, opts = {}) {
   const lc = state.liveConsole;
+  const prevPhase = lc?.ssePhase || '';
   const prevTone = lc?.sseTone || 'slate';
   const prevLabel = lc?.sseLabel || '';
   if (lc) {
@@ -4825,6 +4884,15 @@ function setSseBadge(label, cls) {
     else if (String(cls || '').includes('amber')) lc.sseTone = 'amber';
     else if (String(cls || '').includes('rose')) lc.sseTone = 'rose';
     else lc.sseTone = 'slate';
+    lc.ssePhase =
+      opts.phase ||
+      (opts.transient
+        ? 'connecting'
+        : lc.sseTone === 'emerald'
+          ? 'connected'
+          : lc.sseTone === 'amber' || lc.sseTone === 'rose'
+            ? 'degraded'
+            : 'offline');
   }
   const el = document.getElementById('wc-sse-badge');
   if (el) {
@@ -4834,7 +4902,9 @@ function setSseBadge(label, cls) {
   if (
     lc?.open &&
     lc.channel === 'acp' &&
-    (prevTone !== lc.sseTone || (lc.sseTone !== 'emerald' && prevLabel !== lc.sseLabel))
+    (prevPhase !== lc.ssePhase ||
+      prevTone !== lc.sseTone ||
+      (lc.ssePhase === 'degraded' && prevLabel !== lc.sseLabel))
   ) {
     renderAcpStatusIndicators();
   }
@@ -4879,7 +4949,7 @@ function updateAcpClockDomOnly() {
     return;
   }
   const st = deriveAcpExecutionStatus();
-  const isStalled = Boolean(st.isBusy && st.silentSec != null && st.silentSec >= ACP_STALLED_SILENCE_SEC);
+  const isStalled = isCurrentSessionStalled(st);
   const sig = `${st.code}:${st.isLongSilence}:${isStalled}:${st.tone}`;
   if (lc._lastStatusSig && sig !== lc._lastStatusSig) {
     renderAcpStatusIndicators();
@@ -5630,6 +5700,9 @@ function syncWorkspaceConsoleHeaderMeta() {
     }
     if (lifeEl) setInnerHtmlIfChanged(lifeEl, lifeHtml);
     if (pauseSlotEl) setInnerHtmlIfChanged(pauseSlotEl, pauseMenuHtml);
+  } else {
+    if (lifeEl) setInnerHtmlIfChanged(lifeEl, '');
+    if (pauseSlotEl) setInnerHtmlIfChanged(pauseSlotEl, '');
   }
 
   const migBtn = document.getElementById('wc-act-migrate');
@@ -6343,6 +6416,16 @@ function isOrchestratorModel(modelId, modelName) {
   return id.includes('orchestrator') || name.includes('orchestrator');
 }
 
+function resolveAcpModelDisplayName(modelId, explicitName = '') {
+  const cleanName = String(explicitName || '').trim();
+  if (cleanName) return cleanName;
+  const cleanId = String(modelId || '').trim();
+  if (!cleanId) return '';
+  const lc = cleanId.toLowerCase();
+  const found = AGY_FALLBACK_MODEL_OPTIONS.find(m => m.value.toLowerCase() === lc);
+  return found?.name || cleanId;
+}
+
 function normalizeEffortLevelKey(raw) {
   const val = String(raw || '').trim().toLowerCase();
   if (!val) return '';
@@ -6937,12 +7020,16 @@ function syncComposerStopButton(st = deriveAcpExecutionStatus()) {
   const lc = state.liveConsole;
   const stopBtn = document.getElementById('wc-stop-turn-btn');
   if (!stopBtn) return;
+  const isStalled = isCurrentSessionStalled(st);
+  const sseWarn = isSseDegradedState(lc);
+  const barVisible = shouldShowConditionalAcpBar(lc, st, isStalled, sseWarn);
   const canStop = Boolean(
     lc?.open &&
       lc.channel === 'acp' &&
       st?.isBusy &&
-      st.code !== 'migrating' &&
-      lc.interactive
+      !['busy_other_session', 'busy_other_item', 'migrating'].includes(st.code) &&
+      lc.interactive &&
+      !barVisible
   );
   stopBtn.classList.toggle('hidden', !canStop);
   if (canStop) {
@@ -6964,9 +7051,7 @@ function renderAcpStatusIndicators() {
   }
 
   const st = deriveAcpExecutionStatus();
-  const isStalled = Boolean(
-    st.isBusy && st.silentSec != null && st.silentSec >= ACP_STALLED_SILENCE_SEC
-  );
+  const isStalled = isCurrentSessionStalled(st);
   lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${isStalled}:${st.tone}`;
   const pillToneCls =
     st.tone === 'emerald'
@@ -7002,19 +7087,8 @@ function renderAcpStatusIndicators() {
 
   syncComposerStopButton(st);
 
-  const sseWarn = Boolean(
-    lc.interactive && lc.sseTone && lc.sseTone !== 'emerald' && lc.sseLabel
-  );
-  const showBar =
-    lc.channel === 'acp' &&
-    (st.code === 'busy_other_session' ||
-      st.code === 'busy_other_item' ||
-      st.code === 'migrating' ||
-      st.code === 'blocked' ||
-      st.code === 'paused' ||
-      st.code === 'awaiting_approval' ||
-      isStalled ||
-      sseWarn);
+  const sseWarn = isSseDegradedState(lc);
+  const showBar = shouldShowConditionalAcpBar(lc, st, isStalled, sseWarn);
 
   if (bar) {
     bar.classList.toggle('hidden', !showBar);
@@ -7688,7 +7762,7 @@ function renderAcpTurnCard(turn) {
   })() : '';
 
   const hasModelOrEffort = Boolean(turn.modelName || turn.modelId || turn.thoughtLevelName || turn.thoughtLevel);
-  const turnModelLabel = turn.modelName || turn.modelId || '';
+  const turnModelLabel = resolveAcpModelDisplayName(turn.modelId, turn.modelName);
   const turnIsOrch = isOrchestratorModel(turn.modelId, turn.modelName);
   const turnEffortMeta = hasModelOrEffort
     ? resolveEffortDisplayMeta({
@@ -7778,6 +7852,23 @@ function recordConsoleInputHistory(wsId, text) {
     map[key] = list.slice(-CONSOLE_INPUT_HISTORY_MAX);
     localStorage.setItem(CONSOLE_INPUT_HISTORY_STORAGE_KEY, JSON.stringify(map));
   } catch (_) {}
+}
+
+function scrollConsoleViewportToBottom(opts = {}) {
+  const lc = state.liveConsole;
+  const vp = document.getElementById('wc-primary-viewport');
+  if (!lc) return;
+  lc.autoFollow = true;
+  lc.hasUnreadBelow = false;
+  lc._jumpingBottomUntil = Date.now() + 700;
+  if (vp) {
+    if (opts.smooth && typeof vp.scrollTo === 'function') {
+      vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
+    } else {
+      vp.scrollTop = vp.scrollHeight;
+    }
+  }
+  syncConsoleJumpBottomBtn();
 }
 
 function syncConsoleJumpBottomBtn() {
@@ -8927,7 +9018,7 @@ async function connectConsoleSse(isRetry = false) {
   }
   disconnectConsoleSse();
   if (!isRetry) lc.reconnectAttempts = 0;
-  setSseBadge('签发 Ticket...', 'border-amber-200 bg-amber-50 text-amber-700');
+  setSseBadge('签发 Ticket...', 'border-amber-200 bg-amber-50 text-amber-700', { phase: 'connecting' });
 
   try {
     const { ticket } = await api.issueStreamTicket(wsId);
@@ -9166,6 +9257,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _lastStatusSig: '',
     sseLabel: '',
     sseTone: 'slate',
+    ssePhase: 'offline',
     activeTurnStartedAt: null,
     lastEventAt: null,
     lastEventKind: '',
@@ -9202,7 +9294,7 @@ async function openLiveConsole(wsId, opts = {}) {
     syncHash();
   }
 
-  setSseBadge('加载工作区状态...', 'border-amber-200 bg-amber-50 text-amber-700');
+  setSseBadge('加载工作区状态...', 'border-amber-200 bg-amber-50 text-amber-700', { phase: 'connecting' });
   const vpInit = document.getElementById('wc-primary-viewport');
   if (vpInit) {
     vpInit.dataset.renderMode = '';
@@ -11541,19 +11633,20 @@ document.getElementById('wc-act-context')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openContextDrawer(state.liveConsole.wsId);
 });
 document.getElementById('wc-ws-manage-btn')?.addEventListener('click', () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
-  document.getElementById('wc-ws-manage-menu')?.classList.toggle('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+  const isOpen = document.getElementById('wc-ws-manage-menu')?.classList.contains('hidden');
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', Boolean(isOpen));
 });
 document.getElementById('wc-act-states')?.addEventListener('click', () => {
-  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   if (state.liveConsole.wsId) openStatesModal(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-patch')?.addEventListener('click', () => {
-  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   if (state.liveConsole.wsId) openPatchWorkspaceModal(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-migrate')?.addEventListener('click', () => {
-  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   if (state.liveConsole.wsId) openMigrateDialog(state.liveConsole.wsId);
 });
 document.getElementById('wc-hosting-badge')?.addEventListener('click', async () => {
@@ -11576,11 +11669,7 @@ document.getElementById('wc-acp-status-pill')?.addEventListener('click', async (
     toast(`已切到运行中会话 ${st.runningSessionKey}`);
     return;
   }
-  const vp = document.getElementById('wc-primary-viewport');
-  if (vp) {
-    lc.autoFollow = true;
-    vp.scrollTop = vp.scrollHeight;
-  }
+  scrollConsoleViewportToBottom({ smooth: true });
 });
 document.getElementById('wc-fullscreen-btn')?.addEventListener('click', () => {
   state.liveConsole.fullscreen = !state.liveConsole.fullscreen;
@@ -11601,8 +11690,9 @@ document.getElementById('wc-tools-close-btn')?.addEventListener('click', () => {
   renderToolsPane();
 });
 document.getElementById('wc-more-btn')?.addEventListener('click', () => {
-  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
-  document.getElementById('wc-more-menu')?.classList.toggle('hidden');
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+  const isOpen = document.getElementById('wc-more-menu')?.classList.contains('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', Boolean(isOpen));
 });
 document.getElementById('wc-session-select')?.addEventListener('change', async e => {
   const val = e.target.value;
@@ -11963,9 +12053,18 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
       value,
     });
     if (configId === 'model') {
+      const prevCurrentModel = bucket.currentModel;
       bucket.currentModel = value;
       bucket.currentModelName = label;
       bucket.pendingModel = '';
+      if (isOrchestratorModel(value, label)) {
+        bucket.availableThoughtLevels = [];
+        bucket.currentThoughtLevel = null;
+        bucket.currentThoughtLevelName = null;
+        bucket._thoughtLevelCleared = true;
+      } else if (prevCurrentModel && prevCurrentModel !== value) {
+        bucket.availableThoughtLevels = [];
+      }
     } else if (configId === 'thought_level') {
       bucket.currentThoughtLevel = value;
       bucket.currentThoughtLevelName = label;
@@ -12061,11 +12160,11 @@ async function completeActiveAcpSession() {
 
 document.getElementById('wc-complete-session-btn')?.addEventListener('click', completeActiveAcpSession);
 document.getElementById('wc-more-complete-session')?.addEventListener('click', () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   completeActiveAcpSession();
 });
 document.getElementById('wc-more-refresh-status')?.addEventListener('click', async () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   if (state.liveConsole.wsId) {
     await refreshConsoleRuntimeSnapshotAsync(state.liveConsole.wsId, {
       reloadHistory: true,
@@ -12075,17 +12174,17 @@ document.getElementById('wc-more-refresh-status')?.addEventListener('click', asy
   }
 });
 document.getElementById('wc-more-switch-pty')?.addEventListener('click', () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   state.liveConsole.channel = 'pty';
   renderConsoleOutput();
 });
 document.getElementById('wc-more-switch-acp')?.addEventListener('click', () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   state.liveConsole.channel = 'acp';
   renderConsoleOutput();
 });
 document.getElementById('wc-more-reconnect')?.addEventListener('click', async () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   if (!state.liveConsole.interactive) {
     if (state.liveConsole.wsId) await openLiveConsole(state.liveConsole.wsId);
     return;
@@ -12093,7 +12192,7 @@ document.getElementById('wc-more-reconnect')?.addEventListener('click', async ()
   connectConsoleSse();
 });
 document.getElementById('wc-more-raw-logs')?.addEventListener('click', () => {
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   const lc = state.liveConsole;
   const subEl = document.getElementById('raw-log-sub');
   const bodyEl = document.getElementById('raw-log-body');
@@ -12102,8 +12201,8 @@ document.getElementById('wc-more-raw-logs')?.addEventListener('click', () => {
   openModal('raw-log-modal');
 });
 document.getElementById('wc-more-release-host')?.addEventListener('click', async () => {
-  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
-  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   const lc = state.liveConsole;
   if (!lc.wsId) return;
   openConfirm({
@@ -12406,11 +12505,7 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
     ro.observe(vp);
   }
   jumpBtn?.addEventListener('click', () => {
-    state.liveConsole.autoFollow = true;
-    state.liveConsole.hasUnreadBelow = false;
-    state.liveConsole._jumpingBottomUntil = Date.now() + 700;
-    jumpBtn.classList.add('hidden');
-    if (vp) vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
+    scrollConsoleViewportToBottom({ smooth: true });
   });
 })();
 
@@ -12621,10 +12716,10 @@ document.addEventListener('click', async e => {
     return;
   }
   if (!e.target.closest('#wc-more-menu') && !e.target.closest('#wc-more-btn')) {
-    document.getElementById('wc-more-menu')?.classList.add('hidden');
+    setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   }
   if (!e.target.closest('#wc-ws-manage-menu') && !e.target.closest('#wc-ws-manage-btn')) {
-    document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+    setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   }
   const openExecEl = e.target.closest('[data-open-exec]');
   if (openExecEl) {
@@ -12916,7 +13011,7 @@ document.addEventListener('click', async e => {
     } else if (action === 'view-states') {
       await openStatesModal(btn.dataset.id);
     } else if (action === 'ws-action') {
-      document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+      setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
       await api.postWorkspaceAction(btn.dataset.id, {
         action: btn.dataset.act,
         expected_version: Number(btn.dataset.ver),
@@ -16947,9 +17042,14 @@ document.addEventListener('keydown', e => {
     closeWsRowMenu();
     return;
   }
+  const manageMenu = document.getElementById('wc-ws-manage-menu');
+  if (manageMenu && !manageMenu.classList.contains('hidden')) {
+    setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+    return;
+  }
   const moreMenu = document.getElementById('wc-more-menu');
   if (moreMenu && !moreMenu.classList.contains('hidden')) {
-    moreMenu.classList.add('hidden');
+    setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
     return;
   }
   const newSessionBox = document.getElementById('wc-new-session-box');
