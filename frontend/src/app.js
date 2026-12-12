@@ -1041,7 +1041,10 @@ function renderMdPreviewModal() {
   if (rEl) {
     rEl.classList.toggle('hidden', !isRendered);
     if (isRendered) {
-      rEl.innerHTML = feRenderMarkdownSafe(state._mdPreviewRaw || '');
+      rEl.innerHTML = feRenderMarkdownSafe(state._mdPreviewRaw || '', state._mdPreviewOpts || undefined);
+      if (state._mdPreviewOpts?.wsId) {
+        hydrateWorkspaceInlineImages(rEl);
+      }
     }
   }
   if (bEl) {
@@ -1050,10 +1053,11 @@ function renderMdPreviewModal() {
   }
 }
 
-function openMdPreview(title, content) {
+function openMdPreview(title, content, mdOpts = null) {
   const tEl = document.getElementById('md-preview-title');
   if (tEl) tEl.textContent = title;
   state._mdPreviewRaw = content ?? '';
+  state._mdPreviewOpts = mdOpts || null;
   state._mdPreviewMode = 'rendered';
   renderMdPreviewModal();
   openModal('md-preview-modal');
@@ -1776,7 +1780,9 @@ function formatTimeHtml(iso) {
 
 function syncFullscreenBodyLock() {
   const anyFs = Boolean(
-    state.liveConsole?.fullscreen || (typeof feState !== 'undefined' && feState.fullscreen)
+    state.liveConsole?.fullscreen ||
+      (typeof feState !== 'undefined' && feState.fullscreen) ||
+      (typeof qfpState !== 'undefined' && qfpState.fullscreen)
   );
   document.body.classList.toggle('overflow-hidden', anyFs);
 }
@@ -5086,36 +5092,39 @@ function summarizeInjectedContextTags(sysCtx) {
   return tags.length ? tags : ['运行上下文'];
 }
 
-function isRestrictedWorkspaceRelPath(relPath) {
+function isRestrictedWorkspaceRelPath(relPath, scope = 'workspace') {
   const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
   if (!clean) return false;
-  return (
+  const cleanLower = clean.toLowerCase();
+  if (
     clean === '.taskflow/runtime_state.json' ||
     clean.startsWith('.taskflow/runtime/ssh/') ||
     clean.startsWith('tmp/.taskflow-runtime/ssh/') ||
     clean.split('/').some(seg => seg === '..' || seg === '.git')
-  );
+  ) {
+    return true;
+  }
+  if (
+    scope === 'tmp' &&
+    (cleanLower === 'runtime/ssh' ||
+      cleanLower.startsWith('runtime/ssh/') ||
+      cleanLower === 'runtime.staging' ||
+      cleanLower.startsWith('runtime.staging/') ||
+      cleanLower === 'runtime.old' ||
+      cleanLower.startsWith('runtime.old/'))
+  ) {
+    return true;
+  }
+  return false;
 }
 
-function normalizeRelativeWorkspacePath(rawRel, baseDir = '') {
-  const str = String(rawRel || '').trim();
-  if (!str) return null;
-  const hashIdx = str.indexOf('#');
-  const qIdx = str.indexOf('?');
-  const cut = [hashIdx, qIdx].filter(i => i >= 0).sort((a, b) => a - b)[0];
-  const pathOnly = cut != null ? str.slice(0, cut) : str;
-  if (!pathOnly || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathOnly) || pathOnly.startsWith('//') || pathOnly.startsWith('/')) {
-    return null;
-  }
-  let decoded = pathOnly;
-  try {
-    decoded = decodeURIComponent(pathOnly);
-  } catch {
-    decoded = pathOnly;
-  }
-  const combined = baseDir ? `${String(baseDir).replace(/^\/+|\/+$/g, '')}/${decoded}` : decoded;
+function effectiveScopeSource(scope, source = 'auto') {
+  return scope === 'data' || scope === 'tmp' ? 'live' : source || 'auto';
+}
+
+function normalizeScopedTailPath(rawTail, scope = 'workspace') {
   const stack = [];
-  for (const seg of combined.replace(/\\/g, '/').split('/')) {
+  for (const seg of String(rawTail || '').replace(/\\/g, '/').split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
       if (!stack.length) return null;
@@ -5125,8 +5134,49 @@ function normalizeRelativeWorkspacePath(rawRel, baseDir = '') {
     stack.push(seg);
   }
   const rel = stack.join('/');
-  if (!rel || isRestrictedWorkspaceRelPath(rel)) return null;
+  if (!rel || isRestrictedWorkspaceRelPath(rel, scope)) return null;
   return rel;
+}
+
+function findScopedMarkerTail(cleanFull, markerBody) {
+  const needle = `/${markerBody}/`;
+  const pos = cleanFull.lastIndexOf(needle);
+  if (pos >= 0) {
+    return { matched: true, tail: cleanFull.slice(pos + needle.length).replace(/^\/+/, '') };
+  }
+  if (cleanFull.startsWith(`${markerBody}/`)) {
+    return { matched: true, tail: cleanFull.slice(markerBody.length + 1).replace(/^\/+/, '') };
+  }
+  if (cleanFull === markerBody || cleanFull.endsWith(`/${markerBody}`)) {
+    return { matched: true, tail: '' };
+  }
+  return { matched: false, tail: '' };
+}
+
+function normalizeRelativeWorkspacePath(rawRel, baseDir = '') {
+  const str = String(rawRel || '').trim();
+  if (!str) return null;
+  const hashIdx = str.indexOf('#');
+  const qIdx = str.indexOf('?');
+  const cut = [hashIdx, qIdx].filter(i => i >= 0).sort((a, b) => a - b)[0];
+  const pathOnly = cut != null ? str.slice(0, cut) : str;
+  if (
+    !pathOnly ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathOnly) ||
+    pathOnly.startsWith('//') ||
+    pathOnly.startsWith('/') ||
+    /^\$\{?TASKFLOW_[A-Z_]+_DIR\}?(?:[\\/]|$)/.test(pathOnly)
+  ) {
+    return null;
+  }
+  let decoded = pathOnly;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    decoded = pathOnly;
+  }
+  const combined = baseDir ? `${String(baseDir).replace(/^\/+|\/+$/g, '')}/${decoded}` : decoded;
+  return normalizeScopedTailPath(combined, 'workspace');
 }
 
 function feParentDir(relPath) {
@@ -5135,11 +5185,82 @@ function feParentDir(relPath) {
   return idx >= 0 ? norm.slice(0, idx) : '';
 }
 
+function matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx) {
+  const envData = /^\$\{?TASKFLOW_DATA_DIR\}?(?:\/(.*))?$/.exec(cleanFull);
+  if (envData) return { scope: 'data', tail: envData[1] || '' };
+  const envTmp = /^\$\{?TASKFLOW_TMP_DIR\}?(?:\/(.*))?$/.exec(cleanFull);
+  if (envTmp) return { scope: 'tmp', tail: envTmp[1] || '' };
+  const envWs = /^\$\{?TASKFLOW_WORKSPACE_DIR\}?(?:\/(.*))?$/.exec(cleanFull);
+  if (envWs) return { scope: 'workspace', tail: envWs[1] || '' };
+  const envArt = /^\$\{?TASKFLOW_ARTIFACTS_DIR\}?(?:\/(.*))?$/.exec(cleanFull);
+  if (envArt) return { scope: 'workspace', tail: envArt[1] ? `artifacts/${envArt[1]}` : 'artifacts' };
+
+  const candidates = [];
+  if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
+  if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
+
+  // Check .scratch/workspaces/<id>/ (tmp scope) before /workspaces/<id>/ since tmp path also contains /workspaces/<id>/
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const m = findScopedMarkerTail(cleanFull, `.scratch/workspaces/${normCand}`);
+    if (m.matched) return { scope: 'tmp', tail: m.tail };
+  }
+
+  // Check .workdata/<id>/ (default $TASKFLOW_DATA_DIR location, including ../../.workdata/<id>/ and pre-migration paths)
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const m = findScopedMarkerTail(cleanFull, `.workdata/${normCand}`);
+    if (m.matched) return { scope: 'data', tail: m.tail };
+  }
+
+  if (wsCtx?.activeDataDir) {
+    const dataNorm = String(wsCtx.activeDataDir).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (dataNorm) {
+      const dataPrefix = `${dataNorm}/`;
+      if (cleanFull.startsWith(dataPrefix)) {
+        return { scope: 'data', tail: cleanFull.slice(dataPrefix.length).replace(/^\/+/, '') };
+      }
+      if (
+        cleanFull.toLowerCase().startsWith(dataPrefix.toLowerCase()) &&
+        /^[A-Za-z]:\//.test(dataNorm)
+      ) {
+        return { scope: 'data', tail: cleanFull.slice(dataPrefix.length).replace(/^\/+/, '') };
+      }
+      if (cleanFull === dataNorm || (cleanFull.toLowerCase() === dataNorm.toLowerCase() && /^[A-Za-z]:\//.test(dataNorm))) {
+        return { scope: 'data', tail: '' };
+      }
+    }
+  }
+
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const m = findScopedMarkerTail(cleanFull, `workspaces/${normCand}`);
+    if (m.matched) {
+      // Safeguard for custom TASKFLOW_SCRATCH_ROOT whose parent path omits /.scratch/:
+      // chat-attachments/ only exists under node-local $TASKFLOW_TMP_DIR.
+      if (m.tail === 'chat-attachments' || m.tail.startsWith('chat-attachments/')) {
+        return { scope: 'tmp', tail: m.tail };
+      }
+      if (m.tail === 'tmp/chat-attachments' || m.tail.startsWith('tmp/chat-attachments/')) {
+        return { scope: 'tmp', tail: m.tail.slice('tmp/'.length) };
+      }
+      return { scope: 'workspace', tail: m.tail };
+    }
+  }
+
+  return { scope: null, tail: '' };
+}
+
 function resolveWorkspaceFileLink(fileUrl, wsCtx) {
-  const str = String(fileUrl || '');
+  const str = String(fileUrl || '').trim();
   const hashIdx = str.indexOf('#');
   const lineAnchor = hashIdx >= 0 ? str.slice(hashIdx) : '';
-  const rawPathPart = (hashIdx >= 0 ? str.slice(0, hashIdx) : str).replace(/^file:\/\//i, '');
+  const rawWithoutHash = hashIdx >= 0 ? str.slice(0, hashIdx) : str;
+  const qIdx = rawWithoutHash.indexOf('?');
+  const rawPathPart = (qIdx >= 0 ? rawWithoutHash.slice(0, qIdx) : rawWithoutHash).replace(/^file:\/\//i, '');
   let decoded = rawPathPart;
   try {
     decoded = decodeURIComponent(rawPathPart);
@@ -5150,57 +5271,17 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
   const isDir = decoded.endsWith('/');
   const cleanFull = decoded.replace(/\/+$/, '');
 
-  let scope = null;
+  const matched = matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx);
+  let scope = matched.scope;
   let relPath = '';
-  const candidates = [];
-  if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
-  if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
-
-  // Check .scratch/workspaces/<id>/ (tmp scope) before /workspaces/<id>/ since tmp path also contains /workspaces/<id>/
-  for (const cand of candidates) {
-    if (!cand) continue;
-    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const tmpMarker = `/.scratch/workspaces/${normCand}/`;
-    const tmpPos = cleanFull.lastIndexOf(tmpMarker);
-    if (tmpPos >= 0) {
-      scope = 'tmp';
-      relPath = cleanFull.slice(tmpPos + tmpMarker.length).replace(/^\/+/, '');
-      break;
+  if (scope && matched.tail) {
+    const normTail = normalizeScopedTailPath(matched.tail, scope);
+    if (!normTail) {
+      scope = null;
+      relPath = '';
+    } else {
+      relPath = normTail;
     }
-  }
-
-  if (!scope) {
-    for (const cand of candidates) {
-      if (!cand) continue;
-      const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
-      const pos = cleanFull.lastIndexOf(marker);
-      if (pos >= 0) {
-        scope = 'workspace';
-        relPath = cleanFull.slice(pos + marker.length).replace(/^\/+/, '');
-        break;
-      }
-    }
-  }
-
-  if (!scope && wsCtx?.activeDataDir) {
-    const dataNorm = String(wsCtx.activeDataDir).replace(/\\/g, '/').replace(/\/+$/, '');
-    if (dataNorm) {
-      const dataPrefix = `${dataNorm}/`;
-      if (cleanFull.startsWith(dataPrefix)) {
-        scope = 'data';
-        relPath = cleanFull.slice(dataPrefix.length).replace(/^\/+/, '');
-      } else if (
-        cleanFull.toLowerCase().startsWith(dataPrefix.toLowerCase()) &&
-        /^[A-Za-z]:\//.test(dataNorm)
-      ) {
-        scope = 'data';
-        relPath = cleanFull.slice(dataPrefix.length).replace(/^\/+/, '');
-      }
-    }
-  }
-
-  if (isRestrictedWorkspaceRelPath(relPath)) {
-    scope = null;
   }
 
   return { scope, relPath, isDir, lineAnchor, fullPath: cleanFull };
@@ -5210,54 +5291,95 @@ function resolveTurnAttachmentTarget(rawPath) {
   const norm = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
   if (!norm || norm.split('/').some(seg => seg === '..')) return null;
   if (norm.startsWith('chat-attachments/')) {
+    if (isRestrictedWorkspaceRelPath(norm, 'tmp')) return null;
     return { scope: 'tmp', path: norm, source: 'live' };
   }
   if (norm.startsWith('tmp/chat-attachments/')) {
-    return { scope: 'tmp', path: norm.slice('tmp/'.length), source: 'live' };
+    const stripped = norm.slice('tmp/'.length);
+    if (isRestrictedWorkspaceRelPath(stripped, 'tmp')) return null;
+    return { scope: 'tmp', path: stripped, source: 'live' };
   }
+  if (isRestrictedWorkspaceRelPath(norm, 'workspace')) return null;
   return { scope: 'workspace', path: norm, source: 'auto' };
+}
+
+function resolveRelativeScopedPath(rawPath, opts = {}) {
+  const str = String(rawPath || '').trim();
+  if (!str) return null;
+  const hashIdx = str.indexOf('#');
+  const lineAnchor = hashIdx >= 0 ? str.slice(hashIdx) : '';
+  const beforeHash = hashIdx >= 0 ? str.slice(0, hashIdx) : str;
+  const qIdx = beforeHash.indexOf('?');
+  const pathOnly = (qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash).trim();
+  if (!pathOnly) return null;
+  if (/^(https?|javascript|vbscript|data):/i.test(pathOnly) || pathOnly.startsWith('//')) {
+    return null;
+  }
+
+  const looksExplicit =
+    /^file:\/\//i.test(pathOnly) ||
+    /^\$\{?TASKFLOW_[A-Z_]+_DIR\}?(?:[\\/]|$)/.test(pathOnly) ||
+    pathOnly.startsWith('/') ||
+    /^(?:\.\.?[\\/])/.test(pathOnly) ||
+    /(?:^|[\\/])(?:\.workdata|\.scratch[\\/]workspaces|workspaces)[\\/]/.test(pathOnly);
+
+  if (looksExplicit) {
+    const resolved = resolveWorkspaceFileLink(str, opts);
+    if (resolved.scope && resolved.relPath && !resolved.isDir) {
+      return {
+        scope: resolved.scope,
+        relPath: resolved.relPath,
+        source: effectiveScopeSource(resolved.scope, opts.source),
+        lineAnchor: resolved.lineAnchor,
+        explicit: true,
+      };
+    }
+    if (/^\$\{?TASKFLOW_/.test(pathOnly) || /^file:\/\//i.test(pathOnly) || pathOnly.startsWith('/')) {
+      return null;
+    }
+  }
+
+  const normForAtt = pathOnly.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (normForAtt.startsWith('chat-attachments/') || normForAtt.startsWith('tmp/chat-attachments/')) {
+    const attTarget = resolveTurnAttachmentTarget(normForAtt);
+    if (attTarget && attTarget.scope === 'tmp' && attTarget.path) {
+      return {
+        scope: 'tmp',
+        relPath: attTarget.path,
+        source: 'live',
+        lineAnchor,
+        explicit: true,
+      };
+    }
+    return null;
+  }
+
+  const normRel = normalizeRelativeWorkspacePath(str, opts.baseDir || '');
+  if (!normRel) return null;
+  const effScope = opts.scope || 'workspace';
+  if (isRestrictedWorkspaceRelPath(normRel, effScope)) return null;
+  return {
+    scope: effScope,
+    relPath: normRel,
+    source: effectiveScopeSource(effScope, opts.source),
+    lineAnchor,
+    explicit: false,
+  };
 }
 
 function formatAcpExecTarget(target, wsCtx) {
   const raw = String(target || '').trim();
   if (!raw) return '';
-  const norm = raw.replace(/\\/g, '/');
-  const candidates = [];
-  if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
-  if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
-  for (const cand of candidates) {
-    if (!cand) continue;
-    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const tmpMarker = `/.scratch/workspaces/${normCand}/`;
-    const tmpPos = norm.lastIndexOf(tmpMarker);
-    if (tmpPos >= 0) {
-      const rel = norm.slice(tmpPos + tmpMarker.length);
-      return rel ? `[tmp] ${rel}` : '[tmp]';
-    }
+  const norm = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+  const matched = matchWorkspaceLinkScopeAndTail(norm, wsCtx);
+  if (matched.scope === 'tmp') {
+    return matched.tail ? `[tmp] ${matched.tail}` : '[tmp]';
   }
-  for (const cand of candidates) {
-    if (!cand) continue;
-    const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
-    const pos = norm.lastIndexOf(marker);
-    if (pos >= 0) {
-      const rel = norm.slice(pos + marker.length);
-      return rel || '.';
-    }
+  if (matched.scope === 'data') {
+    return matched.tail ? `[data] ${matched.tail}` : '[data]';
   }
-  if (wsCtx?.activeDataDir) {
-    const dataNorm = String(wsCtx.activeDataDir).replace(/\\/g, '/').replace(/\/+$/, '');
-    if (dataNorm) {
-      const dataPrefix = `${dataNorm}/`;
-      if (norm.startsWith(dataPrefix)) {
-        return `[data] ${norm.slice(dataPrefix.length)}`;
-      }
-      if (
-        norm.toLowerCase().startsWith(dataPrefix.toLowerCase()) &&
-        /^[A-Za-z]:\//.test(dataNorm)
-      ) {
-        return `[data] ${norm.slice(dataPrefix.length)}`;
-      }
-    }
+  if (matched.scope === 'workspace') {
+    return matched.tail || '.';
   }
   return raw;
 }
@@ -7562,12 +7684,13 @@ function renderToolsPane() {
   };
   let previewTarget = null;
   if (selEx.target && selEx.kind !== 'command') {
-    const resolved = resolveWorkspaceFileLink(selEx.target, wsCtx);
-    if (resolved.scope && resolved.relPath && !resolved.isDir) {
-      previewTarget = { scope: resolved.scope, path: resolved.relPath };
-    } else {
-      const relCand = normalizeRelativeWorkspacePath(selEx.target, '');
-      if (relCand) previewTarget = { scope: 'workspace', path: relCand };
+    const resolvedTarget = resolveRelativeScopedPath(selEx.target, wsCtx);
+    if (resolvedTarget && resolvedTarget.relPath) {
+      previewTarget = {
+        scope: resolvedTarget.scope,
+        path: resolvedTarget.relPath,
+        source: resolvedTarget.source,
+      };
     }
   }
   const canQuickPreviewTarget = Boolean(
@@ -7576,7 +7699,7 @@ function renderToolsPane() {
   const outputText = selEx.output || (lc.channel === 'pty' && selEx.kind === 'command'
     ? lc.chunks.map(c => c.text).join('')
     : '(暂无输出内容)');
-  const detailSig = `${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${canQuickPreviewTarget ? previewTarget.path : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
+  const detailSig = `${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${canQuickPreviewTarget ? `${previewTarget.scope}:${previewTarget.path}` : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
   if (detailEl._toolDetailSig === detailSig) return;
   detailEl._toolDetailSig = detailSig;
   detailEl.innerHTML = `
@@ -7586,7 +7709,7 @@ function renderToolsPane() {
         <div class="text-slate-500 truncate">${esc(selEx.target || selEx.detail || '')} · Turn #${selEx.turn || 0}</div>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
-        ${canQuickPreviewTarget ? `<button type="button" data-action="wc-open-ws-file" data-ws-id="${esc(lc.wsId)}" data-scope="${esc(previewTarget.scope)}" data-path="${esc(previewTarget.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">实时预览</button>` : ''}
+        ${canQuickPreviewTarget ? `<button type="button" data-action="wc-open-ws-file" data-ws-id="${esc(lc.wsId)}" data-scope="${esc(previewTarget.scope)}" data-path="${esc(previewTarget.path)}" data-source="${esc(previewTarget.source)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">实时预览</button>` : ''}
         ${selEx.status === 'running' && lc.interactive ? '<button type="button" data-action="wc-interrupt-turn" class="px-2 py-1 rounded bg-rose-600 text-white font-semibold">中断执行</button>' : ''}
       </div>
     </div>
@@ -9860,6 +9983,12 @@ async function releaseWorkspaceHost() {
 // ---------------------------------------------------------------------------
 
 async function openContextDrawer(wsId, selectedFile = null) {
+  const sameCtxTarget =
+    state.openCtxWsId === wsId &&
+    (selectedFile || null) === (state.ctxData?.selected_file || null);
+  if (!sameCtxTarget) {
+    state.ctxHtmlAllowScripts = false;
+  }
   state.openCtxWsId = wsId;
   state.ctxMediaSeq++;
   const mediaSeq = state.ctxMediaSeq;
@@ -9932,6 +10061,7 @@ function closeContextDrawer() {
   state.ctxMediaPath = null;
   state.ctxMediaLoading = false;
   state.ctxMediaError = null;
+  state.ctxHtmlAllowScripts = false;
   state.openCtxWsId = null;
   state.ctxData = null;
   state.ctxStates = null;
@@ -10057,10 +10187,14 @@ function renderContextDrawer() {
         const selPath = data.selected_file;
         const selKind = feDetectKind(selPath);
         const selHasText = typeof data.selected_file_content === 'string';
+        const allowCopyText = selHasText && selKind !== 'image' && selKind !== 'binary';
         const showRenderSwitch =
           (selKind === 'markdown' || selKind === 'html' || selKind === 'svg') &&
           (selHasText || (selKind === 'svg' && state.ctxMediaUrl));
         const isRendered = state.ctxViewMode !== 'raw';
+        const ctxHtmlBytes =
+          selKind === 'html' && selHasText ? measureUtf8Bytes(data.selected_file_content) : 0;
+        const ctxHtmlTooLarge = ctxHtmlBytes > MAX_RICH_PREVIEW_BLOB_BYTES;
         let previewBlock = `<pre class="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] overflow-x-auto max-h-72">${esc(data.selected_file_content ?? '(无法以 UTF-8 预览或文件为空)')}</pre>`;
 
         if (selKind === 'image' || (selKind === 'svg' && isRendered && (state.ctxMediaLoading || state.ctxMediaError || (state.ctxMediaUrl && state.ctxMediaPath === selPath)))) {
@@ -10069,7 +10203,7 @@ function renderContextDrawer() {
           } else if (state.ctxMediaError) {
             previewBlock = `<div class="p-4 rounded-lg border border-rose-200 bg-rose-50 text-rose-700">图片加载失败：${esc(state.ctxMediaError)}</div>`;
           } else if (state.ctxMediaUrl && state.ctxMediaPath === selPath) {
-            previewBlock = `<div class="fe-media-canvas p-4 rounded-lg border border-slate-200 flex items-center justify-center max-h-80 overflow-auto"><img src="${state.ctxMediaUrl}" alt="${esc(selPath)}" class="max-w-full max-h-72 object-contain" /></div>`;
+            previewBlock = `<div class="fe-media-canvas p-4 rounded-lg border border-slate-200 flex items-center justify-center max-h-80 overflow-auto"><img src="${state.ctxMediaUrl}" alt="${esc(selPath)}" data-is-svg="${selKind === 'svg' ? '1' : '0'}" class="max-w-full max-h-72 object-contain" /></div>`;
           }
         } else if (selKind === 'markdown' && selHasText && isRendered) {
           previewBlock = `<div id="ctx-md-rendered" class="fe-md-view p-4 rounded-lg border border-slate-200 bg-white max-h-80 overflow-y-auto">${feRenderMarkdownSafe(data.selected_file_content, {
@@ -10082,7 +10216,18 @@ function renderContextDrawer() {
             allowRelativeLinks: true,
           })}</div>`;
         } else if (selKind === 'html' && selHasText && isRendered) {
-          previewBlock = `<div class="space-y-1.5"><div class="flex items-center justify-between text-[10px] text-slate-500"><label class="inline-flex items-center gap-1 cursor-pointer"><input id="ctx-html-scripts-chk" type="checkbox" ${state.ctxHtmlAllowScripts ? 'checked' : ''} /> 沙箱允许脚本</label><span>sandbox=&quot;${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}&quot; · 隔离同源</span></div><div class="fe-html-frame-wrap"><iframe id="ctx-html-iframe" class="w-full h-72 border border-slate-200 rounded bg-white" sandbox="${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="上下文 HTML 沙箱预览"></iframe></div></div>`;
+          if (ctxHtmlTooLarge) {
+            previewBlock = `<div class="p-4 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 space-y-1"><div class="font-bold">HTML 体积过大 (${esc(formatBytes(ctxHtmlBytes))})，超过在线完整渲染上限 (5 MB)</div><div class="text-[11px]">请切换「源码」或点击「大窗预览 / 文件浏览」查看。</div></div>`;
+          } else {
+            const ctxLocalInfo = inspectHtmlLocalReferences(data.selected_file_content, feParentDir(selPath));
+            let ctxAssetHint = '';
+            if (!state.ctxHtmlAllowScripts && ctxLocalInfo.localScripts.length > 0) {
+              ctxAssetHint = `<div class="px-2.5 py-1 rounded border border-amber-200 bg-amber-50 text-amber-900 text-[10px]">检测到本地脚本（${esc(formatHtmlLocalRefSummary(ctxLocalInfo.localScripts))}），勾选「沙箱允许脚本」可内联执行本地脚本。</div>`;
+            } else if (state.ctxHtmlAllowScripts && ctxLocalInfo.localModules.length > 0) {
+              ctxAssetHint = `<div class="px-2.5 py-1 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">已跳过 ES 模块脚本（${esc(formatHtmlLocalRefSummary(ctxLocalInfo.localModules))}），仅展示静态布局与样式。</div>`;
+            }
+            previewBlock = `<div class="space-y-1.5"><div class="flex items-center justify-between text-[10px] text-slate-500"><label class="inline-flex items-center gap-1 cursor-pointer"><input id="ctx-html-scripts-chk" type="checkbox" ${state.ctxHtmlAllowScripts ? 'checked' : ''} /> 沙箱允许脚本</label><span>sandbox=&quot;${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}&quot; · 隔离同源</span></div>${ctxAssetHint}<div class="fe-html-frame-wrap"><iframe id="ctx-html-iframe" class="w-full h-72 border border-slate-200 rounded bg-white" sandbox="${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="上下文 HTML 沙箱预览"></iframe></div></div>`;
+          }
         }
 
         return `
@@ -10099,7 +10244,7 @@ function renderContextDrawer() {
               </div>
               <div class="flex items-center gap-1.5">
                 <button type="button" data-action="ctx-open-quick-preview" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(selPath)}" class="px-2 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[11px] font-medium">大窗预览</button>
-                ${selHasText ? `<button type="button" data-action="copy-text" data-copy="${esc(data.selected_file_content)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px]">复制</button>` : ''}
+                ${allowCopyText ? `<button type="button" data-action="copy-text" data-copy="${esc(data.selected_file_content)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px]">复制</button>` : ''}
                 ${
                   canEditCtx && !selectedIsSystem
                     ? `<button type="button" data-action="del-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(selPath)}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 text-[11px] hover:bg-rose-50">移除此文档</button>`
@@ -10114,13 +10259,41 @@ function renderContextDrawer() {
     </div>
   `;
 
-  if (data.selected_file && feDetectKind(data.selected_file) === 'html' && state.ctxViewMode !== 'raw' && typeof data.selected_file_content === 'string') {
+  if (
+    data.selected_file &&
+    feDetectKind(data.selected_file) === 'html' &&
+    state.ctxViewMode !== 'raw' &&
+    typeof data.selected_file_content === 'string' &&
+    measureUtf8Bytes(data.selected_file_content) <= MAX_RICH_PREVIEW_BLOB_BYTES
+  ) {
     applySandboxedHtmlIframe(
       document.getElementById('ctx-html-iframe'),
       data.selected_file_content,
       state.ctxHtmlAllowScripts,
-      { wsId: data.workspace_id, scope: 'workspace', filePath: data.selected_file, source: 'git' }
+      {
+        wsId: data.workspace_id,
+        scope: 'workspace',
+        filePath: data.selected_file,
+        source: 'git',
+        cacheVariant: data.commit_sha || '',
+      }
     );
+  }
+  const ctxImg = body.querySelector('.fe-media-canvas img');
+  if (ctxImg) {
+    const syncCtxSvg = () => {
+      if (ctxImg.getAttribute('data-is-svg') === '1' && ctxImg.naturalWidth === 0) {
+        ctxImg.classList.add('svg-no-intrinsic-size');
+      }
+    };
+    ctxImg.addEventListener('load', syncCtxSvg);
+    ctxImg.addEventListener('error', () => {
+      const wrap = ctxImg.parentElement;
+      if (wrap) wrap.innerHTML = '<div class="text-rose-600 font-medium text-center m-auto">⚠ 图像解码或加载失败</div>';
+    });
+    if (ctxImg.complete && (ctxImg.naturalWidth > 0 || ctxImg.getAttribute('data-is-svg') === '1')) {
+      syncCtxSvg();
+    }
   }
   if (data.selected_file && feDetectKind(data.selected_file) === 'markdown' && state.ctxViewMode !== 'raw') {
     hydrateWorkspaceInlineImages(document.getElementById('ctx-md-rendered'));
@@ -13017,8 +13190,19 @@ document.addEventListener('click', async e => {
       if (state.openWsId === btn.dataset.wsId) openWsDetail(btn.dataset.wsId);
       refreshData();
     } else if (action === 'preview-ws-md') {
+      const ws =
+        state.allWorkspaces.find(w => w.workspace_id === btn.dataset.wsId) ||
+        state.workspaces.find(w => w.workspace_id === btn.dataset.wsId);
       const ctx = await api.getWorkspaceContext(btn.dataset.wsId, btn.dataset.file);
-      openMdPreview(btn.dataset.file, ctx?.selected_file_content || '');
+      openMdPreview(btn.dataset.file, ctx?.selected_file_content || '', {
+        wsId: btn.dataset.wsId,
+        scope: 'workspace',
+        baseDir: feParentDir(btn.dataset.file),
+        workDir: ws?.work_dir || btn.dataset.wsId,
+        activeDataDir: ws?.active_data_dir || '',
+        source: 'git',
+        allowRelativeLinks: true,
+      });
     } else if (action === 'del-ws-md') {
       await api.deleteWorkspaceContextFile(btn.dataset.wsId, btn.dataset.file);
       toast(`已移除补充文档 ${btn.dataset.file}`);
@@ -13887,7 +14071,7 @@ const WS_HTML_ASSET_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const WS_HTML_HYDRATED_CACHE_MAX = 8;
 const TRANSPARENT_GIF_DATA_URL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const HTML_ASSET_TOKEN_SOURCE =
-  '<!--[\\s\\S]*?-->|<style\\b[^>]*>[\\s\\S]*?<\\/style\\s*>|<script\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>([\\s\\S]*?)<\\/script\\s*>|<link\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>|<img\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>';
+  '<!--[\\s\\S]*?-->|<style\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>([\\s\\S]*?)<\\/style\\s*>|<script\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>([\\s\\S]*?)<\\/script\\s*>|<link\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>|<img\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>|<source\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>';
 let wsHtmlAssetCacheEpoch = 0;
 let wsHtmlAssetCacheBytes = 0;
 const wsHtmlAssetCache = new Map();
@@ -13912,12 +14096,40 @@ function invalidateWsHtmlAssetCache(wsId = null, scope = null) {
   }
 }
 
+function decodeBasicHtmlEntities(s) {
+  return String(s ?? '').replace(/&(#39|apos|quot|amp|lt|gt);/gi, (_m, ent) => {
+    const k = ent.toLowerCase();
+    if (k === 'amp') return '&';
+    if (k === 'quot') return '"';
+    if (k === '#39' || k === 'apos') return "'";
+    if (k === 'lt') return '<';
+    if (k === 'gt') return '>';
+    return _m;
+  });
+}
+
 function isRelativeHtmlRef(rawRef) {
   const s = String(rawRef || '').trim();
   if (!s) return false;
   if (s.startsWith('#') || s.startsWith('/') || s.startsWith('//')) return false;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
   return true;
+}
+
+function isParentOriginLeakableRef(rawRef) {
+  const s = String(rawRef || '').trim();
+  if (!s || s.startsWith('#') || s.startsWith('//')) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+  return true;
+}
+
+function hasLeakableSrcset(srcsetRaw) {
+  const raw = String(srcsetRaw || '').trim();
+  if (!raw) return false;
+  return raw.split(',').some(cand => {
+    const urlPart = cand.trim().split(/\s+/)[0];
+    return isParentOriginLeakableRef(urlPart);
+  });
 }
 
 function resolveHtmlRelativeAssetPath(rawRef, baseDir, allowedExts) {
@@ -13958,12 +14170,13 @@ function resolveHtmlRelativeAssetPath(rawRef, baseDir, allowedExts) {
 
 function parseHtmlTagAttributes(attrRaw) {
   const attrs = {};
-  const re = /(?:^|\s)([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
   let m;
   while ((m = re.exec(String(attrRaw || ''))) !== null) {
     const name = String(m[1] || '').toLowerCase();
     if (!name) continue;
-    attrs[name] = m[2] ?? m[3] ?? m[4] ?? '';
+    const rawVal = m[2] ?? m[3] ?? m[4] ?? '';
+    attrs[name] = decodeBasicHtmlEntities(rawVal);
   }
   return attrs;
 }
@@ -14034,29 +14247,146 @@ async function blobToDataUrl(blob, relPath, fallbackMime = '') {
   return `data:${mime};charset=utf-8,${encodeURIComponent(txt)}`;
 }
 
-function replaceImgSrcAttr(attrsRaw, nextSrc) {
+function rewriteImgTagAttrs(attrsRaw, nextSrcOrNull) {
   const raw = String(attrsRaw || '');
-  return raw.replace(/(^|\s)(src)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, (_m, lead, attrName) => {
-    return `${lead}${attrName}="${esc(nextSrc)}"`;
+  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const parts = [];
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const name = String(m[1] || '').toLowerCase();
+    const gap = raw.slice(lastIdx, m.index);
+    parts.push(gap === '' && lastIdx > 0 ? ' ' : gap);
+    if (name === 'src' && nextSrcOrNull !== null) {
+      parts.push(`src="${esc(nextSrcOrNull)}"`);
+    } else if (name === 'srcset') {
+      const rawVal = decodeBasicHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
+      if (hasLeakableSrcset(rawVal)) {
+        parts.push(`data-taskflow-stripped-srcset="${esc(rawVal)}"`);
+      } else {
+        parts.push(m[0]);
+      }
+    } else {
+      parts.push(m[0]);
+    }
+    lastIdx = re.lastIndex;
+  }
+  parts.push(raw.slice(lastIdx));
+  return parts.join('');
+}
+
+function collectCssRelativeImageRefs(cssText, cssBaseDir) {
+  const cleaned = String(cssText ?? '').replace(
+    /@import\s+(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)"'\s]+)\s*\)|"[^"]*"|'[^']*')[^;]*;/gi,
+    ''
+  );
+  const refs = [];
+  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi;
+  let m;
+  while ((m = urlRe.exec(cleaned)) !== null) {
+    const rawUrl = decodeBasicHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '').trim());
+    if (!isRelativeHtmlRef(rawUrl)) continue;
+    refs.push({
+      rawUrl,
+      relPath: resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS),
+    });
+  }
+  return refs;
+}
+
+function cssHasLeakableRef(cssText) {
+  const txt = String(cssText ?? '');
+  const importRe = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;]*;/gi;
+  let m;
+  while ((m = importRe.exec(txt)) !== null) {
+    const rawRef = decodeBasicHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim());
+    if (isParentOriginLeakableRef(rawRef)) return true;
+  }
+  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi;
+  while ((m = urlRe.exec(txt)) !== null) {
+    const rawUrl = decodeBasicHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '').trim());
+    if (isParentOriginLeakableRef(rawUrl)) return true;
+  }
+  return false;
+}
+
+function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef = null) {
+  const importRe = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;]*;/gi;
+  let out = String(cssText ?? '').replace(importRe, (full, u1, u2, u3, s1, s2) => {
+    const rawRef = decodeBasicHtmlEntities(String(u1 ?? u2 ?? u3 ?? s1 ?? s2 ?? '').trim());
+    if (!isParentOriginLeakableRef(rawRef)) return full;
+    return `/* taskflow-preview: skipped @import ${safeHtmlCommentText(rawRef)} */`;
   });
+  out = out.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (full, q1, q2, q3) => {
+    const rawUrl = decodeBasicHtmlEntities(String(q1 ?? q2 ?? q3 ?? '').trim());
+    if (!isParentOriginLeakableRef(rawUrl)) return full;
+    const relPath = isRelativeHtmlRef(rawUrl)
+      ? resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS)
+      : null;
+    const asset = relPath && imgAssetMap ? imgAssetMap.get(relPath) : null;
+    let nextUrl = TRANSPARENT_GIF_DATA_URL;
+    if (asset?.dataUrl) {
+      const addBytes = asset.sizeBytes || measureUtf8Bytes(asset.dataUrl);
+      if (!budgetRef || budgetRef.used + addBytes <= budgetRef.max) {
+        if (budgetRef) budgetRef.used += addBytes;
+        nextUrl = asset.dataUrl;
+      }
+    }
+    return `url("${nextUrl}")`;
+  });
+  return out;
 }
 
 function classifyHtmlToken(match, baseDir) {
   const full = match[0];
-  if (full.startsWith('<!--') || /^<style\b/i.test(full)) {
+  if (full.startsWith('<!--')) {
+    return { kind: 'passthrough' };
+  }
+  if (/^<style\b/i.test(full)) {
+    const attrsRaw = match[1] || '';
+    const cssText = match[2] || '';
+    if (!cssHasLeakableRef(cssText)) return { kind: 'passthrough' };
+    return {
+      kind: 'inline_style',
+      attrsRaw,
+      cssText,
+      relImgs: collectCssRelativeImageRefs(cssText, baseDir),
+    };
+  }
+  if (/^<script\b/i.test(full)) {
+    const attrs = parseHtmlTagAttributes(match[3] || '');
+    const src = attrs.src;
+    if (!isParentOriginLeakableRef(src)) return { kind: 'passthrough' };
+    const scriptType = String(attrs.type || '').trim().toLowerCase();
+    const scriptMime = scriptType.split(';')[0].trim();
+    if (scriptMime === 'module') {
+      return { kind: 'module_script', raw: src };
+    }
+    if (!scriptMime || /^(?:text|application)\/(?:javascript|ecmascript|x-javascript)$/i.test(scriptMime)) {
+      return {
+        kind: 'classic_script',
+        raw: src,
+        isDefer: Object.prototype.hasOwnProperty.call(attrs, 'defer'),
+        relPath: isRelativeHtmlRef(src)
+          ? resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_SCRIPT_EXTS)
+          : null,
+      };
+    }
     return { kind: 'passthrough' };
   }
   if (/^<link\b/i.test(full)) {
-    const attrs = parseHtmlTagAttributes(match[3] || '');
+    const attrs = parseHtmlTagAttributes(match[5] || '');
     const href = attrs.href;
-    if (!isRelativeHtmlRef(href)) return { kind: 'passthrough' };
+    if (!isParentOriginLeakableRef(href)) return { kind: 'passthrough' };
     const relTokens = String(attrs.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
     if (relTokens.includes('stylesheet')) {
       return {
         kind: 'stylesheet',
         raw: href,
         media: attrs.media || '',
-        relPath: resolveHtmlRelativeAssetPath(href, baseDir, HTML_ASSET_CSS_EXTS),
+        relPath: isRelativeHtmlRef(href)
+          ? resolveHtmlRelativeAssetPath(href, baseDir, HTML_ASSET_CSS_EXTS)
+          : null,
       };
     }
     if (relTokens.some(t => t === 'icon' || t === 'shortcut' || t === 'apple-touch-icon')) {
@@ -14064,34 +14394,29 @@ function classifyHtmlToken(match, baseDir) {
     }
     return { kind: 'passthrough' };
   }
-  if (/^<script\b/i.test(full)) {
-    const attrs = parseHtmlTagAttributes(match[1] || '');
-    const src = attrs.src;
-    if (!isRelativeHtmlRef(src)) return { kind: 'passthrough' };
-    const scriptType = String(attrs.type || '').trim().toLowerCase();
-    if (scriptType === 'module') {
-      return { kind: 'module_script', raw: src };
-    }
-    if (!scriptType || /^(?:text|application)\/(?:javascript|ecmascript|x-javascript)$/i.test(scriptType)) {
-      return {
-        kind: 'classic_script',
-        raw: src,
-        relPath: resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_SCRIPT_EXTS),
-      };
-    }
-    return { kind: 'passthrough' };
-  }
   if (/^<img\b/i.test(full)) {
-    const attrsRaw = match[4] || '';
+    const attrsRaw = match[6] || '';
     const attrs = parseHtmlTagAttributes(attrsRaw);
-    const src = attrs.src;
-    if (!isRelativeHtmlRef(src)) return { kind: 'passthrough' };
+    const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
+    const hasLeakSet = hasLeakableSrcset(attrs.srcset);
+    if (!hasLeakSrc && !hasLeakSet) return { kind: 'passthrough' };
     return {
       kind: 'image',
       attrsRaw,
-      raw: src,
-      relPath: resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_IMG_EXTS),
+      raw: attrs.src || '',
+      hasLeakSrc,
+      relPath: hasLeakSrc && isRelativeHtmlRef(attrs.src)
+        ? resolveHtmlRelativeAssetPath(attrs.src, baseDir, HTML_ASSET_IMG_EXTS)
+        : null,
     };
+  }
+  if (/^<source\b/i.test(full)) {
+    const attrsRaw = match[7] || '';
+    const attrs = parseHtmlTagAttributes(attrsRaw);
+    const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
+    const hasLeakSet = hasLeakableSrcset(attrs.srcset);
+    if (!hasLeakSrc && !hasLeakSet) return { kind: 'passthrough' };
+    return { kind: 'media_source', attrsRaw, hasLeakSrc };
   }
   return { kind: 'passthrough' };
 }
@@ -14103,6 +14428,9 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
   const localScripts = [];
   const localModules = [];
   const localImages = [];
+  const inlineStyleImages = [];
+  let hasInlineStyleRefs = false;
+  let hasMediaSourceLeak = false;
   const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
   let m;
   while ((m = re.exec(src)) !== null) {
@@ -14112,14 +14440,30 @@ function inspectHtmlLocalReferences(htmlText, baseDir = '') {
     else if (info.kind === 'classic_script') localScripts.push({ raw: info.raw, relPath: info.relPath });
     else if (info.kind === 'module_script') localModules.push({ raw: info.raw });
     else if (info.kind === 'image') localImages.push({ raw: info.raw, relPath: info.relPath });
+    else if (info.kind === 'inline_style') {
+      hasInlineStyleRefs = true;
+      (info.relImgs || []).forEach(r => inlineStyleImages.push(r));
+    } else if (info.kind === 'media_source') {
+      hasMediaSourceLeak = true;
+    }
   }
   const hasAnyLocalRef =
     localStyles.length > 0 ||
     localIcons.length > 0 ||
     localScripts.length > 0 ||
     localModules.length > 0 ||
-    localImages.length > 0;
-  return { localStyles, localIcons, localScripts, localModules, localImages, hasAnyLocalRef };
+    localImages.length > 0 ||
+    hasInlineStyleRefs ||
+    hasMediaSourceLeak;
+  return {
+    localStyles,
+    localIcons,
+    localScripts,
+    localModules,
+    localImages,
+    inlineStyleImages,
+    hasAnyLocalRef,
+  };
 }
 
 function neutralizeRelativeHtmlAssetsSync(htmlText, baseDir = '') {
@@ -14140,9 +14484,16 @@ function neutralizeRelativeHtmlAssetsSync(htmlText, baseDir = '') {
       parts.push(`<!-- taskflow-preview: skipped ES module script ${safeHtmlCommentText(info.raw)} -->`);
     } else if (info.kind === 'classic_script') {
       parts.push(`<!-- taskflow-preview: pending local script ${safeHtmlCommentText(info.raw)} -->`);
+    } else if (info.kind === 'inline_style') {
+      parts.push(
+        `<style${info.attrsRaw}>${escapeInlineStyleContent(rewriteCssRelativeImageUrls(info.cssText, baseDir, null, null))}</style>`
+      );
     } else if (info.kind === 'image') {
       const selfClosing = /\/\s*>$/.test(m[0]);
-      parts.push(`<img${replaceImgSrcAttr(info.attrsRaw, TRANSPARENT_GIF_DATA_URL)}${selfClosing ? ' />' : '>'}`);
+      parts.push(`<img${rewriteImgTagAttrs(info.attrsRaw, info.hasLeakSrc ? TRANSPARENT_GIF_DATA_URL : null)}${selfClosing ? ' />' : '>'}`);
+    } else if (info.kind === 'media_source') {
+      const selfClosing = /\/\s*>$/.test(m[0]);
+      parts.push(`<source${rewriteImgTagAttrs(info.attrsRaw, info.hasLeakSrc ? TRANSPARENT_GIF_DATA_URL : null)}${selfClosing ? ' />' : '>'}`);
     }
     lastIdx = re.lastIndex;
   }
@@ -14171,10 +14522,10 @@ function setWsHtmlHydratedCache(cacheKey, entry) {
   wsHtmlHydratedCache.set(cacheKey, entry);
 }
 
-async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath, maxBytes) {
-  const assetKey = [wsId, scope, source, relPath].join('\x1f');
+async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath, maxBytes, cacheVariant = '') {
+  const assetKey = [wsId, scope, source, cacheVariant || '', relPath].join('\x1f');
   const cached = wsHtmlAssetCache.get(assetKey);
-  if (cached && cached.kind === kind && (cached.sizeBytes || 0) <= maxBytes) {
+  if (cached && cached.kind === kind && (cached.rawBytes ?? cached.sizeBytes ?? 0) <= maxBytes) {
     wsHtmlAssetCache.delete(assetKey);
     wsHtmlAssetCache.set(assetKey, cached);
     return cached;
@@ -14188,14 +14539,21 @@ async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath,
   let entry;
   if (kind === 'image') {
     const dataUrl = await blobToDataUrl(blob, relPath, contentType);
-    entry = { kind, dataUrl, sizeBytes: measureUtf8Bytes(dataUrl), wsId, scope };
+    entry = {
+      kind,
+      dataUrl,
+      rawBytes: blobSize || measureUtf8Bytes(dataUrl),
+      sizeBytes: measureUtf8Bytes(dataUrl),
+      wsId,
+      scope,
+    };
   } else {
     const text = await blob.text();
     const byteSize = measureUtf8Bytes(text);
     if (byteSize > maxBytes) {
       throw new Error(`decoded asset exceeds max bytes (${byteSize} > ${maxBytes})`);
     }
-    entry = { kind, text, sizeBytes: byteSize, wsId, scope };
+    entry = { kind, text, rawBytes: byteSize, sizeBytes: byteSize, wsId, scope };
   }
   if (startEpoch === wsHtmlAssetCacheEpoch && entry.sizeBytes <= WS_HTML_ASSET_CACHE_MAX_BYTES) {
     if (wsHtmlAssetCache.has(assetKey)) {
@@ -14219,39 +14577,12 @@ async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath,
   return entry;
 }
 
-function collectCssRelativeImageRefs(cssText, cssRelPath) {
-  const cssBaseDir = feParentDir(cssRelPath);
-  const refs = [];
-  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi;
-  let m;
-  while ((m = urlRe.exec(String(cssText ?? ''))) !== null) {
-    const rawUrl = String(m[1] ?? m[2] ?? m[3] ?? '').trim();
-    if (!isRelativeHtmlRef(rawUrl)) continue;
-    refs.push({
-      rawUrl,
-      relPath: resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS),
-    });
-  }
-  return refs;
-}
-
-function rewriteCssRelativeImageUrls(cssText, cssRelPath, imgAssetMap) {
-  const cssBaseDir = feParentDir(cssRelPath);
-  return String(cssText ?? '').replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (full, q1, q2, q3) => {
-    const rawUrl = String(q1 ?? q2 ?? q3 ?? '').trim();
-    if (!isRelativeHtmlRef(rawUrl)) return full;
-    const relPath = resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS);
-    const asset = relPath ? imgAssetMap.get(relPath) : null;
-    const nextUrl = asset?.dataUrl || TRANSPARENT_GIF_DATA_URL;
-    return `url("${nextUrl}")`;
-  });
-}
-
 async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   const src = String(htmlText ?? '');
   const wsId = assetCtx.wsId || '';
   const scope = assetCtx.scope || 'workspace';
   const source = assetCtx.source || 'auto';
+  const cacheVariant = assetCtx.cacheVariant || '';
   const filePath = assetCtx.filePath || '';
   const allowScripts = Boolean(assetCtx.allowScripts);
   const baseDir = feParentDir(filePath);
@@ -14265,10 +14596,10 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   };
   const info = inspectHtmlLocalReferences(src, baseDir);
   if (!wsId || !filePath || !info.hasAnyLocalRef) {
-    return { html: src, stats };
+    return { html: info.hasAnyLocalRef ? neutralizeRelativeHtmlAssetsSync(src, baseDir) : src, stats };
   }
 
-  const cacheKey = [wsId, scope, source, filePath, allowScripts ? 1 : 0, fnv1a32Hex(src)].join('\x1f');
+  const cacheKey = [wsId, scope, source, cacheVariant, filePath, allowScripts ? 1 : 0, fnv1a32Hex(src)].join('\x1f');
   const cached = getWsHtmlHydratedCache(cacheKey);
   if (cached) return cached;
 
@@ -14283,6 +14614,7 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
 
   info.localStyles.forEach(item => enqueueTask('css', item.relPath, MAX_HTML_CSS_BYTES));
   info.localImages.forEach(item => enqueueTask('image', item.relPath, MAX_HTML_IMG_BYTES));
+  (info.inlineStyleImages || []).forEach(item => enqueueTask('image', item.relPath, MAX_HTML_IMG_BYTES));
   if (allowScripts) {
     info.localScripts.forEach(item => enqueueTask('script', item.relPath, MAX_HTML_SCRIPT_BYTES));
   }
@@ -14293,7 +14625,15 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   await Promise.all(
     Array.from(scheduled.values()).map(async task => {
       try {
-        const res = await fetchSingleWorkspaceHtmlAsset(wsId, scope, source, task.kind, task.relPath, task.maxBytes);
+        const res = await fetchSingleWorkspaceHtmlAsset(
+          wsId,
+          scope,
+          source,
+          task.kind,
+          task.relPath,
+          task.maxBytes,
+          cacheVariant
+        );
         if (task.kind === 'css') cssMap.set(task.relPath, res.text);
         else if (task.kind === 'script') scriptMap.set(task.relPath, res.text);
         else if (task.kind === 'image') imgMap.set(task.relPath, res);
@@ -14304,7 +14644,7 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
   // Hydrate single-level relative url(...) image references inside fetched CSS files within remaining count budget.
   const cssImgTasks = [];
   for (const [cssRelPath, cssText] of cssMap.entries()) {
-    for (const ref of collectCssRelativeImageRefs(cssText, cssRelPath)) {
+    for (const ref of collectCssRelativeImageRefs(cssText, feParentDir(cssRelPath))) {
       if (!ref.relPath || imgMap.has(ref.relPath)) continue;
       if (scheduled.size + cssImgTasks.length >= MAX_HTML_ASSET_COUNT) break;
       const key = `image\x1f${ref.relPath}`;
@@ -14318,20 +14658,24 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
     await Promise.all(
       cssImgTasks.map(async relPath => {
         try {
-          const res = await fetchSingleWorkspaceHtmlAsset(wsId, scope, source, 'image', relPath, MAX_HTML_IMG_BYTES);
+          const res = await fetchSingleWorkspaceHtmlAsset(
+            wsId,
+            scope,
+            source,
+            'image',
+            relPath,
+            MAX_HTML_IMG_BYTES,
+            cacheVariant
+          );
           imgMap.set(relPath, res);
         } catch (_) {}
       })
     );
   }
 
-  const rewrittenCssMap = new Map();
-  for (const [cssRelPath, cssText] of cssMap.entries()) {
-    rewrittenCssMap.set(cssRelPath, rewriteCssRelativeImageUrls(cssText, cssRelPath, imgMap));
-  }
-
-  let totalInlinedBytes = 0;
+  const budgetRef = { used: 0, max: MAX_HTML_TOTAL_INLINED_BYTES };
   const parts = [];
+  const deferredScripts = [];
   const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
   let lastIdx = 0;
   let m;
@@ -14340,17 +14684,21 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
     if (token.kind === 'passthrough') continue;
     parts.push(src.slice(lastIdx, m.index));
     if (token.kind === 'stylesheet') {
-      const cssText = token.relPath ? rewrittenCssMap.get(token.relPath) : null;
-      const cssBytes = cssText != null ? measureUtf8Bytes(cssText) : 0;
-      if (cssText != null && totalInlinedBytes + cssBytes <= MAX_HTML_TOTAL_INLINED_BYTES) {
-        totalInlinedBytes += cssBytes;
+      const rawCss = token.relPath ? cssMap.get(token.relPath) : null;
+      const cssBaseBytes = rawCss != null ? measureUtf8Bytes(rawCss) : 0;
+      if (rawCss != null && budgetRef.used + cssBaseBytes <= budgetRef.max) {
+        budgetRef.used += cssBaseBytes;
+        const rewrittenCss = rewriteCssRelativeImageUrls(rawCss, feParentDir(token.relPath), imgMap, budgetRef);
         stats.inlinedCss++;
         const mediaAttr = token.media ? ` media="${esc(token.media)}"` : '';
-        parts.push(`<style${mediaAttr} data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineStyleContent(cssText)}\n</style>`);
+        parts.push(`<style${mediaAttr} data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineStyleContent(rewrittenCss)}\n</style>`);
       } else {
         stats.skippedAssets.push(token.raw);
         parts.push(`<!-- taskflow-preview: skipped local stylesheet ${safeHtmlCommentText(token.raw)} -->`);
       }
+    } else if (token.kind === 'inline_style') {
+      const rewrittenInlineCss = rewriteCssRelativeImageUrls(token.cssText, baseDir, imgMap, budgetRef);
+      parts.push(`<style${token.attrsRaw}>${escapeInlineStyleContent(rewrittenInlineCss)}</style>`);
     } else if (token.kind === 'icon') {
       parts.push('<!-- taskflow-preview: stripped icon link -->');
     } else if (token.kind === 'module_script') {
@@ -14359,33 +14707,60 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
     } else if (token.kind === 'classic_script') {
       const jsText = allowScripts && token.relPath ? scriptMap.get(token.relPath) : null;
       const jsBytes = jsText != null ? measureUtf8Bytes(jsText) : 0;
-      if (allowScripts && jsText != null && totalInlinedBytes + jsBytes <= MAX_HTML_TOTAL_INLINED_BYTES) {
-        totalInlinedBytes += jsBytes;
+      if (allowScripts && jsText != null && budgetRef.used + jsBytes <= budgetRef.max) {
+        budgetRef.used += jsBytes;
         stats.inlinedScripts++;
-        parts.push(`<script data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineScriptContent(jsText)}\n</script>`);
+        const scriptTag = `<script data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineScriptContent(jsText)}\n</script>`;
+        if (token.isDefer) {
+          parts.push(`<!-- taskflow-preview: deferred local script ${safeHtmlCommentText(token.raw)} -->`);
+          deferredScripts.push(scriptTag);
+        } else {
+          parts.push(scriptTag);
+        }
       } else {
         stats.skippedScripts.push(token.raw);
         parts.push(`<!-- taskflow-preview: skipped local script ${safeHtmlCommentText(token.raw)} -->`);
       }
     } else if (token.kind === 'image') {
-      const imgEntry = token.relPath ? imgMap.get(token.relPath) : null;
-      const imgBytes = imgEntry?.sizeBytes || 0;
-      const canInline = Boolean(imgEntry?.dataUrl && totalInlinedBytes + imgBytes <= MAX_HTML_TOTAL_INLINED_BYTES);
-      const nextUrl = canInline ? imgEntry.dataUrl : TRANSPARENT_GIF_DATA_URL;
-      if (canInline) {
-        totalInlinedBytes += imgBytes;
-        stats.inlinedImages++;
-      } else {
-        stats.skippedAssets.push(token.raw);
+      let nextSrcOrNull = null;
+      if (token.hasLeakSrc) {
+        const imgEntry = token.relPath ? imgMap.get(token.relPath) : null;
+        const imgBytes = imgEntry?.sizeBytes || 0;
+        const canInline = Boolean(imgEntry?.dataUrl && budgetRef.used + imgBytes <= budgetRef.max);
+        if (canInline) {
+          budgetRef.used += imgBytes;
+          stats.inlinedImages++;
+          nextSrcOrNull = imgEntry.dataUrl;
+        } else {
+          stats.skippedAssets.push(token.raw);
+          nextSrcOrNull = TRANSPARENT_GIF_DATA_URL;
+        }
       }
       const selfClosing = /\/\s*>$/.test(m[0]);
-      parts.push(`<img${replaceImgSrcAttr(token.attrsRaw, nextUrl)}${selfClosing ? ' />' : '>'}`);
+      parts.push(`<img${rewriteImgTagAttrs(token.attrsRaw, nextSrcOrNull)}${selfClosing ? ' />' : '>'}`);
+    } else if (token.kind === 'media_source') {
+      const selfClosing = /\/\s*>$/.test(m[0]);
+      parts.push(`<source${rewriteImgTagAttrs(token.attrsRaw, token.hasLeakSrc ? TRANSPARENT_GIF_DATA_URL : null)}${selfClosing ? ' />' : '>'}`);
     }
     lastIdx = re.lastIndex;
   }
   parts.push(src.slice(lastIdx));
 
-  const outHtml = parts.join('');
+  let outHtml = parts.join('');
+  if (deferredScripts.length > 0) {
+    const deferBlock = `\n${deferredScripts.join('\n')}\n`;
+    const bodyCloseRe = /<\/body\s*>/gi;
+    let lastBodyIdx = -1;
+    let bm;
+    while ((bm = bodyCloseRe.exec(outHtml)) !== null) {
+      lastBodyIdx = bm.index;
+    }
+    if (lastBodyIdx >= 0) {
+      outHtml = `${outHtml.slice(0, lastBodyIdx)}${deferBlock}${outHtml.slice(lastBodyIdx)}`;
+    } else {
+      outHtml = `${outHtml}${deferBlock}`;
+    }
+  }
   const result = { html: outHtml, stats, wsId, scope };
   if (startEpoch === wsHtmlAssetCacheEpoch) {
     setWsHtmlHydratedCache(cacheKey, result);
@@ -14416,14 +14791,15 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
 
   if (!assetCtx || !assetCtx.wsId || !assetCtx.filePath) {
     iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
-    writeSrcdoc(htmlText);
+    writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, ''));
     return null;
   }
 
   const scope = assetCtx.scope || 'workspace';
   const source = assetCtx.source || 'auto';
+  const cacheVariant = assetCtx.cacheVariant || '';
   const baseDir = feParentDir(assetCtx.filePath);
-  const cacheKey = [assetCtx.wsId, scope, source, assetCtx.filePath, scriptsEnabled ? 1 : 0, fnv1a32Hex(htmlText)].join('\x1f');
+  const cacheKey = [assetCtx.wsId, scope, source, cacheVariant, assetCtx.filePath, scriptsEnabled ? 1 : 0, fnv1a32Hex(htmlText)].join('\x1f');
   const cached = getWsHtmlHydratedCache(cacheKey);
   if (cached) {
     iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
@@ -14439,11 +14815,15 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, asse
   }
 
   const seq = (iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1);
-  writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
+  // Keep existing rendered frame during live edits to avoid FOUC flash until async hydration finishes.
+  if (!iframeEl._lastSrcdoc) {
+    writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
+  }
   return hydrateSandboxedHtmlWorkspaceAssets(htmlText, {
     wsId: assetCtx.wsId,
     scope,
     source,
+    cacheVariant,
     filePath: assetCtx.filePath,
     allowScripts: scriptsEnabled,
   })
@@ -14466,6 +14846,7 @@ async function fetchRichPreviewData(
     prevObjectUrl = null,
     entryMeta = null,
     silent = false,
+    allowScripts = false,
   } = {}
 ) {
   if (feDetectKind(filePath) === 'image') {
@@ -14505,6 +14886,7 @@ async function fetchRichPreviewData(
         size_bytes: blob.size,
         mtime: effMeta?.mtime || null,
         sha256: effMeta?.sha256 || null,
+        zone: effMeta?.zone || (scope === 'tmp' ? 'tmp' : scope === 'data' ? 'process_data' : 'workspace'),
       },
     };
   }
@@ -14555,6 +14937,9 @@ async function fetchRichPreviewData(
       htmlFullTooLarge = true;
     }
     if (htmlFullText !== null && !htmlFullTooLarge) {
+      if (silent) {
+        invalidateWsHtmlAssetCache(wsId, scope);
+      }
       const localInfo = inspectHtmlLocalReferences(htmlFullText, feParentDir(filePath));
       if (localInfo.hasAnyLocalRef) {
         await hydrateSandboxedHtmlWorkspaceAssets(htmlFullText, {
@@ -14562,7 +14947,7 @@ async function fetchRichPreviewData(
           scope,
           filePath,
           source,
-          allowScripts: false,
+          allowScripts: Boolean(allowScripts),
         }).catch(() => null);
       }
     }
@@ -14649,7 +15034,7 @@ function buildMediaPreviewHtml({
     `<button type="button" data-${prefix}-zoom="25" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100">＋</button>` +
     '</div></div>' +
     `<div class="fe-media-canvas${darkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex overflow-auto">` +
-    `<img id="${prefix}-media-img" src="${url}" alt="${esc(alt)}" class="${useFitClass ? 'fit-mode' : ''}" style="${imgStyle}" />` +
+    `<img id="${prefix}-media-img" src="${url}" data-is-svg="${isSvg ? '1' : '0'}" alt="${esc(alt)}" class="${useFitClass ? 'fit-mode' : ''}" style="${imgStyle}" />` +
     '</div></div>'
   );
 }
@@ -14657,8 +15042,10 @@ function buildMediaPreviewHtml({
 function bindMediaImageHandlers(prefix, st) {
   const img = document.getElementById(`${prefix}-media-img`);
   if (!img) return;
+  const isSvg = img.getAttribute('data-is-svg') === '1';
   const updateDims = () => {
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      img.classList.remove('svg-no-intrinsic-size');
       st.mediaNaturalSize = { width: img.naturalWidth, height: img.naturalHeight };
       const dimEl = document.getElementById(`${prefix}-media-dims`);
       if (dimEl) dimEl.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
@@ -14669,6 +15056,10 @@ function bindMediaImageHandlers(prefix, st) {
       if (prefix === 'qfp' && typeof syncQuickFilePreviewSub === 'function') {
         syncQuickFilePreviewSub();
       }
+    } else if (isSvg) {
+      img.classList.add('svg-no-intrinsic-size');
+      const dimEl = document.getElementById(`${prefix}-media-dims`);
+      if (dimEl) dimEl.textContent = '矢量自适应';
     }
   };
   const onErr = () => {
@@ -14678,7 +15069,7 @@ function bindMediaImageHandlers(prefix, st) {
     }
   };
   if (img.complete) {
-    if (img.naturalWidth > 0) updateDims();
+    if (img.naturalWidth > 0 || isSvg) updateDims();
     else onErr();
   }
   img.addEventListener('load', updateDims);
@@ -14852,13 +15243,14 @@ function renderWorkspaceFileLinkButton(labelHtml, scope, relPath, opts = null, l
   const kind = feDetectKind(relPath);
   const icon = kind === 'markdown' ? '📝' : kind === 'image' || kind === 'svg' ? '🖼' : kind === 'html' ? '🌐' : '📄';
   const kindCls = kind === 'markdown' ? 'kind-md' : kind === 'image' || kind === 'svg' ? 'kind-img' : kind === 'html' ? 'kind-html' : '';
+  const srcMode = effectiveScopeSource(scope, opts?.source);
   const tip = `${relPath}${lineAnchor || ''}（点击${isRichPreviewableKind(kind) ? '即时预览' : '在文件浏览器中查看'}）`;
-  return `<button type="button" data-action="wc-open-ws-file" ${opts?.wsId ? `data-ws-id="${esc(opts.wsId)}"` : ''} data-scope="${esc(scope)}" data-path="${esc(relPath)}" data-source="${esc(opts?.source || 'auto')}" title="${esc(tip)}" class="acp-file-link ${kindCls}">${icon} ${labelHtml}${lineAnchor ? `<span class="opacity-65 ml-0.5">${esc(lineAnchor)}</span>` : ''}</button>`;
+  return `<button type="button" data-action="wc-open-ws-file" ${opts?.wsId ? `data-ws-id="${esc(opts.wsId)}"` : ''} data-scope="${esc(scope)}" data-path="${esc(relPath)}" data-source="${esc(srcMode)}" title="${esc(tip)}" class="acp-file-link ${kindCls}">${icon} ${labelHtml}${lineAnchor ? `<span class="opacity-65 ml-0.5">${esc(lineAnchor)}</span>` : ''}</button>`;
 }
 
 function renderWorkspaceInlineImageFigure(altHtml, scope, relPath, opts, rawCaption = '') {
   const wsId = opts?.wsId || '';
-  const srcMode = opts?.source || 'auto';
+  const srcMode = effectiveScopeSource(scope, opts?.source);
   const captionText = altHtml || esc(rawCaption || relPath);
   const openBtn = wsId
     ? `<button type="button" data-action="wc-open-ws-file" data-ws-id="${esc(wsId)}" data-scope="${esc(scope)}" data-path="${esc(relPath)}" data-source="${esc(srcMode)}" class="text-indigo-600 hover:underline font-medium shrink-0">大图预览</button>`
@@ -14890,7 +15282,7 @@ async function hydrateWorkspaceInlineImages(container) {
     const wsId = fig.getAttribute('data-ws-id');
     const scope = fig.getAttribute('data-scope') || 'workspace';
     const relPath = fig.getAttribute('data-path') || '';
-    const source = fig.getAttribute('data-source') || 'auto';
+    const source = effectiveScopeSource(scope, fig.getAttribute('data-source') || 'auto');
     if (!wsId || !relPath) return;
 
     const cacheKey = [wsId, scope, source, relPath].join(WS_INLINE_IMG_KEY_SEP);
@@ -14907,12 +15299,27 @@ async function hydrateWorkspaceInlineImages(container) {
       img.alt = altText;
       img.className = 'ws-inline-img-thumb cursor-zoom-in';
       img.title = `${relPath}（点击即时大图预览）`;
+      const isSvgRel = relPath.toLowerCase().endsWith('.svg');
+      const syncSvgSize = () => {
+        if (isSvgRel && img.naturalWidth === 0) {
+          img.classList.add('svg-no-intrinsic-size');
+        }
+      };
+      img.addEventListener('load', syncSvgSize);
+      img.addEventListener('error', () => {
+        if (!fig.isConnected) return;
+        const errDiv = document.createElement('div');
+        errDiv.className = 'text-[11px] text-rose-600 px-2 py-1';
+        errDiv.textContent = `⚠ 图片解码或加载失败 (${relPath})`;
+        img.replaceWith(errDiv);
+      });
       img.addEventListener('click', () => {
         if (typeof openQuickFilePreview === 'function') {
           openQuickFilePreview(wsId, { scope, path: relPath, source });
         }
       });
       slot.replaceWith(img);
+      if (img.complete) syncSvgSize();
       fig.dataset.imgLoadedKey = cacheKey;
     };
 
@@ -15087,29 +15494,23 @@ function feRenderMarkdownSafe(mdText, opts = null) {
           `<figure class="ws-inline-img-card"><a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer" class="block"><img src="${esc(rawUrl)}" alt="${safeAltAttr}" loading="lazy" referrerpolicy="no-referrer" class="ws-inline-img-thumb" /></a>${safeCaption ? `<figcaption class="ws-inline-img-caption"><span>${safeCaption}</span></figcaption>` : ''}</figure>`
         );
       }
-      if (/^file:\/\//i.test(rawUrl)) {
-        const resolved = resolveWorkspaceFileLink(rawUrl, opts);
-        if (opts?.wsId && resolved.scope && resolved.relPath && !resolved.isDir) {
-          const k = feDetectKind(resolved.relPath);
-          if (k === 'image' || k === 'svg') {
-            return stash(renderWorkspaceInlineImageFigure(safeCaption, resolved.scope, resolved.relPath, opts, resolved.relPath));
-          }
-          return stash(renderWorkspaceFileLinkButton(safeCaption || esc(resolved.relPath), resolved.scope, resolved.relPath, opts, resolved.lineAnchor));
-        }
-        return stash(`<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">🖼 ${safeCaption || esc(resolved.relPath || rawUrl)}</span>`);
-      }
       if (/^(javascript|vbscript|data):/i.test(rawUrl) || rawUrl.startsWith('//')) {
         return stash(`<span class="acp-file-chip">🚫 ${safeCaption || '已拦截不安全图片链接'}</span>`);
       }
       if (opts?.wsId) {
-        const normRel = normalizeRelativeWorkspacePath(rawUrl, opts.baseDir || '');
-        if (normRel) {
-          const k = feDetectKind(normRel);
+        const resolved = resolveRelativeScopedPath(rawUrl, opts);
+        if (resolved && resolved.relPath) {
+          const linkOpts = { ...opts, source: resolved.source };
+          const k = feDetectKind(resolved.relPath);
           if (k === 'image' || k === 'svg') {
-            return stash(renderWorkspaceInlineImageFigure(safeCaption, opts.scope || 'workspace', normRel, opts, normRel));
+            return stash(renderWorkspaceInlineImageFigure(safeCaption, resolved.scope, resolved.relPath, linkOpts, resolved.relPath));
           }
-          return stash(renderWorkspaceFileLinkButton(safeCaption || esc(normRel), opts.scope || 'workspace', normRel, opts));
+          return stash(renderWorkspaceFileLinkButton(safeCaption || esc(resolved.relPath), resolved.scope, resolved.relPath, linkOpts, resolved.lineAnchor));
         }
+      }
+      if (/^file:\/\//i.test(rawUrl)) {
+        const resolved = resolveWorkspaceFileLink(rawUrl, opts);
+        return stash(`<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">🖼 ${safeCaption || esc(resolved.relPath || rawUrl)}</span>`);
       }
       return stash(`<span class="acp-file-chip">🖼 ${safeCaption || esc(rawUrl)}</span>`);
     });
@@ -15120,23 +15521,26 @@ function feRenderMarkdownSafe(mdText, opts = null) {
       if (/^https?:\/\//i.test(rawUrl)) {
         return stash(`<a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer">${safeLabelHtml}</a>`);
       }
-      if (/^file:\/\//i.test(rawUrl)) {
-        const resolved = resolveWorkspaceFileLink(rawUrl, opts);
-        if (resolved.scope && resolved.relPath && !resolved.isDir) {
-          return stash(renderWorkspaceFileLinkButton(safeLabelHtml, resolved.scope, resolved.relPath, opts, resolved.lineAnchor));
-        }
-        return stash(`<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">${resolved.isDir ? '📁' : '📄'} ${safeLabelHtml}</span>`);
-      }
       if (/^(javascript|vbscript|data):/i.test(rawUrl) || rawUrl.startsWith('//')) {
         return stash(`<span>${safeLabelHtml}</span>`);
       }
-      if (opts?.wsId && opts?.allowRelativeLinks && !rawUrl.startsWith('#')) {
-        const hashPos = rawUrl.indexOf('#');
-        const lineAnchor = hashPos >= 0 ? rawUrl.slice(hashPos) : '';
-        const normRel = normalizeRelativeWorkspacePath(rawUrl, opts.baseDir || '');
-        if (normRel) {
-          return stash(renderWorkspaceFileLinkButton(safeLabelHtml, opts.scope || 'workspace', normRel, opts, lineAnchor));
+      if (opts?.wsId && !rawUrl.startsWith('#')) {
+        const resolved = resolveRelativeScopedPath(rawUrl, opts);
+        if (resolved && resolved.relPath && (resolved.explicit || opts?.allowRelativeLinks)) {
+          return stash(
+            renderWorkspaceFileLinkButton(
+              safeLabelHtml,
+              resolved.scope,
+              resolved.relPath,
+              { ...opts, source: resolved.source },
+              resolved.lineAnchor
+            )
+          );
         }
+      }
+      if (/^file:\/\//i.test(rawUrl)) {
+        const resolved = resolveWorkspaceFileLink(rawUrl, opts);
+        return stash(`<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">${resolved.isDir ? '📁' : '📄'} ${safeLabelHtml}</span>`);
       }
       return `[${expandTokens(label)}](${escapedUrl})`;
     });
@@ -15569,6 +15973,7 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   feState.searchSeq++;
   feState.selectedPath = '';
   feState.largeMode = 'head';
+  feState.htmlAllowScripts = false;
   feState.treeData = null;
   feState.dirCache = {};
   feState.entryMeta = {};
@@ -15756,6 +16161,15 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
       await feRunSearch({ renderAfter: false });
     }
 
+    if (resp?.source === 'UNAVAILABLE') {
+      if (!feState.editing) {
+        feState.contentData = null;
+        feState.contentError = null;
+      }
+      renderWorkspaceFilesView();
+      return;
+    }
+
     const selMeta = feState.entryMeta[feState.selectedPath];
     if (selMeta && !selMeta.is_dir && !feState.editing) {
       await loadWorkspaceFilePreview(selMeta.path, { resetLargeMode: !preservePath, silent: isAutoRefresh });
@@ -15859,6 +16273,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
       prevObjectUrl: feState.imgObjectUrl,
       entryMeta: feState.entryMeta[filePath] || null,
       silent: keepExistingPreview,
+      allowScripts: feState.htmlAllowScripts,
     });
     if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) {
       revokeObjectUrlSafely(fetched?.imgObjectUrl);
@@ -16009,6 +16424,8 @@ async function feDispatchToNode({ forceOverwrite = false } = {}) {
       changed_paths: [],
     });
     if (forceOverwrite) closeModal('fe-conflict-modal');
+    invalidateWsInlineImgCache(feState.wsId, feState.scope);
+    invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
     toast(resp.message || '已同步至工作节点');
     await refreshData();
     await loadWorkspaceFilesTree({ preservePath: true });
@@ -16094,7 +16511,7 @@ function renderWorkspaceFilesView() {
       sbEl.textContent = '加载数据源...';
     } else if (isUnavailable) {
       sbEl.className = 'px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-semibold';
-      sbEl.textContent = '节点离线 (仅远端 Git)';
+      sbEl.textContent = isTmpScope ? '节点离线 (仅本机在线可用)' : '节点离线 (仅远端 Git)';
     } else if (isLive) {
       sbEl.className = 'px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold';
       sbEl.textContent = '节点实时磁盘';
@@ -16193,7 +16610,19 @@ function renderWorkspaceFilesView() {
 
   if (isUnavailable) {
     treeScroll.innerHTML = '<div class="py-8 px-3 text-center text-slate-400">节点不在线，目录树暂不可用</div>';
-    treeFooter.innerHTML = '<span>只读离线视图</span><span>--</span>';
+    treeFooter.innerHTML = `<span>${isTmpScope ? '临时目录离线视图' : '只读离线视图'}</span><span>--</span>`;
+    if (isTmpScope) {
+      contentEl.innerHTML =
+        '<div class="p-8 rounded-2xl border border-amber-200 bg-amber-50/70 space-y-3">' +
+        '<div class="font-bold text-sm text-amber-950">临时目录暂不可实时浏览</div>' +
+        `<div class="text-slate-700">${esc(treeResp?.notice || '承载节点不在线，临时目录仅保存在运行节点本地，不随 Git 同步或跨节点迁移。')}</div>` +
+        `<div class="text-[11px] text-slate-600">临时目录用于存放对话附件（<code class="badge-mono">chat-attachments/</code>）及一次性运行中间产物；当承载节点恢复在线或将工作区调度至在线节点后可实时浏览。</div>` +
+        (!w.assigned_node_id
+          ? '<div><button type="button" id="fe-unavailable-dispatch-btn" class="px-3.5 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700">派发至在线节点</button></div>'
+          : '') +
+        '</div>';
+      return;
+    }
     const ds = treeResp?.data_repo_summary;
     const repoUrl = ds?.git_repo_url || w.process_data_store?.git_repo_url || '--';
     const branch = ds?.branch || w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || '--';
@@ -16338,12 +16767,13 @@ function renderWorkspaceFilesView() {
     : `<div class="py-8 text-center text-slate-400">${q ? `没有匹配 “${esc(feState.search)}” 的文件` : '当前目录为空'}</div>`;
 
   const loadedCount = Object.values(feState.dirCache).reduce((acc, c) => acc + (c.entries?.length || 0), 0);
+  const scopeRoleText = isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : (canEditWs ? '可编辑' : '只读');
   treeFooter.innerHTML = q
-    ? `<span>搜索命中 ${(feState.searchResults || []).length} 项</span><span class="badge-mono">${isDataScope ? '过程数据只读' : '工作区'}</span>`
-    : `<span>当前根目录 ${rootCache.total ?? rootCache.entries.length} 项 · 已展开加载 ${loadedCount} 项</span><span class="badge-mono">${isDataScope ? '只读' : (canEditWs ? '可编辑' : '只读')}</span>`;
+    ? `<span>搜索命中 ${(feState.searchResults || []).length} 项</span><span class="badge-mono">${isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : '工作区'}</span>`
+    : `<span>当前根目录 ${rootCache.total ?? rootCache.entries.length} 项 · 已展开加载 ${loadedCount} 项</span><span class="badge-mono">${scopeRoleText}</span>`;
 
   const parts = feState.selectedPath ? feState.selectedPath.split('/') : [];
-  const rootLabel = isDataScope ? 'data_dir' : `workspaces/${w.work_dir || w.workspace_id}`;
+  const rootLabel = isDataScope ? 'data_dir' : isTmpScope ? `tmp/${w.workspace_id}` : `workspaces/${w.work_dir || w.workspace_id}`;
   let crumbs = `<button type="button" data-fe-select="" class="badge-mono px-1.5 py-0.5 rounded text-indigo-700 font-semibold hover:bg-indigo-50">${esc(rootLabel)}</button>`;
   let acc = '';
   parts.forEach((p, i) => {
@@ -16377,6 +16807,8 @@ function renderWorkspaceFilesView() {
     let info = '';
     if (isDataScope) {
       info = '<div class="px-3.5 py-2.5 rounded-xl border border-cyan-200 bg-cyan-50 text-cyan-950"><b>中间数据目录（严格只读）</b>：由运行节点本地选盘挂载并受独立 Git 仓库版本控制；跨节点迁移后通过远端 Git 恢复。</div>';
+    } else if (isTmpScope) {
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>临时目录（节点本地只读）</b>：仅保存在当前运行节点的临时目录（包含 <code class="badge-mono">chat-attachments/</code>），不进入 Git、不随迁移搬运。</div>';
     } else if (dirKey === 'artifacts') {
       info = '<div class="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900"><b>artifacts/（默认成果目录）</b>：写入产物默认随检查点同步，离线亦可浏览下载。</div>';
     } else if (dirKey === 'tmp') {
@@ -16427,7 +16859,7 @@ function renderWorkspaceFilesView() {
   const fData = feState.contentData;
   const fSize = fData ? fData.size_bytes : (selMeta?.size_bytes ?? 0);
   const fMtime = fData?.mtime || selMeta?.mtime || '-';
-  const fZone = fData?.zone || selMeta?.zone || (isDataScope ? 'process_data' : 'workspace');
+  const fZone = fData?.zone || selMeta?.zone || (isDataScope ? 'process_data' : isTmpScope ? 'tmp' : 'workspace');
   const hasText = Boolean(fData && !fData.is_binary && typeof fData.content === 'string');
   const editableFile =
     canEditWs && !feIsProtectedPath(feState.selectedPath) && fData && !fData.is_binary && !fData.truncated;
@@ -16489,7 +16921,14 @@ function renderWorkspaceFilesView() {
     if (isMd && feState.editMdSplit) {
       editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft, mdRenderOpts)}</div></div>`;
     } else if (isHtml && feState.editMdSplit) {
-      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div class="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col"><div class="px-3 py-1.5 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-600 flex items-center justify-between gap-2"><span>HTML 沙箱实时预览</span><div class="flex items-center gap-2"><label class="inline-flex items-center gap-1 cursor-pointer select-none"><input type="checkbox" id="fe-editor-html-scripts-chk" ${feState.htmlAllowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label><span id="fe-editor-html-sandbox-badge" class="badge-mono text-[10px] text-slate-400">sandbox=&quot;${feState.htmlAllowScripts ? 'allow-scripts' : ''}&quot;</span></div></div><iframe id="fe-editor-html-live" class="fe-html-iframe flex-1 border-0 rounded-none shadow-none" sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 实时编辑沙箱预览"></iframe></div></div>`;
+      const editLocalInfo = inspectHtmlLocalReferences(feState.editDraft, feParentDir(feState.editPath || feState.selectedPath));
+      const editHintHtml =
+        !feState.htmlAllowScripts && editLocalInfo.localScripts.length > 0
+          ? `<div class="px-3 py-1 border-b border-amber-200 bg-amber-50 text-amber-900 text-[10px]">检测到本地脚本（${esc(formatHtmlLocalRefSummary(editLocalInfo.localScripts))}），勾选右侧「沙箱脚本」可内联预览脚本效果。</div>`
+          : feState.htmlAllowScripts && editLocalInfo.localModules.length > 0
+            ? `<div class="px-3 py-1 border-b border-slate-200 bg-slate-50 text-slate-600 text-[10px]">已跳过 ES 模块脚本（${esc(formatHtmlLocalRefSummary(editLocalInfo.localModules))}），仅展示静态布局与样式。</div>`
+            : '';
+      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div class="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col"><div class="px-3 py-1.5 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-600 flex items-center justify-between gap-2"><span>HTML 沙箱实时预览</span><div class="flex items-center gap-2"><label class="inline-flex items-center gap-1 cursor-pointer select-none"><input type="checkbox" id="fe-editor-html-scripts-chk" ${feState.htmlAllowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label><span id="fe-editor-html-sandbox-badge" class="badge-mono text-[10px] text-slate-400">sandbox=&quot;${feState.htmlAllowScripts ? 'allow-scripts' : ''}&quot;</span></div></div>${editHintHtml}<iframe id="fe-editor-html-live" class="fe-html-iframe flex-1 border-0 rounded-none shadow-none" sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 实时编辑沙箱预览"></iframe></div></div>`;
     }
 
     contentEl.innerHTML = metaCard + editorToolbar + editBody;
@@ -16683,14 +17122,14 @@ function renderWorkspaceFilesView() {
   }
 }
 
-async function feSelectPath(path, openDir = true, _confirmedDiscard = false) {
+async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opts = {}) {
   if (
     !_confirmedDiscard &&
     feState.editing &&
     feState.editDraft !== feState.editOriginal &&
     path !== feState.editPath
   ) {
-    feConfirmDiscardIfDirty(() => feSelectPath(path, openDir, true));
+    feConfirmDiscardIfDirty(() => feSelectPath(path, openDir, true, opts));
     return;
   }
 
@@ -16698,6 +17137,9 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false) {
   if (feState.scope === 'workspace' && (path === '.taskflow' || path.startsWith('.taskflow/')) && !feState.showHidden) {
     feState.showHidden = true;
     needReload = true;
+  }
+  if (path !== feState.selectedPath) {
+    feState.htmlAllowScripts = false;
   }
   feState.editing = false;
   feState.selectedPath = path;
@@ -16738,13 +17180,26 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false) {
   }
 
   const meta = feState.entryMeta[path];
-  const isDir = !path || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path]);
+  const isDir = !path || Boolean(opts.forceDir) || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path]);
   if (isDir) {
     if (path !== 'tmp' || feState.treeData?.source === 'AGENT_LIVE') {
       if (!feState.dirCache[path]) {
-        await feLoadDirLevel(path, { append: false, renderAfter: false }).catch(() => null);
+        await feLoadDirLevel(path, { append: false, renderAfter: false }).catch(() => {
+          if (opts.forceDir && path && !feState.dirCache[path]) {
+            feState.dirCache[path] = {
+              entries: [],
+              total: 0,
+              hasMore: false,
+              nextOffset: 0,
+              loading: false,
+              error: null,
+            };
+          }
+          return null;
+        });
       }
     }
+    feRevokeSvgUrl();
     feState.contentData = null;
     feState.contentError = null;
     renderWorkspaceFilesView();
@@ -16907,6 +17362,8 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
         feState.expanded.add(acc);
       }
       delete feState.dirCache[''];
+      invalidateWsInlineImgCache(feState.wsId, feState.scope);
+      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
       await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
@@ -17009,6 +17466,8 @@ document.addEventListener('click', async e => {
         toast(res.message || `已跳过拉取 (${res.status})`, true);
       }
       await refreshData();
+      invalidateWsInlineImgCache(wsId, feState.scope);
+      invalidateWsHtmlAssetCache(wsId, feState.scope);
       if (feState.wsId === wsId) {
         await loadWorkspaceFilesTree({ preservePath: true });
         await loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
@@ -17041,6 +17500,8 @@ document.addEventListener('click', async e => {
         return;
       }
       const res = await api.cleanWorkspaceTmp(wsId);
+      invalidateWsInlineImgCache(wsId, 'tmp');
+      invalidateWsHtmlAssetCache(wsId, 'tmp');
       toast(`已清理 tmp/：删除 ${res.removed_files} 个文件、${res.removed_dirs} 个目录，释放 ${(res.freed_bytes / 1024).toFixed(1)} KB`);
       if (feState.wsId === wsId) {
         await loadWorkspaceFilesTree({ preservePath: true });
@@ -17134,6 +17595,8 @@ document.addEventListener('click', async e => {
             feState.editing = false;
           }
           delete feState.dirCache[''];
+          invalidateWsInlineImgCache(feState.wsId, feState.scope);
+          invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
           await refreshData();
           await loadWorkspaceFilesTree({ preservePath: true });
           await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
@@ -17161,7 +17624,7 @@ document.addEventListener('click', async e => {
   }
   const jumpBtn = e.target.closest('[data-fe-jump]');
   if (jumpBtn) {
-    await feSelectPath(jumpBtn.getAttribute('data-fe-jump'), true);
+    await feSelectPath(jumpBtn.getAttribute('data-fe-jump'), true, false, { forceDir: true });
     return;
   }
   const caret = e.target.closest('[data-fe-caret]');
@@ -17627,6 +18090,8 @@ document.addEventListener('change', async e => {
       }
       feState.expanded.add(targetDir);
       delete feState.dirCache[targetDir];
+      invalidateWsInlineImgCache(feState.wsId, feState.scope);
+      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
       await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
@@ -17717,59 +18182,57 @@ document.addEventListener('keydown', e => {
     renderWorkspaceConsoleControls();
     return;
   }
-  const modalOrder = [
-    'harvest-audit-modal',
-    'draft-att-preview-modal',
-    'ws-file-preview-modal',
-    'draft-reroute-modal',
-    'draft-cleanup-modal',
-    'draft-followup-modal',
-    'draft-complete-modal',
-    'draft-dispatch-modal',
-    'draft-merge-modal',
-    'quick-capture-modal',
-    'confirm-modal',
-    'ws-resource-bind-modal',
-    'credential-rotate-modal',
-    'credential-editor-modal',
-    'resource-editor-modal',
-    'fe-conflict-modal',
-    'fe-file-op-modal',
-    'raw-log-modal',
-    'md-preview-modal',
-    'patch-workspace-modal',
-    'states-modal',
-    'migrate-modal',
-    'admin-auth-modal',
-    'create-node-modal',
-    'create-workspace-modal',
+  const dismissLayers = [
+    // Descending z-index stack matching frontend/index.html
+    { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
+    { id: 'harvest-audit-modal', fn: () => closeModal('harvest-audit-modal') },
+    { id: 'draft-att-preview-modal', fn: () => closeModal('draft-att-preview-modal') },
+    {
+      id: 'ws-file-preview-modal',
+      fn: () => {
+        if (qfpState.fullscreen) {
+          qfpState.fullscreen = false;
+          syncFullscreenBodyLock();
+          renderQuickFilePreview();
+          return;
+        }
+        closeModal('ws-file-preview-modal');
+      },
+    },
+    { id: 'draft-reroute-modal', fn: () => closeModal('draft-reroute-modal') },
+    { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
+    { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
+    { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
+    { id: 'fe-conflict-modal', fn: () => closeModal('fe-conflict-modal') },
+    { id: 'ws-resource-bind-modal', fn: () => closeModal('ws-resource-bind-modal') },
+    { id: 'draft-dispatch-modal', fn: () => closeModal('draft-dispatch-modal') },
+    { id: 'draft-merge-modal', fn: () => closeModal('draft-merge-modal') },
+    { id: 'quick-capture-modal', fn: () => closeModal('quick-capture-modal') },
+    { id: 'resource-refs-drawer', fn: closeResourceRefsDrawer },
+    { id: 'credential-rotate-modal', fn: () => closeModal('credential-rotate-modal') },
+    { id: 'credential-editor-modal', fn: () => closeModal('credential-editor-modal') },
+    { id: 'resource-editor-modal', fn: () => closeModal('resource-editor-modal') },
+    { id: 'fe-file-op-modal', fn: () => closeModal('fe-file-op-modal') },
+    { id: 'raw-log-modal', fn: () => closeModal('raw-log-modal') },
+    { id: 'md-preview-modal', fn: () => closeModal('md-preview-modal') },
+    { id: 'patch-workspace-modal', fn: () => closeModal('patch-workspace-modal') },
+    { id: 'states-modal', fn: () => closeModal('states-modal') },
+    { id: 'migrate-modal', fn: () => closeModal('migrate-modal') },
+    { id: 'admin-auth-modal', fn: () => closeModal('admin-auth-modal') },
+    { id: 'create-node-modal', fn: () => closeModal('create-node-modal') },
+    { id: 'create-workspace-modal', fn: () => closeModal('create-workspace-modal') },
+    { id: 'draft-webhook-drawer', fn: () => closeModal('draft-webhook-drawer') },
+    { id: 'draft-triage-settings-drawer', fn: () => closeModal('draft-triage-settings-drawer') },
+    { id: 'draft-detail-drawer', fn: () => closeModal('draft-detail-drawer') },
+    { id: 'update-jobs-drawer-backdrop', fn: closeUpdateDrawer },
+    { id: 'host-drawer-backdrop', fn: closeHostDrawer },
+    { id: 'context-drawer-backdrop', fn: closeContextDrawer },
+    { id: 'ws-detail-backdrop', fn: closeWsDetail },
   ];
-  for (const id of modalOrder) {
-    const el = document.getElementById(id);
+  for (const layer of dismissLayers) {
+    const el = document.getElementById(layer.id);
     if (el && !el.classList.contains('hidden')) {
-      if (id === 'ws-file-preview-modal' && qfpState.fullscreen) {
-        qfpState.fullscreen = false;
-        renderQuickFilePreview();
-        return;
-      }
-      closeModal(id);
-      return;
-    }
-  }
-  const drawers = [
-    ['draft-webhook-drawer', () => closeModal('draft-webhook-drawer')],
-    ['draft-triage-settings-drawer', () => closeModal('draft-triage-settings-drawer')],
-    ['draft-detail-drawer', () => closeModal('draft-detail-drawer')],
-    ['resource-refs-drawer', closeResourceRefsDrawer],
-    ['update-jobs-drawer-backdrop', closeUpdateDrawer],
-    ['host-drawer-backdrop', closeHostDrawer],
-    ['context-drawer-backdrop', closeContextDrawer],
-    ['ws-detail-backdrop', closeWsDetail],
-  ];
-  for (const [id, fn] of drawers) {
-    const el = document.getElementById(id);
-    if (el && !el.classList.contains('hidden')) {
-      fn();
+      layer.fn();
       return;
     }
   }
@@ -20103,6 +20566,7 @@ function closeQuickFilePreview() {
   qfpState._lastRenderSig = '';
   document.getElementById('ws-file-preview-modal')?.classList.remove('qfp-fullscreen-backdrop');
   document.getElementById('qfp-dialog')?.classList.remove('qfp-fullscreen');
+  syncFullscreenBodyLock();
   const bodyEl = document.getElementById('qfp-body');
   if (bodyEl) bodyEl.innerHTML = '';
 }
@@ -20124,6 +20588,7 @@ function renderQuickFilePreview() {
 
   if (modalEl) modalEl.classList.toggle('qfp-fullscreen-backdrop', Boolean(qfpState.fullscreen));
   if (dialogEl) dialogEl.classList.toggle('qfp-fullscreen', Boolean(qfpState.fullscreen));
+  syncFullscreenBodyLock();
   if (fsBtn) fsBtn.textContent = qfpState.fullscreen ? '退出全屏' : '全屏';
   if (titleEl) titleEl.textContent = qfpState.path || '--';
 
@@ -20361,6 +20826,7 @@ async function loadQuickFilePreview({ silent = false } = {}) {
       prevObjectUrl: qfpState.imgObjectUrl,
       entryMeta,
       silent: keepExisting,
+      allowScripts: qfpState.htmlAllowScripts,
     });
     if (!qfpState.open || seq !== qfpState.seq || qfpState.path !== targetPath) {
       revokeObjectUrlSafely(fetched?.imgObjectUrl);

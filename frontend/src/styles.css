@@ -848,7 +848,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   display: block;
   margin: 0 auto;
   width: 100%;
-  min-height: 540px;
+  min-height: 360px;
   height: 62vh;
   border: 1px solid #e2e8f0;
   border-radius: 0.5rem;
@@ -880,6 +880,12 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   object-fit: contain;
 }
 
+.fe-media-canvas img.svg-no-intrinsic-size {
+  width: min(100%, 640px);
+  min-height: 240px;
+  height: auto;
+}
+
 #ws-file-preview-modal.qfp-fullscreen-backdrop {
   padding: 0 !important;
 }
@@ -892,7 +898,13 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 }
 
 #qfp-dialog.qfp-fullscreen .fe-html-iframe {
-  height: calc(100vh - 155px);
+  min-height: 0;
+  height: calc(100vh - 165px);
+}
+
+#fe-main-card.fixed .fe-html-iframe {
+  min-height: 0;
+  height: calc(100vh - 220px);
 }
 
 #qfp-dialog.qfp-fullscreen .fe-media-canvas img.fit-mode {
@@ -922,6 +934,12 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   border-radius: 6px;
   border: 1px solid #e2e8f0;
   background-color: #ffffff;
+}
+
+.ws-inline-img-thumb.svg-no-intrinsic-size {
+  width: min(100%, 480px);
+  min-height: 180px;
+  height: auto;
 }
 
 .ws-inline-img-placeholder {

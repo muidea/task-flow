@@ -1815,10 +1815,10 @@ export function initDraftsModule(ctx) {
   const MAX_DRAFT_HTML_PREVIEW_BYTES = 5 * 1024 * 1024;
   const MAX_DRAFT_MD_PREVIEW_BYTES = 512 * 1024;
 
-  function renderSandboxedDraftHtml(iframeEl, htmlText, allowScripts) {
+  function renderSandboxedDraftHtml(iframeEl, htmlText, allowScripts, assetCtx = null) {
     if (!iframeEl) return;
     if (typeof applySandboxedHtmlIframeFn === 'function') {
-      applySandboxedHtmlIframeFn(iframeEl, htmlText, Boolean(allowScripts));
+      applySandboxedHtmlIframeFn(iframeEl, htmlText, Boolean(allowScripts), assetCtx);
       return;
     }
     const sandboxVal = allowScripts ? 'allow-scripts' : '';
@@ -1863,7 +1863,7 @@ export function initDraftsModule(ctx) {
       let htmlRenderReady = false;
       let mdRenderReady = false;
       ds.attHtmlAllowScripts = false;
-      if (isSafeImg) {
+      if (isSvg || isSafeImg) {
         const imgBlob = isSvg && blob.type !== 'image/svg+xml'
           ? new Blob([blob], { type: 'image/svg+xml' })
           : blob;
@@ -1873,7 +1873,7 @@ export function initDraftsModule(ctx) {
           return;
         }
         ds.previewUrls.push(imgUrl);
-        inner = `<div class="fe-media-canvas p-4 rounded-xl border border-slate-200 flex items-center justify-center"><img src="${imgUrl}" alt="${esc(att.original_filename)}" class="max-w-full max-h-[55vh] rounded-lg object-contain mx-auto" /></div>`;
+        inner = `<div class="fe-media-canvas p-4 rounded-xl border border-slate-200 flex items-center justify-center"><img src="${imgUrl}" id="draft-att-media-img" data-is-svg="${isSvg ? '1' : '0'}" alt="${esc(att.original_filename)}" class="max-w-full max-h-[55vh] rounded-lg object-contain mx-auto" /></div>`;
       } else if (isHtml) {
         if (blob.size > MAX_DRAFT_HTML_PREVIEW_BYTES) {
           inner = `<div class="p-6 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-1"><div class="font-bold">HTML 附件体积较大 (${(blob.size / (1024 * 1024)).toFixed(2)} MB)，超过在线预览上限 (5 MB)</div><div class="text-[11px]">请点击上方「下载文件」后在本地打开查看。</div></div>`;
@@ -1888,7 +1888,7 @@ export function initDraftsModule(ctx) {
                   <button type="button" id="draft-att-mode-rendered" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">渲染预览</button>
                   <button type="button" id="draft-att-mode-raw" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">HTML 源码</button>
                 </div>
-                <div class="flex items-center gap-2 text-[10px] text-slate-500">
+                <div id="draft-att-html-scripts-wrap" class="flex items-center gap-2 text-[10px] text-slate-500">
                   <label class="inline-flex items-center gap-1 cursor-pointer select-none text-slate-600"><input type="checkbox" id="draft-att-html-scripts-chk" /> <span>沙箱脚本</span></label>
                   <span id="draft-att-html-sandbox-badge">纯静态无脚本 · 禁用网络/同源</span>
                 </div>
@@ -1940,9 +1940,36 @@ export function initDraftsModule(ctx) {
         </div>
         ${inner}
       `;
+      const draftImgEl = document.getElementById('draft-att-media-img');
+      if (draftImgEl) {
+        const syncDraftSvg = () => {
+          if (draftImgEl.getAttribute('data-is-svg') === '1' && draftImgEl.naturalWidth === 0) {
+            draftImgEl.classList.add('svg-no-intrinsic-size');
+          }
+        };
+        draftImgEl.addEventListener('load', syncDraftSvg);
+        draftImgEl.addEventListener('error', () => {
+          const canvas = draftImgEl.parentElement;
+          if (canvas) {
+            canvas.innerHTML = '<div class="text-rose-600 font-medium text-center m-auto">⚠ 图像解码或加载失败</div>';
+          }
+        });
+        if (draftImgEl.complete && (draftImgEl.naturalWidth > 0 || draftImgEl.getAttribute('data-is-svg') === '1')) {
+          syncDraftSvg();
+        }
+      }
       if (htmlRenderReady && htmlSourceText != null) {
         const iframeEl = document.getElementById('draft-att-html-iframe');
-        renderSandboxedDraftHtml(iframeEl, htmlSourceText, ds.attHtmlAllowScripts);
+        const attHtmlAssetCtx =
+          att.handover_status === 'HANDED_OVER' && att.handover_workspace_id && att.handover_rel_path
+            ? {
+                wsId: att.handover_workspace_id,
+                scope: 'workspace',
+                filePath: att.handover_rel_path,
+                source: 'auto',
+              }
+            : null;
+        renderSandboxedDraftHtml(iframeEl, htmlSourceText, ds.attHtmlAllowScripts, attHtmlAssetCtx);
         const chk = document.getElementById('draft-att-html-scripts-chk');
         const badgeEl = document.getElementById('draft-att-html-sandbox-badge');
         chk?.addEventListener('change', () => {
@@ -1950,7 +1977,8 @@ export function initDraftsModule(ctx) {
           renderSandboxedDraftHtml(
             document.getElementById('draft-att-html-iframe'),
             htmlSourceText,
-            ds.attHtmlAllowScripts
+            ds.attHtmlAllowScripts,
+            attHtmlAssetCtx
           );
           if (badgeEl) {
             badgeEl.textContent = ds.attHtmlAllowScripts
@@ -1964,6 +1992,7 @@ export function initDraftsModule(ctx) {
         const wBtn = document.getElementById('draft-att-mode-raw');
         const rBox = document.getElementById('draft-att-render-box');
         const wBox = document.getElementById('draft-att-raw-box');
+        const scriptsWrap = document.getElementById('draft-att-html-scripts-wrap');
         const setMode = mode => {
           const isRendered = mode !== 'raw';
           rBtn?.classList.toggle('active', isRendered);
@@ -1972,6 +2001,7 @@ export function initDraftsModule(ctx) {
           wBtn?.classList.toggle('text-slate-600', isRendered);
           rBox?.classList.toggle('hidden', !isRendered);
           wBox?.classList.toggle('hidden', isRendered);
+          scriptsWrap?.classList.toggle('hidden', !isRendered);
         };
         rBtn?.addEventListener('click', () => setMode('rendered'));
         wBtn?.addEventListener('click', () => setMode('raw'));
@@ -3797,6 +3827,7 @@ export function initDraftsModule(ctx) {
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         closeQcMentionPopup();
         return;
       }
