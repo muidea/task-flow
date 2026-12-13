@@ -8410,6 +8410,11 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
         MigrationPhase::RolledBack,
         "expected RolledBack, got: {dirty_ord:?}"
     );
+    let dirty_err = dirty_ord.error_detail.as_deref().unwrap_or_default();
+    assert!(
+        dirty_err.contains("reqclean") && dirty_err.contains("REQUIRE_CLEAN_AND_PUSH"),
+        "expected reqclean REQUIRE_CLEAN_AND_PUSH detail in rollback error, got: {dirty_err}"
+    );
     assert!(
         dirty_path_a.exists(),
         "dirty source repo must NOT be garbage collected after rollback"
@@ -8429,7 +8434,8 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
     assert_eq!(det_after_rb.workspace.status, WorkspaceStatus::Paused);
 
     // Case B: Clean committed reqclean (unpushed yet) + dirty dep-ro (READ_ONLY_PULL) must succeed,
-    // seal exact reqclean SHA, skip dep-ro push, and reproduce reqclean SHA on node-b.
+    // seal exact reqclean SHA, skip dep-ro push, preserve dep-ro sealed SHA on target despite
+    // upstream advancing to dep-v2, and reproduce reqclean SHA on node-b.
     std::fs::remove_file(&dirty_path_a).unwrap();
     let req_dir_a = data_dir_a.join("services/reqclean");
     run_git(&req_dir_a, &["config", "user.name", "Worker A"]);
@@ -8438,6 +8444,13 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
     run_git(&req_dir_a, &["add", "-A"]);
     run_git(&req_dir_a, &["commit", "-m", "feat req v2"]);
     let expected_req_sha = run_git(&req_dir_a, &["rev-parse", "HEAD"]);
+
+    let dep_v1_sha = run_git(&data_dir_a.join("libs/dep-ro"), &["rev-parse", "HEAD"]);
+    let seed_dep = tmp.path().join("seed-dep-ro");
+    std::fs::write(seed_dep.join("dep_upstream_v2.txt"), b"dep-v2\n").unwrap();
+    run_git(&seed_dep, &["add", "-A"]);
+    run_git(&seed_dep, &["commit", "-m", "upstream dep v2"]);
+    run_git(&seed_dep, &["push", "origin", "main"]);
 
     std::fs::write(
         data_dir_a.join("libs/dep-ro/ro_dirty.txt"),
@@ -8486,6 +8499,11 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
         sealed_ro.skipped_read_only,
         "dep-ro must be marked skipped_read_only"
     );
+    assert_eq!(
+        sealed_ro.commit_sha.as_deref(),
+        Some(dep_v1_sha.as_str()),
+        "dep-ro should record source pinned commit_sha in sealed_data_repos"
+    );
 
     let det_b: WorkspaceDetailResponse = client
         .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -8509,8 +8527,14 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
         ),
         expected_req_sha
     );
+    assert_eq!(
+        run_git(&data_dir_b.join("libs/dep-ro"), &["rev-parse", "HEAD"]),
+        dep_v1_sha,
+        "node-b dep-ro should preserve sealed source SHA dep_v1_sha instead of drifting to dep-v2"
+    );
     assert!(data_dir_b.join("services/reqclean/req_v2.txt").exists());
     assert!(data_dir_b.join("libs/dep-ro/dep.txt").exists());
+    assert!(!data_dir_b.join("libs/dep-ro/dep_upstream_v2.txt").exists());
     assert!(!data_dir_b.join("libs/dep-ro/ro_dirty.txt").exists());
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;

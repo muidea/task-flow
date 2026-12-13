@@ -1006,13 +1006,37 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     assert!(push_api.pushed_changes);
-    let api_v2_sha = push_api
+
+    std::fs::write(data_root.join("services/api/api.rs"), "pub fn v3() {}\n").unwrap();
+    let push_api_commit_msg: PushDataRepoResponse = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/data-repo/push",
+            ws.workspace_id
+        ))
+        .json(&json!({ "repo_id": "api", "commit_message": "api v3 via commit_message" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(push_api_commit_msg.pushed_changes);
+    assert_eq!(
+        run_git_sync(
+            &data_root.join("services/api"),
+            &["log", "-1", "--pretty=%s"]
+        ),
+        "api v3 via commit_message"
+    );
+    let api_v2_sha = push_api_commit_msg
         .results
         .iter()
         .find(|r| r.repo_id == "api")
         .map(|r| r.head_commit_sha.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or(push_api.head_commit_sha);
+        .unwrap_or(push_api_commit_msg.head_commit_sha);
 
     std::fs::write(seed_lib.join("lib.rs"), "pub const V: u32 = 2;\n").unwrap();
     run_git_sync(&seed_lib, &["add", "-A"]);
@@ -1063,6 +1087,54 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         "unexpected parity check: {data_parity_chk}"
     );
 
+    // 7b. When READ_ONLY_PULL is behind remote, harvest-audit reports INFO and keeps overall level HEALTHY.
+    std::fs::write(seed_lib.join("lib.rs"), "pub const V: u32 = 3;\n").unwrap();
+    run_git_sync(&seed_lib, &["add", "-A"]);
+    run_git_sync(&seed_lib, &["commit", "-m", "lib v3"]);
+    run_git_sync(&seed_lib, &["push", "origin", "main"]);
+
+    let _: serde_json::Value = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-status?scope=data&refresh_remote=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let audit_behind: serde_json::Value = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data_parity_behind = audit_behind["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"] == "data_repo_anchor_parity")
+        .unwrap();
+    assert_eq!(
+        data_parity_behind["status"], "INFO",
+        "expected READ_ONLY_PULL behind status=INFO, got: {data_parity_behind}"
+    );
+    assert_eq!(
+        audit_behind["level"], "HEALTHY",
+        "READ_ONLY_PULL behind must not escalate audit level: {audit_behind}"
+    );
+
     // 8. sync-delivery-state with commit_shas persists delivered_commits & flushes DRAFT.md cleanly
     let drf_created: serde_json::Value = client
         .post(format!("{control_url}/api/v1/drafts"))
@@ -1090,6 +1162,39 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .json()
         .await
         .unwrap();
+    let bad_sync_ro = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .json(&json!({
+            "draft_ids": [draft_id],
+            "commit_shas": { "shared-lib": lib_v2_sha }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sync_ro.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_sync_ro_body = bad_sync_ro.text().await.unwrap();
+    assert!(
+        bad_sync_ro_body.contains("READ_ONLY_PULL"),
+        "expected READ_ONLY_PULL error, got: {bad_sync_ro_body}"
+    );
+
+    let bad_sync_unknown = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .json(&json!({
+            "draft_ids": [draft_id],
+            "commit_shas": { "no-such-repo": api_v2_sha }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sync_unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+
     let sync_deliv: serde_json::Value = client
         .post(format!(
             "{control_url}/api/v1/workspaces/{}/sync-delivery-state",
@@ -1097,7 +1202,7 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         ))
         .json(&json!({
             "draft_ids": [draft_id],
-            "commit_shas": { "api": api_v2_sha }
+            "commit_shas": { "API": api_v2_sha }
         }))
         .send()
         .await

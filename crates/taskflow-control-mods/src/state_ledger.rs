@@ -2718,37 +2718,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             )
             .await
             .ok()
-            .and_then(|res| {
-                let data_summary = if !res.data_repos.is_empty() {
-                    let parts: Vec<String> =
-                        res.data_repos
-                            .iter()
-                            .filter(|nr| {
-                                nr.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
-                            })
-                            .filter_map(|nr| {
-                                nr.status.diff_stat_summary.as_deref().map(|s| {
-                                    format!("-- {} ({}) --\n{s}", nr.repo_id, nr.mount_path)
-                                })
-                            })
-                            .collect();
-                    if !parts.is_empty() {
-                        Some(parts.join("\n"))
-                    } else {
-                        res.data_repo.diff_stat_summary
-                    }
-                } else {
-                    res.data_repo.diff_stat_summary
-                };
-                match (data_summary, res.workspace_repo.diff_stat_summary) {
-                    (Some(d), Some(w)) => {
-                        Some(format!("[Data Repo]\n{d}\n\n[Workspace Repo]\n{w}"))
-                    }
-                    (Some(d), None) => Some(d),
-                    (None, Some(w)) => Some(w),
-                    (None, None) => None,
-                }
-            })
+            .and_then(|res| compose_auto_review_diff_stat_summary(&res))
         } else {
             None
         };
@@ -2886,6 +2856,82 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
     }
 }
 
+const AUTO_REVIEW_DIFF_STAT_MAX_BYTES: usize = 4096;
+
+fn truncate_utf8_bytes_with_suffix(input: &str, max_bytes: usize, suffix: &str) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut cut = 0usize;
+    for (idx, ch) in input.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        cut = next;
+    }
+    let mut out = input[..cut].to_string();
+    out.push_str(suffix);
+    out
+}
+
+fn compose_auto_review_diff_stat_summary(
+    res: &taskflow_proto::WorkspaceGitStatusResponse,
+) -> Option<String> {
+    let data_summary = res
+        .data_repo
+        .diff_stat_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            truncate_utf8_bytes_with_suffix(s, AUTO_REVIEW_DIFF_STAT_MAX_BYTES, "\n... (truncated)")
+        })
+        .or_else(|| {
+            if res.data_repos.is_empty() {
+                return None;
+            }
+            let parts: Vec<String> = res
+                .data_repos
+                .iter()
+                .filter(|nr| nr.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull)
+                .filter_map(|nr| {
+                    nr.status
+                        .diff_stat_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("-- {} ({}) --\n{s}", nr.repo_id, nr.mount_path))
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(truncate_utf8_bytes_with_suffix(
+                    &parts.join("\n\n"),
+                    AUTO_REVIEW_DIFF_STAT_MAX_BYTES,
+                    "\n... (truncated)",
+                ))
+            }
+        });
+    let ws_summary = res
+        .workspace_repo
+        .diff_stat_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            truncate_utf8_bytes_with_suffix(s, AUTO_REVIEW_DIFF_STAT_MAX_BYTES, "\n... (truncated)")
+        });
+    match (data_summary, ws_summary) {
+        (Some(d), Some(w)) => Some(format!("[Data Repo]\n{d}\n\n[Workspace Repo]\n{w}")),
+        (Some(d), None) => Some(d),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WorkspaceDispatchLocks, acquire_workspace_dispatch_lock};
@@ -2948,5 +2994,104 @@ mod tests {
             cross_ws_overlap.load(Ordering::SeqCst) > 0,
             "different workspaces must still be able to dispatch in parallel"
         );
+    }
+
+    fn mk_git_status_for_summary(diff: Option<&str>) -> taskflow_proto::RepoGitStatus {
+        let mut st = taskflow_proto::RepoGitStatus::disabled(taskflow_proto::GitRepoScope::Data);
+        st.enabled = true;
+        st.is_git_repo = true;
+        st.diff_stat_summary = diff.map(str::to_string);
+        st
+    }
+
+    #[test]
+    fn compose_auto_review_diff_stat_summary_prefers_agent_aggregated_and_filters_readonly() {
+        let mut res = taskflow_proto::WorkspaceGitStatusResponse {
+            workspace_id: "WS-1".into(),
+            node_id: None,
+            checked_at: "2026-12-13T00:00:00Z".into(),
+            workspace_repo: mk_git_status_for_summary(Some(" README.md | 2 +-")),
+            data_repo: mk_git_status_for_summary(Some("=== [api] diff ===\n api.rs | 4 ++")),
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            data_repos: vec![taskflow_proto::NamedRepoGitStatus {
+                repo_id: "api".into(),
+                display_name: None,
+                mount_path: "services/api".into(),
+                role: taskflow_proto::DataRepoRole::Primary,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                enabled: true,
+                status: mk_git_status_for_summary(Some("ignored fallback")),
+            }],
+        };
+
+        let preferred = super::compose_auto_review_diff_stat_summary(&res).unwrap();
+        assert!(preferred.contains("=== [api] diff ==="));
+        assert!(!preferred.contains("ignored fallback"));
+        assert!(preferred.contains("[Workspace Repo]\nREADME.md | 2 +-"));
+
+        // When aggregated data_repo diff is empty/None, fall back to writable data_repos only.
+        res.data_repo.diff_stat_summary = Some("   ".into());
+        res.data_repos = vec![
+            taskflow_proto::NamedRepoGitStatus {
+                repo_id: "shared-lib".into(),
+                display_name: None,
+                mount_path: "libs/shared-lib".into(),
+                role: taskflow_proto::DataRepoRole::Dependency,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+                enabled: true,
+                status: mk_git_status_for_summary(Some("should be excluded")),
+            },
+            taskflow_proto::NamedRepoGitStatus {
+                repo_id: "empty-repo".into(),
+                display_name: None,
+                mount_path: "services/empty".into(),
+                role: taskflow_proto::DataRepoRole::Component,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                enabled: true,
+                status: mk_git_status_for_summary(Some("  \n ")),
+            },
+            taskflow_proto::NamedRepoGitStatus {
+                repo_id: "api".into(),
+                display_name: None,
+                mount_path: "services/api".into(),
+                role: taskflow_proto::DataRepoRole::Primary,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                enabled: true,
+                status: mk_git_status_for_summary(Some("src/main.rs | 8 ++++")),
+            },
+        ];
+        res.workspace_repo.diff_stat_summary = None;
+
+        let fallback = super::compose_auto_review_diff_stat_summary(&res).unwrap();
+        assert!(fallback.contains("-- api (services/api) --\nsrc/main.rs | 8 ++++"));
+        assert!(!fallback.contains("shared-lib"));
+        assert!(!fallback.contains("empty-repo"));
+    }
+
+    #[test]
+    fn compose_auto_review_diff_stat_summary_truncates_utf8_safely_within_4096_bytes() {
+        let huge_cjk = "中文变更说明 ".repeat(800);
+        assert!(huge_cjk.len() > super::AUTO_REVIEW_DIFF_STAT_MAX_BYTES);
+        let res = taskflow_proto::WorkspaceGitStatusResponse {
+            workspace_id: "WS-2".into(),
+            node_id: None,
+            checked_at: "2026-12-13T00:00:00Z".into(),
+            workspace_repo: mk_git_status_for_summary(None),
+            data_repo: mk_git_status_for_summary(None),
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            data_repos: vec![taskflow_proto::NamedRepoGitStatus {
+                repo_id: "web".into(),
+                display_name: None,
+                mount_path: "apps/web".into(),
+                role: taskflow_proto::DataRepoRole::Primary,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+                enabled: true,
+                status: mk_git_status_for_summary(Some(&huge_cjk)),
+            }],
+        };
+
+        let out = super::compose_auto_review_diff_stat_summary(&res).unwrap();
+        assert!(out.len() <= super::AUTO_REVIEW_DIFF_STAT_MAX_BYTES);
+        assert!(out.ends_with("\n... (truncated)"));
     }
 }

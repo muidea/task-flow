@@ -1831,6 +1831,12 @@ function wirePdsFieldsEvents(prefix) {
 function readProcessDataStoreForm(prefix, existingConfig = null) {
   const enabled = Boolean(document.getElementById(`${prefix}-pds-enabled`)?.checked);
   if (!enabled) {
+    if (existingConfig && (existingConfig.layout_locked || existingConfig.enabled)) {
+      return {
+        enabled: false,
+        layout_mode: existingConfig.layout_mode || 'SINGLE_ROOT',
+      };
+    }
     return { enabled: false };
   }
   const st = pdsFormState[prefix] || { layoutMode: 'SINGLE_ROOT', rows: [], existingById: {} };
@@ -2596,7 +2602,10 @@ function openPatchWorkspaceModal(wsId) {
   document.getElementById('pm-auto-plan').checked = Boolean(ws.allow_auto_plan_mutation);
   const pdsBranchLocked = ['ACTIVE', 'AWAITING_INPUT', 'MIGRATING'].includes(ws.status);
   const pdsLayoutLocked = Boolean(
-    ws.process_data_store?.enabled || (ws.current_epoch || 0) > 0 || ws.assigned_node_id
+    ws.process_data_store?.layout_locked ||
+      ws.process_data_store?.enabled ||
+      (ws.current_epoch || 0) > 0 ||
+      ws.assigned_node_id
   );
   const pdsHostedLocked = Boolean((ws.current_epoch || 0) > 0 || ws.assigned_node_id);
   const pdsMigratingLocked = ws.status === 'MIGRATING';

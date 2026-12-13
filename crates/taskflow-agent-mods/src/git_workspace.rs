@@ -2659,7 +2659,11 @@ impl GitWorkspaceService {
             let already_on_branch_and_ahead = local_branch.as_deref() == Some(branch.as_str())
                 && match local_head.as_deref() {
                     Some(head) if !head.is_empty() => {
-                        self.is_git_ancestor(data_dir, sha, head).await
+                        if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                            head == sha
+                        } else {
+                            self.is_git_ancestor(data_dir, sha, head).await
+                        }
                     }
                     _ => false,
                 };

@@ -653,6 +653,31 @@ test('populateProcessDataStoreForm & readProcessDataStoreForm handle SINGLE_ROOT
   assert.equal(multiOut.repos[0].role, 'DEPENDENCY');
   assert.equal(multiOut.repos[1].role, 'PRIMARY');
   assert.equal(multiOut.repos[1].credential_ref, 'cred:api-secret');
+
+  // Unbound disabled PDS with layout_locked=true keeps layout toggle locked and preserves layout_mode on read
+  const lockedDisabledWs = {
+    workspace_id: 'WS-LOCKED-OFF',
+    name: 'locked-off',
+    status: 'UNBOUND',
+    priority: 'P1',
+    common_goal: 'goal',
+    current_epoch: 0,
+    assigned_node_id: null,
+    process_data_store: {
+      enabled: false,
+      layout_locked: true,
+      layout_mode: 'MULTI_SUBDIR',
+    },
+  };
+  hooks.state.allWorkspaces.push(lockedDisabledWs);
+  hooks.openPatchWorkspaceModal('WS-LOCKED-OFF');
+  assert.equal(domById.get('pm-pds-layout-lock-badge').classList.contains('hidden'), false);
+  assert.equal(hooks.setPdsLayoutMode('pm', 'SINGLE_ROOT'), false);
+  const disabledOut = hooks.readProcessDataStoreForm('pm', lockedDisabledWs.process_data_store);
+  assert.deepEqual(JSON.parse(JSON.stringify(disabledOut)), {
+    enabled: false,
+    layout_mode: 'MULTI_SUBDIR',
+  });
 });
 
 test('patch-workspace-form retries with force_remove_dirty=true on DIRTY_REPO_REMOVAL_GUARD confirmation', async () => {

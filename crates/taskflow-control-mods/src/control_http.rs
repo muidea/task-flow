@@ -1541,7 +1541,7 @@ async fn patch_workspace(
     let layout_immutable_violation = prev_ws
         .process_data_store
         .as_ref()
-        .is_some_and(|p| p.enabled)
+        .is_some_and(|p| p.enabled || p.layout_locked)
         && req.process_data_store.as_ref().is_some_and(|n| {
             !n.enabled
                 || n.layout_mode
@@ -4741,8 +4741,18 @@ async fn post_push_workspace_data_repo(
     };
     let msg = body
         .as_ref()
-        .and_then(|v| v.get("message"))
-        .and_then(Value::as_str)
+        .and_then(|v| {
+            v.get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    v.get("commit_message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        })
         .map(str::to_string);
     let resolved_pds = {
         let lease = s
@@ -5125,6 +5135,57 @@ async fn post_sync_workspace_delivery_state(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(&ws_id).await?;
+    let commit_shas = if let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled)
+        && !commit_shas.is_empty()
+    {
+        let active_repos = pds.effective_repos();
+        let mut canonical = BTreeMap::new();
+        for (raw_key, sha) in &commit_shas {
+            let trimmed_key = raw_key.trim();
+            let Some(repo) = active_repos
+                .iter()
+                .find(|r| r.repo_id.eq_ignore_ascii_case(trimmed_key))
+            else {
+                let disabled_hit = pds.is_multi_repo()
+                    && pds
+                        .repos
+                        .iter()
+                        .any(|r| !r.enabled && r.repo_id.eq_ignore_ascii_case(trimmed_key));
+                let detail = if disabled_hit {
+                    format!(
+                        "repository '{trimmed_key}' in commit_shas is disabled in process_data_store"
+                    )
+                } else if pds.is_multi_repo() {
+                    format!(
+                        "unknown repository '{trimmed_key}' in commit_shas (not configured in process_data_store.repos)"
+                    )
+                } else {
+                    format!(
+                        "invalid repository '{trimmed_key}' in commit_shas for SINGLE_ROOT workspace (expected 'default')"
+                    )
+                };
+                return Err(TaskFlowError::InvalidRequest(detail).into());
+            };
+            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "READ_ONLY_PULL repository '{}' cannot be recorded in commit_shas",
+                    repo.repo_id
+                ))
+                .into());
+            }
+            if canonical.contains_key(&repo.repo_id) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "duplicate repository key '{}' in commit_shas",
+                    repo.repo_id
+                ))
+                .into());
+            }
+            canonical.insert(repo.repo_id.clone(), sha.clone());
+        }
+        canonical
+    } else {
+        commit_shas
+    };
     if commit_sha.is_none() && !commit_shas.is_empty() {
         commit_sha = ws
             .process_data_store
@@ -5969,6 +6030,22 @@ fn evaluate_draft_action_sync_check_with_readonly(
     )
 }
 
+fn format_read_only_behind_note(repo_id: &str, status: &RepoGitStatus) -> Option<String> {
+    let behind = status.behind_count.unwrap_or(0);
+    if status.sync_state == GitRemoteSyncState::Behind || behind > 0 {
+        let count_hint = if behind > 0 {
+            format!("落后远端 {behind} 个提交")
+        } else {
+            "落后于远端分支".to_string()
+        };
+        Some(format!(
+            "{repo_id}: READ_ONLY_PULL 只读依赖仓{count_hint}（可手动触发 /data-repo/refresh 拉取，不阻塞交付与迁移）"
+        ))
+    } else {
+        None
+    }
+}
+
 async fn get_workspace_harvest_audit(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -6084,6 +6161,7 @@ async fn get_workspace_harvest_audit(
                     let mut drift_issues = Vec::new();
                     let mut attention_issues = Vec::new();
                     let mut details = Vec::new();
+                    let mut readonly_behind_notes = Vec::new();
                     let mut writable_checked = 0u32;
                     let mut readonly_skipped = 0u32;
                     let repos_cfg = pds.effective_repos();
@@ -6095,6 +6173,11 @@ async fn get_workspace_harvest_audit(
                             .unwrap_or(nr.sync_policy);
                         if policy == DataRepoSyncPolicy::ReadOnlyPull {
                             readonly_skipped = readonly_skipped.saturating_add(1);
+                            if let Some(note) =
+                                format_read_only_behind_note(&nr.repo_id, &nr.status)
+                            {
+                                readonly_behind_notes.push(note);
+                            }
                             continue;
                         }
                         writable_checked = writable_checked.saturating_add(1);
@@ -6160,6 +6243,7 @@ async fn get_workspace_harvest_audit(
                     if !drift_issues.is_empty() {
                         escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
                         details.extend(drift_issues.clone());
+                        details.extend(readonly_behind_notes);
                         HarvestAuditCheckItem {
                             key: "data_repo_anchor_parity".into(),
                             title: "数据仓库基线与脏工作区核对".into(),
@@ -6170,6 +6254,7 @@ async fn get_workspace_harvest_audit(
                     } else if !attention_issues.is_empty() {
                         escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
                         details.extend(attention_issues.clone());
+                        details.extend(readonly_behind_notes);
                         HarvestAuditCheckItem {
                             key: "data_repo_anchor_parity".into(),
                             title: "数据仓库基线与脏工作区核对".into(),
@@ -6178,6 +6263,18 @@ async fn get_workspace_harvest_audit(
                                 "{} 个可写子仓库存在未提交或待推送变更（已忽略 {} 个 READ_ONLY_PULL 依赖仓）",
                                 attention_issues.len(),
                                 readonly_skipped
+                            ),
+                            details,
+                        }
+                    } else if !readonly_behind_notes.is_empty() {
+                        let behind_cnt = readonly_behind_notes.len();
+                        details.extend(readonly_behind_notes);
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "INFO".into(),
+                            summary: format!(
+                                "{writable_checked} 个可写子仓库与控制面基线一致（{behind_cnt} 个 READ_ONLY_PULL 依赖仓落后于远端，提示按需刷新）"
                             ),
                             details,
                         }
@@ -6226,13 +6323,25 @@ async fn get_workspace_harvest_audit(
                             details: live.data_repo.local_path.into_iter().collect(),
                         }
                     } else if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                        HarvestAuditCheckItem {
-                            key: "data_repo_anchor_parity".into(),
-                            title: "数据仓库基线与脏工作区核对".into(),
-                            status: "OK".into(),
-                            summary: "数据目录为 READ_ONLY_PULL 只读依赖仓，跳过脏树/漂移阻塞"
-                                .into(),
-                            details: Vec::new(),
+                        if let Some(note) = format_read_only_behind_note("default", &live.data_repo)
+                        {
+                            HarvestAuditCheckItem {
+                                key: "data_repo_anchor_parity".into(),
+                                title: "数据仓库基线与脏工作区核对".into(),
+                                status: "INFO".into(),
+                                summary: "数据目录为 READ_ONLY_PULL 只读依赖仓，当前落后于远端（提示按需刷新，不阻塞交付）"
+                                    .into(),
+                                details: vec![note],
+                            }
+                        } else {
+                            HarvestAuditCheckItem {
+                                key: "data_repo_anchor_parity".into(),
+                                title: "数据仓库基线与脏工作区核对".into(),
+                                status: "OK".into(),
+                                summary: "数据目录为 READ_ONLY_PULL 只读依赖仓，跳过脏树/漂移阻塞"
+                                    .into(),
+                                details: Vec::new(),
+                            }
                         }
                     } else if let (Some(cfg_br), Some(live_br)) =
                         (cfg_branch.as_deref(), live_branch)

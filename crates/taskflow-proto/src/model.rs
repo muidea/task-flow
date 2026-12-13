@@ -383,8 +383,13 @@ impl DataRepoConfig {
             repos: Vec::new(),
             required_disk_mb,
             storage_tags: storage_tags.to_vec(),
+            layout_locked: false,
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -393,6 +398,8 @@ pub struct ProcessDataStoreConfig {
     pub enabled: bool,
     #[serde(default)]
     pub layout_mode: DataStoreLayoutMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub layout_locked: bool,
     #[serde(default)]
     pub git_repo_url: String,
     #[serde(default = "default_base_ref")]

@@ -292,6 +292,7 @@ fn normalize_process_data_store(
     if !ds.enabled {
         return Ok(Some(ds));
     }
+    ds.layout_locked = true;
     ds.normalize_and_derive_roles();
     if !ds.is_multi_repo() && ds.git_repo_url.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
@@ -429,10 +430,24 @@ impl WorkspaceRow {
         } else {
             self.work_dir
         };
-        let process_data_store: Option<ProcessDataStoreConfig> = self
+        let mut process_data_store: Option<ProcessDataStoreConfig> = self
             .process_data_store_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        if let Some(ref mut pds) = process_data_store {
+            let has_repos_state = self
+                .data_repos_state_json
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "[]");
+            if pds.enabled
+                || self.active_data_dir.is_some()
+                || self.data_repo_head_sha.is_some()
+                || has_repos_state
+                || (self.assigned_node_id.is_some() && status != WorkspaceStatus::Unbound)
+            {
+                pds.layout_locked = true;
+            }
+        }
         let data_repos_state: Vec<DataRepoRuntimeState> = self
             .data_repos_state_json
             .as_deref()
@@ -1932,11 +1947,12 @@ impl TaskFlowRepo {
         let prev_repos_state = ws.data_repos_state.clone();
         let is_hosted = ws.assigned_node_id.is_some() && ws.status != WorkspaceStatus::Unbound;
         let process_data_store = if req.process_data_store.is_some() {
-            let next_pds = normalize_process_data_store(req.process_data_store)?;
+            let mut next_pds = normalize_process_data_store(req.process_data_store)?;
             if let Some(prev) = prev_pds.as_ref()
-                && let Some(next) = next_pds.as_ref()
+                && let Some(next) = next_pds.as_mut()
             {
-                let was_locked_mode = prev.enabled
+                let was_locked_mode = prev.layout_locked
+                    || prev.enabled
                     || ws.active_data_dir.is_some()
                     || !prev_repos_state.is_empty()
                     || ws.data_repo_head_sha.is_some()
@@ -1946,6 +1962,9 @@ impl TaskFlowRepo {
                         "LAYOUT_MODE_IMMUTABLE: cannot switch process_data_store layout_mode ({:?} -> {:?}) on workspace {workspace_id}",
                         prev.layout_mode, next.layout_mode
                     )));
+                }
+                if was_locked_mode || next.enabled {
+                    next.layout_locked = true;
                 }
             }
 

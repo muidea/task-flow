@@ -34,6 +34,42 @@ pub struct SpawnProcessSpec {
     pub rows: u16,
 }
 
+pub(crate) const PTY_SCRUB_ENV_KEYS: [&str; 7] = [
+    "TASKFLOW_DATA_DIR",
+    "TASKFLOW_DATA_LAYOUT",
+    "TASKFLOW_DATA_REPOS_FILE",
+    "TASKFLOW_DATA_REPO_URL",
+    "TASKFLOW_DATA_BRANCH",
+    "TASKFLOW_RESOURCES_FILE",
+    "TASKFLOW_SSH_CONFIG",
+];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn merge_pty_env_pairs<I>(
+    base: I,
+    extra: &BTreeMap<String, String>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut merged: BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> = BTreeMap::new();
+    for (k, v) in base {
+        let fold = k.to_string_lossy().to_ascii_uppercase();
+        if PTY_SCRUB_ENV_KEYS.contains(&fold.as_str()) {
+            continue;
+        }
+        merged.insert(fold, (k, v));
+    }
+    for (k, v) in extra {
+        let fold = k.to_ascii_uppercase();
+        merged.insert(
+            fold,
+            (std::ffi::OsString::from(k), std::ffi::OsString::from(v)),
+        );
+    }
+    merged.into_values().collect()
+}
+
 enum DriverBackend {
     #[cfg(not(windows))]
     Pty {
@@ -639,18 +675,10 @@ mod win_conpty {
     }
 
     fn build_unicode_env_block(extra: &BTreeMap<String, String>) -> Vec<u16> {
-        let mut merged: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
-        for (k, v) in std::env::vars_os() {
-            let fold = k.to_string_lossy().to_ascii_uppercase();
-            merged.insert(fold, (k, v));
-        }
-        for (k, v) in extra {
-            let fold = k.to_ascii_uppercase();
-            merged.insert(fold, (OsString::from(k), OsString::from(v)));
-        }
+        let pairs = super::merge_pty_env_pairs(std::env::vars_os(), extra);
 
         let mut block = Vec::new();
-        for (k, v) in merged.into_values() {
+        for (k, v) in pairs {
             block.extend(k.encode_wide());
             block.push(b'=' as u16);
             block.extend(v.encode_wide());
@@ -915,15 +943,7 @@ fn build_pty_command(
     let mut cmd = CommandBuilder::new("sh");
     cmd.args(["-c", command_line]);
     cmd.cwd(cwd);
-    for key in [
-        "TASKFLOW_DATA_DIR",
-        "TASKFLOW_DATA_LAYOUT",
-        "TASKFLOW_DATA_REPOS_FILE",
-        "TASKFLOW_DATA_REPO_URL",
-        "TASKFLOW_DATA_BRANCH",
-        "TASKFLOW_RESOURCES_FILE",
-        "TASKFLOW_SSH_CONFIG",
-    ] {
+    for key in PTY_SCRUB_ENV_KEYS {
         if !env.contains_key(key) {
             cmd.env_remove(key);
         }
@@ -952,15 +972,7 @@ pub fn build_tokio_shell_command(
         c
     };
     cmd.current_dir(cwd);
-    for key in [
-        "TASKFLOW_DATA_DIR",
-        "TASKFLOW_DATA_LAYOUT",
-        "TASKFLOW_DATA_REPOS_FILE",
-        "TASKFLOW_DATA_REPO_URL",
-        "TASKFLOW_DATA_BRANCH",
-        "TASKFLOW_RESOURCES_FILE",
-        "TASKFLOW_SSH_CONFIG",
-    ] {
+    for key in PTY_SCRUB_ENV_KEYS {
         if !env.contains_key(key) {
             cmd.env_remove(key);
         }
@@ -1122,5 +1134,80 @@ impl Drop for JobObjectGuard {
         unsafe {
             let _ = CloseHandle(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn merge_pty_env_pairs_strips_stale_taskflow_data_env_for_multi_repo() {
+        let base = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (
+                OsString::from("taskflow_data_dir"),
+                OsString::from("/stale/root"),
+            ),
+            (
+                OsString::from("TASKFLOW_DATA_REPO_URL"),
+                OsString::from("https://stale.example/repo.git"),
+            ),
+            (
+                OsString::from("TASKFLOW_DATA_BRANCH"),
+                OsString::from("stale-branch"),
+            ),
+            (
+                OsString::from("TASKFLOW_DATA_REPOS_FILE"),
+                OsString::from("/stale/repos.json"),
+            ),
+            (
+                OsString::from("TASKFLOW_RESOURCES_FILE"),
+                OsString::from("/stale/resources.json"),
+            ),
+            (
+                OsString::from("TASKFLOW_SSH_CONFIG"),
+                OsString::from("/stale/ssh_config"),
+            ),
+            (
+                OsString::from("TASKFLOW_DATA_LAYOUT"),
+                OsString::from("SINGLE_ROOT"),
+            ),
+        ];
+        let mut extra = BTreeMap::new();
+        extra.insert("TASKFLOW_DATA_LAYOUT".into(), "MULTI_SUBDIR".into());
+        extra.insert(
+            "TASKFLOW_DATA_REPOS_FILE".into(),
+            "/new/data_repos.json".into(),
+        );
+        extra.insert("CUSTOM_VAR".into(), "ok".into());
+
+        let merged: BTreeMap<String, String> = merge_pty_env_pairs(base, &extra)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+
+        assert_eq!(merged.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(merged.get("CUSTOM_VAR").map(String::as_str), Some("ok"));
+        assert_eq!(
+            merged.get("TASKFLOW_DATA_LAYOUT").map(String::as_str),
+            Some("MULTI_SUBDIR")
+        );
+        assert_eq!(
+            merged.get("TASKFLOW_DATA_REPOS_FILE").map(String::as_str),
+            Some("/new/data_repos.json")
+        );
+        assert!(!merged.contains_key("taskflow_data_dir"));
+        assert!(!merged.contains_key("TASKFLOW_DATA_DIR"));
+        assert!(!merged.contains_key("TASKFLOW_DATA_REPO_URL"));
+        assert!(!merged.contains_key("TASKFLOW_DATA_BRANCH"));
+        assert!(!merged.contains_key("TASKFLOW_RESOURCES_FILE"));
+        assert!(!merged.contains_key("TASKFLOW_SSH_CONFIG"));
     }
 }

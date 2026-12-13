@@ -1270,15 +1270,16 @@ async fn activate_on_target(
         && pds.is_multi_repo()
     {
         if !updated_order.sealed_data_repos.is_empty() {
+            // Preserve READ_ONLY_PULL sealed commit SHAs too: the target agent attempts best-effort
+            // checkout of the source pinned SHA (falling back to branch on error), while the
+            // strict control-side SHA check below skips READ_ONLY_PULL mismatch failures.
             updated_order
                 .sealed_data_repos
                 .iter()
                 .filter(|sr| {
-                    !sr.skipped_read_only
-                        && sr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
-                        && !(is_cold_takeover
-                            && sr.sync_policy == DataRepoSyncPolicy::ManualPushOnly
-                            && !sr.auto_committed)
+                    !(is_cold_takeover
+                        && sr.sync_policy == DataRepoSyncPolicy::ManualPushOnly
+                        && !sr.auto_committed)
                 })
                 .cloned()
                 .collect()

@@ -2714,6 +2714,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
         clone_depth: Some(1),
         repos: vec![],
         storage_tags: vec!["nvme".into()],
+        ..Default::default()
     };
     assert!(matches!(
         repo.create_workspace(
@@ -2760,6 +2761,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
         clone_depth: Some(1),
         repos: vec![],
         storage_tags: vec!["nvme".into()],
+        ..Default::default()
     };
     let (ws, _) = repo
         .create_workspace(
@@ -3024,6 +3026,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
                     repos: vec![],
                     required_disk_mb: 64,
                     storage_tags: vec![],
+                    ..Default::default()
                 }),
                 resource_bindings: vec![],
                 default_acp_model: None,
@@ -13837,6 +13840,76 @@ async fn multi_repo_storage_hardening_c1_migrating_branch_guard_merge_and_focus_
         two_step_err,
         TaskFlowError::Conflict(ref msg) if msg.contains("LAYOUT_MODE_IMMUTABLE")
     ));
+
+    // 2b) Two-step UNBOUND bypass attack: disable while keeping SingleRoot, then re-enable switching to MultiSubdir -> still blocked by persistent layout_locked.
+    let disabled_ws = repo
+        .patch_workspace(
+            &never_en.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: false,
+                    layout_mode: DataStoreLayoutMode::SingleRoot,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let disabled_pds = disabled_ws.process_data_store.as_ref().unwrap();
+    assert!(!disabled_pds.enabled);
+    assert!(disabled_pds.layout_locked);
+    assert_eq!(disabled_pds.layout_mode, DataStoreLayoutMode::SingleRoot);
+
+    let reenable_switch_err = repo
+        .patch_workspace(
+            &never_en.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    repos: vec![taskflow_proto::DataRepoConfig {
+                        repo_id: "backend".into(),
+                        mount_path: "backend".into(),
+                        git_repo_url: "https://github.com/acme/backend.git".into(),
+                        base_ref: "main".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        reenable_switch_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("LAYOUT_MODE_IMMUTABLE")
+    ));
+
+    let reenable_same_ok = repo
+        .patch_workspace(
+            &never_en.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::SingleRoot,
+                    git_repo_url: "https://github.com/acme/single.git".into(),
+                    base_ref: "main".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        reenable_same_ok
+            .process_data_store
+            .as_ref()
+            .unwrap()
+            .layout_locked
+    );
 
     // 3) Multi-repo workspace: test MIGRATING lock (blocks sync_policy/cred edits), IDLE dirty base_ref guard,
     // normalize_legacy_data_repo_branch_for_repo clearing Primary SHA, incremental delivered_commits merge, and focus_repos round-trip.
