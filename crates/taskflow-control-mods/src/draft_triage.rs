@@ -1838,7 +1838,7 @@ async fn send_llm_post(
     let resp = req_builder
         .send()
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("LLM request failed: {e}")))?;
+        .map_err(|e| TaskFlowError::Internal(format!("LLM request failed: {}", e.without_url())))?;
     let status = resp.status();
     if status.is_redirection() {
         return Err(TaskFlowError::Internal(format!(
@@ -2040,9 +2040,28 @@ pub(crate) async fn invoke_llm_api(
                 .split(['?', '#'])
                 .next()
                 .unwrap_or(&cfg.endpoint_url);
+            let mut scrubbed = payload_text.chars().take(240).collect::<String>();
+            if !cfg.token.is_empty() {
+                scrubbed = scrubbed.replace(&cfg.token, "[REDACTED]");
+            }
+            for marker in ["Bearer ", "sk-", "AIza", "ghp_"] {
+                while let Some(pos) = scrubbed.find(marker) {
+                    let after = pos + marker.len();
+                    let end = scrubbed[after..]
+                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+                        .map(|d| after + d)
+                        .unwrap_or(scrubbed.len());
+                    scrubbed.replace_range(pos..end, "[REDACTED]");
+                }
+            }
+            tracing::warn!(
+                endpoint = %safe_url,
+                status = %status,
+                excerpt = %scrubbed,
+                "LLM endpoint returned non-success status"
+            );
             return Err(TaskFlowError::Internal(format!(
-                "LLM endpoint ({safe_url}) returned HTTP {status}: {}",
-                payload_text.chars().take(240).collect::<String>()
+                "LLM endpoint ({safe_url}) returned HTTP {status}"
             )));
         }
         let resp_json: Value = serde_json::from_str(&payload_text)

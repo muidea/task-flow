@@ -1557,15 +1557,33 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_ex(
         rebuild_t2_memory,
         prune_recent_delivery_keys,
     };
+    let timeout_secs = if meta_req.force_reanchor
+        || meta_req.rebuild_t2_memory
+        || !meta_req.prune_recent_delivery_keys.is_empty()
+    {
+        30
+    } else {
+        10
+    };
     let url_path = format!("/agent/v1/workspaces/{}/metadata/sync", ws.workspace_id);
     match agent_files_post_with(http, cluster_token, ep, &url_path)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(timeout_secs))
         .json(&meta_req)
         .send()
         .await
     {
         Ok(resp) if resp.status().is_success() => {
-            resp.json::<SyncWorkspaceMetadataResponse>().await.ok()
+            match resp.json::<SyncWorkspaceMetadataResponse>().await {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err.without_url(),
+                        "workspace metadata/sync response JSON decode failed"
+                    );
+                    None
+                }
+            }
         }
         Ok(resp) => {
             let st = resp.status();

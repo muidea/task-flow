@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, simulateContextAnchorPreview, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, simulateContextAnchorPreview, validateContextRefreshDraft, assignContextWizardUnassignedDoc, buildDraftFromContextRefreshPreview, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2046,8 +2046,9 @@ test('context force-refresh 5-step wizard, Manage menu entry, extended manifest 
   modalEl.dispatchEvent({ type: 'input', target: t1WeightInp });
   assert.equal(app.validateContextTierWeights(app.state.ctxRefreshWizard.draft.tierWeights).ok, true);
 
-  // Navigate to Step 3 and assign unassigned doc docs/design_wizard.md -> T1:wizard
+  // Navigate to Step 3: unassigned docs default to IGNORE before explicit adoption, then assign -> T1:wizard
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  assert.ok(domById.get('crw-body').innerHTML.includes('<option value="IGNORE" selected>'));
   const docSel = createEl('select');
   docSel.setAttribute('data-crw-unassigned-doc', 'docs/design_wizard.md');
   docSel.value = 'T1:wizard';
@@ -2074,4 +2075,303 @@ test('context force-refresh 5-step wizard, Manage menu entry, extended manifest 
   // Escape closes wizard cleanly
   dispatchDocEvent({ type: 'keydown', key: 'Escape' });
   assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), true);
+});
+
+test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 hardening checks', async () => {
+  const applyPayloads = [];
+  let resolveSlowApply = null;
+  let getCtxCalls = 0;
+
+  const { app, domById, createEl, dispatchDocEvent, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    getWorkspaceContext: async () => {
+      getCtxCalls += 1;
+      return { ok: true };
+    },
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 9,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'RULE',
+      llm_available: true,
+      common_goal: 'Harden context refresh',
+      current_manifest: {
+        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+        tier2_index_files: ['README.md'],
+        feature_context_map: [
+          {
+            feature_key: 'wizard',
+            match_keywords: Array.from({ length: 15 }, (_, i) => `kw-${i}`),
+            spec_files: ['artifacts/stale.md'],
+            test_commands: ['node frontend/tests/run.mjs'],
+            weight: 85,
+            locked: false,
+          },
+        ],
+        reanchor_turn_interval: 10,
+        reanchor_delta_bytes: 131072,
+        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+        charter_notes: [],
+        pinned_t2_notes: [],
+        tier3_archive_files: [],
+        locked_paths: ['artifacts/'],
+      },
+      proposed_manifest: {
+        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+        tier2_index_files: ['README.md'],
+        feature_context_map: [
+          {
+            feature_key: 'wizard',
+            match_keywords: Array.from({ length: 15 }, (_, i) => `kw-${i}`),
+            spec_files: ['artifacts/stale.md'],
+            test_commands: ['node frontend/tests/run.mjs'],
+            weight: 85,
+            locked: false,
+          },
+        ],
+        reanchor_turn_interval: 10,
+        reanchor_delta_bytes: 131072,
+        tier_weights: { t0: 80, t1: 79, t2: 78, t3: 10 },
+        charter_notes: ['Note A', 'Note B'],
+        pinned_t2_notes: ['Pinned 1'],
+        tier3_archive_files: ['drafts/DRF-1/'],
+        locked_paths: ['artifacts/'],
+      },
+      tier0_signals: [],
+      feature_suggestions: [
+        {
+          entry: { feature_key: 'wizard', weight: 85 },
+          trend: '↑ 近期命中',
+          stale_spec_files: ['artifacts/stale.md'],
+          suggested_spec_files: ['docs/wiz.md'],
+          suggested_keywords: ['KW-0', 'new-kw-16', 'overflow-kw-17'],
+        },
+      ],
+      unassigned_docs: [
+        {
+          path: 'docs/new_wiz.md',
+          exists: true,
+          suggested_tier: 'T1',
+          suggested_feature_key: 'wizard',
+          status: 'UNASSIGNED',
+          reason: 'Matched wizard keyword',
+        },
+      ],
+      tier2_signals: [],
+      tier3_signals: [],
+      recent_deliveries: [
+        {
+          key: 'TSK-9|ITM-9|main|1|2026-12-12T00:00:00Z',
+          task_id: 'TSK-9',
+          session_key: 'main',
+          turn_count: 1,
+          summary: 'Old dup',
+          suggested_prune: true,
+        },
+      ],
+      warnings: [],
+      scanned_at: '2026-12-12T03:00:00Z',
+    }),
+    applyWorkspaceContextRefresh: async (wsId, body) => {
+      applyPayloads.push({ wsId, body });
+      if (body?.common_goal === 'HOLD_SLOW') {
+        return await new Promise(resolve => {
+          resolveSlowApply = resolve;
+        });
+      }
+      return {
+        workspace: { workspace_id: wsId, name: 'Hardened', status: 'IDLE', metadata_version: 10, common_goal: body.common_goal || 'Harden context refresh', context_manifest: body.context_manifest },
+        metadata_version: 10,
+        agent_sync_status: 'SYNCED_DEFERRED_CHECKPOINT',
+        checkpoint_triggered: false,
+        reanchor_scheduled: true,
+        pruned_delivery_count: 0,
+        starter_charter_written: false,
+        warnings: [],
+        applied_at: '2026-12-12T03:05:00Z',
+      };
+    },
+  });
+
+  // P2-10: strict boolean/null/'' rejection & patchInitialManifestExtras cleared on closeModal
+  assert.equal(app.validateContextTierWeights({ t0: true, t1: 80, t2: 50, t3: 10 }).ok, false);
+  assert.equal(app.validateContextTierWeights({ t0: 100, t1: null, t2: '', t3: false }).ok, false);
+  assert.equal(app.isSafeManifestRelPath(' .git/config'), false);
+  assert.equal(app.isSafeManifestRelPath('./README.md'), false);
+  assert.equal(app.isSafeManifestRelPathOrDir('drafts/DRF-1/'), true);
+  assert.equal(app.isSafeManifestRelPathOrDir('.taskflow/'), false);
+
+  const wsObj = {
+    workspace_id: 'WS-HARDEN-FE',
+    name: 'Hardened FE',
+    status: 'IDLE',
+    priority: 'P1',
+    common_goal: 'Harden context refresh',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 9,
+    context_manifest: {
+      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+      tier2_index_files: ['README.md'],
+      feature_context_map: [],
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      charter_notes: ['Preserve'],
+    },
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+  app.openPatchWorkspaceModal('WS-HARDEN-FE');
+  assert.ok(app.state.patchInitialManifestExtras);
+  app.closeModal('patch-workspace-modal');
+  assert.equal(app.state.patchInitialManifestExtras, null);
+
+  // P2-1: budget parity + simulator <= 1600 chars with [Harvest Contract]
+  const custB = app.computeContextTierBudgets({ t0: 80, t1: 79, t2: 78, t3: 10 });
+  assert.ok(custB.t0Max >= 400 && custB.t0Max <= 620);
+  assert.ok(custB.t2Max >= 350, `expected custom high T2 budget >= 350, got ${custB.t2Max}`);
+  assert.ok(custB.t1Max >= 200);
+
+  await app.openContextRefreshWizard('WS-HARDEN-FE');
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+
+  // P2-7: mode switch re-renders Step 1 with hint
+  const llmRadio = createEl('input');
+  llmRadio.name = 'crw-mode';
+  llmRadio.value = 'LLM';
+  modalEl.dispatchEvent({ type: 'change', target: llmRadio });
+  assert.ok(domById.get('crw-body').innerHTML.includes('重新扫描盘面'));
+
+  // P1-16: quick-reanchor sends empty prune keys & rebuild_t2_memory=false + expected_metadata_version
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('quick-reanchor') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(applyPayloads.length, 1);
+  assert.equal(applyPayloads[0].body.reanchor_only, true);
+  assert.equal(applyPayloads[0].body.rebuild_t2_memory, false);
+  assert.deepEqual(Array.from(applyPayloads[0].body.prune_recent_delivery_keys), []);
+  assert.equal(applyPayloads[0].body.expected_metadata_version, 9);
+
+  // Reopen cleanly for Step 2..5 checks
+  await app.openContextRefreshWizard('WS-HARDEN-FE');
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
+
+  // P1-14: directory lock 'artifacts/' unlocked via toggle-lock on child path
+  assert.ok(domById.get('crw-body').innerHTML.includes('已锁定'));
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('toggle-lock', { 'data-crw-path': 'artifacts/product_spec_and_ui_invariants.md' }),
+  });
+  assert.deepEqual(Array.from(app.state.ctxRefreshWizard.draft.lockedPaths), []);
+
+  // P1-16: emoji 120-codepoint safe truncation + control char & duplicate note rejection
+  const noteInp = createEl('input', 'crw-add-charter-note-inp');
+  domById.set('crw-add-charter-note-inp', noteInp);
+  noteInp.value = '🚀'.repeat(125);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-charter-note') });
+  const addedEmoji = app.state.ctxRefreshWizard.draft.charterNotes.at(-1);
+  assert.equal(Array.from(addedEmoji).length, 120);
+  assert.equal(addedEmoji.includes('\uFFFD'), false);
+
+  noteInp.value = 'note a';
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-charter-note') });
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('重复')));
+
+  // Step 3 checks: P1-15 feature keyword suggestion cap=16 & dedup; P1-11 adopt-all & feature_key rename
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  assert.ok(domById.get('crw-body').innerHTML.includes('推荐关键词:'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-feature-suggestions', { 'data-crw-idx': '0' }) });
+  const wizardKws = app.state.ctxRefreshWizard.draft.features[0].match_keywords;
+  assert.equal(wizardKws.length, 16, 'keywords capped at MAX_MANIFEST_FEATURE_ITEMS=16');
+  assert.ok(wizardKws.includes('new-kw-16'));
+  assert.equal(wizardKws.includes('overflow-kw-17'), false);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
+  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_wiz.md'), 'T1:wizard');
+
+  const fkInp = createEl('input');
+  fkInp.setAttribute('data-crw-feat-idx', '0');
+  fkInp.setAttribute('data-crw-feat-field', 'feature_key');
+  fkInp.value = 'wizard-v2';
+  modalEl.dispatchEvent({ type: 'input', target: fkInp });
+  modalEl.dispatchEvent({ type: 'change', target: fkInp });
+  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_wiz.md'), 'T1:wizard-v2');
+
+  // P1-13: decimal feature weight rejected cleanly instead of defaulting to 80
+  const fwInp = createEl('input');
+  fwInp.setAttribute('data-crw-feat-idx', '0');
+  fwInp.setAttribute('data-crw-feat-field', 'weight');
+  fwInp.value = '80.5';
+  modalEl.dispatchEvent({ type: 'input', target: fwInp });
+  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
+  fwInp.value = '88';
+  modalEl.dispatchEvent({ type: 'input', target: fwInp });
+
+  // P1-13: empty reanchor-turns & invalid reanchor-kb preserve raw text & fail validation
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  const turnsInp = createEl('input');
+  turnsInp.setAttribute('data-crw-bind', 'reanchor-turns');
+  turnsInp.value = '';
+  modalEl.dispatchEvent({ type: 'input', target: turnsInp });
+  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
+  turnsInp.value = '10';
+  modalEl.dispatchEvent({ type: 'input', target: turnsInp });
+
+  const kbInp = createEl('input');
+  kbInp.setAttribute('data-crw-bind', 'reanchor-kb');
+  kbInp.value = 'bad-kb';
+  modalEl.dispatchEvent({ type: 'input', target: kbInp });
+  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  assert.ok(domById.get('crw-body').innerHTML.includes('bad-kb'), 'invalid kb raw text must survive re-render');
+  kbInp.value = '128';
+  modalEl.dispatchEvent({ type: 'input', target: kbInp });
+
+  // Simulator <= 1600 & contains [Harvest Contract]
+  const sim = app.simulateContextAnchorPreview(app.state.ctxRefreshWizard.draft, { recent_deliveries: [] }, wsObj);
+  assert.ok(Array.from(sim).length <= 1600);
+  assert.ok(sim.includes('[Harvest Contract]'));
+
+  // P1-12 & P2-9: submitting blocks Escape close; forced mid-flight close still syncs state & re-renders open Context Drawer without double-fetching
+  app.state.ctxRefreshWizard.draft.commonGoal = 'HOLD_SLOW';
+  app.state.openCtxWsId = 'WS-HARDEN-FE';
+  app.state.ctxData = { workspace_id: 'WS-HARDEN-FE', commit_sha: 'abc', context_revision: 1, context_json: {}, outcomes: {}, files: [], selected_file: 'README.md' };
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  const submitP = modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
+  assert.equal(domById.get('crw-close-btn').disabled, true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), false, 'Escape must not close while submitting');
+
+  app.closeContextRefreshWizard({ force: true });
+  resolveSlowApply({
+    workspace: { ...wsObj, metadata_version: 10, common_goal: 'Synced After Force Close' },
+    metadata_version: 10,
+    agent_sync_status: 'SYNCED_DEFERRED_CHECKPOINT',
+    checkpoint_triggered: false,
+    reanchor_scheduled: true,
+    pruned_delivery_count: 0,
+    starter_charter_written: false,
+    warnings: [],
+    applied_at: '2026-12-12T03:06:00Z',
+  });
+  await submitP;
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(app.state.workspaces[0].metadata_version, 10, 'workspace cache must still update even after forced close');
+  assert.equal(getCtxCalls, 0, 'open context drawer must refresh via renderContextDrawer without re-fetching');
 });

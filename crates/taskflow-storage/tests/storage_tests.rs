@@ -12773,6 +12773,69 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
             locked_paths: vec!["///".into()],
             ..Default::default()
         },
+        // P1-3: raw >256 whitespace/slash padding bypass & forbidden segments (.git / .taskflow / .)
+        WorkspaceContextManifest {
+            tier_weights: ContextTierWeights {
+                t0: 101,
+                t1: 80,
+                t2: 50,
+                t3: 10,
+            },
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier3_archive_files: vec![format!("docs/{}", "/".repeat(300))],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            locked_paths: vec![format!("{}docs/a.md{}", " ".repeat(200), " ".repeat(100))],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier0_charter_files: vec![".git/config".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier3_archive_files: vec![".TASKFLOW/context.json".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            locked_paths: vec!["./docs/a.md".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier3_archive_files: (0..65).map(|i| format!("artifacts/rep_{i}.md")).collect(),
+            ..Default::default()
+        },
+        // P2-2: duplicate notes/paths, raw whitespace padding on notes, invalid timestamp & mode
+        WorkspaceContextManifest {
+            charter_notes: vec![format!("{}ok", " ".repeat(120))],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            charter_notes: vec!["Rule\tA".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            charter_notes: vec!["Keep ReadOnly".into(), "keep readonly".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier3_archive_files: vec!["drafts/DRF-1/".into(), "drafts\\drf-1".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            locked_paths: vec!["artifacts/a.md".into(), "ARTIFACTS/a.md/".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            last_refreshed_at: Some("not-rfc3339".into()),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            last_refresh_mode: Some("ARBITRARY".into()),
+            ..Default::default()
+        },
     ];
     for m in bad_manifests {
         let err = repo
@@ -12802,6 +12865,8 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
         pinned_t2_notes: vec!["Release rc.55 deployed cleanly".into()],
         tier3_archive_files: vec!["drafts/DRF-20261212-EC4D02/".into()],
         locked_paths: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+        last_refreshed_at: Some("2026-12-12T12:00:00Z".into()),
+        last_refresh_mode: Some("RULE".into()),
         feature_context_map: vec![FeatureContextEntry {
             feature_key: "wizard".into(),
             weight: 95,
@@ -12852,4 +12917,23 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
         .unwrap();
     assert_eq!(bumped.metadata_version, 3);
     assert!(bumped.last_harvest_audit.is_none());
+
+    let missing_bump = repo
+        .bump_workspace_metadata_version("WS-DOES-NOT-EXIST")
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_bump, TaskFlowError::NotFound(_)));
+
+    // Legacy v2.5 manifest JSON deserializes with exact expected defaults.
+    let legacy_json = r#"{
+        "tier0_charter_files": ["artifacts/charter.md"],
+        "tier2_index_files": ["README.md"],
+        "feature_context_map": [{"feature_key": "legacy", "match_keywords": ["a"]}],
+        "reanchor_turn_interval": 10,
+        "reanchor_delta_bytes": 131072
+    }"#;
+    let legacy_manifest: WorkspaceContextManifest = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_manifest.tier_weights, ContextTierWeights::default());
+    assert_eq!(legacy_manifest.feature_context_map[0].weight, 80);
+    assert!(!legacy_manifest.feature_context_map[0].locked);
 }

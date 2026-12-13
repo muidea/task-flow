@@ -6062,6 +6062,188 @@ impl GitWorkspaceService {
         Ok((normalize_workspace_path(ws_dir), entries, truncated))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_scoped_dir_recursive_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+        dir: Option<&str>,
+        include_hidden: bool,
+        skip_ephemeral_and_vendor: bool,
+        max_entries: usize,
+    ) -> TaskFlowResult<(PathBuf, String, Vec<WorkspaceFileEntry>, bool)> {
+        const SKIP_IGNORED_DIRS: &[&str] = &[
+            "node_modules",
+            "target",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            "dist",
+            "build",
+            ".next",
+            "tmp",
+            ".taskflow",
+        ];
+        let bounded_limit = max_entries.clamp(1, 5000);
+        let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
+        let clean_dir =
+            normalize_and_validate_dir_path(dir).map_err(TaskFlowError::InvalidRequest)?;
+
+        let canon_root = fs::canonicalize(&root_dir).map_err(|e| {
+            TaskFlowError::NotFound(format!("scoped root {:?} unavailable: {e}", root_dir))
+        })?;
+        let target_dir = if clean_dir.is_empty() {
+            root_dir.clone()
+        } else {
+            let mut cur = root_dir.clone();
+            for seg in clean_dir.split('/') {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        TaskFlowError::NotFound(format!("directory '{clean_dir}' not found"))
+                    } else {
+                        TaskFlowError::Internal(format!("stat '{clean_dir}' failed: {e}"))
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "symlink directory access is not permitted: '{clean_dir}'"
+                    )));
+                }
+            }
+            cur
+        };
+
+        let canon_target = fs::canonicalize(&target_dir).map_err(|e| {
+            TaskFlowError::NotFound(format!("directory '{clean_dir}' unavailable: {e}"))
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "directory '{clean_dir}' escapes root"
+            )));
+        }
+        if !canon_target.is_dir() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean_dir}' is not a directory"
+            )));
+        }
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        let mut stack: Vec<(PathBuf, String)> = vec![(canon_target, clean_dir.clone())];
+
+        while let Some((dir_path, rel_prefix)) = stack.pop() {
+            let rd = fs::read_dir(&dir_path).map_err(|e| {
+                TaskFlowError::Internal(format!("read_dir {:?} failed: {e}", dir_path))
+            })?;
+            let mut dir_items = Vec::new();
+            for item in rd.flatten() {
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().to_string();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                let is_dir = ft.is_dir();
+                if skip_ephemeral_and_vendor
+                    && is_dir
+                    && SKIP_IGNORED_DIRS
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                let rel_path = if rel_prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                let blocked_runtime = match scope {
+                    WorkspaceFileScope::Tmp => {
+                        crate::runtime_resources::is_blocked_tmp_runtime_rel_path(&rel_path)
+                            || crate::runtime_resources::is_blocked_control_runtime_rel_path(
+                                &rel_path,
+                            )
+                    }
+                    WorkspaceFileScope::Workspace => {
+                        crate::runtime_resources::is_blocked_workspace_runtime_rel_path(&rel_path)
+                            || crate::runtime_resources::is_blocked_control_runtime_rel_path(
+                                &rel_path,
+                            )
+                    }
+                    WorkspaceFileScope::Data => false,
+                };
+                if blocked_runtime {
+                    continue;
+                }
+                let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
+                if hidden && !include_hidden {
+                    continue;
+                }
+                if skip_ephemeral_and_vendor
+                    && matches!(zone, WorkspaceFileZone::Tmp | WorkspaceFileZone::System)
+                {
+                    continue;
+                }
+                dir_items.push((name, rel_path, item.path(), is_dir, zone, hidden));
+            }
+            dir_items.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+            let mut subdirs_to_push = Vec::new();
+            for (name, rel_path, full_path, is_dir, zone, hidden) in dir_items {
+                if entries.len() >= bounded_limit {
+                    truncated = true;
+                    break;
+                }
+                let meta = fs::symlink_metadata(&full_path).ok();
+                let size_bytes = if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
+                let mtime = meta.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+                    chrono::DateTime::<Utc>::from(t)
+                        .format("%Y-%m-%d %H:%M:%S UTC")
+                        .to_string()
+                });
+                entries.push(WorkspaceFileEntry {
+                    name,
+                    path: rel_path.clone(),
+                    is_dir,
+                    zone,
+                    size_bytes,
+                    mtime,
+                    hidden,
+                    has_children: None,
+                    ignored: false,
+                });
+                if is_dir {
+                    subdirs_to_push.push((full_path, rel_path));
+                }
+            }
+            if truncated {
+                break;
+            }
+            for sub in subdirs_to_push.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+
+        Ok((
+            normalize_workspace_path(root_dir),
+            clean_dir,
+            entries,
+            truncated,
+        ))
+    }
+
     pub fn read_workspace_file_preview_live(
         &self,
         workspace_id: &str,

@@ -1319,6 +1319,8 @@ pub struct HostedWorkspaceSnapshot {
     pub items_runtime_summary: BTreeMap<String, (TaskItemStatus, u8)>,
     #[serde(default)]
     pub sessions: Vec<HostedSessionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_facts_pending: Option<Value>,
     pub last_activity_at: String,
 }
 

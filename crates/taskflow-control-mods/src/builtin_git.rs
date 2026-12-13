@@ -268,6 +268,10 @@ pub enum WorkspaceFileOp {
         path: String,
         recursive: bool,
     },
+    CreateIfMissing {
+        path: String,
+        content: String,
+    },
     PurgeEphemeralSession {
         session_key: String,
     },
@@ -1600,6 +1604,32 @@ impl BuiltinGitService {
                                     current_sha
                                 )));
                             }
+                        }
+                        if content.len() > 2 * 1024 * 1024 {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "file '{clean_path}' exceeds 2 MiB online edit limit"
+                            )));
+                        }
+                        files.insert(
+                            clean_path.clone(),
+                            CommitFileEntry::NewBytes(content.as_bytes().to_vec()),
+                        );
+                        changed_paths.push(clean_path);
+                    }
+                    WorkspaceFileOp::CreateIfMissing { path, content } => {
+                        let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                        reject_reserved_dir_as_file_path(&clean_path)?;
+                        if files.contains_key(&clean_path) {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "file '{clean_path}' already exists"
+                            )));
+                        }
+                        Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
+                        let dir_prefix = format!("{clean_path}/");
+                        if files.keys().any(|k| k.starts_with(&dir_prefix)) {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "cannot overwrite existing directory '{clean_path}' with a file"
+                            )));
                         }
                         if content.len() > 2 * 1024 * 1024 {
                             return Err(TaskFlowError::InvalidRequest(format!(

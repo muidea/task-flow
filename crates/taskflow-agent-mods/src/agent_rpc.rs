@@ -1010,8 +1010,10 @@ async fn get_workspace_files_tree(
     let ws_id_bg = ws_id.clone();
     let work_dir_q = safe_work_dir.clone();
     let include_hidden = q.include_hidden;
-    let is_legacy_recursive =
-        q.scope == WorkspaceFileScope::Workspace && q.dir.is_none() && q.recursive == Some(true);
+    let is_legacy_recursive = q.scope == WorkspaceFileScope::Workspace
+        && q.dir.is_none()
+        && q.recursive == Some(true)
+        && q.hide_ignored != Some(true);
 
     if is_legacy_recursive {
         let (ws_dir, entries, truncated) = tokio::task::spawn_blocking(move || {
@@ -1034,6 +1036,49 @@ async fn get_workspace_files_tree(
             epoch: 0,
             commit_sha: None,
             root_display_path: ws_dir.to_string_lossy().to_string(),
+            notice: None,
+            entries,
+            truncated,
+            total_in_dir: None,
+            has_more: false,
+            next_offset: None,
+            data_repo_summary: None,
+        }));
+    }
+
+    if q.recursive == Some(true) {
+        let scope = q.scope;
+        let dir_q = q.dir.clone();
+        let skip_ephemeral_and_vendor = q.hide_ignored.unwrap_or(scope == WorkspaceFileScope::Data);
+        let bounded_limit = q.limit.unwrap_or(500).clamp(1, 5000);
+        let (root_dir, clean_dir, entries, truncated) = tokio::task::spawn_blocking(move || {
+            let git = git_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            git.list_scoped_dir_recursive_live(
+                &ws_id_bg,
+                work_dir_q.as_deref(),
+                scope,
+                dir_q.as_deref(),
+                include_hidden,
+                skip_ephemeral_and_vendor,
+                bounded_limit,
+            )
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("list scoped recursive join error: {e}")))??;
+
+        return Ok(Json(WorkspaceFileTreeResponse {
+            workspace_id: ws_id.clone(),
+            work_dir: safe_work_dir.unwrap_or(ws_id),
+            scope,
+            dir: clean_dir,
+            source: WorkspaceFileSource::AgentLive,
+            can_live: true,
+            node_id: None,
+            epoch: 0,
+            commit_sha: None,
+            root_display_path: root_dir.to_string_lossy().to_string(),
             notice: None,
             entries,
             truncated,

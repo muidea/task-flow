@@ -515,6 +515,7 @@ pub struct HostedWorkspaceRuntime {
     pub context_manifest: WorkspaceContextManifest,
     pub metadata_version: i64,
     pub pending_goal_anchor_refresh: bool,
+    pub reanchor_generation: u64,
     session_anchor_cursors: HashMap<String, SessionAnchorCursor>,
     last_action_version: i64,
     quiescing: bool,
@@ -717,6 +718,11 @@ impl HostedWorkspaceRuntime {
             pending_interaction: self.pending_interaction.clone(),
             items_runtime_summary: self.items_runtime_summary.clone(),
             sessions: self.session_summaries.values().cloned().collect(),
+            shared_facts_pending: if self.shared_facts_pending.get("recent_deliveries").is_some() {
+                Some(self.shared_facts_pending.clone())
+            } else {
+                None
+            },
             last_activity_at: self.last_activity_at.clone(),
         }
     }
@@ -1448,6 +1454,7 @@ async fn activate_workspace_session(
             .unwrap_or_default(),
         metadata_version: req.runtime_spec.metadata_version.max(1),
         pending_goal_anchor_refresh: false,
+        reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
         last_action_version: 0,
         quiescing: false,
@@ -1817,11 +1824,24 @@ async fn handle_sync_workspace_files(
         Err(err) => return Err(err),
     };
     if resp.conflict_paths.is_empty() {
+        let mut reloaded_facts: Option<Value> = None;
+        let ws_dir_opt = {
+            let g = rt.lock().await;
+            (g.epoch == req.epoch).then(|| g.workspace_dir.clone())
+        };
+        if let Some(ws_dir) = ws_dir_opt
+            && let Ok(ctx) = GitWorkspaceService::read_context_file(&ws_dir).await
+        {
+            reloaded_facts = Some(ctx.shared_facts);
+        }
         let mut g = rt.lock().await;
         if g.epoch == req.epoch {
             g.local_head_sha = Some(resp.synced_commit_sha.clone());
             g.synced_commit_sha = Some(resp.synced_commit_sha.clone());
             g.context_revision = g.context_revision.max(req.target_context_revision);
+            if let Some(facts) = reloaded_facts {
+                g.shared_facts_pending = facts;
+            }
         }
     }
     Ok(resp)
@@ -2039,6 +2059,24 @@ async fn handle_sync_workspace_metadata(
                 req.workspace_id
             ))
         })?;
+    let hydrate_facts = if !req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory {
+        let ws_dir_opt = {
+            let g = rt.lock().await;
+            (g.shared_facts_pending.get("recent_deliveries").is_none())
+                .then(|| g.workspace_dir.clone())
+        };
+        if let Some(ws_dir) = ws_dir_opt {
+            GitWorkspaceService::read_context_file(&ws_dir)
+                .await
+                .ok()
+                .map(|c| c.shared_facts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (epoch, instance_token, goal_changed, can_idle_checkpoint, pruned_delivery_count) = {
         let mut g = rt.lock().await;
         if g.fenced {
@@ -2139,6 +2177,18 @@ async fn handle_sync_workspace_metadata(
         if changed_goal || req.force_reanchor {
             g.session_anchor_cursors.clear();
             g.pending_goal_anchor_refresh = true;
+            g.reanchor_generation = g.reanchor_generation.wrapping_add(1);
+        }
+        if let Some(ref disk_facts) = hydrate_facts
+            && g.shared_facts_pending.get("recent_deliveries").is_none()
+            && let Some(rd) = disk_facts.get("recent_deliveries")
+        {
+            if !g.shared_facts_pending.is_object() {
+                g.shared_facts_pending = json!({});
+            }
+            if let Some(obj) = g.shared_facts_pending.as_object_mut() {
+                obj.insert("recent_deliveries".to_string(), rd.clone());
+            }
         }
         let pruned_count = if !req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory {
             prune_and_rebuild_recent_deliveries(
@@ -2149,9 +2199,9 @@ async fn handle_sync_workspace_metadata(
         } else {
             0
         };
-        let context_json_changed =
-            goal_field_changed || retention_changed || pruned_count > 0 || req.rebuild_t2_memory;
+        let context_json_changed = goal_field_changed || retention_changed || pruned_count > 0;
         let can_ckpt = context_json_changed
+            && !g.quiescing
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
             && !g.is_busy_for_new_execution()
             && !g.git_repo_url.trim().is_empty();
@@ -4678,8 +4728,21 @@ async fn get_workspace_snapshot(
         .get(workspace_id)
         .cloned()
         .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
-    let g = rt.lock().await;
-    Ok(g.snapshot(node_id, tail_lines))
+    let (mut snap, ws_dir_opt) = {
+        let g = rt.lock().await;
+        let s = g.snapshot(node_id, tail_lines);
+        let need_disk = s
+            .shared_facts_pending
+            .is_none()
+            .then(|| g.workspace_dir.clone());
+        (s, need_disk)
+    };
+    if let Some(ws_dir) = ws_dir_opt
+        && let Ok(ctx) = GitWorkspaceService::read_context_file(&ws_dir).await
+    {
+        snap.shared_facts_pending = Some(ctx.shared_facts);
+    }
+    Ok(snap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5548,6 +5611,7 @@ async fn recover_workspace_after_restart(
             0
         },
         pending_goal_anchor_refresh: false,
+        reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
         last_action_version: 0,
         quiescing: false,
@@ -6307,7 +6371,12 @@ fn is_safe_workspace_rel_path(rel: &str) -> bool {
     !clean.is_empty()
         && !clean.starts_with('/')
         && clean.chars().nth(1) != Some(':')
-        && !clean.split('/').any(|s| s == "..")
+        && !clean.split('/').any(|s| {
+            s == "."
+                || s == ".."
+                || s.eq_ignore_ascii_case(".git")
+                || s.eq_ignore_ascii_case(".taskflow")
+        })
 }
 
 #[allow(dead_code)]
@@ -6443,7 +6512,11 @@ fn match_feature_contexts_weighted<'a>(
                 }
             }
             let feat_weight = usize::from(entry.weight.clamp(1, 100));
-            (raw_score > 0).then_some((raw_score * 100 + feat_weight, idx, entry))
+            (raw_score > 0).then_some((
+                raw_score.saturating_mul(100).saturating_add(feat_weight),
+                idx,
+                entry,
+            ))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -6650,15 +6723,25 @@ fn compose_budgeted_goal_anchor_with_meta(
     const MIN_T0_FLOOR: usize = 400;
     const MIN_T2_RESERVED: usize = 160;
 
+    let header = "[TaskFlow Goal & Contract Anchor]";
+    let footer = format!(
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
+        inp.task_id
+    );
+    let fixed_overhead = header.chars().count() + footer.chars().count() + 4;
+
     let tw = inp.manifest.tier_weights;
     let is_default_weights = tw == taskflow_proto::ContextTierWeights::default();
     let (t0_budget, _t1_cap_budget, t2_budget) = if is_default_weights {
         (500usize, 750usize, 350usize)
     } else {
+        let content_budget = TOTAL_BUDGET
+            .saturating_sub(fixed_overhead)
+            .max(MIN_T0_FLOOR + 200 + MIN_T2_RESERVED);
         let sum_w = (u32::from(tw.t0) + u32::from(tw.t1) + u32::from(tw.t2)).max(1);
-        let t0_b = ((TOTAL_BUDGET as u32 * u32::from(tw.t0)) / sum_w)
-            .clamp(MIN_T0_FLOOR as u32, 700) as usize;
-        let remain = TOTAL_BUDGET.saturating_sub(t0_b);
+        let t0_b = ((content_budget as u32 * u32::from(tw.t0)) / sum_w)
+            .clamp(MIN_T0_FLOOR as u32, 620) as usize;
+        let remain = content_budget.saturating_sub(t0_b);
         let t12_sum = (u32::from(tw.t1) + u32::from(tw.t2)).max(1);
         let t2_b = ((remain as u32 * u32::from(tw.t2)) / t12_sum)
             .max(MIN_T2_RESERVED as u32)
@@ -6682,23 +6765,27 @@ fn compose_budgeted_goal_anchor_with_meta(
         .filter(|s| !s.is_empty())
         .take(5)
         .collect();
-    let notes_suffix = if charter_notes.is_empty() {
-        String::new()
-    } else {
-        format!(" | Notes: {}", charter_notes.join("; "))
-    };
-    let t0_raw = if isolated {
+    let t0_base_raw = if isolated {
         format!(
-            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (respect CSP/redaction, three-dir isolation & manual draft completion).{notes_suffix}",
+            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (respect CSP/redaction, three-dir isolation & manual draft completion).",
             tw.t0
         )
     } else {
         format!(
-            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion).{notes_suffix}",
+            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion).",
             tw.t0
         )
     };
-    let t0_line = clip_chars_budget(&t0_raw, t0_budget);
+    let t0_line = if charter_notes.is_empty() {
+        clip_chars_budget(&t0_base_raw, t0_budget)
+    } else {
+        let notes_suffix = format!(" | Notes: {}", charter_notes.join("; "));
+        let notes_cap = (t0_budget / 3).clamp(110, 200);
+        let fitted_notes = clip_chars_budget(&notes_suffix, notes_cap);
+        let base_cap = t0_budget.saturating_sub(fitted_notes.chars().count());
+        let fitted_base = clip_chars_budget(&t0_base_raw, base_cap);
+        format!("{fitted_base}{fitted_notes}")
+    };
 
     let brief_info = read_subsession_brief_excerpt(inp.workspace_dir, inp.session_key, 8192);
     let draft_id = extract_draft_id_from_text(inp.prompt_text)
@@ -6739,8 +6826,9 @@ fn compose_budgeted_goal_anchor_with_meta(
         matched
             .iter()
             .map(|f| {
-                let w_suffix = if f.weight != 80 {
-                    format!("[w={}]", f.weight)
+                let fw = f.weight.clamp(1, 100);
+                let w_suffix = if fw != 80 {
+                    format!("[w={fw}]")
                 } else {
                     String::new()
                 };
@@ -6828,20 +6916,21 @@ fn compose_budgeted_goal_anchor_with_meta(
         )
     };
 
-    let header = "[TaskFlow Goal & Contract Anchor]";
-    let footer = format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
-        inp.task_id
-    );
-
     // Fixed non-trimmable budget: header + T0 + footer + newlines.
     let fixed_len =
         header.chars().count() + 1 + t0_line.chars().count() + 1 + footer.chars().count();
     let mut avail = TOTAL_BUDGET.saturating_sub(fixed_len);
 
-    // Priority order when fitting remaining slots: T1 first, then T2 reserving MIN_T2_RESERVED.
+    // Priority order when fitting remaining slots: T1 first, then reserve configured T2 budget (MIN_T2_RESERVED floor).
+    let desired_t2 = if is_default_weights {
+        MIN_T2_RESERVED
+    } else {
+        t2_budget.max(MIN_T2_RESERVED)
+    };
     let t2_reserve = if !t2_line.is_empty() {
-        MIN_T2_RESERVED.min(t2_line.chars().count() + 1)
+        desired_t2
+            .min(t2_line.chars().count() + 1)
+            .min(avail.saturating_sub(200))
     } else {
         0
     };
@@ -8844,7 +8933,7 @@ fn prune_and_rebuild_recent_deliveries(
             turn_count,
             updated_at,
         );
-        if prune_set.contains(composite.as_str()) {
+        if prune_set.contains(composite.trim()) {
             continue;
         }
         let summary = entry
@@ -9704,6 +9793,7 @@ async fn launch_acp_turn(
                 manifest_snap,
                 goal_snap,
                 meta_ver_snap,
+                reanchor_gen_snap,
                 pending_refresh_snap,
                 cursor_snap,
                 shared_facts_snap,
@@ -9721,6 +9811,7 @@ async fn launch_acp_turn(
                     g.context_manifest.clone(),
                     g.common_goal.clone(),
                     g.metadata_version,
+                    g.reanchor_generation,
                     g.pending_goal_anchor_refresh,
                     g.session_anchor_cursors
                         .get(&session_key)
@@ -10585,9 +10676,12 @@ async fn launch_acp_turn(
                 let (tc_out, stop_out, it_st, pct_out, ws_st, err_out, outcome_out) =
                     match turn_res {
                         Ok(stop_reason) => {
-                            if let Some(cursor) = next_anchor_cursor {
+                            if let Some(cursor) = next_anchor_cursor
+                                && g.metadata_version == meta_ver_snap
+                                && g.reanchor_generation == reanchor_gen_snap
+                            {
                                 g.session_anchor_cursors.insert(session_key.clone(), cursor);
-                                if anchored_this_turn && g.metadata_version == meta_ver_snap {
+                                if anchored_this_turn {
                                     g.pending_goal_anchor_refresh = false;
                                 }
                             }
@@ -12211,6 +12305,7 @@ async fn commit_idle_maintenance_checkpoint(
         let (rev, facts_snapshot, retention, goal, repo_url, git_tok, ws_dir_ckpt) = {
             let mut g = rt.lock().await;
             if g.fenced
+                || g.quiescing
                 || g.epoch != expected_epoch
                 || g.instance_token != instance_token
                 || !matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
@@ -13384,6 +13479,7 @@ while True:
             context_manifest: taskflow_proto::WorkspaceContextManifest::default(),
             metadata_version: 1,
             pending_goal_anchor_refresh: false,
+            reanchor_generation: 0,
             session_anchor_cursors: HashMap::new(),
             last_action_version: 0,
             quiescing: false,
@@ -18516,5 +18612,233 @@ while True:
         assert!(anchor.contains("Pinned: rc.55 deployed cleanly"));
         assert_eq!(matched_keys, vec!["high-prio", "mid-prio"]);
         assert!(anchor.chars().count() <= 1600);
+    }
+
+    #[tokio::test]
+    async fn metadata_sync_hydrates_disk_facts_guards_reanchor_gen_and_t0_charter_notes_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-hardened");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        std::fs::write(ws_dir.join("README.md"), "# README\n").unwrap();
+
+        let disk_ctx = taskflow_proto::WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-HARDEN".into(),
+            epoch: 1,
+            context_revision: 4,
+            common_goal: "Long test goal for charter note reservation".repeat(6),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({
+                "recent_deliveries": [
+                    {
+                        "task_id": " TSK-77 ",
+                        "item_id": "ITM-1",
+                        "session_key": "main",
+                        "turn_count": 1,
+                        "summary": "Disk delivery to prune",
+                        "updated_at": "2026-12-12T10:00:00Z "
+                    }
+                ]
+            }),
+            completed_task_refs: std::collections::BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: std::collections::BTreeMap::new(),
+            process_data_anchor: None,
+            updated_at: "2026-12-12T10:00:00Z".into(),
+        };
+        std::fs::write(
+            ws_dir.join(".taskflow/context.json"),
+            serde_json::to_string_pretty(&disk_ctx).unwrap(),
+        )
+        .unwrap();
+
+        let (rt, workspaces) =
+            make_test_runtime("WS-HARDEN", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let git_lease =
+            GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig::default());
+        let cfg = super::SessionSupervisorConfig::default();
+        let http = reqwest::Client::new();
+
+        // Snapshot hydrates recent_deliveries from .taskflow/context.json when pending is empty
+        let snap = super::get_workspace_snapshot(&workspaces, "node-1", "WS-HARDEN", 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            snap.shared_facts_pending.as_ref().unwrap()["recent_deliveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let prune_key = taskflow_proto::recent_delivery_composite_key(
+            " TSK-77 ",
+            "ITM-1",
+            "main",
+            1,
+            "2026-12-12T10:00:00Z ",
+        );
+        // Same-version force_reanchor increments reanchor_generation & hydrates from disk before pruning
+        let resp1 = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-HARDEN".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                metadata_version: 1,
+                force_reanchor: true,
+                rebuild_t2_memory: true,
+                prune_recent_delivery_keys: vec![prune_key],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1.pruned_delivery_count, 1);
+        assert!(resp1.reanchor_scheduled);
+        assert_eq!(rt.lock().await.reanchor_generation, 1);
+        assert_eq!(
+            rt.lock().await.shared_facts_pending["recent_deliveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Clean rebuild_t2_memory with 0 pruned entries does NOT trigger checkpoint
+        let resp_noop = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-HARDEN".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                metadata_version: 1,
+                force_reanchor: false,
+                rebuild_t2_memory: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_noop.pruned_delivery_count, 0);
+        assert!(!resp_noop.checkpoint_triggered);
+
+        // Stale metadata_version is ignored even with force_reanchor: true
+        {
+            rt.lock().await.metadata_version = 4;
+        }
+        let resp_stale = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-HARDEN".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                metadata_version: 2,
+                force_reanchor: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!resp_stale.reanchor_scheduled);
+
+        // is_safe_workspace_rel_path rejects .git / .taskflow / .
+        assert!(!super::is_safe_workspace_rel_path(".git/config"));
+        assert!(!super::is_safe_workspace_rel_path(".TASKFLOW/context.json"));
+        assert!(!super::is_safe_workspace_rel_path("./README.md"));
+
+        // compute_t0_fingerprint_for_manifest responds to tier_weights & notes
+        let mut m = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec![
+                "artifacts/product_spec_and_ui_invariants.md".into(),
+                "artifacts/very_long_extra_charter_document_path.md".into(),
+            ],
+            charter_notes: vec!["MUST keep drawer read-only".into()],
+            pinned_t2_notes: vec!["Finish P1 fixes".into()],
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "zero-match".into(),
+                    match_keywords: vec!["nonexistent_kw".into()],
+                    weight: 100,
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "active-lo".into(),
+                    match_keywords: vec!["budget".into()],
+                    weight: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let fp_a = super::compute_t0_fingerprint_for_manifest(&ws_dir, &m, "goal", 4);
+        m.tier_weights.t1 = 75;
+        let fp_b = super::compute_t0_fingerprint_for_manifest(&ws_dir, &m, "goal", 4);
+        assert_ne!(fp_a, fp_b);
+
+        // Default weights still preserve charter_notes even under long goal & multiple charter files
+        let (def_anchor, def_matched, _) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: &"Long project charter goal ".repeat(15),
+                manifest: &m,
+                task_id: "TSK-77",
+                item_id: "ITM-1",
+                item_name: "Check budget parity",
+                prompt_text: "Validate budget allocation",
+                workspace_dir: &ws_dir,
+                shared_facts: &json!({"recent_deliveries": []}),
+                inherited_feature_keys: &[],
+            });
+        assert!(def_anchor.contains("MUST keep drawer read-only"));
+        assert_eq!(def_matched, vec!["active-lo"]);
+        assert!(def_anchor.chars().count() <= 1600);
+
+        // Custom high-T2 weights keep substantial T2 recent deliveries instead of crushing T2
+        m.tier_weights = taskflow_proto::ContextTierWeights {
+            t0: 80,
+            t1: 79,
+            t2: 78,
+            t3: 10,
+        };
+        let big_facts = json!({
+            "recent_deliveries": [
+                {"task_id": "TSK-1", "summary": "A".repeat(140)},
+                {"task_id": "TSK-2", "summary": "B".repeat(140)},
+                {"task_id": "TSK-3", "summary": "C".repeat(140)}
+            ]
+        });
+        let (hi_t2_anchor, _, _) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "Test high T2 budget",
+                manifest: &m,
+                task_id: "TSK-77",
+                item_id: "ITM-1",
+                item_name: "Check budget parity",
+                prompt_text: "Validate budget allocation",
+                workspace_dir: &ws_dir,
+                shared_facts: &big_facts,
+                inherited_feature_keys: &[],
+            });
+        let t2_line = hi_t2_anchor
+            .lines()
+            .find(|l| l.starts_with("[T2 Memory"))
+            .unwrap();
+        assert!(
+            t2_line.chars().count() >= 250,
+            "expected T2 to keep >=250 chars with high T2 weight, got {} ({t2_line})",
+            t2_line.chars().count()
+        );
+        assert!(hi_t2_anchor.chars().count() <= 1600);
     }
 }

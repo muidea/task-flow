@@ -1298,6 +1298,8 @@ pub struct ContextRefreshApplyRequest {
     pub refresh_mode: Option<String>,
     #[serde(default)]
     pub create_starter_charter: bool,
+    #[serde(default)]
+    pub expected_metadata_version: Option<i64>,
 }
 
 impl Default for ContextRefreshApplyRequest {
@@ -1311,6 +1313,7 @@ impl Default for ContextRefreshApplyRequest {
             prune_recent_delivery_keys: Vec::new(),
             refresh_mode: None,
             create_starter_charter: false,
+            expected_metadata_version: None,
         }
     }
 }

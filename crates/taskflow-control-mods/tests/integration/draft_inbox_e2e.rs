@@ -12490,10 +12490,11 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         ActivateWorkspaceRequest, ActivateWorkspaceResponse, ContextRefreshApplyRequest,
         ContextRefreshApplyResponse, ContextRefreshPreviewRequest, ContextRefreshPreviewResponse,
         ContextTierWeights, CreateNodeRequest, FeatureContextEntry, HostedWorkspaceReport,
-        NodeHeartbeatRequest, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
-        SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, Workspace,
-        WorkspaceContextManifest, WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSource,
-        WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceSeedFile,
+        HostedWorkspaceSnapshot, NodeHeartbeatRequest, PrefetchWorkspaceRequest,
+        PrefetchWorkspaceResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
+        Workspace, WorkspaceContextManifest, WorkspaceFileEntry, WorkspaceFileScope,
+        WorkspaceFileSource, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceSeedFile,
+        WorkspaceStatus,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -12572,6 +12573,29 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         .await
         .unwrap();
 
+    // 1b. Auth (401) & unknown workspace (404) checks.
+    let unauth_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .json(&ContextRefreshPreviewRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    let notfound_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/WS-DOES-NOT-EXIST/context/refresh-preview"
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notfound_resp.status(), axum::http::StatusCode::NOT_FOUND);
+
     // 2. Preview in UNBOUND state requesting LLM (falls back cleanly to RULE when unconfigured).
     let preview_unbound: ContextRefreshPreviewResponse = client
         .post(format!(
@@ -12638,7 +12662,63 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         .unwrap();
     assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
 
-    // 4. Valid apply in UNBOUND state writes starter charter and defers agent sync.
+    // 3b. Stale expected_metadata_version (409), invalid reanchor_only combo (400), and invalid manifest + create_starter_charter must not write orphan charter.
+    let stale_cas_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            expected_metadata_version: Some(999),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_cas_resp.status(), axum::http::StatusCode::CONFLICT);
+
+    let bad_reanchor_combo = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            reanchor_only: true,
+            common_goal: Some("Illegal during reanchor_only".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_reanchor_combo.status(),
+        axum::http::StatusCode::BAD_REQUEST
+    );
+
+    let mut invalid_with_charter = preview_unbound.proposed_manifest.clone();
+    invalid_with_charter.tier_weights.t1 = invalid_with_charter.tier_weights.t0;
+    let invalid_charter_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(invalid_with_charter),
+            create_starter_charter: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        invalid_charter_resp.status(),
+        axum::http::StatusCode::BAD_REQUEST
+    );
+
+    // 4. Valid apply in UNBOUND state writes starter charter and defers agent sync (single metadata_version bump 1 -> 2).
     let mut good_manifest = preview_unbound.proposed_manifest.clone();
     good_manifest.tier_weights = ContextTierWeights {
         t0: 100,
@@ -12649,6 +12729,12 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
     good_manifest.charter_notes = vec!["Keep context drawer strictly read-only".into()];
     good_manifest.pinned_t2_notes = vec!["Entry under Manage dropdown menu".into()];
     good_manifest.locked_paths = vec!["artifacts/product_spec_and_ui_invariants.md".into()];
+    assert!(
+        good_manifest
+            .tier3_archive_files
+            .iter()
+            .any(|p| p == "artifacts/report_rc55_audit.md")
+    );
     let apply_unbound: ContextRefreshApplyResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
@@ -12657,13 +12743,14 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         .bearer_auth(adm)
         .json(&ContextRefreshApplyRequest {
             common_goal: Some("Updated Wizard Goal".into()),
-            context_manifest: Some(good_manifest),
+            context_manifest: Some(good_manifest.clone()),
             force_reanchor: true,
             rebuild_t2_memory: true,
             reanchor_only: false,
             prune_recent_delivery_keys: vec![],
             refresh_mode: Some("RULE".into()),
             create_starter_charter: true,
+            expected_metadata_version: Some(preview_unbound.metadata_version),
         })
         .send()
         .await
@@ -12675,7 +12762,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         .unwrap();
     assert!(apply_unbound.starter_charter_written);
     assert_eq!(apply_unbound.agent_sync_status, "DEFERRED_UNTIL_ACTIVE");
-    assert!(apply_unbound.metadata_version >= 2);
+    assert_eq!(apply_unbound.metadata_version, 2);
     assert!(
         apply_unbound
             .workspace
@@ -12684,6 +12771,80 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             .is_some_and(|m| m
                 .tier0_charter_files
                 .contains(&"artifacts/charter.md".to_string()))
+    );
+
+    // 4b. Repeat create_starter_charter idempotently without overwrite, and verify T3 does not re-promote on re-scan.
+    let second_apply: ContextRefreshApplyResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            common_goal: None,
+            context_manifest: apply_unbound.workspace.context_manifest.clone(),
+            force_reanchor: false,
+            rebuild_t2_memory: false,
+            reanchor_only: false,
+            prune_recent_delivery_keys: vec![],
+            refresh_mode: Some("RULE".into()),
+            create_starter_charter: true,
+            expected_metadata_version: Some(apply_unbound.metadata_version),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!second_apply.starter_charter_written);
+    assert!(
+        second_apply
+            .warnings
+            .iter()
+            .any(|w| w.contains("artifacts/charter.md"))
+    );
+
+    let preview_rescan: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        preview_rescan
+            .tier3_signals
+            .iter()
+            .any(|s| s.path == "artifacts/report_rc55_audit.md" && s.status == "KEEP")
+    );
+    assert!(
+        !preview_rescan
+            .tier0_signals
+            .iter()
+            .any(|s| s.path == "artifacts/report_rc55_audit.md")
+    );
+    assert!(
+        !preview_rescan
+            .tier2_signals
+            .iter()
+            .any(|s| s.path == "artifacts/report_rc55_audit.md")
+    );
+    assert!(
+        !preview_rescan
+            .unassigned_docs
+            .iter()
+            .any(|s| s.path == "artifacts/report_rc55_audit.md")
     );
 
     // 5. Bind to a mock online Agent verifying LIVE_NODE preview & hot metadata sync + reanchor_only.
@@ -12754,35 +12915,75 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         )
         .route(
             "/agent/v1/workspaces/{ws_id}/files/tree",
+            axum::routing::get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    assert_eq!(q.get("hide_ignored").map(String::as_str), Some("true"));
+                    Json(json!(WorkspaceFileTreeResponse {
+                        workspace_id: "ws-ctx-refresh-e2e".into(),
+                        work_dir: "ws-ctx-refresh-e2e".into(),
+                        scope: WorkspaceFileScope::Workspace,
+                        dir: String::new(),
+                        source: WorkspaceFileSource::AgentLive,
+                        can_live: true,
+                        node_id: Some("mock-node-ctx".into()),
+                        epoch: 1,
+                        commit_sha: None,
+                        root_display_path: "/tmp/ws".into(),
+                        notice: None,
+                        entries: vec![WorkspaceFileEntry {
+                            name: "live_added.md".into(),
+                            path: "docs/live_added.md".into(),
+                            is_dir: false,
+                            zone: WorkspaceFileZone::Workspace,
+                            size_bytes: 256,
+                            mtime: None,
+                            hidden: false,
+                            has_children: None,
+                            ignored: false,
+                        }],
+                        truncated: false,
+                        total_in_dir: Some(1),
+                        has_more: false,
+                        next_offset: None,
+                        data_repo_summary: None,
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/runtime",
             axum::routing::get(|| async move {
-                Json(json!(WorkspaceFileTreeResponse {
+                Json(json!(HostedWorkspaceSnapshot {
                     workspace_id: "ws-ctx-refresh-e2e".into(),
-                    work_dir: "ws-ctx-refresh-e2e".into(),
-                    scope: WorkspaceFileScope::Workspace,
-                    dir: String::new(),
-                    source: WorkspaceFileSource::AgentLive,
-                    can_live: true,
-                    node_id: Some("mock-node-ctx".into()),
+                    node_id: "mock-node-ctx".into(),
                     epoch: 1,
-                    commit_sha: None,
-                    root_display_path: "/tmp/ws".into(),
-                    notice: None,
-                    entries: vec![WorkspaceFileEntry {
-                        name: "live_added.md".into(),
-                        path: "docs/live_added.md".into(),
-                        is_dir: false,
-                        zone: WorkspaceFileZone::Workspace,
-                        size_bytes: 256,
-                        mtime: None,
-                        hidden: false,
-                        has_children: None,
-                        ignored: false,
-                    }],
-                    truncated: false,
-                    total_in_dir: Some(1),
-                    has_more: false,
-                    next_offset: None,
-                    data_repo_summary: None,
+                    workspace_status: WorkspaceStatus::Idle,
+                    local_context_revision: 1,
+                    active_task_id: None,
+                    active_item_id: None,
+                    active_stage_name: None,
+                    live_progress_pct: 0,
+                    driver_mode: None,
+                    child_pid: None,
+                    oldest_buffered_seq: 0,
+                    latest_output_seq: 0,
+                    recent_output_tail: vec![],
+                    pending_interaction: None,
+                    items_runtime_summary: std::collections::BTreeMap::new(),
+                    sessions: vec![],
+                    shared_facts_pending: Some(json!({
+                        "recent_deliveries": [{
+                            "task_id": "TSK-LIVE",
+                            "item_id": "ITM-LIVE",
+                            "session_key": "main",
+                            "turn_count": 3,
+                            "summary": "Live pending delivery",
+                            "updated_at": "2026-12-12T12:00:00Z"
+                        }]
+                    })),
+                    last_activity_at: "2026-12-12T12:00:00Z".into(),
                 }))
             }),
         )
@@ -12909,6 +13110,12 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             .iter()
             .any(|d| d.path == "docs/live_added.md")
     );
+    assert!(
+        preview_live
+            .recent_deliveries
+            .iter()
+            .any(|d| d.task_id == "TSK-LIVE" && d.summary == "Live pending delivery")
+    );
 
     let reanchor_resp: ContextRefreshApplyResponse = client
         .post(format!(
@@ -12921,6 +13128,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             rebuild_t2_memory: true,
             reanchor_only: true,
             prune_recent_delivery_keys: vec!["TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z".into()],
+            expected_metadata_version: Some(second_apply.metadata_version),
             ..Default::default()
         })
         .send()
@@ -12947,5 +13155,215 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
     mock_hb_stop.store(true, Ordering::Relaxed);
     let _ = mock_hb_h.await;
     agent_srv.abort();
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
+    use taskflow_proto::{
+        ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, DataRepoSyncPolicy,
+        FeatureContextEntry, ProcessDataStoreConfig, Workspace, WorkspaceContextManifest,
+        WorkspaceSeedFile,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let data_remote = tmp.path().join("data-remote.git");
+    let data_seed = tmp.path().join("data-seed");
+    std::fs::create_dir_all(&data_remote).unwrap();
+    std::fs::create_dir_all(data_seed.join("docs/design")).unwrap();
+    std::fs::create_dir_all(data_seed.join("crates/core")).unwrap();
+    std::fs::create_dir_all(data_seed.join("node_modules/pkg")).unwrap();
+
+    v25_run_git(&data_remote, &["init", "--bare", "-b", "main"]);
+    v25_run_git(&data_seed, &["init", "-b", "main"]);
+    v25_run_git(&data_seed, &["config", "user.name", "Seed Bot"]);
+    v25_run_git(&data_seed, &["config", "user.email", "seed@localhost"]);
+    let remote_url = format!("file://{}", data_remote.to_string_lossy());
+    v25_run_git(&data_seed, &["remote", "add", "origin", &remote_url]);
+    std::fs::write(data_seed.join("README.md"), "# Data Repo\n").unwrap();
+    std::fs::write(data_seed.join("docs/arch.md"), "# Arch\n").unwrap();
+    std::fs::write(
+        data_seed.join("docs/design/nested_wizard.md"),
+        "# Nested Wizard Spec\n",
+    )
+    .unwrap();
+    std::fs::write(data_seed.join("crates/core/lib.rs"), "pub fn core() {}\n").unwrap();
+    std::fs::write(data_seed.join("node_modules/pkg/ignored.md"), "# Ignore\n").unwrap();
+    v25_run_git(&data_seed, &["add", "-A"]);
+    v25_run_git(&data_seed, &["commit", "-m", "seed nested docs & code"]);
+    v25_run_git(&data_seed, &["push", "-u", "origin", "main"]);
+
+    let adm = "adm-real-ctx";
+    let cls = "cls-real-ctx";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-real-ctx",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-real-ctx").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-real-agent-ctx".into()),
+            name: "real-agent-ctx".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify recursive data/docs scanning via real agent".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-real-agent-ctx".into()),
+            seed_files: vec![
+                WorkspaceSeedFile {
+                    path: "README.md".into(),
+                    content: "# WS README\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "artifacts/charter.md".into(),
+                    content: "# Charter\n".into(),
+                },
+            ],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: remote_url,
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                required_disk_mb: 0,
+                storage_tags: Vec::new(),
+                clone_depth: None,
+                credential_ref: None,
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: Some(WorkspaceContextManifest {
+                tier0_charter_files: vec!["artifacts/charter.md".into()],
+                tier2_index_files: vec!["README.md".into()],
+                feature_context_map: vec![FeatureContextEntry {
+                    feature_key: "wizard".into(),
+                    match_keywords: vec!["wizard".into()],
+                    spec_files: vec!["crates/core/lib.rs".into()],
+                    test_commands: vec![],
+                    weight: 80,
+                    locked: false,
+                }],
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-real-ctx".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind for real recursive scan".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let preview: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest {
+            mode: "RULE".into(),
+            focus_hint: None,
+            include_data_repo_signals: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(preview.scan_source, "LIVE_NODE");
+    assert!(
+        preview
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path == "docs/arch.md"),
+        "expected top-level data/docs/arch.md, got: {:?}",
+        preview.unassigned_docs
+    );
+    assert!(
+        preview
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path == "docs/design/nested_wizard.md"),
+        "expected recursive nested data/docs/design/nested_wizard.md, got: {:?}",
+        preview.unassigned_docs
+    );
+    assert!(
+        !preview
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path.contains("node_modules")),
+        "ignored node_modules must be skipped"
+    );
+    assert!(
+        preview.data_hotspots.iter().any(|h| h == "docs/")
+            && preview.data_hotspots.iter().any(|h| h == "crates/")
+    );
+    // P0-2: Non-docs data path `crates/core/lib.rs` must NOT be pruned as stale even though recursive data scan only reads docs/
+    assert!(
+        preview.proposed_manifest.feature_context_map[0]
+            .spec_files
+            .contains(&"crates/core/lib.rs".to_string()),
+        "non-docs data path must be preserved: {:?}",
+        preview.proposed_manifest.feature_context_map
+    );
+    assert!(
+        preview.feature_suggestions[0].stale_spec_files.is_empty(),
+        "non-docs data path must not be flagged stale: {:?}",
+        preview.feature_suggestions[0].stale_spec_files
+    );
+
+    shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }

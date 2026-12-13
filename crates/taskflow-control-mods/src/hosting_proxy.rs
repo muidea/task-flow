@@ -385,6 +385,7 @@ impl HostingProxyService {
             pending_interaction: ws.pending_interaction,
             items_runtime_summary: db_summary,
             sessions: Vec::new(),
+            shared_facts_pending: None,
             last_activity_at: ws.updated_at,
         })
     }

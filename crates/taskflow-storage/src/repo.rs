@@ -6666,7 +6666,7 @@ impl TaskFlowRepo {
 }
 
 fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
-    if path.chars().any(|c| c.is_control()) {
+    if path.chars().count() > 256 || path.chars().any(|c| c.is_control()) {
         return Err(TaskFlowError::InvalidRequest(format!(
             "invalid characters or excessive length in {field_name}"
         )));
@@ -6677,19 +6677,22 @@ fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
             "empty path in {field_name}"
         )));
     }
-    if trimmed.chars().count() > 256 {
-        return Err(TaskFlowError::InvalidRequest(format!(
-            "invalid characters or excessive length in {field_name}"
-        )));
-    }
     let normalized = trimmed.replace('\\', "/");
-    if normalized.starts_with('/')
-        || normalized.chars().nth(1) == Some(':')
-        || normalized.split('/').any(|seg| seg == "..")
-    {
+    if normalized.starts_with('/') || normalized.chars().nth(1) == Some(':') {
         return Err(TaskFlowError::InvalidRequest(format!(
             "unsafe relative path '{path}' in {field_name}"
         )));
+    }
+    for seg in normalized.split('/') {
+        if seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case(".taskflow")
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "forbidden path segment '{seg}' in {field_name}"
+            )));
+        }
     }
     Ok(())
 }
@@ -6711,17 +6714,22 @@ fn validate_manifest_notes(notes: &[String], field_name: &str) -> TaskFlowResult
             "{field_name} exceeds {MAX_NOTES} entries"
         )));
     }
+    let mut seen = std::collections::HashSet::new();
     for note in notes {
-        validate_manifest_string(note, field_name)?;
+        if note.chars().count() > MAX_NOTE_CHARS || note.chars().any(|c| c.is_control()) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{field_name} entry contains control characters or exceeds {MAX_NOTE_CHARS} characters"
+            )));
+        }
         let trimmed = note.trim();
         if trimmed.is_empty() {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "{field_name} entry cannot be empty"
             )));
         }
-        if trimmed.chars().count() > MAX_NOTE_CHARS {
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "{field_name} entry exceeds {MAX_NOTE_CHARS} characters"
+                "duplicate note in {field_name}"
             )));
         }
     }
@@ -6729,16 +6737,16 @@ fn validate_manifest_notes(notes: &[String], field_name: &str) -> TaskFlowResult
 }
 
 fn validate_safe_rel_path_or_dir(path: &str, field_name: &str) -> TaskFlowResult<()> {
-    if path.chars().any(|c| c.is_control()) {
+    if path.chars().count() > 256 || path.chars().any(|c| c.is_control()) {
         return Err(TaskFlowError::InvalidRequest(format!(
             "invalid characters or excessive length in {field_name}"
         )));
     }
-    let stripped = path.trim().trim_end_matches('/');
+    let stripped = path.trim().trim_end_matches(['/', '\\']);
     validate_safe_rel_path(stripped, field_name)
 }
 
-fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowResult<()> {
+pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowResult<()> {
     const MAX_FILES_PER_TIER: usize = 32;
     const MAX_ARCHIVE_OR_LOCKED: usize = 64;
     const MAX_FEATURE_ENTRIES: usize = 64;
@@ -6789,11 +6797,35 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
     for p in &manifest.tier2_index_files {
         validate_safe_rel_path(p, "context_manifest.tier2_index_files")?;
     }
+    let mut seen_t3 = std::collections::HashSet::new();
     for p in &manifest.tier3_archive_files {
         validate_safe_rel_path_or_dir(p, "context_manifest.tier3_archive_files")?;
+        let norm = p
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !seen_t3.insert(norm) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest.tier3_archive_files duplicate path '{}'",
+                p.trim()
+            )));
+        }
     }
+    let mut seen_locked = std::collections::HashSet::new();
     for p in &manifest.locked_paths {
         validate_safe_rel_path_or_dir(p, "context_manifest.locked_paths")?;
+        let norm = p
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !seen_locked.insert(norm) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest.locked_paths duplicate path '{}'",
+                p.trim()
+            )));
+        }
     }
     validate_manifest_notes(&manifest.charter_notes, "context_manifest.charter_notes")?;
     validate_manifest_notes(
@@ -6801,10 +6833,30 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
         "context_manifest.pinned_t2_notes",
     )?;
     if let Some(ref at) = manifest.last_refreshed_at {
-        validate_manifest_string(at, "context_manifest.last_refreshed_at")?;
+        let trimmed = at.trim();
+        if trimmed.is_empty()
+            || at.chars().count() > 64
+            || at.chars().any(|c| c.is_control())
+            || chrono::DateTime::parse_from_rfc3339(trimmed).is_err()
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_manifest.last_refreshed_at must be valid RFC3339 timestamp".into(),
+            ));
+        }
     }
     if let Some(ref mode) = manifest.last_refresh_mode {
-        validate_manifest_string(mode, "context_manifest.last_refresh_mode")?;
+        let trimmed = mode.trim();
+        if mode.chars().any(|c| c.is_control())
+            || !(trimmed.eq_ignore_ascii_case("RULE")
+                || trimmed.eq_ignore_ascii_case("LLM")
+                || trimmed.eq_ignore_ascii_case("MANUAL")
+                || trimmed.eq_ignore_ascii_case("REANCHOR_ONLY"))
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_manifest.last_refresh_mode must be RULE, LLM, MANUAL, or REANCHOR_ONLY"
+                    .into(),
+            ));
+        }
     }
     let mut seen_feature_keys = std::collections::HashSet::new();
     for entry in &manifest.feature_context_map {
