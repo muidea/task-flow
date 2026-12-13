@@ -24762,6 +24762,43 @@ function assignContextWizardUnassignedDoc(docPath, choice) {
   draft.dirty = true;
 }
 
+function demoteTier2PathsToTier3(draft, targetPaths) {
+  if (!draft || !Array.isArray(targetPaths) || !targetPaths.length) {
+    return { moved: 0, blockedByCap: false };
+  }
+  const tier3Keys = new Set(
+    (draft.tier3Files || []).map(p => normalizeLockKey(p)).filter(Boolean)
+  );
+  const targetNormSet = new Set(targetPaths.map(p => normalizeLockKey(p)).filter(Boolean));
+  const nextTier2 = [];
+  let moved = 0;
+  let blockedByCap = false;
+  for (const p of draft.tier2Files || []) {
+    const lk = normalizeLockKey(p);
+    if (!targetNormSet.has(lk)) {
+      nextTier2.push(p);
+      continue;
+    }
+    if (tier3Keys.has(lk)) {
+      moved++;
+      continue;
+    }
+    if ((draft.tier3Files || []).length >= MAX_MANIFEST_EXTRA_PATHS) {
+      blockedByCap = true;
+      nextTier2.push(p);
+      continue;
+    }
+    tier3Keys.add(lk);
+    draft.tier3Files.push(p);
+    moved++;
+  }
+  if (moved > 0) {
+    draft.tier2Files = nextTier2;
+    draft.dirty = true;
+  }
+  return { moved, blockedByCap };
+}
+
 function getPendingFeatureSuggestions(feat, sug) {
   if (!feat || !sug) {
     return { staleSpecs: [], newSpecs: [], newKws: [], hasPending: false };
@@ -24946,9 +24983,12 @@ function simulateContextAnchorPreview(draft, preview, ws) {
   const header = ANCHOR_HEADER;
   const footer = buildSimulatedHarvestFooter('ACTIVE_TASK');
 
+  const existingT0 = (draft.tier0Files || []).filter(Boolean);
   const charterFiles =
-    (draft.tier0Files || []).filter(Boolean).join(',') ||
-    'artifacts/product_spec_and_ui_invariants.md';
+    existingT0.join(',') ||
+    (draft.createStarterCharter
+      ? 'artifacts/charter.md'
+      : 'artifacts/product_spec_and_ui_invariants.md');
   const cleanGoal = clipUnicodeChars(String(draft.commonGoal || ws?.common_goal || '').trim() || '-', 260);
   const charterNotes = (draft.charterNotes || [])
     .map(s => clipUnicodeChars(s, 120))
@@ -25473,7 +25513,24 @@ function renderContextRefreshWizard() {
     const isBuiltin = !ws || (ws.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
     const effStatus = p.workspace_status || ws?.status || '';
     const isIdleState = ['UNBOUND', 'IDLE', 'COMPLETED'].includes(effStatus);
-    const starterDisabled = !isBuiltin || !isIdleState;
+    const hasCharterInT0 = (draft.tier0Files || []).some(
+      tp => normalizeLockKey(tp) === 'artifacts/charter.md'
+    );
+    const hasValidExistingT0 = (draft.tier0Files || []).some(
+      tp => sigByPath.get(tp)?.status !== 'STALE'
+    );
+    const starterDisabled = !isBuiltin || !isIdleState || hasCharterInT0 || hasValidExistingT0;
+    if (starterDisabled && draft.createStarterCharter) {
+      draft.createStarterCharter = false;
+    }
+    const starterDisabledHint =
+      !isBuiltin || !isIdleState
+        ? '（仅 BuiltinGit 空闲态可用）'
+        : hasCharterInT0
+          ? '（已存在 artifacts/charter.md）'
+          : hasValidExistingT0
+            ? '（已有 T0 宪法文档，仅空白工作区需生成样板）'
+            : '';
     bodyHtml += `
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
         <div class="font-bold text-slate-800">1. 工作区总目标 (common_goal) &amp; 分级权重基线 (tier_weights)</div>
@@ -25505,7 +25562,7 @@ function renderContextRefreshWizard() {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">2. T0 核心宪法文档 (${draft.tier0Files.length}/32)</div>
           <label class="inline-flex items-center gap-1.5 text-[11px] ${starterDisabled ? 'text-slate-400 cursor-not-allowed' : 'text-indigo-700 cursor-pointer'}">
-            <input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter && !starterDisabled ? 'checked' : ''} ${starterDisabled ? 'disabled' : ''} /> 若缺失则生成初始 artifacts/charter.md${starterDisabled ? '（仅 BuiltinGit 空闲态可用）' : ''}
+            <input id="crw-starter-charter-chk" type="checkbox" ${draft.createStarterCharter && !starterDisabled ? 'checked' : ''} ${starterDisabled ? 'disabled' : ''} /> 若 T0 为空则生成初始 artifacts/charter.md${starterDisabledHint}
           </label>
         </div>
         <div class="space-y-1.5">
@@ -25697,6 +25754,10 @@ function renderContextRefreshWizard() {
     const pruned = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
     const prunedInList = deliveries.filter(d => pruned.has(d.key)).length;
     const keptInList = Math.max(0, deliveries.length - prunedInList);
+    const t2SigByPath = new Map((Array.isArray(p.tier2_signals) ? p.tier2_signals : []).map(s => [s.path, s]));
+    const demoteT2Paths = (draft.tier2Files || []).filter(
+      path => t2SigByPath.get(path)?.status === 'DEMOTE_T3' && !isContextPathLocked(path, draft.lockedPaths)
+    );
     const turnsVal =
       draft.reanchorTurnsText !== undefined
         ? draft.reanchorTurnsText
@@ -25708,16 +25769,33 @@ function renderContextRefreshWizard() {
     bodyHtml += `
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
-          <div class="font-bold text-slate-800">1. T2 活跃记忆索引 (${draft.tier2Files.length}/32)</div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-slate-800">1. T2 活跃记忆索引 (${draft.tier2Files.length}/32)</div>
+            ${demoteT2Paths.length > 0 ? `<button type="button" data-crw-action="demote-all-t2-suggested" class="px-2 py-0.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-semibold">一键降级至 T3 (${demoteT2Paths.length})</button>` : ''}
+          </div>
+          ${draft.tier2Files.length > 3 ? `<div id="crw-t2-bloat-warning" class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[10px]">⚠ 当前 T2 含 ${draft.tier2Files.length} 份索引（建议 ≤ 3 份），超预算路径将在每轮锚点以 <code>,+N</code> 折叠；建议将历史/低频文档降级至 T3。</div>` : ''}
           <div class="space-y-1.5">
             ${draft.tier2Files
-              .map(
-                (path, idx) => `
-              <div class="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50">
-                <span class="font-mono text-[11px] text-slate-800 truncate">${esc(path)}</span>
-                <button type="button" data-crw-action="remove-tier2" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">移除</button>
-              </div>`
-              )
+              .map((path, idx) => {
+                const sig = t2SigByPath.get(path);
+                const locked = isContextPathLocked(path, draft.lockedPaths);
+                const isDemote = sig?.status === 'DEMOTE_T3';
+                return `
+              <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border ${isDemote ? 'border-amber-200 bg-amber-50/50' : 'border-slate-200 bg-slate-50'}">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-mono text-[11px] text-slate-800 truncate">${esc(path)}</span>
+                    ${isDemote ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-800 text-[10px] font-medium">建议降级 T3</span>' : ''}
+                    ${locked ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">已锁定</span>' : ''}
+                  </div>
+                  ${isDemote && sig?.reason ? `<div class="text-[10px] text-amber-700 mt-0.5">${esc(sig.reason)}</div>` : ''}
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  ${!locked ? `<button type="button" data-crw-action="demote-tier2-to-t3" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-amber-200 bg-white hover:bg-amber-50 text-amber-700 text-[10px]">→ T3</button>` : ''}
+                  <button type="button" data-crw-action="remove-tier2" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[10px]">移除</button>
+                </div>
+              </div>`;
+              })
               .join('') || '<div class="text-slate-400 text-[11px]">暂无 T2 索引文档</div>'}
           </div>
           <div class="flex gap-2">
@@ -25828,7 +25906,7 @@ function renderContextRefreshWizard() {
         </div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">权重变更</div><div class="font-mono font-semibold text-slate-900 mt-0.5">${curW.t0}/${curW.t1}/${curW.t2}/${curW.t3} → ${draft.tierWeights.t0}/${draft.tierWeights.t1}/${draft.tierWeights.t2}/${draft.tierWeights.t3}</div></div>
-          <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T0 宪法</div><div class="font-semibold text-slate-900 mt-0.5">${draft.tier0Files.length} 文档 · ${draft.charterNotes.length} 红线</div></div>
+          <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T0 宪法</div><div class="font-semibold text-slate-900 mt-0.5">${draft.tier0Files.length} 文档 · ${draft.charterNotes.length} 红线${draft.createStarterCharter && !(draft.tier0Files || []).length ? ' <span class="text-indigo-700 font-normal">（提交时新建 charter.md）</span>' : ''}</div></div>
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T1 特性</div><div class="font-semibold text-slate-900 mt-0.5">${draft.features.length} 映射 · ${draft.lockedPaths.length} 锁定</div></div>
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T2/T3 收口</div><div class="font-semibold text-slate-900 mt-0.5">裁剪 ${(draft.prunedDeliveryKeys || new Set()).size} 交付 · T3 ${draft.tier3Files.length} 项 (零注入)</div></div>
         </div>
@@ -25952,7 +26030,8 @@ async function submitContextRefreshWizard({ reanchorOnly = false } = {}) {
       reanchor_only: false,
       prune_recent_delivery_keys: Array.from(wiz.draft.prunedDeliveryKeys || []),
       refresh_mode: wiz.preview?.effective_mode || wiz.mode || 'RULE',
-      create_starter_charter: Boolean(wiz.draft.createStarterCharter),
+      create_starter_charter:
+        Boolean(wiz.draft.createStarterCharter) && !(wiz.draft.tier0Files || []).length,
       ...(expectedMetaVer !== undefined ? { expected_metadata_version: expectedMetaVer } : {}),
     };
   }
@@ -26272,6 +26351,37 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       draft.dirty = true;
       renderContextRefreshWizard();
     }
+  } else if (act === 'demote-tier2-to-t3') {
+    const idx = Number(btn.getAttribute('data-crw-idx'));
+    const path = Number.isInteger(idx) && idx >= 0 ? draft.tier2Files[idx] : null;
+    if (path && !isContextPathLocked(path, draft.lockedPaths)) {
+      const { moved, blockedByCap } = demoteTier2PathsToTier3(draft, [path]);
+      if (blockedByCap) {
+        toast(`T3 历史归档最多 ${MAX_MANIFEST_EXTRA_PATHS} 项`, true);
+      } else if (moved > 0) {
+        toast(`已将 ${path} 移至 T3 归档`);
+      }
+      renderContextRefreshWizard();
+    }
+  } else if (act === 'demote-all-t2-suggested') {
+    const t2SigByPath = new Map(
+      (Array.isArray(wiz.preview?.tier2_signals) ? wiz.preview.tier2_signals : []).map(s => [
+        s.path,
+        s,
+      ])
+    );
+    const candidates = (draft.tier2Files || []).filter(
+      path => t2SigByPath.get(path)?.status === 'DEMOTE_T3' && !isContextPathLocked(path, draft.lockedPaths)
+    );
+    const { moved, blockedByCap } = demoteTier2PathsToTier3(draft, candidates);
+    if (moved > 0) {
+      toast(
+        `已一键将 ${moved} 项建议文档降级至 T3${blockedByCap ? `（部分因 T3 已达 ${MAX_MANIFEST_EXTRA_PATHS} 上限未移动）` : ''}`
+      );
+    } else if (blockedByCap) {
+      toast(`T3 历史归档已达 ${MAX_MANIFEST_EXTRA_PATHS} 上限`, true);
+    }
+    renderContextRefreshWizard();
   } else if (act === 'add-pinned-note') {
     const inp = document.getElementById('crw-add-pinned-note-inp');
     const rawNote = String(inp?.value || '');
@@ -26424,6 +26534,11 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
   const draft = wiz.draft;
   if (!draft) return;
   if (t.id === 'crw-starter-charter-chk') {
+    if ((draft.tier0Files || []).length > 0) {
+      t.checked = false;
+      draft.createStarterCharter = false;
+      return;
+    }
     draft.createStarterCharter = Boolean(t.checked);
     draft.dirty = true;
   } else if (t.id === 'crw-rebuild-t2-chk') {

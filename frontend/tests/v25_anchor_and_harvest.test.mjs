@@ -2663,3 +2663,159 @@ test('simulateContextAnchorPreview aligns T2 index packing & newest-first order 
   const step3After = domById.get('crw-body').innerHTML;
   assert.equal(step3After.includes('apply-all-feature-suggestions'), false);
 });
+
+test('Step 2 blocks redundant starter charter when T0 exists (allowing when empty) and Step 4 warns & demotes bloated T2 to T3', async () => {
+  const applyPayloads = [];
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 6,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'RULE',
+      llm_available: true,
+      common_goal: 'Test starter guard and T2 demote',
+      current_manifest: {
+        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+        tier2_index_files: [
+          'README.md',
+          'artifacts/delivery_status_and_release_checklist.md',
+          'artifacts/acp_workspace_model_effort_evaluation.md',
+          'docs/design_v1.3_online_update.md',
+          'docs/DEPLOYMENT.md',
+        ],
+        tier3_archive_files: ['docs/design_v1.3_online_update.md'],
+        feature_context_map: [],
+        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      },
+      proposed_manifest: {
+        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+        tier2_index_files: [
+          'README.md',
+          'artifacts/delivery_status_and_release_checklist.md',
+          'artifacts/acp_workspace_model_effort_evaluation.md',
+          'docs/design_v1.3_online_update.md',
+          'docs/DEPLOYMENT.md',
+        ],
+        tier3_archive_files: ['docs/design_v1.3_online_update.md'],
+        feature_context_map: [],
+        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      },
+      tier0_signals: [{ path: 'artifacts/product_spec_and_ui_invariants.md', exists: true, status: 'KEEP' }],
+      feature_suggestions: [],
+      unassigned_docs: [],
+      tier2_signals: [
+        { path: 'README.md', exists: true, suggested_tier: 'T2', status: 'KEEP', reason: '既有索引' },
+        { path: 'artifacts/delivery_status_and_release_checklist.md', exists: true, suggested_tier: 'T2', status: 'KEEP', reason: '既有索引' },
+        { path: 'artifacts/acp_workspace_model_effort_evaluation.md', exists: true, suggested_tier: 'T3', status: 'DEMOTE_T3', reason: '历史评估报告，建议归档至 T3' },
+        { path: 'docs/design_v1.3_online_update.md', exists: true, suggested_tier: 'T3', status: 'DEMOTE_T3', reason: '历史 v1.x 旧版设计文档' },
+        { path: 'docs/DEPLOYMENT.md', exists: true, suggested_tier: 'T2', status: 'KEEP', reason: '既有索引' },
+      ],
+      tier3_signals: [],
+      recent_deliveries: [],
+      warnings: [],
+      scanned_at: '2026-12-13T04:15:00Z',
+    }),
+    applyWorkspaceContextRefresh: async (wsId, body) => {
+      applyPayloads.push({ wsId, body });
+      return {
+        workspace: { workspace_id: wsId, name: 'Hardened', status: 'IDLE', metadata_version: 7, common_goal: body.common_goal, context_manifest: body.context_manifest },
+        metadata_version: 7,
+        agent_sync_status: 'SYNCED',
+        checkpoint_triggered: true,
+        reanchor_scheduled: true,
+        pruned_delivery_count: 0,
+        starter_charter_written: body.create_starter_charter,
+        warnings: [],
+        applied_at: '2026-12-13T04:16:00Z',
+      };
+    },
+  });
+
+  const wsObj = {
+    workspace_id: 'WS-HARDEN-AD',
+    name: 'Harden AD',
+    status: 'IDLE',
+    common_goal: 'Test starter guard and T2 demote',
+    metadata_version: 6,
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+  await app.openContextRefreshWizard('WS-HARDEN-AD');
+
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+
+  // Step 4: bloated T2 (5 entries, 2 DEMOTE_T3) shows warning & batch demote + single-row demote
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  const step4Before = domById.get('crw-body').innerHTML;
+  assert.ok(step4Before.includes('id="crw-t2-bloat-warning"'));
+  assert.ok(step4Before.includes('一键降级至 T3 (2)'));
+  assert.ok(step4Before.includes('建议降级 T3'));
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('demote-all-t2-suggested') });
+  assert.deepEqual(
+    Array.from(app.state.ctxRefreshWizard.draft.tier2Files),
+    ['README.md', 'artifacts/delivery_status_and_release_checklist.md', 'docs/DEPLOYMENT.md']
+  );
+  // Deduplicates docs/design_v1.3_online_update.md already present in tier3Files while adding evaluation doc
+  assert.deepEqual(
+    Array.from(app.state.ctxRefreshWizard.draft.tier3Files),
+    ['docs/design_v1.3_online_update.md', 'artifacts/acp_workspace_model_effort_evaluation.md']
+  );
+  assert.equal(domById.get('crw-body').innerHTML.includes('crw-t2-bloat-warning'), false);
+
+  // Single-row demote moves docs/DEPLOYMENT.md -> T3 as well
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('demote-tier2-to-t3', { 'data-crw-idx': '2' }) });
+  assert.deepEqual(
+    Array.from(app.state.ctxRefreshWizard.draft.tier2Files),
+    ['README.md', 'artifacts/delivery_status_and_release_checklist.md']
+  );
+  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/DEPLOYMENT.md'));
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('降级至 T3')));
+
+  // Step 2: when existing valid T0 exists, starter charter checkbox is disabled & cannot be forced true
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
+  const step2LockedHtml = domById.get('crw-body').innerHTML;
+  assert.ok(step2LockedHtml.includes('id="crw-starter-charter-chk" type="checkbox"  disabled') || step2LockedHtml.includes('已有 T0 宪法文档，仅空白工作区需生成样板'));
+  const starterChk = createEl('input', 'crw-starter-charter-chk');
+  starterChk.type = 'checkbox';
+  starterChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: starterChk });
+  assert.equal(app.state.ctxRefreshWizard.draft.createStarterCharter, false);
+
+  // Removing existing T0 re-enables starter charter checkbox and previews artifacts/charter.md WYSIWYG in Step 5
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('remove-tier0', { 'data-crw-idx': '0' }) });
+  assert.equal(app.state.ctxRefreshWizard.draft.tier0Files.length, 0);
+  const step2EmptyHtml = domById.get('crw-body').innerHTML;
+  assert.equal(step2EmptyHtml.includes('已有 T0 宪法文档，仅空白工作区需生成样板'), false);
+  starterChk.checked = true;
+  modalEl.dispatchEvent({ type: 'change', target: starterChk });
+  assert.equal(app.state.ctxRefreshWizard.draft.createStarterCharter, true);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  const step5Html = domById.get('crw-body').innerHTML;
+  assert.ok(step5Html.includes('提交时新建 charter.md'));
+  assert.ok(step5Html.includes('Must obey: artifacts/charter.md'));
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(applyPayloads.length, 1);
+  assert.equal(applyPayloads[0].body.create_starter_charter, true);
+});
