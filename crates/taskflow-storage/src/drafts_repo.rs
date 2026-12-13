@@ -13,12 +13,12 @@ use taskflow_proto::{
     DraftCleanupRequest, DraftCleanupResponse, DraftCleanupSample, DraftCleanupSettings,
     DraftCleanupStatusBreakdown, DraftDispatchAudit, DraftDispatchConsistencyReport,
     DraftDispatchMode, DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary,
-    DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate, DraftSource,
-    DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus, MergeDraftsRequest,
-    OrphanedDraftDispatchAnomaly, PatchDraftIngestTokenRequest, PatchDraftRequest,
-    PatchTaskItemRequest, ProcessDataStoreConfig, SessionMode, SubsessionReclaimStatus,
-    TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus, TaskPriority,
-    TaskStatus, TurnAttachmentRef, UpdateDraftCleanupSettingsRequest,
+    DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate,
+    DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
+    MergeDraftsRequest, OrphanedDraftDispatchAnomaly, PatchDraftIngestTokenRequest,
+    PatchDraftRequest, PatchTaskItemRequest, ProcessDataStoreConfig, SessionMode,
+    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
+    TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, UpdateDraftCleanupSettingsRequest,
     UpdateDraftTriageSettingsRequest, WorkTask, Workspace, WorkspaceStatus,
     is_ephemeral_draft_session_key,
 };
@@ -5230,6 +5230,26 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         let mut updated = Vec::new();
         for draft_id in clean_ids {
+            let merged_shas_json = if clean_shas_map.is_empty() {
+                None
+            } else {
+                let existing_row: Option<(Option<String>,)> = sqlx::query_as(
+                    "SELECT delivered_commits_json FROM draft_entries WHERE draft_id = ? AND dispatched_workspace_id = ? AND status IN ('DISPATCHED', 'COMPLETED')",
+                )
+                .bind(&draft_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let mut merged = existing_row
+                    .and_then(|(raw,)| raw)
+                    .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+                    .unwrap_or_default();
+                for (k, v) in &clean_shas_map {
+                    merged.insert(k.clone(), v.clone());
+                }
+                serde_json::to_string(&merged).ok()
+            };
             let res = sqlx::query(
                 r#"
                 UPDATE draft_entries
@@ -5245,7 +5265,7 @@ impl TaskFlowRepo {
                 "#,
             )
             .bind(clean_sha)
-            .bind(&clean_shas_json)
+            .bind(&merged_shas_json)
             .bind(clean_tag)
             .bind(&clean_note)
             .bind(&now)
@@ -5921,38 +5941,39 @@ async fn apply_mark_draft_dispatched_tx(
     .fetch_optional(&mut *conn)
     .await
     .map_err(db_err)?;
-    let (mut dispatched_data_sha, dispatched_data_heads_json) = if let Some((scalar, pds_json, states_json)) = ws_row {
-        let pds = pds_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<ProcessDataStoreConfig>(s).ok());
-        let states: Vec<DataRepoRuntimeState> = states_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let mut heads_map = BTreeMap::new();
-        if let Some(cfg) = pds.as_ref().filter(|c| c.enabled && c.is_multi_repo()) {
-            for r in cfg.effective_repos() {
-                if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                    continue;
-                }
-                if let Some(st) = states
-                    .iter()
-                    .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id))
-                    && let Some(clean) = normalize_git_commit_sha_opt(st.head_sha.as_deref())
-                {
-                    heads_map.insert(r.repo_id.clone(), clean);
+    let (mut dispatched_data_sha, dispatched_data_heads_json) =
+        if let Some((scalar, pds_json, states_json)) = ws_row {
+            let pds = pds_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<ProcessDataStoreConfig>(s).ok());
+            let states: Vec<DataRepoRuntimeState> = states_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let mut heads_map = BTreeMap::new();
+            if let Some(cfg) = pds.as_ref().filter(|c| c.enabled && c.is_multi_repo()) {
+                for r in cfg.effective_repos() {
+                    if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                        continue;
+                    }
+                    if let Some(st) = states
+                        .iter()
+                        .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id))
+                        && let Some(clean) = normalize_git_commit_sha_opt(st.head_sha.as_deref())
+                    {
+                        heads_map.insert(r.repo_id.clone(), clean);
+                    }
                 }
             }
-        }
-        let scalar_clean = normalize_git_commit_sha_opt(scalar.as_deref())
-            .or_else(|| heads_map.values().next().cloned());
-        let json = (!heads_map.is_empty())
-            .then(|| serde_json::to_string(&heads_map).ok())
-            .flatten();
-        (scalar_clean, json)
-    } else {
-        (None, None)
-    };
+            let scalar_clean = normalize_git_commit_sha_opt(scalar.as_deref())
+                .or_else(|| heads_map.values().next().cloned());
+            let json = (!heads_map.is_empty())
+                .then(|| serde_json::to_string(&heads_map).ok())
+                .flatten();
+            (scalar_clean, json)
+        } else {
+            (None, None)
+        };
     let _ = &mut dispatched_data_sha;
 
     let now = now_utc_str();

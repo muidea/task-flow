@@ -79,6 +79,8 @@ pub struct WorkspaceManagedSubsession {
     pub context_brief: String,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_repos: Vec<String>,
     pub task_id: String,
     pub item_id: String,
     pub status: ManagedSubsessionStatus,
@@ -105,6 +107,8 @@ pub struct CreateManagedSubsessionRequest {
     pub context_brief: Option<String>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub focus_repos: Vec<String>,
     #[serde(default)]
     pub agent_profile: Option<String>,
     #[serde(default)]

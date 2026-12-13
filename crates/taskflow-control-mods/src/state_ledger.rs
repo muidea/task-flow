@@ -2241,7 +2241,9 @@ pub(crate) async fn reactivate_fenced_workspace(
                                     .into_iter()
                                     .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
                             })
-                            .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
+                            .is_some_and(|r| {
+                                r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
+                            });
                         if !is_ro
                             && let Some(ref sha) = st.head_sha
                             && !sha.trim().is_empty()
@@ -2449,7 +2451,9 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                         map.insert(k.clone(), clean_v);
                     }
                 }
-                (!map.is_empty()).then(|| serde_json::to_string(&map).ok()).flatten()
+                (!map.is_empty())
+                    .then(|| serde_json::to_string(&map).ok())
+                    .flatten()
             } else {
                 None
             };
@@ -2482,19 +2486,18 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             .ok()
             .and_then(|res| {
                 let data_summary = if !res.data_repos.is_empty() {
-                    let parts: Vec<String> = res
-                        .data_repos
-                        .iter()
-                        .filter(|nr| {
-                            nr.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
-                        })
-                        .filter_map(|nr| {
-                            nr.status
-                                .diff_stat_summary
-                                .as_deref()
-                                .map(|s| format!("-- {} ({}) --\n{s}", nr.repo_id, nr.mount_path))
-                        })
-                        .collect();
+                    let parts: Vec<String> =
+                        res.data_repos
+                            .iter()
+                            .filter(|nr| {
+                                nr.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
+                            })
+                            .filter_map(|nr| {
+                                nr.status.diff_stat_summary.as_deref().map(|s| {
+                                    format!("-- {} ({}) --\n{s}", nr.repo_id, nr.mount_path)
+                                })
+                            })
+                            .collect();
                     if !parts.is_empty() {
                         Some(parts.join("\n"))
                     } else {

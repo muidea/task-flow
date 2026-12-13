@@ -420,19 +420,65 @@ impl SerialHandler for NodeRegistryHandler {
                                             Ok(resp) if resp.status().is_success() => {
                                                 if let Ok(q_resp) =
                                                     resp.json::<QuiesceWorkspaceResponse>().await
-                                                    && (q_resp.data_repo_branch.is_some()
-                                                        || q_resp.final_data_commit_sha.is_some())
                                                 {
-                                                    let _ = lease
-                                                        .update_workspace_data_repo_state(
-                                                            &ws.workspace_id,
-                                                            None,
-                                                            q_resp.data_repo_branch.as_deref(),
-                                                            q_resp.final_data_commit_sha.as_deref(),
-                                                            0,
-                                                            ws.data_disk_used_mb,
-                                                        )
-                                                        .await;
+                                                    if !q_resp.sealed_data_repos.is_empty() {
+                                                        let states: Vec<
+                                                            taskflow_proto::DataRepoRuntimeState,
+                                                        > = q_resp
+                                                            .sealed_data_repos
+                                                            .iter()
+                                                            .map(|sr| {
+                                                                let prev_disk = ws
+                                                                    .data_repos_state
+                                                                    .iter()
+                                                                    .find(|s| {
+                                                                        s.repo_id
+                                                                            .eq_ignore_ascii_case(
+                                                                                &sr.repo_id,
+                                                                            )
+                                                                    })
+                                                                    .map(|s| s.disk_used_mb)
+                                                                    .unwrap_or(0);
+                                                                taskflow_proto::DataRepoRuntimeState {
+                                                                    repo_id: sr.repo_id.clone(),
+                                                                    mount_path: sr.mount_path.clone(),
+                                                                    branch: sr.branch.clone(),
+                                                                    head_sha: sr.commit_sha.clone(),
+                                                                    dirty_count: 0,
+                                                                    disk_used_mb: prev_disk,
+                                                                    archive_warning: None,
+                                                                }
+                                                            })
+                                                            .collect();
+                                                        let _ = lease
+                                                            .update_workspace_data_repos_state(
+                                                                &ws.workspace_id,
+                                                                None,
+                                                                q_resp.data_repo_branch.as_deref(),
+                                                                q_resp
+                                                                    .final_data_commit_sha
+                                                                    .as_deref(),
+                                                                0,
+                                                                ws.data_disk_used_mb,
+                                                                Some(&states),
+                                                            )
+                                                            .await;
+                                                    } else if q_resp.data_repo_branch.is_some()
+                                                        || q_resp.final_data_commit_sha.is_some()
+                                                    {
+                                                        let _ = lease
+                                                            .update_workspace_data_repo_state(
+                                                                &ws.workspace_id,
+                                                                None,
+                                                                q_resp.data_repo_branch.as_deref(),
+                                                                q_resp
+                                                                    .final_data_commit_sha
+                                                                    .as_deref(),
+                                                                0,
+                                                                ws.data_disk_used_mb,
+                                                            )
+                                                            .await;
+                                                    }
                                                 }
                                             }
                                             Ok(resp) => {

@@ -3251,6 +3251,7 @@ fn build_bounded_review_user_prompt(
                 "deliverables": {
                     "workspace_docs": th.deliverables.workspace_docs.iter().take(8).map(|s| clip_head_tail_chars(s, 200).0).collect::<Vec<_>>(),
                     "data_repo_commit": th.deliverables.data_repo_commit.as_deref().map(|s| clip_head_tail_chars(s, 120).0),
+                    "data_repo_commits": th.deliverables.data_repo_commits.iter().take(16).map(|(k, v)| (k.clone(), clip_head_tail_chars(v, 120).0)).collect::<std::collections::BTreeMap<String, String>>(),
                     "release_tag": th.deliverables.release_tag.as_deref().map(|s| clip_head_tail_chars(s, 120).0),
                 },
                 "verification": th.verification.iter().take(8).map(|s| clip_head_tail_chars(s, 240).0).collect::<Vec<_>>(),
@@ -3328,6 +3329,7 @@ fn build_bounded_review_user_prompt(
                 "deliverables": {
                     "workspace_docs": th.deliverables.workspace_docs.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
                     "data_repo_commit": th.deliverables.data_repo_commit.as_deref().map(|s| clip_head_tail_bytes(s, 64)),
+                    "data_repo_commits": th.deliverables.data_repo_commits.iter().take(h_vec_n).map(|(k, v)| (k.clone(), clip_head_tail_bytes(v, 64))).collect::<std::collections::BTreeMap<String, String>>(),
                     "release_tag": th.deliverables.release_tag.as_deref().map(|s| clip_head_tail_bytes(s, 64)),
                 },
                 "verification": th.verification.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),

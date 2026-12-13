@@ -1920,19 +1920,22 @@ impl TaskFlowRepo {
                 && let Some(next) = next_pds.as_ref()
             {
                 let was_locked_mode = prev.enabled
-                    || prev.is_multi_repo()
                     || ws.active_data_dir.is_some()
                     || !prev_repos_state.is_empty()
-                    || ws.data_repo_head_sha.is_some();
-                if was_locked_mode
-                    && prev.layout_mode != next.layout_mode
-                    && (next.enabled || is_hosted)
-                {
+                    || ws.data_repo_head_sha.is_some()
+                    || is_hosted;
+                if was_locked_mode && prev.layout_mode != next.layout_mode {
                     return Err(TaskFlowError::Conflict(format!(
                         "LAYOUT_MODE_IMMUTABLE: cannot switch process_data_store layout_mode ({:?} -> {:?}) on workspace {workspace_id}",
                         prev.layout_mode, next.layout_mode
                     )));
                 }
+            }
+
+            if ws.status == WorkspaceStatus::Migrating && prev_pds != next_pds {
+                return Err(TaskFlowError::Conflict(format!(
+                    "TOPOLOGY_LOCKED_WHILE_ACTIVE: cannot modify process_data_store while workspace {workspace_id} is Migrating"
+                )));
             }
 
             let prev_en = prev_pds.as_ref().is_some_and(|c| c.enabled);
@@ -2001,7 +2004,7 @@ impl TaskFlowRepo {
 
                 let mut added_count = 0usize;
                 let mut removed_ids: Vec<String> = Vec::new();
-                let mut branch_changed = false;
+                let mut branch_changed_ids: Vec<String> = Vec::new();
                 for (id_low, nr) in &n_map {
                     if let Some(pr) = p_map.get(id_low) {
                         if (pr.git_repo_url != nr.git_repo_url
@@ -2014,7 +2017,7 @@ impl TaskFlowRepo {
                             )));
                         }
                         if pr.effective_branch() != nr.effective_branch() {
-                            branch_changed = true;
+                            branch_changed_ids.push(nr.repo_id.clone());
                         }
                     } else {
                         added_count += 1;
@@ -2026,7 +2029,7 @@ impl TaskFlowRepo {
                     }
                 }
 
-                if (added_count > 0 || !removed_ids.is_empty() || branch_changed)
+                if (added_count > 0 || !removed_ids.is_empty() || !branch_changed_ids.is_empty())
                     && matches!(
                         ws.status,
                         WorkspaceStatus::Active
@@ -2038,6 +2041,20 @@ impl TaskFlowRepo {
                         "TOPOLOGY_LOCKED_WHILE_ACTIVE: cannot add/remove sub-repos or change branches while workspace {workspace_id} is {:?}",
                         ws.status
                     )));
+                }
+                if !branch_changed_ids.is_empty() && is_hosted {
+                    for br_id in &branch_changed_ids {
+                        if let Some(st) = prev_repos_state
+                            .iter()
+                            .find(|s| s.repo_id.eq_ignore_ascii_case(br_id))
+                            && st.dirty_count > 0
+                        {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "DIRTY_REPO_BRANCH_CHANGE_GUARD: repository '{}' has {} uncommitted changes; commit or clean before switching base_ref",
+                                st.repo_id, st.dirty_count
+                            )));
+                        }
+                    }
                 }
                 if !removed_ids.is_empty() && is_hosted && !req.force_remove_dirty {
                     for rm_id in &removed_ids {
@@ -2116,7 +2133,9 @@ impl TaskFlowRepo {
                     }
                 }
                 let sum_dirty: u32 = next_states.iter().map(|s| s.dirty_count).sum();
-                let next_branch = ds.effective_branch().or_else(|| ws.data_repo_branch.clone());
+                let next_branch = ds
+                    .effective_branch()
+                    .or_else(|| ws.data_repo_branch.clone());
                 let primary_id = ds
                     .effective_repos()
                     .into_iter()
@@ -2304,6 +2323,33 @@ impl TaskFlowRepo {
 
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
+    }
+
+    pub async fn restore_workspace_process_data_store(
+        &self,
+        workspace_id: &str,
+        pds: Option<&ProcessDataStoreConfig>,
+    ) -> TaskFlowResult<()> {
+        let data_store_json = pds.and_then(|d| serde_json::to_string(d).ok());
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET process_data_store_json = ?,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&data_store_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn bump_workspace_metadata_version(
@@ -4459,7 +4505,7 @@ impl TaskFlowRepo {
 
         let next_branch = pds.effective_branch();
         let mut next_states = ws.data_repos_state.clone();
-        if pds.is_multi_repo() {
+        let next_head_sha: Option<String> = if pds.is_multi_repo() {
             for st in &mut next_states {
                 if cleared_repo_ids.contains(&st.repo_id.to_ascii_lowercase()) {
                     st.head_sha = None;
@@ -4470,7 +4516,21 @@ impl TaskFlowRepo {
                         .and_then(|r| r.effective_branch());
                 }
             }
-        }
+            let primary_id = pds
+                .effective_repos()
+                .into_iter()
+                .find(|r| r.role == DataRepoRole::Primary)
+                .map(|r| r.repo_id);
+            match primary_id.as_deref() {
+                Some(pid) => next_states
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(pid))
+                    .and_then(|s| s.head_sha.clone()),
+                None => next_states.first().and_then(|s| s.head_sha.clone()),
+            }
+        } else {
+            None
+        };
         let next_states_json = (!next_states.is_empty())
             .then(|| serde_json::to_string(&next_states).ok())
             .flatten();
@@ -4481,7 +4541,7 @@ impl TaskFlowRepo {
             UPDATE workspaces
             SET process_data_store_json = ?,
                 data_repo_branch = COALESCE(?, data_repo_branch),
-                data_repo_head_sha = CASE WHEN ? THEN data_repo_head_sha ELSE NULL END,
+                data_repo_head_sha = ?,
                 data_repos_state_json = COALESCE(?, data_repos_state_json),
                 updated_at = ?,
                 version = version + 1
@@ -4490,7 +4550,7 @@ impl TaskFlowRepo {
         )
         .bind(&data_store_json)
         .bind(&next_branch)
-        .bind(pds.is_multi_repo() && next_states.len() > cleared_repo_ids.len())
+        .bind(&next_head_sha)
         .bind(&next_states_json)
         .bind(&now)
         .bind(workspace_id)

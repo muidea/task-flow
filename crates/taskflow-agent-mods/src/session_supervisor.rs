@@ -39,19 +39,19 @@ use taskflow_proto::{
     ActiveExecutionContext, AgentProfileInfo, AgentTriageRequest, AgentTriageResponse,
     AgentWorkspaceActionResponse, CommitReason, CommitWorkspaceStateRequest, ConsoleStreamEvent,
     DataRepoAnchor, DataRepoRole, DataRepoRuntimeState, DataRepoSyncPolicy, DataStoreLayoutMode,
-    ExecutionDriverMode, FeatureContextEntry, HostedSessionSummary, HostedWorkspaceReport, HostedWorkspaceSnapshot,
-    InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage,
-    OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor, ProcessDataStoreConfig,
-    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, ReportWorkspaceStatusRequest, SealedDataRepoRef, SessionMode,
-    SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest, SyncDataRepoConfigRequest,
-    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
-    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus,
-    TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord, WorkTask, WorkspaceAction,
-    WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
-    WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
+    ExecutionDriverMode, FeatureContextEntry, HostedSessionSummary, HostedWorkspaceReport,
+    HostedWorkspaceSnapshot, InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage,
+    IpcOutboundMessage, OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
+    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest,
+    SealedDataRepoRef, SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
+    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    TaskItem, TaskItemStatus, TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord,
+    WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
+    WorkspaceRuntimeStateFile, WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -540,7 +540,6 @@ pub struct HostedWorkspaceRuntime {
     pub data_repo_dirty_count: u32,
     pub data_disk_used_mb: u64,
     pub data_repos_state: Vec<DataRepoRuntimeState>,
-    last_turn_pre_heads: BTreeMap<String, String>,
     pub synced_commit_sha: Option<String>,
     pub synced_resource_digest: Option<String>,
     pub default_acp_model: Option<String>,
@@ -1486,7 +1485,6 @@ async fn activate_workspace_session(
         data_repo_dirty_count,
         data_disk_used_mb,
         data_repos_state: data_repos_state.clone(),
-        last_turn_pre_heads: BTreeMap::new(),
         synced_commit_sha: Some(checkout.checked_out_sha.clone()),
         synced_resource_digest: materialized_on_activate
             .as_ref()
@@ -1700,18 +1698,25 @@ async fn inject_workspace_directory_env(
         );
         if let Some(pds) = process_data_store.filter(|c| c.enabled) {
             if pds.is_multi_repo() {
-                env.insert("TASKFLOW_DATA_LAYOUT".into(), "MULTI_SUBDIR".into());
+                env.insert("TASKFLOW_DATA_LAYOUT".into(), "multi".into());
+                let manifest_path = workspace_dir.join(".taskflow/data_repos.json");
+                if !manifest_path.is_file() {
+                    let _ = GitWorkspaceService::write_data_repos_manifest_at(
+                        workspace_dir,
+                        data_dir,
+                        pds,
+                        &[],
+                    )
+                    .await;
+                }
                 env.insert(
                     "TASKFLOW_DATA_REPOS_FILE".into(),
-                    data_dir
-                        .join(".taskflow-data-repos.json")
-                        .to_string_lossy()
-                        .to_string(),
+                    manifest_path.to_string_lossy().to_string(),
                 );
                 env.remove("TASKFLOW_DATA_REPO_URL");
                 env.remove("TASKFLOW_DATA_BRANCH");
             } else {
-                env.insert("TASKFLOW_DATA_LAYOUT".into(), "SINGLE_ROOT".into());
+                env.insert("TASKFLOW_DATA_LAYOUT".into(), "single".into());
                 env.remove("TASKFLOW_DATA_REPOS_FILE");
                 if !pds.git_repo_url.trim().is_empty() {
                     env.insert(
@@ -1977,15 +1982,69 @@ async fn handle_push_data_repo(
     let resp = git_lease.push_data_repo_now(&effective_req).await?;
     {
         let mut g = rt.lock().await;
-        g.process_data_store = Some(effective_req.process_data_store.clone());
-        g.data_repo_branch = Some(resp.data_repo_branch.clone());
-        if !resp.head_commit_sha.is_empty() {
-            g.data_repo_head_sha = Some(resp.head_commit_sha.clone());
-        }
-        apply_repo_op_results_to_state(&mut g.data_repos_state, &resp.results);
-        g.data_repo_dirty_count = resp.dirty_count;
+        apply_multi_or_single_repo_op_state(
+            &mut g,
+            &effective_req.process_data_store,
+            &resp.results,
+            &resp.data_repo_branch,
+            &resp.head_commit_sha,
+            resp.dirty_count,
+        );
     }
     Ok(resp)
+}
+
+fn apply_multi_or_single_repo_op_state(
+    g: &mut HostedWorkspaceRuntime,
+    pds: &ProcessDataStoreConfig,
+    results: &[taskflow_proto::DataRepoOpResult],
+    scalar_branch: &str,
+    scalar_head_sha: &str,
+    scalar_dirty_count: u32,
+) {
+    g.process_data_store = Some(pds.clone());
+    apply_repo_op_results_to_state(&mut g.data_repos_state, results);
+    if pds.is_multi_repo() {
+        g.data_repo_dirty_count = g
+            .data_repos_state
+            .iter()
+            .fold(0u32, |acc, s| acc.saturating_add(s.dirty_count));
+        let repos = pds.effective_repos();
+        let primary_id = repos
+            .iter()
+            .find(|r| r.role == DataRepoRole::Primary)
+            .or_else(|| repos.first())
+            .map(|r| r.repo_id.as_str());
+        let primary_st = primary_id
+            .and_then(|pid| {
+                g.data_repos_state
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(pid))
+            })
+            .or_else(|| g.data_repos_state.first());
+        if let Some(br) = primary_st
+            .and_then(|s| s.branch.as_deref())
+            .filter(|b| !b.is_empty())
+        {
+            g.data_repo_branch = Some(br.to_string());
+        } else if !scalar_branch.is_empty() {
+            g.data_repo_branch = Some(scalar_branch.to_string());
+        }
+        if let Some(sha) = primary_st
+            .and_then(|s| s.head_sha.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            g.data_repo_head_sha = Some(sha.to_string());
+        } else if !scalar_head_sha.is_empty() {
+            g.data_repo_head_sha = Some(scalar_head_sha.to_string());
+        }
+    } else {
+        g.data_repo_branch = Some(scalar_branch.to_string());
+        if !scalar_head_sha.is_empty() {
+            g.data_repo_head_sha = Some(scalar_head_sha.to_string());
+        }
+        g.data_repo_dirty_count = scalar_dirty_count;
+    }
 }
 
 fn apply_repo_op_results_to_state(
@@ -2059,13 +2118,14 @@ async fn handle_refresh_data_repo(
     let resp = git_lease.refresh_data_repo_now(&effective_req).await?;
     {
         let mut g = rt.lock().await;
-        g.process_data_store = Some(effective_req.process_data_store.clone());
-        g.data_repo_branch = Some(resp.data_repo_branch.clone());
-        if !resp.head_commit_sha.is_empty() {
-            g.data_repo_head_sha = Some(resp.head_commit_sha.clone());
-        }
-        apply_repo_op_results_to_state(&mut g.data_repos_state, &resp.results);
-        g.data_repo_dirty_count = resp.dirty_count;
+        apply_multi_or_single_repo_op_state(
+            &mut g,
+            &effective_req.process_data_store,
+            &resp.results,
+            &resp.data_repo_branch,
+            &resp.head_commit_sha,
+            resp.dirty_count,
+        );
     }
     Ok(resp)
 }
@@ -2087,7 +2147,7 @@ async fn handle_sync_data_repo_config(
                 req.workspace_id
             ))
         })?;
-    let (active_data_dir, fallback_branch, pds_for_sync, work_dir_opt) = {
+    let (active_data_dir, fallback_branch, pds_for_sync, work_dir_opt, ws_dir) = {
         let mut g = rt.lock().await;
         if req.epoch > 0 && g.epoch != req.epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -2126,20 +2186,27 @@ async fn handle_sync_data_repo_config(
         }
         let ddir = g.active_data_dir.clone();
         let wdir = g.work_dir.clone();
+        let ws_d = g.workspace_dir.clone();
         if let Some(ref next_cfg) = next_pds
             && !next_cfg.is_multi_repo()
         {
             let _ = prev_pds;
         }
-        (ddir, fallback, next_pds, wdir)
+        (ddir, fallback, next_pds, wdir, ws_d)
     };
     let live_out = if let Some(ref pds_cfg) = pds_for_sync {
         if let Some(ref ddir) = active_data_dir {
-            Some(
-                git_lease
-                    .sync_data_repos_config(req, ddir, pds_cfg)
-                    .await?,
-            )
+            let out = git_lease.sync_data_repos_config(req, ddir, pds_cfg).await?;
+            if pds_cfg.is_multi_repo() {
+                let _ = GitWorkspaceService::write_data_repos_manifest_at(
+                    &ws_dir,
+                    &out.active_data_dir,
+                    pds_cfg,
+                    &out.data_repos_state,
+                )
+                .await;
+            }
+            Some(out)
         } else if pds_cfg.is_multi_repo() {
             let existing_dirs = {
                 let map = workspaces.read().await;
@@ -2156,18 +2223,24 @@ async fn handle_sync_data_repo_config(
                 }
                 dirs
             };
-            Some(
-                git_lease
-                    .checkout_data_repo(
-                        &req.workspace_id,
-                        work_dir_opt.as_deref(),
-                        pds_cfg,
-                        None,
-                        None,
-                        &existing_dirs,
-                    )
-                    .await?,
+            let out = git_lease
+                .checkout_data_repo(
+                    &req.workspace_id,
+                    work_dir_opt.as_deref(),
+                    pds_cfg,
+                    None,
+                    None,
+                    &existing_dirs,
+                )
+                .await?;
+            let _ = GitWorkspaceService::write_data_repos_manifest_at(
+                &ws_dir,
+                &out.active_data_dir,
+                pds_cfg,
+                &out.data_repos_state,
             )
+            .await;
+            Some(out)
         } else {
             None
         }
@@ -2554,7 +2627,12 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
     task_id: &str,
     item_id: &str,
     reason: CommitReason,
-) -> (Option<ProcessDataAnchor>, Vec<DataRepoAnchor>, Option<String>, bool) {
+) -> (
+    Option<ProcessDataAnchor>,
+    Vec<DataRepoAnchor>,
+    Option<String>,
+    bool,
+) {
     let (workspace_id, work_dir, pds_opt, active_data_dir) = {
         let g = rt.lock().await;
         (
@@ -2617,7 +2695,12 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
                     res.anchor.data_repo_branch, res.pushed
                 ));
             }
-            (Some(res.anchor), res.repo_anchors, res.warning, res.auto_committed)
+            (
+                Some(res.anchor),
+                res.repo_anchors,
+                res.warning,
+                res.auto_committed,
+            )
         }
         Err(err) => {
             let warn = format!("data repo archive skipped: {err}");
@@ -5886,7 +5969,9 @@ async fn recover_workspace_after_restart(
 
     let (rec_data_branch, rec_data_sha, rec_data_dirty, rec_data_disk, rec_data_repos_state) =
         if let Some(ref ddir) = recovered_data_dir {
-            if let Some(pds_cfg) = restored_pds.as_ref().filter(|p| p.enabled && p.is_multi_repo())
+            if let Some(pds_cfg) = restored_pds
+                .as_ref()
+                .filter(|p| p.enabled && p.is_multi_repo())
             {
                 let mut states = Vec::new();
                 let mut dirty_sum = 0u32;
@@ -5922,7 +6007,11 @@ async fn recover_workspace_after_restart(
                     });
                 }
                 let disk = git_lease
-                    .compute_dir_size_mb_bounded(ddir, Duration::from_secs(60), Duration::from_secs(2))
+                    .compute_dir_size_mb_bounded(
+                        ddir,
+                        Duration::from_secs(60),
+                        Duration::from_secs(2),
+                    )
                     .await;
                 (
                     primary_br.unwrap_or_default(),
@@ -6025,7 +6114,6 @@ async fn recover_workspace_after_restart(
         data_repo_dirty_count: rec_data_dirty,
         data_disk_used_mb: rec_data_disk,
         data_repos_state: rec_data_repos_state,
-        last_turn_pre_heads: BTreeMap::new(),
         synced_commit_sha: local_head.clone(),
         synced_resource_digest: rec_synced_digest,
         default_acp_model: None,
@@ -6905,6 +6993,17 @@ fn match_feature_contexts_weighted<'a>(
                     raw_score += 1;
                 }
             }
+            for rid in &entry.repo_ids {
+                let clean_rid = rid.trim().to_ascii_lowercase();
+                if clean_rid.is_empty() {
+                    continue;
+                }
+                if lower_primary.contains(&clean_rid) {
+                    raw_score += 4;
+                } else if lower_secondary.contains(&clean_rid) {
+                    raw_score += 2;
+                }
+            }
             let feat_weight = usize::from(entry.weight.clamp(1, 100));
             (raw_score > 0).then_some((
                 raw_score.saturating_mul(100).saturating_add(feat_weight),
@@ -7200,6 +7299,36 @@ struct GoalAnchorInput<'a> {
     workspace_dir: &'a Path,
     shared_facts: &'a Value,
     inherited_feature_keys: &'a [String],
+    is_multi_repo: bool,
+}
+
+fn extract_focus_repos_from_brief(brief_body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in brief_body.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("focus_repos") {
+            continue;
+        }
+        let after = line
+            .split_once('：')
+            .or_else(|| line.split_once(':'))
+            .map(|(_, rhs)| rhs)
+            .unwrap_or("");
+        for part in after.split([',', '，']) {
+            let cleaned = part
+                .trim()
+                .trim_matches(|c: char| matches!(c, '`' | '[' | ']' | '"' | '\'' | '(' | ')'))
+                .trim();
+            if !cleaned.is_empty() && seen.insert(cleaned.to_ascii_lowercase()) {
+                out.push(cleaned.to_string());
+                if out.len() >= 16 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn resolve_inherited_features<'a>(
@@ -7240,10 +7369,17 @@ fn compose_budgeted_goal_anchor_with_meta(
     const MIN_T2_RESERVED: usize = 160;
 
     let header = "[TaskFlow Goal & Contract Anchor]";
-    let footer = format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
-        inp.task_id
-    );
+    let footer = if inp.is_multi_repo {
+        format!(
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
+            inp.task_id
+        )
+    } else {
+        format!(
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
+            inp.task_id
+        )
+    };
     let fixed_overhead = header.chars().count() + footer.chars().count() + 4;
 
     let tw = inp.manifest.tier_weights;
@@ -7388,13 +7524,26 @@ fn compose_budgeted_goal_anchor_with_meta(
             String::new()
         }
     };
+    let focus_repos = if isolated && let Some((ref brief_rel, _)) = brief_info {
+        read_safe_ws_text_file(inp.workspace_dir, Path::new(brief_rel), 64 * 1024)
+            .map(|raw| extract_focus_repos_from_brief(&raw))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let focus_repos_clause = if focus_repos.is_empty() {
+        String::new()
+    } else {
+        format!(" | FocusRepos: [{}]", focus_repos.join(","))
+    };
     let t1_raw = format!(
-        "[T1 Scope (Weight {})] task={} item={} draft={}{} | Features: {} | Guard: {} | Accept: {}",
+        "[T1 Scope (Weight {})] task={} item={} draft={}{}{} | Features: {} | Guard: {} | Accept: {}",
         tw.t1,
         inp.task_id,
         inp.item_id,
         draft_id.as_deref().unwrap_or("-"),
         scope_focus,
+        focus_repos_clause,
         feat_desc,
         guard_desc,
         accept_desc,
@@ -7786,8 +7935,14 @@ async fn ensure_persistent_acp_session(
         ));
     }
 
-    if let Some((existing_profile, existing_digest, existing_data_fp, client, acp_sid, allow_keys)) =
-        existing
+    if let Some((
+        existing_profile,
+        existing_digest,
+        existing_data_fp,
+        client,
+        acp_sid,
+        allow_keys,
+    )) = existing
     {
         if existing_profile == profile_id
             && existing_digest == current_resource_digest
@@ -8934,11 +9089,7 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
                     if rid.is_empty() {
                         continue;
                     }
-                    if let Some(clean_val) = val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(clean_val) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         deliverables
                             .data_repo_commits
                             .insert(rid.to_string(), clean_val.to_string());
@@ -9105,6 +9256,15 @@ fn redact_turn_harvest(rec: &mut TurnHarvestRecord, redactor: &SecretRedactor) {
         .data_repo_commit
         .as_deref()
         .map(|s| redactor.redact_str(s));
+    let mut redacted_commits = BTreeMap::new();
+    for (k, v) in &rec.deliverables.data_repo_commits {
+        let rk = redactor.redact_str(k).trim().to_string();
+        let rv = clip_chars_budget(&redactor.redact_str(v), 128);
+        if !rk.is_empty() && !rv.trim().is_empty() {
+            redacted_commits.insert(rk, rv);
+        }
+    }
+    rec.deliverables.data_repo_commits = redacted_commits;
     rec.deliverables.release_tag = rec
         .deliverables
         .release_tag
@@ -9152,6 +9312,15 @@ fn try_extract_structured_harvest_block(
         .as_deref()
         .and_then(normalize_goal_alignment_str);
     parsed.deliverables.workspace_docs.truncate(12);
+    if parsed.deliverables.data_repo_commits.len() > 16 {
+        parsed.deliverables.data_repo_commits = parsed
+            .deliverables
+            .data_repo_commits
+            .iter()
+            .take(16)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+    }
     parsed.verification.truncate(12);
     parsed.open_items.truncate(12);
     parsed.source_kind = "STRUCTURED_BLOCK".to_string();
@@ -10140,6 +10309,8 @@ async fn launch_acp_turn(
                         false,
                         Some(outcome_guard),
                         None,
+                        BTreeMap::new(),
+                        None,
                         false,
                         None,
                     )
@@ -10386,6 +10557,29 @@ async fn launch_acp_turn(
                     eff_idx,
                 )
             };
+            let (writable_repo_ids_snap, single_root_readonly_snap) =
+                if let Some(ref pds) = pds_snap_for_hint
+                    && pds.enabled
+                {
+                    if pds.is_multi_repo() {
+                        let writable: std::collections::HashSet<String> = pds
+                            .effective_repos()
+                            .into_iter()
+                            .filter(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                            .map(|r| r.repo_id)
+                            .collect();
+                        (Some(writable), false)
+                    } else if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                        (Some(std::collections::HashSet::new()), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
+            let is_multi_repo_anchor = pds_snap_for_hint
+                .as_ref()
+                .is_some_and(|p| p.enabled && p.is_multi_repo());
             let (pre_turn_data_head_sha_snap, pre_turn_repo_heads_snap) =
                 if let Some(ref ddir) = active_data_dir_snap
                     && let Ok(git_lease) = git_handle.acquire()
@@ -10412,20 +10606,12 @@ async fn launch_acp_turn(
                                 heads_map.insert(repo.repo_id.clone(), sha);
                             }
                         }
-                        {
-                            let mut g = rt.lock().await;
-                            g.last_turn_pre_heads = heads_map.clone();
-                        }
                         (primary_head.or(cached_data_head_snap), heads_map)
                     } else {
                         let single = git_lease
                             .read_head_sha(ddir)
                             .await
                             .or(cached_data_head_snap);
-                        {
-                            let mut g = rt.lock().await;
-                            g.last_turn_pre_heads.clear();
-                        }
                         (single, BTreeMap::new())
                     }
                 } else {
@@ -10476,6 +10662,7 @@ async fn launch_acp_turn(
                             workspace_dir: &ws_dir_anchor,
                             shared_facts: &shared_facts_snap,
                             inherited_feature_keys: &inherited_keys,
+                            is_multi_repo: is_multi_repo_anchor,
                         });
                     let (next_matched_keys, next_matched_turn) = if was_fresh_match {
                         (matched_keys, effective_turn_index)
@@ -11301,11 +11488,27 @@ async fn launch_acp_turn(
                                 &session_key,
                             );
                             let eff_tc = tc.max(turn_index).max(1);
+                            let mut harvest_for_t2_check = harvest.clone();
+                            if single_root_readonly_snap
+                                || writable_repo_ids_snap.as_ref().is_some_and(|w| w.is_empty())
+                            {
+                                harvest_for_t2_check.deliverables.data_repo_commit = None;
+                            }
+                            if let Some(ref allowed) = writable_repo_ids_snap {
+                                harvest_for_t2_check
+                                    .deliverables
+                                    .data_repo_commits
+                                    .retain(|rid, _| {
+                                        allowed.iter().any(|w| w.eq_ignore_ascii_case(rid))
+                                    });
+                            }
                             if session_mode == SessionMode::SingleTurn
                                 || (harvest.source_kind == "STRUCTURED_BLOCK"
                                     && is_substantive_t2_delivery_with_repos(
-                                        &harvest,
-                                        pre_turn_data_head_sha_snap.as_deref(),
+                                        &harvest_for_t2_check,
+                                        (!single_root_readonly_snap)
+                                            .then_some(pre_turn_data_head_sha_snap.as_deref())
+                                            .flatten(),
                                         (!pre_turn_repo_heads_snap.is_empty())
                                             .then_some(&pre_turn_repo_heads_snap),
                                     ))
@@ -11543,6 +11746,8 @@ async fn launch_acp_turn(
                 false,
                 outcome_commit_guard,
                 pre_turn_data_head_sha_snap,
+                pre_turn_repo_heads_snap,
+                writable_repo_ids_snap,
                 recorded_t2_delivery,
                 idle_data_archive_guard,
             )
@@ -11617,6 +11822,55 @@ async fn report_acp_turn_status_fast(
     }
 }
 
+fn compute_data_repo_turn_advanced(
+    data_auto_committed: bool,
+    anchor_for_ckpt: Option<&ProcessDataAnchor>,
+    repo_anchors_for_ckpt: &[DataRepoAnchor],
+    pre_turn_data_head_sha: Option<&str>,
+    pre_turn_repo_heads: &BTreeMap<String, String>,
+    writable_repo_ids: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    if data_auto_committed {
+        return true;
+    }
+    let multi_repo_advanced = repo_anchors_for_ckpt
+        .iter()
+        .filter(|ra| {
+            writable_repo_ids
+                .is_none_or(|allowed| allowed.iter().any(|w| w.eq_ignore_ascii_case(&ra.repo_id)))
+        })
+        .any(|ra| {
+            ra.head_sha.as_deref().is_some_and(|post| {
+                let pre_opt = pre_turn_repo_heads
+                    .get(&ra.repo_id)
+                    .or_else(|| {
+                        pre_turn_repo_heads
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&ra.repo_id))
+                            .map(|(_, v)| v)
+                    })
+                    .map(String::as_str);
+                match pre_opt {
+                    Some(pre) => !sha_matches_prev(post, pre),
+                    None => true,
+                }
+            })
+        });
+    if multi_repo_advanced {
+        return true;
+    }
+    if writable_repo_ids.is_some() {
+        return false;
+    }
+    anchor_for_ckpt
+        .as_ref()
+        .and_then(|a| a.data_repo_head_sha.as_deref())
+        .is_some_and(|post| match pre_turn_data_head_sha {
+            Some(pre) => !sha_matches_prev(post, pre),
+            None => true,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_acp_turn_outcome(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -11638,6 +11892,8 @@ async fn commit_acp_turn_outcome(
     emit_fast_status_report: bool,
     outcome_commit_guard: Option<OutcomeCommitGuard>,
     pre_turn_data_head_sha: Option<String>,
+    pre_turn_repo_heads: BTreeMap<String, String>,
+    writable_repo_ids: Option<std::collections::HashSet<String>>,
     already_recorded_t2: bool,
     mut idle_data_archive_guard: Option<IdleDataArchiveGuard>,
 ) {
@@ -11690,10 +11946,6 @@ async fn commit_acp_turn_outcome(
 
     {
         let _ckpt_guard = ckpt_lock.lock_owned().await;
-        let pre_turn_repo_heads = {
-            let g = rt.lock().await;
-            g.last_turn_pre_heads.clone()
-        };
         let reason = if item_status == TaskItemStatus::SessionIdle {
             CommitReason::IdleSuspend
         } else {
@@ -11715,23 +11967,14 @@ async fn commit_acp_turn_outcome(
             &repo_anchors_for_ckpt,
             data_archive_warn.as_deref(),
         );
-        let multi_repo_advanced = repo_anchors_for_ckpt.iter().any(|ra| {
-            ra.head_sha.as_deref().is_some_and(|post| {
-                match pre_turn_repo_heads.get(&ra.repo_id).map(String::as_str) {
-                    Some(pre) => !sha_matches_prev(post, pre),
-                    None => true,
-                }
-            })
-        });
-        let data_repo_advanced = data_auto_committed
-            || multi_repo_advanced
-            || anchor_for_ckpt
-                .as_ref()
-                .and_then(|a| a.data_repo_head_sha.as_deref())
-                .is_some_and(|post| match pre_turn_data_head_sha.as_deref() {
-                    Some(pre) => !sha_matches_prev(post, pre),
-                    None => true,
-                });
+        let data_repo_advanced = compute_data_repo_turn_advanced(
+            data_auto_committed,
+            anchor_for_ckpt.as_ref(),
+            &repo_anchors_for_ckpt,
+            pre_turn_data_head_sha.as_deref(),
+            &pre_turn_repo_heads,
+            writable_repo_ids.as_ref(),
+        );
         let mut backfill_t2 = if !already_recorded_t2
             && item_status == TaskItemStatus::SessionIdle
             && data_repo_advanced
@@ -12426,6 +12669,8 @@ async fn handle_acp_complete_session_turn(
         None,
         true,
         Some(outcome_commit_guard),
+        None,
+        BTreeMap::new(),
         None,
         false,
         None,
@@ -13253,6 +13498,8 @@ async fn handle_acp_close_session(
             None,
             true,
             close_outcome_guard,
+            None,
+            BTreeMap::new(),
             None,
             false,
             None,
@@ -14117,7 +14364,6 @@ while True:
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
             data_repos_state: Vec::new(),
-            last_turn_pre_heads: BTreeMap::new(),
             synced_commit_sha: None,
             synced_resource_digest: None,
             default_acp_model: None,
@@ -17358,6 +17604,8 @@ while True:
             true,
             None,
             None,
+            BTreeMap::new(),
+            None,
             false,
             None,
         )
@@ -17409,6 +17657,8 @@ while True:
             None,
             true,
             None,
+            None,
+            BTreeMap::new(),
             None,
             false,
             None,
@@ -17774,6 +18024,7 @@ while True:
             workspace_dir: tmp.path(),
             shared_facts: &huge_facts,
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(
             anchor_main.chars().count() <= 1600,
@@ -17804,6 +18055,7 @@ while True:
             workspace_dir: tmp.path(),
             shared_facts: &huge_facts,
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(anchor_sub.chars().count() <= 1600);
         assert!(anchor_sub.contains("[T0 Charter (Weight 100)]"));
@@ -18397,6 +18649,7 @@ while True:
             workspace_dir: tmp.path(),
             shared_facts: &json!({}),
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(
             anchor_sub.contains("brief=subsessions/SUB-BRIEF1/BRIEF.md"),
@@ -18422,6 +18675,7 @@ while True:
             workspace_dir: tmp.path(),
             shared_facts: &json!({}),
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(
             anchor_draft.contains("preview-sandbox(artifacts/preview.md)"),
@@ -18583,6 +18837,7 @@ while True:
             workspace_dir: tmp.path(),
             shared_facts: &t2_facts,
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(anchor.chars().count() <= 1600);
         assert!(anchor.contains("gaps only, not user approval"));
@@ -18896,6 +19151,7 @@ while True:
                 workspace_dir: tmp.path(),
                 shared_facts: &t2_facts,
                 inherited_feature_keys: &["console-ui".into()],
+                is_multi_repo: false,
             });
         assert!(!fresh_short);
         assert_eq!(matched_short, vec!["console-ui".to_string()]);
@@ -18919,6 +19175,7 @@ while True:
                 workspace_dir: tmp.path(),
                 shared_facts: &t2_facts,
                 inherited_feature_keys: &["console-ui".into()],
+                is_multi_repo: false,
             });
         assert!(!fresh_long);
         assert!(matched_long.is_empty());
@@ -18937,6 +19194,7 @@ while True:
                 workspace_dir: tmp.path(),
                 shared_facts: &t2_facts,
                 inherited_feature_keys: &["console-ui".into()],
+                is_multi_repo: false,
             });
         assert!(matched_sub.is_empty());
 
@@ -19236,6 +19494,7 @@ while True:
                 workspace_dir: &ws_dir,
                 shared_facts: &facts_after,
                 inherited_feature_keys: &[],
+                is_multi_repo: false,
             });
         assert!(anchor.contains("[T0 Charter (Weight 100)]"));
         assert!(anchor.contains("Notes: Never bypass manual completion"));
@@ -19431,6 +19690,7 @@ while True:
                 workspace_dir: &ws_dir,
                 shared_facts: &json!({"recent_deliveries": []}),
                 inherited_feature_keys: &[],
+                is_multi_repo: false,
             });
         assert!(def_anchor.contains("MUST keep drawer read-only"));
         assert_eq!(def_matched, vec!["active-lo"]);
@@ -19462,6 +19722,7 @@ while True:
                 workspace_dir: &ws_dir,
                 shared_facts: &big_facts,
                 inherited_feature_keys: &[],
+                is_multi_repo: false,
             });
         let t2_line = hi_t2_anchor
             .lines()
@@ -19542,6 +19803,7 @@ while True:
             workspace_dir: ws_dir,
             shared_facts: &facts_chrono,
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(anchor_def.chars().count() <= 1600);
         let t2_def = anchor_def
@@ -19578,6 +19840,7 @@ while True:
             workspace_dir: ws_dir,
             shared_facts: &facts_chrono,
             inherited_feature_keys: &[],
+            is_multi_repo: false,
         });
         assert!(anchor_sat.chars().count() <= 1600);
         let t2_sat = anchor_sat
@@ -19587,6 +19850,297 @@ while True:
         assert!(
             t2_sat.contains("Pinned:") && t2_sat.contains("TSK-3:"),
             "saturated T2 must keep Pinned and newest TSK-3: {t2_sat}"
+        );
+    }
+
+    #[test]
+    fn redact_turn_harvest_sanitizes_and_caps_data_repo_commits() {
+        let redactor = crate::runtime_resources::SecretRedactor::from_entries(&[
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "tok".into(),
+                value: "super-secret-tok-999".into(),
+            },
+        ]);
+
+        let mut commits_in = serde_json::Map::new();
+        for i in 0..20usize {
+            commits_in.insert(
+                format!("repo-{i:02}"),
+                json!(format!(
+                    "{:040x} super-secret-tok-999 {}",
+                    i + 1,
+                    "x".repeat(160)
+                )),
+            );
+        }
+        let harvest_json = json!({
+            "scope": "TSK-1",
+            "goal_alignment": "PASS",
+            "summary": "multi-repo harvest",
+            "deliverables": {
+                "workspace_docs": [],
+                "data_repo_commits": commits_in,
+                "release_tag": null
+            },
+            "verification": [],
+            "open_items": []
+        });
+        let raw = harvest_json.to_string();
+        let parsed = super::try_extract_structured_harvest_block(
+            &raw,
+            &redactor,
+            "TSK-1",
+            "ITM-1",
+            &[],
+            "main",
+        )
+        .unwrap();
+        assert_eq!(parsed.deliverables.data_repo_commits.len(), 16);
+        for val in parsed.deliverables.data_repo_commits.values() {
+            assert!(!val.contains("super-secret-tok-999"));
+            assert!(val.chars().count() <= 128);
+        }
+    }
+
+    #[test]
+    fn compute_data_repo_turn_advanced_excludes_read_only_pull() {
+        use std::collections::HashSet;
+        let anchors = vec![
+            taskflow_proto::DataRepoAnchor {
+                repo_id: "api".into(),
+                mount_path: "services/api".into(),
+                git_repo_url: String::new(),
+                branch: "main".into(),
+                head_sha: Some("aaaa1111".into()),
+            },
+            taskflow_proto::DataRepoAnchor {
+                repo_id: "proto-ro".into(),
+                mount_path: "deps/proto".into(),
+                git_repo_url: String::new(),
+                branch: "main".into(),
+                head_sha: Some("bbbb2222".into()),
+            },
+        ];
+        let mut pre_heads = BTreeMap::new();
+        pre_heads.insert("api".to_string(), "aaaa1111".to_string());
+        // Note: `proto-ro` is intentionally absent from `pre_heads`.
+        let mut writable = HashSet::new();
+        writable.insert("api".to_string());
+
+        assert!(
+            !super::compute_data_repo_turn_advanced(
+                false,
+                None,
+                &anchors,
+                None,
+                &pre_heads,
+                Some(&writable),
+            ),
+            "clean writable repo + absent ReadOnlyPull repo must NOT count as advanced"
+        );
+
+        // If writable `api` actually advances, must return true.
+        let mut anchors_adv = anchors.clone();
+        anchors_adv[0].head_sha = Some("cccc3333".into());
+        assert!(super::compute_data_repo_turn_advanced(
+            false,
+            None,
+            &anchors_adv,
+            None,
+            &pre_heads,
+            Some(&writable),
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_multi_or_single_repo_op_state_preserves_siblings_and_primary() {
+        let (rt_arc, _) = make_test_runtime(
+            "WS-STATE",
+            std::path::Path::new("/tmp/ws-state"),
+            None,
+            None,
+            WorkspaceStatus::Paused,
+        );
+        let mut rt = rt_arc.lock().await;
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "api".into(),
+                    mount_path: "api".into(),
+                    role: taskflow_proto::DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "web".into(),
+                    mount_path: "web".into(),
+                    role: taskflow_proto::DataRepoRole::Component,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        rt.process_data_store = Some(pds.clone());
+        rt.data_repos_state = vec![
+            taskflow_proto::DataRepoRuntimeState {
+                repo_id: "api".into(),
+                mount_path: "api".into(),
+                branch: Some("master".into()),
+                head_sha: Some("sha-api-1".into()),
+                dirty_count: 2,
+                disk_used_mb: 10,
+                archive_warning: None,
+            },
+            taskflow_proto::DataRepoRuntimeState {
+                repo_id: "web".into(),
+                mount_path: "web".into(),
+                branch: Some("main".into()),
+                head_sha: Some("sha-web-1".into()),
+                dirty_count: 3,
+                disk_used_mb: 5,
+                archive_warning: None,
+            },
+        ];
+
+        // Single-repo push on `web`: scalar branch is "main", dirty_count is 0;
+        // `api` Primary branch/head & dirty_count=2 must stay intact, and total dirty_count = 2.
+        let results = vec![taskflow_proto::DataRepoOpResult {
+            repo_id: "web".into(),
+            mount_path: "web".into(),
+            branch: "main".into(),
+            head_commit_sha: "sha-web-2".into(),
+            dirty_count: 0,
+            ahead_count: 0,
+            behind_count: 0,
+            updated: false,
+            pushed_changes: true,
+            status: "PUSHED".into(),
+            message: None,
+        }];
+        super::apply_multi_or_single_repo_op_state(&mut rt, &pds, &results, "main", "sha-web-2", 0);
+        assert_eq!(rt.data_repo_dirty_count, 2);
+        assert_eq!(rt.data_repo_branch.as_deref(), Some("master"));
+        assert_eq!(rt.data_repo_head_sha.as_deref(), Some("sha-api-1"));
+        let web_st = rt
+            .data_repos_state
+            .iter()
+            .find(|s| s.repo_id == "web")
+            .unwrap();
+        assert_eq!(web_st.head_sha.as_deref(), Some("sha-web-2"));
+        assert_eq!(web_st.dirty_count, 0);
+    }
+
+    #[tokio::test]
+    async fn inject_workspace_directory_env_sets_multi_layout_and_writes_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        let data_dir = tmp.path().join("workdata");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![taskflow_proto::DataRepoConfig {
+                repo_id: "backend".into(),
+                mount_path: "services/backend".into(),
+                git_repo_url: "https://git.example.com/team/backend.git".into(),
+                base_ref: "main".into(),
+                credential_ref: Some("cred:secret-1".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut env = BTreeMap::new();
+        super::inject_workspace_directory_env(
+            &mut env,
+            &ws_dir,
+            &tmp_dir,
+            Some(&data_dir),
+            Some(&pds),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            env.get("TASKFLOW_DATA_LAYOUT").map(String::as_str),
+            Some("multi")
+        );
+        let manifest_path = ws_dir.join(".taskflow/data_repos.json");
+        assert_eq!(
+            env.get("TASKFLOW_DATA_REPOS_FILE").map(String::as_str),
+            Some(manifest_path.to_string_lossy().as_ref())
+        );
+        assert!(manifest_path.is_file());
+        let txt = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(txt.contains("backend"));
+        assert!(!txt.contains("cred:secret-1"));
+    }
+
+    #[test]
+    fn feature_context_repo_ids_matching_and_goal_anchor_focus_repos_and_multi_footer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path();
+        std::fs::create_dir_all(ws_dir.join("subsessions/SUB-1234ABCD")).unwrap();
+        std::fs::write(
+            ws_dir.join("subsessions/SUB-1234ABCD/BRIEF.md"),
+            "# Brief\n- 聚焦子仓 (focus_repos)：`backend`, `shared-proto`\n- 目标：Fix auth\n",
+        )
+        .unwrap();
+
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "auth-service".into(),
+                    match_keywords: vec![],
+                    repo_ids: vec!["backend".into()],
+                    spec_files: vec!["docs/auth.md".into()],
+                    test_commands: vec![],
+                    weight: 80,
+                    locked: false,
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "web-ui".into(),
+                    match_keywords: vec![],
+                    repo_ids: vec!["frontend".into()],
+                    spec_files: vec![],
+                    test_commands: vec![],
+                    weight: 80,
+                    locked: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let matched =
+            super::match_feature_contexts_weighted(&manifest, "Update backend token check", "");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].feature_key, "auth-service");
+
+        let (anchor, _, _) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "sub-1234abcd",
+                common_goal: "Deliver polyrepo service",
+                manifest: &manifest,
+                task_id: "TSK-99",
+                item_id: "ITM-99",
+                item_name: "Fix backend token handler",
+                prompt_text: "Update backend",
+                workspace_dir: ws_dir,
+                shared_facts: &json!({}),
+                inherited_feature_keys: &[],
+                is_multi_repo: true,
+            });
+        assert!(
+            anchor.contains("FocusRepos: [backend,shared-proto]"),
+            "missing FocusRepos in anchor: {anchor}"
+        );
+        assert!(
+            anchor.contains("data_repo_commits{}"),
+            "missing multi-repo harvest footer: {anchor}"
         );
     }
 }

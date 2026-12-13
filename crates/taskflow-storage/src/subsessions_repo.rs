@@ -16,6 +16,7 @@ struct ManagedSubsessionRow {
     goal: String,
     context_brief: String,
     context_files_json: String,
+    focus_repos_json: Option<String>,
     task_id: String,
     item_id: String,
     status: String,
@@ -42,6 +43,11 @@ impl ManagedSubsessionRow {
             .and_then(ManagedSubsessionReviewDecision::parse);
         let context_files: Vec<String> =
             serde_json::from_str(&self.context_files_json).unwrap_or_default();
+        let focus_repos: Vec<String> = self
+            .focus_repos_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
         Ok(WorkspaceManagedSubsession {
             subsession_id: self.subsession_id,
             workspace_id: self.workspace_id,
@@ -51,6 +57,7 @@ impl ManagedSubsessionRow {
             goal: self.goal,
             context_brief: self.context_brief,
             context_files,
+            focus_repos,
             task_id: self.task_id,
             item_id: self.item_id,
             status,
@@ -65,6 +72,7 @@ impl ManagedSubsessionRow {
     }
 }
 
+#[derive(Default)]
 pub struct CreateManagedSubsessionRecord {
     pub subsession_id: String,
     pub workspace_id: String,
@@ -74,6 +82,7 @@ pub struct CreateManagedSubsessionRecord {
     pub goal: String,
     pub context_brief: String,
     pub context_files: Vec<String>,
+    pub focus_repos: Vec<String>,
     pub task_id: String,
     pub item_id: String,
 }
@@ -87,14 +96,17 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         let files_json =
             serde_json::to_string(&rec.context_files).unwrap_or_else(|_| "[]".to_string());
+        let focus_repos_json = (!rec.focus_repos.is_empty())
+            .then(|| serde_json::to_string(&rec.focus_repos).ok())
+            .flatten();
         sqlx::query(
             r#"
             INSERT INTO workspace_managed_subsessions (
                 subsession_id, workspace_id, session_key, parent_session_key,
-                title, goal, context_brief, context_files_json,
+                title, goal, context_brief, context_files_json, focus_repos_json,
                 task_id, item_id, status, review_item_id, review_decision,
                 review_note, rework_count, created_at, updated_at, destroyed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, NULL, NULL, 0, ?, ?, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, NULL, NULL, 0, ?, ?, NULL)
             "#,
         )
         .bind(&rec.subsession_id)
@@ -105,6 +117,7 @@ impl TaskFlowRepo {
         .bind(&rec.goal)
         .bind(&rec.context_brief)
         .bind(&files_json)
+        .bind(&focus_repos_json)
         .bind(&rec.task_id)
         .bind(&rec.item_id)
         .bind(&now)

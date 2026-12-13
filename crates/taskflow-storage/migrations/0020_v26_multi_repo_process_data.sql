@@ -13,3 +13,6 @@ ALTER TABLE draft_entries
 
 ALTER TABLE draft_entries
     ADD COLUMN delivered_commits_json TEXT NULL;
+
+ALTER TABLE workspace_managed_subsessions
+    ADD COLUMN focus_repos_json TEXT NULL;

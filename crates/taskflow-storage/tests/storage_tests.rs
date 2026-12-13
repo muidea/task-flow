@@ -8195,6 +8195,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
             goal: "verify subsession repo".into(),
             context_brief: "subsessions/SUB-TEST-1/BRIEF.md".into(),
             context_files: vec!["subsessions/SUB-TEST-1/BRIEF.md".into()],
+            focus_repos: vec![],
             task_id: task.task_id.clone(),
             item_id: "ITM-SUB-1".into(),
         })
@@ -11032,6 +11033,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
         goal: "g".into(),
         context_brief: "b".into(),
         context_files: vec![],
+        focus_repos: vec![],
         task_id: "tsk-sub".into(),
         item_id: "itm-sub".into(),
     })
@@ -13712,5 +13714,401 @@ async fn multi_repo_draft_dispatched_heads_and_delivery_sync() {
         .await
         .unwrap();
     assert_eq!(matched_cleared, 1);
-    assert!(!repo.get_draft(&draft.draft_id).await.unwrap().delivery_md_pending);
+    assert!(
+        !repo
+            .get_draft(&draft.draft_id)
+            .await
+            .unwrap()
+            .delivery_md_pending
+    );
+}
+
+#[tokio::test]
+async fn multi_repo_storage_hardening_c1_migrating_branch_guard_merge_and_focus_repos() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-hard".into()),
+        name: "Hard Node".into(),
+        endpoint: "http://127.0.0.1:9200".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    // 1) Never-enabled UNBOUND workspace can switch between SingleRoot(disabled) and MultiSubdir(disabled) before first enable.
+    let (never_en, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-NEVER-EN".into()),
+                name: "Never Enabled".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "test symmetric switch".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: false,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let switched_to_single = repo
+        .patch_workspace(
+            &never_en.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::SingleRoot,
+                    git_repo_url: "https://github.com/acme/single.git".into(),
+                    base_ref: "main".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        switched_to_single
+            .process_data_store
+            .as_ref()
+            .unwrap()
+            .layout_mode,
+        DataStoreLayoutMode::SingleRoot
+    );
+
+    // 2) Once enabled on UNBOUND, 2-step disable-and-switch (enabled=false + layout switch) is rejected with LAYOUT_MODE_IMMUTABLE.
+    let two_step_err = repo
+        .patch_workspace(
+            &never_en.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: false,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        two_step_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("LAYOUT_MODE_IMMUTABLE")
+    ));
+
+    // 3) Multi-repo workspace: test MIGRATING lock (blocks sync_policy/cred edits), IDLE dirty base_ref guard,
+    // normalize_legacy_data_repo_branch_for_repo clearing Primary SHA, incremental delivered_commits merge, and focus_repos round-trip.
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-HARD-MULTI".into()),
+                name: "Hard Multi".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "hardening".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    repos: vec![
+                        DataRepoConfig {
+                            repo_id: "api".into(),
+                            git_repo_url: "https://github.com/acme/api.git".into(),
+                            base_ref: "master".into(),
+                            work_branch: Some("taskflow/old-api".into()),
+                            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                            ..Default::default()
+                        },
+                        DataRepoConfig {
+                            repo_id: "web".into(),
+                            git_repo_url: "https://github.com/acme/web.git".into(),
+                            base_ref: "main".into(),
+                            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-hard".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "op".into(),
+                reason: "test".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &ord.order_id,
+        Some("n-hard"),
+        WorkspaceStatus::Idle,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    repo.update_workspace_data_repos_state(
+        &ws.workspace_id,
+        Some("/data/hard"),
+        Some("taskflow/old-api"),
+        Some(&sha1_hex('1')),
+        2,
+        10,
+        Some(&[
+            DataRepoRuntimeState {
+                repo_id: "api".into(),
+                mount_path: "api".into(),
+                branch: Some("taskflow/old-api".into()),
+                head_sha: Some(sha1_hex('1')),
+                dirty_count: 2,
+                disk_used_mb: 5,
+                archive_warning: None,
+            },
+            DataRepoRuntimeState {
+                repo_id: "web".into(),
+                mount_path: "web".into(),
+                branch: Some("main".into()),
+                head_sha: Some(sha1_hex('2')),
+                dirty_count: 0,
+                disk_used_mb: 5,
+                archive_warning: None,
+            },
+        ]),
+    )
+    .await
+    .unwrap();
+
+    // Normalize Primary `api` branch -> scalar data_repo_head_sha must clear to None!
+    let (norm_ws, changed) = repo
+        .normalize_legacy_data_repo_branch_for_repo(&ws.workspace_id, Some("api"))
+        .await
+        .unwrap();
+    assert!(changed);
+    assert!(norm_ws.data_repo_head_sha.is_none());
+    let api_st = norm_ws
+        .data_repos_state
+        .iter()
+        .find(|s| s.repo_id == "api")
+        .unwrap();
+    assert!(api_st.head_sha.is_none());
+
+    // IDLE dirty base_ref change on `api` rejected by DIRTY_REPO_BRANCH_CHANGE_GUARD.
+    let mut br_pds = norm_ws.process_data_store.clone().unwrap();
+    br_pds.repos[0].base_ref = "develop".into();
+    let br_err = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(br_pds),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        br_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("DIRTY_REPO_BRANCH_CHANGE_GUARD")
+    ));
+
+    // MIGRATING blocks even sync_policy changes.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    let mut pol_pds = repo
+        .get_workspace(&ws.workspace_id)
+        .await
+        .unwrap()
+        .process_data_store
+        .unwrap();
+    pol_pds.repos[1].sync_policy = DataRepoSyncPolicy::ReadOnlyPull;
+    let mig_err = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(pol_pds),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mig_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("TOPOLOGY_LOCKED_WHILE_ACTIVE")
+    ));
+
+    // Return to IDLE for remaining delivery sync & focus_repos checks.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Idle, None)
+        .await
+        .unwrap();
+
+    // Incremental delivery commit sync merges without clobbering existing sibling repo commit.
+    let wt = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-MERGE-1".into()),
+                seq_order: None,
+                name: "Merge".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-MERGE-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::default(),
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let drf = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "incremental sync".into(),
+            source: DraftSource::WebQuick,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: drf.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: Some(wt.task_id.clone()),
+        item_id: Some(it.item_id.clone()),
+        session_key: None,
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    let mut m1 = BTreeMap::new();
+    m1.insert("api".into(), sha1_hex('a'));
+    repo.record_drafts_delivery_state_ex(
+        &ws.workspace_id,
+        std::slice::from_ref(&drf.draft_id),
+        None,
+        Some(&m1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut m2 = BTreeMap::new();
+    m2.insert("web".into(), sha1_hex('b'));
+    let synced2 = repo
+        .record_drafts_delivery_state_ex(
+            &ws.workspace_id,
+            std::slice::from_ref(&drf.draft_id),
+            None,
+            Some(&m2),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        synced2[0].delivered_commits.get("api").map(String::as_str),
+        Some(sha1_hex('a').as_str())
+    );
+    assert_eq!(
+        synced2[0].delivered_commits.get("web").map(String::as_str),
+        Some(sha1_hex('b').as_str())
+    );
+
+    // Subsession focus_repos persistence round-trip.
+    let sub = repo
+        .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+            subsession_id: "SUB-FOCUS-1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "sub-focus1".into(),
+            parent_session_key: "main".into(),
+            title: "Focus".into(),
+            goal: "focus api".into(),
+            context_brief: "brief".into(),
+            context_files: vec![],
+            focus_repos: vec!["api".into()],
+            task_id: wt.task_id.clone(),
+            item_id: it.item_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sub.focus_repos, vec!["api".to_string()]);
+    let loaded_sub = repo
+        .get_managed_subsession(&ws.workspace_id, "SUB-FOCUS-1")
+        .await
+        .unwrap();
+    assert_eq!(loaded_sub.focus_repos, vec!["api".to_string()]);
 }

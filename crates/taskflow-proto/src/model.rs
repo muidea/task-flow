@@ -357,6 +357,16 @@ impl DataRepoConfig {
         required_disk_mb: u64,
         storage_tags: &[String],
     ) -> ProcessDataStoreConfig {
+        self.to_single_root_view_with_defaults(required_disk_mb, storage_tags, None)
+    }
+
+    /// Materializes a scoped single-repo `ProcessDataStoreConfig`, inheriting container `clone_depth` when unset.
+    pub fn to_single_root_view_with_defaults(
+        &self,
+        required_disk_mb: u64,
+        storage_tags: &[String],
+        container_clone_depth: Option<u32>,
+    ) -> ProcessDataStoreConfig {
         ProcessDataStoreConfig {
             enabled: self.enabled,
             layout_mode: DataStoreLayoutMode::SingleRoot,
@@ -369,7 +379,7 @@ impl DataRepoConfig {
             work_branch: self.work_branch.clone(),
             credential_ref: self.credential_ref.clone(),
             sync_policy: self.sync_policy,
-            clone_depth: self.clone_depth,
+            clone_depth: self.clone_depth.or(container_clone_depth),
             repos: Vec::new(),
             required_disk_mb,
             storage_tags: storage_tags.to_vec(),
@@ -474,6 +484,7 @@ impl ProcessDataStoreConfig {
             .cloned()
             .map(|mut r| {
                 r.mount_path = r.effective_mount_path();
+                r.clone_depth = r.clone_depth.or(self.clone_depth);
                 if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                     r.role = DataRepoRole::Dependency;
                 }
@@ -527,10 +538,11 @@ impl ProcessDataStoreConfig {
             .take()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let has_explicit_primary = self
-            .repos
-            .iter()
-            .any(|r| r.enabled && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull && r.role == DataRepoRole::Primary);
+        let has_explicit_primary = self.repos.iter().any(|r| {
+            r.enabled
+                && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                && r.role == DataRepoRole::Primary
+        });
         let mut promoted_primary = false;
         for r in &mut self.repos {
             r.repo_id = r.repo_id.trim().to_string();

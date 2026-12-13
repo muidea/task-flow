@@ -488,9 +488,7 @@ pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskF
         let norm_mount = normalize_and_validate_repo_mount_path(raw_mount, &prefix)?;
         normalized_mounts.push((rid.clone(), norm_mount.to_ascii_lowercase()));
 
-        if repo.enabled {
-            validate_git_repo_url_str(&repo.git_repo_url, &prefix)?;
-        } else if !repo.git_repo_url.trim().is_empty() {
+        if repo.enabled || !repo.git_repo_url.trim().is_empty() {
             validate_git_repo_url_str(&repo.git_repo_url, &prefix)?;
         }
         validate_git_ref_name(&repo.base_ref, &format!("{prefix}.base_ref"))?;
@@ -518,14 +516,18 @@ pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskF
         )));
     }
 
-    normalized_mounts.sort_by(|a, b| a.1.cmp(&b.1));
-    for pair in normalized_mounts.windows(2) {
-        let (id_a, path_a) = &pair[0];
-        let (id_b, path_b) = &pair[1];
-        if path_a == path_b || path_b.starts_with(&format!("{path_a}/")) {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "mount_path conflict between '{id_a}' ('{path_a}') and '{id_b}' ('{path_b}'): paths must not overlap or nest"
-            )));
+    for i in 0..normalized_mounts.len() {
+        for j in (i + 1)..normalized_mounts.len() {
+            let (id_a, path_a) = &normalized_mounts[i];
+            let (id_b, path_b) = &normalized_mounts[j];
+            if path_a == path_b
+                || path_b.starts_with(&format!("{path_a}/"))
+                || path_a.starts_with(&format!("{path_b}/"))
+            {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "mount_path conflict between '{id_a}' ('{path_a}') and '{id_b}' ('{path_b}'): paths must not overlap or nest"
+                )));
+            }
         }
     }
 
@@ -1659,6 +1661,8 @@ pub struct WorkspaceFileTreeQuery {
     pub source: Option<String>,
     #[serde(default)]
     pub work_dir: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1709,6 +1713,8 @@ pub struct WorkspaceFileContentQuery {
     pub source: Option<String>,
     #[serde(default)]
     pub work_dir: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1760,6 +1766,8 @@ pub struct WorkspaceFileSearchQuery {
     pub source: Option<String>,
     #[serde(default)]
     pub work_dir: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2393,7 +2401,7 @@ mod tests {
         };
         assert!(validate_process_data_store_config(&bad_single).is_err());
 
-        // Nesting / overlap (backend vs backend/sub) must be rejected
+        // Nesting / overlap (backend vs backend/sub, plus hyphenated sibling sorting between parent and child) must be rejected
         let mut nested = mixed.clone();
         nested.repos.push(DataRepoConfig {
             repo_id: "backend-sub".into(),
@@ -2403,8 +2411,48 @@ mod tests {
         });
         assert!(validate_process_data_store_config(&nested).is_err());
 
-        // Reserved segment .git / .taskflow / traversal .. / double slash rejected
-        for bad_mount in [".git", "svc/.git", ".TASKFLOW", "../escape", ".", ".//foo", "a//b"] {
+        let mut hyphen_between_nested = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "svc".into(),
+                    mount_path: "svc".into(),
+                    git_repo_url: "https://github.com/acme/svc.git".into(),
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "svc-api".into(),
+                    mount_path: "svc-api".into(),
+                    git_repo_url: "https://github.com/acme/svc-api.git".into(),
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "svc-worker".into(),
+                    mount_path: "svc/worker".into(),
+                    git_repo_url: "https://github.com/acme/svc-worker.git".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        hyphen_between_nested.normalize_and_derive_roles();
+        assert!(validate_process_data_store_config(&hyphen_between_nested).is_err());
+
+        // Reserved segment .git / .taskflow / traversal .. / double slash / depth > 4 / drive prefix / > 128 len rejected
+        let long_mount = "a".repeat(129);
+        for bad_mount in [
+            ".git",
+            "svc/.git",
+            ".TASKFLOW",
+            "../escape",
+            ".",
+            ".//foo",
+            "a//b",
+            "a/b/c/d/e",
+            "C:\\foo",
+            long_mount.as_str(),
+        ] {
             let mut bad = mixed.clone();
             bad.repos.push(DataRepoConfig {
                 repo_id: "other".into(),
@@ -2417,6 +2465,30 @@ mod tests {
                 "expected error for mount_path={bad_mount}"
             );
         }
+
+        // Case-insensitive repo_id / mount_path collision, > 1 PRIMARY, and all-disabled rejected
+        let mut ci_dup = mixed.clone();
+        ci_dup.repos.push(DataRepoConfig {
+            repo_id: "BACKEND".into(),
+            mount_path: "backend2".into(),
+            git_repo_url: "https://github.com/acme/backend2.git".into(),
+            ..Default::default()
+        });
+        assert!(validate_process_data_store_config(&ci_dup).is_err());
+
+        let mut two_primaries = mixed.clone();
+        two_primaries.repos.push(DataRepoConfig {
+            repo_id: "frontend".into(),
+            mount_path: "frontend".into(),
+            git_repo_url: "https://github.com/acme/frontend.git".into(),
+            role: DataRepoRole::Primary,
+            ..Default::default()
+        });
+        assert!(validate_process_data_store_config(&two_primaries).is_err());
+
+        let mut all_disabled = mixed.clone();
+        all_disabled.repos[0].enabled = false;
+        assert!(validate_process_data_store_config(&all_disabled).is_err());
 
         // Mixed top-level git_repo_url must stay rejected even after normalize_and_derive_roles.
         let mut mixed_after_norm = mixed.clone();
@@ -2480,9 +2552,18 @@ mod tests {
         assert_eq!(portfolio.repos[0].role, DataRepoRole::Dependency);
         assert_eq!(portfolio.repos[1].role, DataRepoRole::Primary);
         assert_eq!(portfolio.repos[2].role, DataRepoRole::Component);
-        assert_eq!(portfolio.repos[0].credential_ref.as_deref(), Some("cred:default-gh"));
-        assert_eq!(portfolio.repos[1].credential_ref.as_deref(), Some("cred:api-override"));
-        assert_eq!(portfolio.repos[2].credential_ref.as_deref(), Some("cred:default-gh"));
+        assert_eq!(
+            portfolio.repos[0].credential_ref.as_deref(),
+            Some("cred:default-gh")
+        );
+        assert_eq!(
+            portfolio.repos[1].credential_ref.as_deref(),
+            Some("cred:api-override")
+        );
+        assert_eq!(
+            portfolio.repos[2].credential_ref.as_deref(),
+            Some("cred:default-gh")
+        );
         assert!(portfolio.credential_ref.is_none());
         assert_eq!(portfolio.configured_branch(), Some("master"));
         assert!(validate_process_data_store_config(&portfolio).is_ok());

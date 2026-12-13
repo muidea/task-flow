@@ -291,6 +291,17 @@ fn guess_best_feature_for_doc<'a>(
                 score += 2;
             }
         }
+        for rid in &f.repo_ids {
+            let clean_rid = rid.trim().to_ascii_lowercase();
+            if clean_rid.is_empty() {
+                continue;
+            }
+            if lower.starts_with(&format!("{clean_rid}/"))
+                || lower.contains(&format!("/{clean_rid}/"))
+            {
+                score += 4;
+            }
+        }
         if score > 0 && best.is_none_or(|(b, _)| score > b) {
             best = Some((score, f));
         }
@@ -322,6 +333,7 @@ fn collect_existing_t3_archive_signals(
     data_files: &BTreeMap<String, u64>,
     can_prune_ws: bool,
     can_prune_data_docs: bool,
+    probed_multi_docs_mounts: &HashSet<String>,
     pds_enabled: bool,
     locked_set: &HashSet<String>,
     higher_tier_norms: &HashSet<String>,
@@ -339,6 +351,7 @@ fn collect_existing_t3_archive_signals(
             data_files,
             can_prune_ws,
             can_prune_data_docs,
+            probed_multi_docs_mounts,
             pds_enabled,
         );
         let effective_exists = exists || unverified_data;
@@ -401,6 +414,7 @@ fn check_path_exists_with_data(
     data_files: &BTreeMap<String, u64>,
     can_prune_ws: bool,
     can_prune_data_docs: bool,
+    probed_multi_docs_mounts: &HashSet<String>,
     pds_enabled: bool,
 ) -> (bool, u64, bool) {
     let normalized = normalize_scan_rel_path(path);
@@ -427,9 +441,15 @@ fn check_path_exists_with_data(
     let is_ws_only_prefix = lower.starts_with("artifacts/")
         || lower.starts_with("drafts/")
         || lower.starts_with("subsessions/");
-    let is_data_docs = lower == "docs" || lower.starts_with("docs/");
-    let unverified = !can_prune_ws
-        || (pds_enabled && !is_ws_only_prefix && (!is_data_docs || !can_prune_data_docs));
+    let is_root_data_docs = lower == "docs" || lower.starts_with("docs/");
+    let is_prunable_data_docs = if !probed_multi_docs_mounts.is_empty() {
+        probed_multi_docs_mounts.iter().any(|mount| {
+            lower == format!("{mount}/docs") || lower.starts_with(&format!("{mount}/docs/"))
+        })
+    } else {
+        is_root_data_docs && can_prune_data_docs
+    };
+    let unverified = !can_prune_ws || (pds_enabled && !is_ws_only_prefix && !is_prunable_data_docs);
     (false, 0, unverified)
 }
 
@@ -576,6 +596,8 @@ pub(crate) async fn preview_workspace_context_refresh(
     let mut data_probed = false;
     let mut data_docs_probed = false;
     let mut data_docs_truncated = false;
+    let mut probed_multi_docs_mounts: HashSet<String> = HashSet::new();
+    let pds_is_multi_repo = pds_ref.is_some_and(|c| c.is_multi_repo());
     if req.include_data_repo_signals
         && let Some(pds) = pds_ref
         && can_live
@@ -585,6 +607,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         if pds.is_multi_repo() {
             let repos = pds.effective_repos();
             let per_repo_docs_limit = (500usize / repos.len().max(1)).clamp(50, 250);
+            let mut failed_docs_repos: Vec<String> = Vec::new();
             for repo in repos.into_iter().take(16) {
                 let mount = repo.effective_mount_path();
                 if mount.is_empty() {
@@ -650,16 +673,31 @@ pub(crate) async fn preview_workspace_context_refresh(
                         data_docs_probed = true;
                         if docs_tree.truncated {
                             data_docs_truncated = true;
+                        } else {
+                            probed_multi_docs_mounts
+                                .insert(normalize_scan_rel_path(&mount).to_ascii_lowercase());
                         }
                         for ent in docs_tree.entries {
                             let norm_ent = normalize_scan_rel_path(&ent.path);
-                            if !ent.is_dir && !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent)
+                            if !ent.is_dir
+                                && !norm_ent.is_empty()
+                                && !is_ignored_scan_path(&norm_ent)
                             {
                                 data_files.insert(norm_ent, ent.size_bytes);
                             }
                         }
+                    } else {
+                        failed_docs_repos.push(repo.repo_id.clone());
                     }
+                } else {
+                    failed_docs_repos.push(repo.repo_id.clone());
                 }
+            }
+            if !failed_docs_repos.is_empty() {
+                warnings.push(format!(
+                    "子仓库 {} docs/ 探测失败，已保守保留对应 docs/ 引用不误判死链。",
+                    failed_docs_repos.join(", ")
+                ));
             }
             if data_docs_truncated {
                 warnings.push(
@@ -899,6 +937,7 @@ pub(crate) async fn preview_workspace_context_refresh(
             &data_files,
             can_prune_ws,
             can_prune_data_docs,
+            &probed_multi_docs_mounts,
             pds_enabled,
         );
         let locked = is_locked_or_dir_locked(p, &locked_set);
@@ -997,6 +1036,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                 &data_files,
                 can_prune_ws,
                 can_prune_data_docs,
+                &probed_multi_docs_mounts,
                 pds_enabled,
             );
             let keep_anyway = entry.locked || is_locked_or_dir_locked(sp, &locked_set);
@@ -1030,6 +1070,7 @@ pub(crate) async fn preview_workspace_context_refresh(
             &data_files,
             can_prune_ws,
             can_prune_data_docs,
+            &probed_multi_docs_mounts,
             pds_enabled,
         );
         let locked = is_locked_or_dir_locked(p, &locked_set);
@@ -1131,6 +1172,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         &data_files,
         can_prune_ws,
         can_prune_data_docs,
+        &probed_multi_docs_mounts,
         pds_enabled,
         &locked_set,
         &higher_tier_norms,
@@ -1264,7 +1306,7 @@ pub(crate) async fn preview_workspace_context_refresh(
         }
 
         if is_design_or_unassigned_doc(path) {
-            if is_from_data && !ws_files.contains_key(path) {
+            if is_from_data && !pds_is_multi_repo && !ws_files.contains_key(path) {
                 let norm_path = normalize_scan_rel_path(path);
                 let fname = norm_path
                     .rsplit('/')
@@ -2025,12 +2067,14 @@ mod tests {
         // P0-2 / P2-6: Truncated/empty workspace scan and non-docs data paths stay unverified
         let ws_files = BTreeMap::new();
         let data_files = BTreeMap::new();
+        let empty_mounts = HashSet::new();
         let (_, _, unverified_empty_ws) = check_path_exists_with_data(
             "./artifacts/charter.md",
             &ws_files,
             &data_files,
             false,
             false,
+            &empty_mounts,
             false,
         );
         assert!(unverified_empty_ws);
@@ -2043,6 +2087,7 @@ mod tests {
             &data_files,
             true,
             true,
+            &empty_mounts,
             true,
         );
         assert!(!exists_code);
@@ -2054,6 +2099,7 @@ mod tests {
             &data_files,
             true,
             false,
+            &empty_mounts,
             true,
         );
         assert!(unverified_docs);
@@ -2064,10 +2110,37 @@ mod tests {
             &data_files,
             true,
             true,
+            &empty_mounts,
             true,
         );
         assert!(!exists_art);
         assert!(!unverified_art);
+
+        // MULTI_SUBDIR per-mount docs verification: probed mount prunes missing <mount>/docs/...,
+        // while unprobed sibling mount keeps missing <other>/docs/... unverified!
+        let mut probed_mounts = HashSet::new();
+        probed_mounts.insert("services/api".to_string());
+        let (exists_api_doc, _, unverified_api_doc) = check_path_exists_with_data(
+            "services/api/docs/stale.md",
+            &ws_ok,
+            &data_files,
+            true,
+            true,
+            &probed_mounts,
+            true,
+        );
+        assert!(!exists_api_doc);
+        assert!(!unverified_api_doc);
+        let (_, _, unverified_web_doc) = check_path_exists_with_data(
+            "apps/web/docs/maybe_offline.md",
+            &ws_ok,
+            &data_files,
+            true,
+            true,
+            &probed_mounts,
+            true,
+        );
+        assert!(unverified_web_doc);
 
         // P1-3: Safe manifest path rejects raw length bypass and .git/.taskflow/.
         let padded_over = format!("{}README.md", " ".repeat(250));
@@ -2285,6 +2358,7 @@ mod tests {
             &proto_files,
             true,
             true,
+            &HashSet::new(),
             true,
             &HashSet::new(),
             &HashSet::new(),
@@ -2312,6 +2386,7 @@ mod tests {
             &proto_files,
             true,
             true,
+            &HashSet::new(),
             true,
             &locked_child,
             &HashSet::new(),

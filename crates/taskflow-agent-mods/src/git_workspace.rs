@@ -23,17 +23,16 @@ use taskflow_proto::{
     ActivateWorkspaceRequest, ActiveExecutionContext, AgentUploadChatAttachmentsRequest,
     AgentWorkspaceGitStatusRequest, CleanWorkspaceTmpResponse, CommitReason, ConflictFileDetail,
     DataRepoAnchor, DataRepoConfig, DataRepoOpResult, DataRepoRole, DataRepoRuntimeState,
-    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse,
-    GitDirtyFileEntry, GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode,
-    NamedRepoGitStatus, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor,
-    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, RepoGitStatus, SealedDataRepoRef, SyncDataRepoConfigRequest,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
-    TurnAttachmentRef, UploadChatAttachmentsResponse, WorkspaceContextFile,
-    WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
-    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse,
-    build_content_disposition_attachment, classify_workspace_file_zone,
+    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, GitDirtyFileEntry,
+    GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode, NamedRepoGitStatus,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
+    PushDataRepoRequest, PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
+    RepoGitStatus, SealedDataRepoRef, SyncDataRepoConfigRequest, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TurnAttachmentRef,
+    UploadChatAttachmentsResponse, WorkspaceContextFile, WorkspaceFileContentResponse,
+    WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileZone, WorkspaceGitStatusResponse, WorkspaceRetentionPolicy,
+    WorkspaceTmpStatsResponse, build_content_disposition_attachment, classify_workspace_file_zone,
     decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_repo_mount_path,
     normalize_and_validate_work_dir, normalize_and_validate_workspace_file_path,
@@ -397,6 +396,7 @@ fn is_taskflow_runtime_dir_path(rel: &str) -> bool {
 pub(crate) fn is_internal_taskflow_runtime_path(rel: &str) -> bool {
     rel == ".taskflow/context.json"
         || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/data_repos.json"
         || rel == ".taskflow/runtime_epoch"
         || is_transient_taskflow_tmp(rel)
         || is_taskflow_runtime_dir_path(rel)
@@ -665,6 +665,7 @@ fn is_default_retained_workspace_path(rel: &str) -> bool {
 fn is_allowed_taskflow_file(rel: &str) -> bool {
     rel == ".taskflow/context.json"
         || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/data_repos.json"
         || rel == ".taskflow/runtime_epoch"
         || is_transient_taskflow_tmp(rel)
         || (rel.starts_with(".taskflow/outcomes/") && rel.ends_with(".json"))
@@ -966,6 +967,7 @@ fn collect_digest_files(
         if rel == ".git"
             || rel.starts_with(".git/")
             || rel == ".taskflow/runtime_state.json"
+            || rel == ".taskflow/data_repos.json"
             || rel == ".taskflow/runtime_epoch"
             || is_transient_taskflow_tmp(&rel)
             || is_taskflow_runtime_dir_path(&rel)
@@ -1013,6 +1015,9 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 type WorkspaceRedactorMap =
     Arc<std::sync::RwLock<HashMap<String, (i64, Arc<crate::runtime_resources::SecretRedactor>)>>>;
 
+type RemoteProbeCacheKey = (String, GitRepoScope, Option<String>);
+type RemoteProbeCacheMap = Mutex<HashMap<RemoteProbeCacheKey, RemoteProbeCacheEntry>>;
+
 pub struct GitWorkspaceService {
     workspace_root: PathBuf,
     scratch_root: PathBuf,
@@ -1022,8 +1027,7 @@ pub struct GitWorkspaceService {
     remote_status_cooldown: Duration,
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
-    remote_probe_cache:
-        Mutex<HashMap<(String, GitRepoScope, Option<String>), RemoteProbeCacheEntry>>,
+    remote_probe_cache: RemoteProbeCacheMap,
     workspace_redactors: WorkspaceRedactorMap,
     dir_size_cache: Arc<std::sync::Mutex<HashMap<PathBuf, (Instant, u64)>>>,
     dir_size_inflight:
@@ -1737,35 +1741,35 @@ impl GitWorkspaceService {
             .await
             .unwrap_or_else(|_| req.target_sha.clone());
 
-        let (selected_data_root, fetched_data_sha, fetched_data_shas) =
-            if let Some(ref pds) = req.process_data_store
-                && pds.enabled
-                && (!pds.git_repo_url.trim().is_empty() || pds.is_multi_repo())
+        let (selected_data_root, fetched_data_sha, fetched_data_shas) = if let Some(ref pds) =
+            req.process_data_store
+            && pds.enabled
+            && (!pds.git_repo_url.trim().is_empty() || pds.is_multi_repo())
+        {
+            match self
+                .prefetch_data_repo_inner(
+                    &req.workspace_id,
+                    req.work_dir.as_deref(),
+                    pds,
+                    req.target_data_branch.as_deref(),
+                    req.target_data_sha.as_deref(),
+                    &req.target_data_repos,
+                )
+                .await
             {
-                match self
-                    .prefetch_data_repo_inner(
-                        &req.workspace_id,
-                        req.work_dir.as_deref(),
-                        pds,
-                        req.target_data_branch.as_deref(),
-                        req.target_data_sha.as_deref(),
-                        &req.target_data_repos,
-                    )
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace_id = %req.workspace_id,
-                            error = %e,
-                            "prefetch process_data_store failed cleanly; will retry on activate"
-                        );
-                        (None, None, BTreeMap::new())
-                    }
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::warn!(
+                        workspace_id = %req.workspace_id,
+                        error = %e,
+                        "prefetch process_data_store failed cleanly; will retry on activate"
+                    );
+                    (None, None, BTreeMap::new())
                 }
-            } else {
-                (None, None, BTreeMap::new())
-            };
+            }
+        } else {
+            (None, None, BTreeMap::new())
+        };
 
         Ok(PrefetchWorkspaceResponse {
             workspace_id: req.workspace_id.clone(),
@@ -1877,15 +1881,11 @@ impl GitWorkspaceService {
         Ok((clean_mount, candidate))
     }
 
-    async fn write_data_repos_manifest(
-        &self,
+    pub(crate) fn build_data_repos_manifest_bytes(
         data_dir: &Path,
         cfg: &ProcessDataStoreConfig,
         states: &[DataRepoRuntimeState],
-    ) -> TaskFlowResult<()> {
-        if !cfg.enabled || !cfg.is_multi_repo() {
-            return Ok(());
-        }
+    ) -> TaskFlowResult<Vec<u8>> {
         let mut clean_cfg = cfg.clone();
         clean_cfg.strip_credentials_for_storage();
         let repos_json: Vec<Value> = clean_cfg
@@ -1921,12 +1921,48 @@ impl GitWorkspaceService {
             "repos": repos_json,
             "updated_at": Utc::now().to_rfc3339(),
         });
-        let bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        atomic_write_bytes(&data_dir.join(".taskflow-data-repos.json"), &bytes)
+        serde_json::to_vec_pretty(&manifest).map_err(|e| TaskFlowError::Internal(e.to_string()))
+    }
+
+    pub(crate) async fn write_data_repos_manifest_at(
+        ws_dir: &Path,
+        data_dir: &Path,
+        cfg: &ProcessDataStoreConfig,
+        states: &[DataRepoRuntimeState],
+    ) -> TaskFlowResult<()> {
+        if !cfg.enabled || !cfg.is_multi_repo() {
+            return Ok(());
+        }
+        let tf_dir = ws_dir.join(".taskflow");
+        tokio::fs::create_dir_all(&tf_dir)
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        let bytes = Self::build_data_repos_manifest_bytes(data_dir, cfg, states)?;
+        atomic_write_bytes(&tf_dir.join("data_repos.json"), &bytes)
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        let legacy_path = data_dir.join(".taskflow-data-repos.json");
+        if legacy_path.exists() {
+            let _ = tokio::fs::remove_file(&legacy_path).await;
+        }
         Ok(())
+    }
+
+    async fn write_data_repos_manifest(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        data_dir: &Path,
+        cfg: &ProcessDataStoreConfig,
+        states: &[DataRepoRuntimeState],
+    ) -> TaskFlowResult<()> {
+        if !cfg.enabled || !cfg.is_multi_repo() {
+            return Ok(());
+        }
+        let ws_dir = self
+            .resolve_existing_workspace_dir(workspace_id, work_dir)
+            .unwrap_or_else(|_| self.workspace_dir(workspace_id, work_dir));
+        Self::write_data_repos_manifest_at(&ws_dir, data_dir, cfg, states).await
     }
 
     async fn prefetch_single_data_dir(
@@ -2032,7 +2068,11 @@ impl GitWorkspaceService {
         target_branch: Option<&str>,
         target_sha: Option<&str>,
         target_data_repos: &BTreeMap<String, (String, Option<String>)>,
-    ) -> TaskFlowResult<(Option<String>, Option<String>, BTreeMap<String, Option<String>>)> {
+    ) -> TaskFlowResult<(
+        Option<String>,
+        Option<String>,
+        BTreeMap<String, Option<String>>,
+    )> {
         validate_process_data_store_config(cfg)?;
         let (data_dir, root_path) = self
             .resolve_or_select_data_dir(workspace_id, work_dir, cfg, &[])
@@ -2058,7 +2098,11 @@ impl GitWorkspaceService {
                 .get(&repo.repo_id)
                 .map(|(b, s)| (Some(b.as_str()), s.as_deref()))
                 .unwrap_or((None, None));
-            let single_cfg = repo.to_single_root_view(cfg.required_disk_mb, &cfg.storage_tags);
+            let single_cfg = repo.to_single_root_view_with_defaults(
+                cfg.required_disk_mb,
+                &cfg.storage_tags,
+                cfg.clone_depth,
+            );
             let sha = self
                 .prefetch_single_data_dir(&sub_dir, &single_cfg, br_override, sha_override)
                 .await?;
@@ -2151,14 +2195,61 @@ impl GitWorkspaceService {
                 .iter()
                 .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id));
             let repo_expected_branch = sealed.and_then(|s| s.branch.as_deref());
-            let repo_expected_sha = if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                None
+            let single_cfg = repo.to_single_root_view_with_defaults(
+                cfg.required_disk_mb,
+                &cfg.storage_tags,
+                cfg.clone_depth,
+            );
+            let (resolved_branch, head_sha, dirty_count, disk_used_mb) = if repo.sync_policy
+                == DataRepoSyncPolicy::ReadOnlyPull
+            {
+                let sealed_sha = sealed.and_then(|s| s.commit_sha.as_deref());
+                if let Some(sha) = sealed_sha.filter(|s| !s.trim().is_empty()) {
+                    match self
+                        .checkout_single_data_dir(
+                            workspace_id,
+                            &sub_dir,
+                            &single_cfg,
+                            repo_expected_branch,
+                            Some(sha),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            tracing::warn!(
+                                workspace_id = %workspace_id,
+                                repo_id = %repo.repo_id,
+                                sealed_sha = %sha,
+                                error = %err,
+                                "READ_ONLY_PULL best-effort sealed SHA checkout fell back to configured branch"
+                            );
+                            self.checkout_single_data_dir(
+                                workspace_id,
+                                &sub_dir,
+                                &single_cfg,
+                                repo_expected_branch,
+                                None,
+                                true,
+                            )
+                            .await?
+                        }
+                    }
+                } else {
+                    self.checkout_single_data_dir(
+                        workspace_id,
+                        &sub_dir,
+                        &single_cfg,
+                        repo_expected_branch,
+                        None,
+                        true,
+                    )
+                    .await?
+                }
             } else {
-                sealed.and_then(|s| s.commit_sha.as_deref())
-            };
-            let single_cfg = repo.to_single_root_view(cfg.required_disk_mb, &cfg.storage_tags);
-            let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
-                .checkout_single_data_dir(
+                let repo_expected_sha = sealed.and_then(|s| s.commit_sha.as_deref());
+                self.checkout_single_data_dir(
                     workspace_id,
                     &sub_dir,
                     &single_cfg,
@@ -2166,7 +2257,8 @@ impl GitWorkspaceService {
                     repo_expected_sha,
                     true,
                 )
-                .await?;
+                .await?
+            };
             total_dirty = total_dirty.saturating_add(dirty_count);
             total_disk = total_disk.saturating_add(disk_used_mb);
             if repo.role == DataRepoRole::Primary || primary_branch.is_none() {
@@ -2183,7 +2275,8 @@ impl GitWorkspaceService {
                 archive_warning: None,
             });
         }
-        self.write_data_repos_manifest(&data_dir, cfg, &states).await?;
+        self.write_data_repos_manifest(workspace_id, work_dir, &data_dir, cfg, &states)
+            .await?;
         let container_disk_mb = self
             .compute_dir_size_mb_bounded(&data_dir, Duration::from_secs(60), Duration::from_secs(2))
             .await
@@ -2321,11 +2414,7 @@ impl GitWorkspaceService {
             .filter(|s| !s.is_empty());
         let local_branch_ref = format!("refs/heads/{branch}");
         let local_branch_ref_sha = self
-            .run_git(
-                data_dir,
-                &[],
-                &["rev-parse", "--verify", &local_branch_ref],
-            )
+            .run_git(data_dir, &[], &["rev-parse", "--verify", &local_branch_ref])
             .await
             .ok()
             .map(|s| s.trim().to_string())
@@ -2571,7 +2660,11 @@ impl GitWorkspaceService {
             if !sub_dir.is_dir() {
                 continue;
             }
-            let single_cfg = repo.to_single_root_view(cfg.required_disk_mb, &cfg.storage_tags);
+            let single_cfg = repo.to_single_root_view_with_defaults(
+                cfg.required_disk_mb,
+                &cfg.storage_tags,
+                cfg.clone_depth,
+            );
             let (br, sha, dirty, _) = self
                 .sync_single_repo_branch_and_cleanup(workspace_id, &sub_dir, &single_cfg, false)
                 .await;
@@ -2624,6 +2717,7 @@ impl GitWorkspaceService {
             .into_iter()
             .map(|r| r.effective_mount_path().to_ascii_lowercase())
             .collect();
+        let mut dirs_to_remove: Vec<(String, PathBuf)> = Vec::new();
         for (idx, (rm_id, rm_mount)) in req.removed_repo_mounts.iter().enumerate() {
             let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
                 data_dir,
@@ -2687,12 +2781,38 @@ impl GitWorkspaceService {
                     )));
                 }
             }
+            dirs_to_remove.push((clean_mount, sub_dir));
+        }
+
+        let canon_data_dir = fs::canonicalize(data_dir).ok();
+        for (clean_mount, sub_dir) in dirs_to_remove {
             if sub_dir.is_dir() {
                 tokio::fs::remove_dir_all(&sub_dir).await.map_err(|e| {
                     TaskFlowError::GitSyncFailed(format!(
                         "remove sub-repo directory '{clean_mount}': {e}"
                     ))
                 })?;
+            }
+            if let Some(ref c_root) = canon_data_dir {
+                let mut cur_parent = sub_dir.parent().map(Path::to_path_buf);
+                while let Some(parent_dir) = cur_parent {
+                    let Ok(c_parent) = fs::canonicalize(&parent_dir) else {
+                        break;
+                    };
+                    if c_parent == *c_root || !c_parent.starts_with(c_root) {
+                        break;
+                    }
+                    let is_empty = fs::read_dir(&c_parent)
+                        .map(|mut it| it.next().is_none())
+                        .unwrap_or(false);
+                    if !is_empty {
+                        break;
+                    }
+                    if fs::remove_dir(&c_parent).is_err() {
+                        break;
+                    }
+                    cur_parent = parent_dir.parent().map(Path::to_path_buf);
+                }
             }
         }
 
@@ -2709,7 +2829,11 @@ impl GitWorkspaceService {
                 &repo.effective_mount_path(),
                 &format!("process_data_store.repos[{idx}]"),
             )?;
-            let single_cfg = repo.to_single_root_view(cfg.required_disk_mb, &cfg.storage_tags);
+            let single_cfg = repo.to_single_root_view_with_defaults(
+                cfg.required_disk_mb,
+                &cfg.storage_tags,
+                cfg.clone_depth,
+            );
             let (br, sha, dirty, disk) = if !sub_dir.join(".git").exists() {
                 tokio::fs::create_dir_all(&sub_dir)
                     .await
@@ -2748,7 +2872,8 @@ impl GitWorkspaceService {
                 archive_warning: None,
             });
         }
-        self.write_data_repos_manifest(data_dir, cfg, &states).await?;
+        self.write_data_repos_manifest(&req.workspace_id, None, data_dir, cfg, &states)
+            .await?;
         let container_disk_mb = self
             .compute_dir_size_mb_bounded(data_dir, Duration::from_secs(60), Duration::from_secs(2))
             .await
@@ -2962,7 +3087,7 @@ impl GitWorkspaceService {
             DataRepoSyncPolicy::ReadOnlyPull => {
                 if !is_quiesce {
                     return Err(TaskFlowError::InvalidRequest(
-                        "READ_ONLY_PULL_FORBIDS_PUSH: cannot commit or push a READ_ONLY_PULL repository"
+                        "READ_ONLY_REPO_PUSH_FORBIDDEN: cannot commit or push a READ_ONLY_PULL repository"
                             .to_string(),
                     ));
                 }
@@ -3000,17 +3125,24 @@ impl GitWorkspaceService {
         }
 
         let mut sealed = Vec::new();
+        let mut sealed_ids = Vec::new();
         let mut any_auto_committed = false;
         let mut total_dirty = 0u32;
         let mut primary_branch = None;
         let mut primary_sha = None;
-        for (idx, repo) in cfg.effective_repos().iter().enumerate() {
+        let mut repos = cfg.effective_repos();
+        repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+        for (idx, repo) in repos.iter().enumerate() {
             let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
                 &data_dir,
                 &repo.effective_mount_path(),
                 &format!("process_data_store.repos[{idx}]"),
             )?;
-            let single_cfg = repo.to_single_root_view(cfg.required_disk_mb, &cfg.storage_tags);
+            let single_cfg = repo.to_single_root_view_with_defaults(
+                cfg.required_disk_mb,
+                &cfg.storage_tags,
+                cfg.clone_depth,
+            );
             if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                 let (br, sha, dirty, _) = self
                     .inspect_data_repo_status_opts(
@@ -3024,6 +3156,7 @@ impl GitWorkspaceService {
                     primary_branch = Some(br.clone());
                     primary_sha = sha.clone();
                 }
+                sealed_ids.push(format!("{}(READ_ONLY_SKIPPED)", repo.repo_id));
                 sealed.push(SealedDataRepoRef {
                     repo_id: repo.repo_id.clone(),
                     mount_path: clean_mount,
@@ -3035,15 +3168,35 @@ impl GitWorkspaceService {
                 });
                 continue;
             }
-            let (out, _) = self
+            let (out, _) = match self
                 .commit_and_push_data_dir(&sub_dir, &single_cfg, &msg, true)
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let sealed_summary = if sealed_ids.is_empty() {
+                        "none".to_string()
+                    } else {
+                        sealed_ids.join(", ")
+                    };
+                    let detail = format!(
+                        "quiesce failed on repo '{}' ({clean_mount}): {err} [already_sealed: {sealed_summary}]",
+                        repo.repo_id
+                    );
+                    return Err(match err {
+                        TaskFlowError::InvalidRequest(_) => TaskFlowError::InvalidRequest(detail),
+                        TaskFlowError::Conflict(_) => TaskFlowError::Conflict(detail),
+                        _ => TaskFlowError::GitSyncFailed(detail),
+                    });
+                }
+            };
             any_auto_committed |= out.auto_committed;
             total_dirty = total_dirty.saturating_add(out.dirty_count);
             if repo.role == DataRepoRole::Primary || primary_branch.is_none() {
                 primary_branch = Some(out.data_repo_branch.clone());
                 primary_sha = out.head_commit_sha.clone();
             }
+            sealed_ids.push(repo.repo_id.clone());
             sealed.push(SealedDataRepoRef {
                 repo_id: repo.repo_id.clone(),
                 mount_path: clean_mount,
@@ -3157,7 +3310,11 @@ impl GitWorkspaceService {
                 &repo.effective_mount_path(),
                 &format!("process_data_store.repos[{idx}]"),
             )?;
-            let single_cfg = repo.to_single_root_view(cfg.required_disk_mb, &cfg.storage_tags);
+            let single_cfg = repo.to_single_root_view_with_defaults(
+                cfg.required_disk_mb,
+                &cfg.storage_tags,
+                cfg.clone_depth,
+            );
             let target_branch = Self::effective_data_branch(&single_cfg, None);
             let clean_url = sanitize_git_url_for_display(&repo.git_repo_url);
             let (br, sha, dirty, repo_warn) = if !sub_dir.is_dir() {
@@ -3183,7 +3340,12 @@ impl GitWorkspaceService {
                     Ok((out, pushed)) => {
                         any_auto_committed |= out.auto_committed;
                         any_pushed |= pushed;
-                        (out.data_repo_branch, out.head_commit_sha, out.dirty_count, None)
+                        (
+                            out.data_repo_branch,
+                            out.head_commit_sha,
+                            out.dirty_count,
+                            None,
+                        )
                     }
                     Err(err) => {
                         let (b, s, d, _) = self
@@ -3222,7 +3384,7 @@ impl GitWorkspaceService {
             });
         }
         let _ = self
-            .write_data_repos_manifest(&data_dir, cfg, &states)
+            .write_data_repos_manifest(workspace_id, work_dir, &data_dir, cfg, &states)
             .await;
         self.invalidate_remote_probe_cache(workspace_id, Some(GitRepoScope::Data))
             .await;
@@ -3261,8 +3423,44 @@ impl GitWorkspaceService {
             .unwrap_or_else(|| format!("taskflow(manual-push): ws={}", req.workspace_id));
 
         if !req.process_data_store.is_multi_repo() {
+            if req.enforce_sync_policy
+                && req.process_data_store.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+            {
+                let target_branch = Self::effective_data_branch(&req.process_data_store, None);
+                let (br, sha, dirty, _) = self
+                    .inspect_data_repo_status_opts(&data_dir, Some(&target_branch), false)
+                    .await;
+                return Ok(PushDataRepoResponse {
+                    workspace_id: req.workspace_id.clone(),
+                    data_repo_branch: br,
+                    head_commit_sha: sha.unwrap_or_default(),
+                    pushed_changes: false,
+                    dirty_count: dirty,
+                    results: vec![DataRepoOpResult {
+                        repo_id: "default".to_string(),
+                        mount_path: ".".to_string(),
+                        branch: target_branch,
+                        head_commit_sha: String::new(),
+                        status: "SKIPPED_READ_ONLY".to_string(),
+                        updated: false,
+                        pushed_changes: false,
+                        dirty_count: dirty,
+                        ahead_count: 0,
+                        behind_count: 0,
+                        message: Some("READ_ONLY_PULL: skipped push".to_string()),
+                    }],
+                    succeeded_count: 0,
+                    skipped_count: 1,
+                    failed_count: 0,
+                });
+            }
             let (out, pushed_changes) = self
-                .commit_and_push_data_dir(&data_dir, &req.process_data_store, &msg, false)
+                .commit_and_push_data_dir(
+                    &data_dir,
+                    &req.process_data_store,
+                    &msg,
+                    req.enforce_sync_policy,
+                )
                 .await?;
             self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
                 .await;
@@ -3273,6 +3471,9 @@ impl GitWorkspaceService {
                 pushed_changes,
                 dirty_count: out.dirty_count,
                 results: Vec::new(),
+                succeeded_count: 1,
+                skipped_count: 0,
+                failed_count: 0,
             });
         }
 
@@ -3281,7 +3482,8 @@ impl GitWorkspaceService {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let all_repos = req.process_data_store.effective_repos();
+        let mut all_repos = req.process_data_store.effective_repos();
+        all_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
         let selected: Vec<&DataRepoConfig> = if let Some(tid) = target_filter {
             let found = all_repos
                 .iter()
@@ -3292,8 +3494,8 @@ impl GitWorkspaceService {
                     ))
                 })?;
             if found.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                return Err(TaskFlowError::InvalidRequest(format!(
-                    "READ_ONLY_PULL_FORBIDS_PUSH: repository '{}' has sync_policy READ_ONLY_PULL",
+                return Err(TaskFlowError::Conflict(format!(
+                    "READ_ONLY_REPO_PUSH_FORBIDDEN: repository '{}' has sync_policy READ_ONLY_PULL",
                     found.repo_id
                 )));
             }
@@ -3307,6 +3509,9 @@ impl GitWorkspaceService {
         let mut total_dirty = 0u32;
         let mut agg_branch = None;
         let mut agg_head = None;
+        let mut succeeded_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut failed_count = 0usize;
 
         for (idx, repo) in selected.iter().enumerate() {
             let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
@@ -3314,9 +3519,10 @@ impl GitWorkspaceService {
                 &repo.effective_mount_path(),
                 &format!("process_data_store.repos[{idx}]"),
             )?;
-            let single_cfg = repo.to_single_root_view(
+            let single_cfg = repo.to_single_root_view_with_defaults(
                 req.process_data_store.required_disk_mb,
                 &req.process_data_store.storage_tags,
+                req.process_data_store.clone_depth,
             );
             let target_branch = Self::effective_data_branch(&single_cfg, None);
             if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
@@ -3324,6 +3530,7 @@ impl GitWorkspaceService {
                     .inspect_data_repo_status_opts(&sub_dir, Some(&target_branch), false)
                     .await;
                 total_dirty = total_dirty.saturating_add(dirty);
+                skipped_count += 1;
                 results.push(DataRepoOpResult {
                     repo_id: repo.repo_id.clone(),
                     mount_path: clean_mount,
@@ -3340,7 +3547,7 @@ impl GitWorkspaceService {
                 continue;
             }
             match self
-                .commit_and_push_data_dir(&sub_dir, &single_cfg, &msg, false)
+                .commit_and_push_data_dir(&sub_dir, &single_cfg, &msg, req.enforce_sync_policy)
                 .await
             {
                 Ok((out, pushed_changes)) => {
@@ -3352,6 +3559,7 @@ impl GitWorkspaceService {
                     .await;
                     any_pushed |= pushed_changes;
                     total_dirty = total_dirty.saturating_add(out.dirty_count);
+                    succeeded_count += 1;
                     if repo.role == DataRepoRole::Primary || agg_branch.is_none() {
                         agg_branch = Some(out.data_repo_branch.clone());
                         agg_head = out.head_commit_sha.clone();
@@ -3380,6 +3588,7 @@ impl GitWorkspaceService {
                         .inspect_data_repo_status_opts(&sub_dir, Some(&target_branch), false)
                         .await;
                     total_dirty = total_dirty.saturating_add(dirty);
+                    failed_count += 1;
                     results.push(DataRepoOpResult {
                         repo_id: repo.repo_id.clone(),
                         mount_path: clean_mount,
@@ -3404,6 +3613,9 @@ impl GitWorkspaceService {
             pushed_changes: any_pushed,
             dirty_count: total_dirty,
             results,
+            succeeded_count,
+            skipped_count,
+            failed_count,
         })
     }
 
@@ -3654,7 +3866,12 @@ impl GitWorkspaceService {
 
         if !req.process_data_store.is_multi_repo() {
             return self
-                .refresh_single_data_dir(&req.workspace_id, &data_dir, &req.process_data_store, None)
+                .refresh_single_data_dir(
+                    &req.workspace_id,
+                    &data_dir,
+                    &req.process_data_store,
+                    None,
+                )
                 .await;
         }
 
@@ -3694,9 +3911,10 @@ impl GitWorkspaceService {
                 &repo.effective_mount_path(),
                 &format!("process_data_store.repos[{idx}]"),
             )?;
-            let single_cfg = repo.to_single_root_view(
+            let single_cfg = repo.to_single_root_view_with_defaults(
                 req.process_data_store.required_disk_mb,
                 &req.process_data_store.storage_tags,
+                req.process_data_store.clone_depth,
             );
             match self
                 .refresh_single_data_dir(
@@ -4805,6 +5023,24 @@ impl GitWorkspaceService {
         lines.join("\n")
     }
 
+    fn truncate_utf8_bytes_with_suffix(input: &str, max_bytes: usize, suffix: &str) -> String {
+        if input.len() <= max_bytes {
+            return input.to_string();
+        }
+        let budget = max_bytes.saturating_sub(suffix.len());
+        let mut cut = 0usize;
+        for (idx, ch) in input.char_indices() {
+            let next = idx + ch.len_utf8();
+            if next > budget {
+                break;
+            }
+            cut = next;
+        }
+        let mut out = input[..cut].to_string();
+        out.push_str(suffix);
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn collect_repo_diff_stat(
         &self,
@@ -4955,23 +5191,12 @@ impl GitWorkspaceService {
         let redacted = Self::redact_embedded_url_credentials_multiline(
             &eff_redactor.redact_str(&parts.join("\n")),
         );
-        if redacted.len() <= MAX_DIFF_STAT_BYTES {
-            Some(redacted)
-        } else {
-            const SUFFIX: &str = "\n...[truncated]";
-            let budget = MAX_DIFF_STAT_BYTES.saturating_sub(SUFFIX.len());
-            let mut cut = 0usize;
-            for (idx, ch) in redacted.char_indices() {
-                let next = idx + ch.len_utf8();
-                if next > budget {
-                    break;
-                }
-                cut = next;
-            }
-            let mut out = redacted[..cut].to_string();
-            out.push_str(SUFFIX);
-            Some(out)
-        }
+        const SUFFIX: &str = "\n...[truncated]";
+        Some(Self::truncate_utf8_bytes_with_suffix(
+            &redacted,
+            MAX_DIFF_STAT_BYTES,
+            SUFFIX,
+        ))
     }
 
     pub async fn inspect_workspace_git_status(
@@ -5022,7 +5247,9 @@ impl GitWorkspaceService {
             } else {
                 let pds = req.process_data_store.as_ref().expect("checked enabled");
                 if !pds.is_multi_repo() {
-                    let st = match self.resolve_existing_data_dir(&safe_ws_id, req.work_dir.as_deref()) {
+                    let st = match self
+                        .resolve_existing_data_dir(&safe_ws_id, req.work_dir.as_deref())
+                    {
                         Ok(data_dir) => {
                             let expected_branch = Some(Self::effective_data_branch(
                                 pds,
@@ -5036,9 +5263,13 @@ impl GitWorkspaceService {
                                 expected_branch,
                                 fallback_base_ref: Some(pds.base_ref.clone()),
                                 git_repo_url_for_auth: Some(pds.git_repo_url.clone()),
-                                scoped_git_token: pds.credential_ref.clone(),
-                                include_diff_stat: req.include_diff_stat,
-                                base_sha: req.data_base_sha.clone().or_else(|| req.base_sha.clone()),
+                                scoped_git_token: resolved_pds_git_token(pds).map(str::to_string),
+                                include_diff_stat: req.include_diff_stat
+                                    && pds.sync_policy != DataRepoSyncPolicy::ReadOnlyPull,
+                                base_sha: req
+                                    .data_base_sha
+                                    .clone()
+                                    .or_else(|| req.base_sha.clone()),
                             };
                             self.inspect_repo_git_status(&data_dir, &opts).await
                         }
@@ -5129,8 +5360,18 @@ impl GitWorkspaceService {
                                 .then(|| req.data_base_sha.clone().or_else(|| req.base_sha.clone()))
                                 .flatten()
                         });
+                    let is_read_only = repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull;
+                    let resolved_repo_tok = repo
+                        .credential_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("cred:"))
+                        .map(str::to_string);
                     let status = match sub_dir {
                         Some(ref sdir) if sdir.is_dir() => {
+                            let want_diff_now = req.include_diff_stat
+                                && !is_read_only
+                                && (base_sha.is_some() || req.data_base_shas.is_empty());
                             let opts = InspectRepoGitStatusOpts {
                                 workspace_id: safe_ws_id.clone(),
                                 scope: GitRepoScope::Data,
@@ -5139,21 +5380,44 @@ impl GitWorkspaceService {
                                 expected_branch: repo.effective_branch(),
                                 fallback_base_ref: Some(repo.base_ref.clone()),
                                 git_repo_url_for_auth: Some(repo.git_repo_url.clone()),
-                                scoped_git_token: repo.credential_ref.clone(),
-                                include_diff_stat: req.include_diff_stat,
-                                base_sha,
+                                scoped_git_token: resolved_repo_tok.clone(),
+                                include_diff_stat: want_diff_now,
+                                base_sha: base_sha.clone(),
                             };
-                            self.inspect_repo_git_status_for_repo(sdir, &opts, Some(&repo.repo_id))
-                                .await
+                            let mut st = self
+                                .inspect_repo_git_status_for_repo(sdir, &opts, Some(&repo.repo_id))
+                                .await;
+                            // If caller supplied `data_base_shas` omitting this repo, only gather diff_stat
+                            // if this repo actually has local uncommitted changes (never fall back to `git show HEAD`).
+                            if req.include_diff_stat
+                                && !is_read_only
+                                && !want_diff_now
+                                && (st.dirty_count > 0 || st.has_uncommitted_changes)
+                            {
+                                let diff_opts = InspectRepoGitStatusOpts {
+                                    refresh_remote: false,
+                                    force_refresh: false,
+                                    include_diff_stat: true,
+                                    ..opts
+                                };
+                                st.diff_stat_summary = self
+                                    .inspect_repo_git_status_for_repo(
+                                        sdir,
+                                        &diff_opts,
+                                        Some(&repo.repo_id),
+                                    )
+                                    .await
+                                    .diff_stat_summary;
+                            }
+                            st
                         }
                         _ => RepoGitStatus {
                             scope: GitRepoScope::Data,
                             enabled: true,
                             is_git_repo: false,
                             source: GitStatusSource::AgentLive,
-                            local_path: sub_dir.map(|p| {
-                                normalize_workspace_path(p).to_string_lossy().to_string()
-                            }),
+                            local_path: sub_dir
+                                .map(|p| normalize_workspace_path(p).to_string_lossy().to_string()),
                             branch: repo.effective_branch(),
                             detached_head: false,
                             head_sha: None,
@@ -5190,12 +5454,39 @@ impl GitWorkspaceService {
                     });
                 }
 
-                let agg_status = named_statuses
+                let mut agg_status = named_statuses
                     .iter()
                     .find(|n| n.role == DataRepoRole::Primary)
                     .or_else(|| named_statuses.first())
                     .map(|n| n.status.clone())
                     .unwrap_or_else(|| RepoGitStatus::disabled(GitRepoScope::Data));
+                let diff_sections: Vec<String> = named_statuses
+                    .iter()
+                    .filter(|nr| nr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                    .filter_map(|nr| {
+                        nr.status
+                            .diff_stat_summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|stat| format!("=== [{}] diff ===\n{}", nr.repo_id, stat))
+                    })
+                    .collect();
+                agg_status.diff_stat_summary = if diff_sections.is_empty() {
+                    None
+                } else {
+                    Some(Self::truncate_utf8_bytes_with_suffix(
+                        &diff_sections.join("\n\n"),
+                        4096,
+                        "\n... [truncated to 4096B budget]",
+                    ))
+                };
+                agg_status.dirty_count = named_statuses
+                    .iter()
+                    .filter(|nr| nr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                    .map(|nr| nr.status.dirty_count)
+                    .sum();
+                agg_status.has_uncommitted_changes = agg_status.dirty_count > 0;
                 Ok((agg_status, named_statuses))
             }
         };
@@ -5705,6 +5996,7 @@ impl GitWorkspaceService {
         let gitignore_path = dir.join(".gitignore");
         let required_lines = [
             ".taskflow/runtime_state.json",
+            ".taskflow/data_repos.json",
             ".taskflow/runtime_epoch",
             ".taskflow/runtime/",
             ".taskflow/runtime.staging/",
@@ -5739,6 +6031,7 @@ impl GitWorkspaceService {
     async fn ensure_git_info_exclude(dir: &Path) {
         let required_lines = [
             ".taskflow/runtime_state.json",
+            ".taskflow/data_repos.json",
             ".taskflow/runtime_epoch",
             ".taskflow/runtime/",
             ".taskflow/runtime.staging/",
@@ -5876,6 +6169,7 @@ impl GitWorkspaceService {
                     "--",
                     "tmp",
                     ".taskflow/runtime_state.json",
+                    ".taskflow/data_repos.json",
                     ".taskflow/runtime_epoch",
                     ".taskflow/runtime",
                     ".taskflow/runtime.staging",
@@ -6131,6 +6425,7 @@ impl GitWorkspaceService {
                 .into_iter()
                 .filter(|p| {
                     p != ".taskflow/runtime_state.json"
+                        && p != ".taskflow/data_repos.json"
                         && p != ".taskflow/runtime_epoch"
                         && !is_transient_taskflow_tmp(p)
                         && !is_taskflow_runtime_dir_path(p)
@@ -6776,8 +7071,9 @@ impl GitWorkspaceService {
                 }
             }
             if let Some(idx) = matched_repo_idx {
-                let repo_root: PathBuf =
-                    segs[..=idx].iter().fold(root_dir.to_path_buf(), |acc, s| acc.join(s));
+                let repo_root: PathBuf = segs[..=idx]
+                    .iter()
+                    .fold(root_dir.to_path_buf(), |acc, s| acc.join(s));
                 let sub_rel = segs[idx + 1..].join("/");
                 if !sub_rel.is_empty() {
                     grouped
@@ -6924,6 +7220,12 @@ impl GitWorkspaceService {
             }
             let name = item.file_name().to_string_lossy().to_string();
             if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            if scope == WorkspaceFileScope::Data
+                && clean_dir.is_empty()
+                && name.eq_ignore_ascii_case(".taskflow-data-repos.json")
+            {
                 continue;
             }
             let rel_path = if clean_dir.is_empty() {
@@ -7102,6 +7404,12 @@ impl GitWorkspaceService {
                 }
                 let name = item.file_name().to_string_lossy().to_string();
                 if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                if scope == WorkspaceFileScope::Data
+                    && rel_prefix.is_empty()
+                    && name.eq_ignore_ascii_case(".taskflow-data-repos.json")
+                {
                     continue;
                 }
                 let is_dir = ft.is_dir();
@@ -7382,6 +7690,12 @@ impl GitWorkspaceService {
                 if name.eq_ignore_ascii_case(".git") {
                     continue;
                 }
+                if scope == WorkspaceFileScope::Data
+                    && rel_prefix.is_empty()
+                    && name.eq_ignore_ascii_case(".taskflow-data-repos.json")
+                {
+                    continue;
+                }
                 let is_dir = ft.is_dir();
                 if skip_ephemeral_and_vendor
                     && is_dir
@@ -7424,6 +7738,22 @@ impl GitWorkspaceService {
                     continue;
                 }
                 dir_items.push((name, rel_path, item.path(), is_dir, zone, hidden));
+            }
+            if skip_ephemeral_and_vendor
+                && scope == WorkspaceFileScope::Data
+                && !dir_items.is_empty()
+            {
+                let rel_paths: Vec<String> = dir_items
+                    .iter()
+                    .map(|(_, rel_path, _, _, _, _)| rel_path.clone())
+                    .collect();
+                let mut ignored_set = HashSet::new();
+                for chunk in rel_paths.chunks(256) {
+                    ignored_set.extend(Self::detect_git_ignored_paths(&canon_root, chunk));
+                }
+                if !ignored_set.is_empty() {
+                    dir_items.retain(|(_, rel_path, _, _, _, _)| !ignored_set.contains(rel_path));
+                }
             }
             dir_items.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
 
@@ -9308,6 +9638,7 @@ mod tests {
             process_data_store: pds.clone(),
             message: Some("push check".into()),
             repo_id: None,
+            enforce_sync_policy: false,
         };
         let err_temp = svc.push_data_repo_now(&push_req).await.unwrap_err();
         assert!(matches!(err_temp, TaskFlowError::InvalidRequest(_)));
@@ -9373,6 +9704,7 @@ mod tests {
                 process_data_store: pds,
                 message: Some("unborn push".into()),
                 repo_id: None,
+                enforce_sync_policy: false,
             })
             .await
             .unwrap_err();
@@ -11438,17 +11770,29 @@ mod tests {
             workspace_root: agent_root.to_string_lossy().to_string(),
             ..Default::default()
         });
-        svc.run_git(tmp.path(), &[], &["init", "--bare", bare_api.to_str().unwrap()])
-            .await
-            .unwrap();
-        svc.run_git(tmp.path(), &[], &["init", "--bare", bare_lib.to_str().unwrap()])
-            .await
-            .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "--bare", bare_api.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "--bare", bare_lib.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
 
         // Seed `api` repo with `.gitignore` covering `target/`
-        svc.run_git(tmp.path(), &[], &["init", "-b", "main", seed_api.to_str().unwrap()])
-            .await
-            .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "-b", "main", seed_api.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
         svc.configure_git_repo_identity(&seed_api).await.unwrap();
         std::fs::write(seed_api.join(".gitignore"), "target/\n").unwrap();
         std::fs::write(seed_api.join("lib.rs"), "pub fn api_v1() {}\n").unwrap();
@@ -11465,9 +11809,13 @@ mod tests {
         .unwrap();
 
         // Seed `shared-lib` repo
-        svc.run_git(tmp.path(), &[], &["init", "-b", "main", seed_lib.to_str().unwrap()])
-            .await
-            .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "-b", "main", seed_lib.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
         svc.configure_git_repo_identity(&seed_lib).await.unwrap();
         std::fs::write(seed_lib.join("shared.rs"), "pub const V: u32 = 1;\n").unwrap();
         svc.run_git(&seed_lib, &[], &["add", "-A"]).await.unwrap();
@@ -11489,10 +11837,7 @@ mod tests {
                 DataRepoConfig {
                     repo_id: "api".into(),
                     mount_path: "services/api".into(),
-                    git_repo_url: format!(
-                        "{}#v26",
-                        bare_api.to_string_lossy()
-                    ),
+                    git_repo_url: format!("{}#v26", bare_api.to_string_lossy()),
                     base_ref: "main".into(),
                     sync_policy: DataRepoSyncPolicy::AutoCommitPush,
                     role: DataRepoRole::Primary,
@@ -11524,8 +11869,12 @@ mod tests {
         assert!(data_dir.join("services/api/lib.rs").exists());
         assert!(data_dir.join("libs/shared-lib/shared.rs").exists());
 
-        // Manifest `.taskflow-data-repos.json` exists without credential_ref plaintext.
-        let manifest_text = std::fs::read_to_string(data_dir.join(".taskflow-data-repos.json")).unwrap();
+        // Manifest `<ws_dir>/.taskflow/data_repos.json` exists without credential_ref plaintext,
+        // and legacy `.taskflow-data-repos.json` inside `$DATA` is removed.
+        let ws_dir = svc.workspace_dir("WS-MULTI-UNIT", None);
+        let manifest_text =
+            std::fs::read_to_string(ws_dir.join(".taskflow/data_repos.json")).unwrap();
+        assert!(!data_dir.join(".taskflow-data-repos.json").exists());
         assert!(!manifest_text.contains("cred:secret-token"));
         assert!(manifest_text.contains("services/api"));
         assert!(manifest_text.contains("libs/shared-lib"));
@@ -11545,7 +11894,7 @@ mod tests {
         assert!(ignored.contains("services/api/target/foo.bin"));
         assert!(!ignored.contains("libs/shared-lib/shared.rs"));
 
-        // Pushing ReadOnlyPull repo explicitly returns READ_ONLY_PULL_FORBIDS_PUSH
+        // Pushing ReadOnlyPull repo explicitly returns READ_ONLY_REPO_PUSH_FORBIDDEN
         let push_ro_err = svc
             .push_data_repo_now(&PushDataRepoRequest {
                 workspace_id: "WS-MULTI-UNIT".into(),
@@ -11555,13 +11904,14 @@ mod tests {
                 process_data_store: pds_local.clone(),
                 message: Some("should fail".into()),
                 repo_id: Some("shared-lib".into()),
+                enforce_sync_policy: false,
             })
             .await
             .unwrap_err();
         assert!(
             push_ro_err
                 .to_string()
-                .contains("READ_ONLY_PULL_FORBIDS_PUSH"),
+                .contains("READ_ONLY_REPO_PUSH_FORBIDDEN"),
             "unexpected error: {push_ro_err}"
         );
 
@@ -11657,5 +12007,437 @@ mod tests {
             taskflow_proto::DataStoreLayoutMode::MultiSubdir
         );
         assert_eq!(status_resp.data_repos.len(), 2);
+    }
+
+    #[test]
+    fn multi_repo_scoped_token_origin_isolation_and_cred_ref_filter() {
+        assert!(should_attach_scoped_token(
+            "origin",
+            Some("https://repo-a.internal:8443/org/api.git"),
+            Some("https://repo-a.internal:8443/org/other.git"),
+        ));
+        assert!(!should_attach_scoped_token(
+            "origin",
+            Some("https://repo-a.internal:8443/org/api.git"),
+            Some("https://repo-b.internal:8443/org/web.git"),
+        ));
+        assert!(!should_attach_scoped_token(
+            "origin",
+            Some("http://repo-a.internal:8443/org/api.git"),
+            Some("https://repo-a.internal:8443/org/api.git"),
+        ));
+
+        let mut cfg_cred = ProcessDataStoreConfig {
+            credential_ref: Some("  cred:my-secret-id  ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolved_pds_git_token(&cfg_cred), None);
+
+        cfg_cred.credential_ref = Some("  glpat-live-token-123 ".to_string());
+        assert_eq!(
+            resolved_pds_git_token(&cfg_cred),
+            Some("glpat-live-token-123")
+        );
+
+        cfg_cred.credential_ref = Some("   ".to_string());
+        assert_eq!(resolved_pds_git_token(&cfg_cred), None);
+    }
+
+    #[tokio::test]
+    async fn sync_data_repos_config_atomic_dirty_precheck_and_parent_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        let bare_api = tmp.path().join("api.git");
+        let seed_api = tmp.path().join("seed-api");
+        let bare_worker = tmp.path().join("worker.git");
+        let seed_worker = tmp.path().join("seed-worker");
+        std::fs::create_dir_all(&bare_api).unwrap();
+        std::fs::create_dir_all(&bare_worker).unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "--bare", bare_api.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "--bare", bare_worker.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+
+        for (seed, bare, file) in [
+            (&seed_api, &bare_api, "api.rs"),
+            (&seed_worker, &bare_worker, "worker.rs"),
+        ] {
+            svc.run_git(
+                tmp.path(),
+                &[],
+                &["init", "-b", "main", seed.to_str().unwrap()],
+            )
+            .await
+            .unwrap();
+            svc.configure_git_repo_identity(seed).await.unwrap();
+            std::fs::write(seed.join(file), "pub fn init() {}\n").unwrap();
+            svc.run_git(seed, &[], &["add", "-A"]).await.unwrap();
+            svc.run_git(seed, &[], &["commit", "-m", "init"])
+                .await
+                .unwrap();
+            svc.run_git(
+                seed,
+                &[],
+                &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+            )
+            .await
+            .unwrap();
+        }
+
+        let initial_pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "api".into(),
+                    mount_path: "services/api".into(),
+                    git_repo_url: bare_api.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "worker".into(),
+                    mount_path: "nested/sub/worker".into(),
+                    git_repo_url: bare_worker.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let out = svc
+            .checkout_data_repo("WS-ATOMIC-SYNC", None, &initial_pds, None, None, &[])
+            .await
+            .unwrap();
+        let data_dir = PathBuf::from(&out.active_data_dir);
+        assert!(data_dir.join("services/api/api.rs").exists());
+        assert!(data_dir.join("nested/sub/worker/worker.rs").exists());
+
+        // Make second repo dirty, then attempt removing BOTH repos without force_remove_dirty.
+        // Pre-check must fail before removing the first clean repo!
+        std::fs::write(
+            data_dir.join("nested/sub/worker/dirty.txt"),
+            "uncommitted\n",
+        )
+        .unwrap();
+        let kept_none = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "extra".into(),
+                mount_path: "extra".into(),
+                git_repo_url: bare_api.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fail_req = SyncDataRepoConfigRequest {
+            workspace_id: "WS-ATOMIC-SYNC".into(),
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: Some(kept_none.clone()),
+            force_remove_dirty: false,
+            removed_repo_mounts: vec![
+                ("api".into(), "services/api".into()),
+                ("worker".into(), "nested/sub/worker".into()),
+            ],
+        };
+        assert!(
+            svc.sync_data_repos_config(&fail_req, &data_dir, &kept_none)
+                .await
+                .is_err()
+        );
+        assert!(
+            data_dir.join("services/api/api.rs").exists(),
+            "first clean repo must remain untouched when second repo fails dirty precheck"
+        );
+
+        // Retry removing only `nested/sub/worker` with force_remove_dirty=true;
+        // empty intermediate parent dirs `nested/sub` and `nested` must be cleaned up inside data_dir.
+        let keep_api = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![initial_pds.repos[0].clone()],
+            ..Default::default()
+        };
+        let force_req = SyncDataRepoConfigRequest {
+            workspace_id: "WS-ATOMIC-SYNC".into(),
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: Some(keep_api.clone()),
+            force_remove_dirty: true,
+            removed_repo_mounts: vec![("worker".into(), "nested/sub/worker".into())],
+        };
+        svc.sync_data_repos_config(&force_req, &data_dir, &keep_api)
+            .await
+            .unwrap();
+        assert!(!data_dir.join("nested/sub/worker").exists());
+        assert!(!data_dir.join("nested/sub").exists());
+        assert!(!data_dir.join("nested").exists());
+        assert!(data_dir.exists());
+        assert!(data_dir.join("services/api/api.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn inspect_workspace_git_status_multi_repo_diff_stat_bounds_and_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        let make_bare_and_seed = |name: &str| {
+            let bare = tmp.path().join(format!("{name}.git"));
+            let seed = tmp.path().join(format!("seed-{name}"));
+            (bare, seed)
+        };
+        let (bare_a, seed_a) = make_bare_and_seed("a");
+        let (bare_b, seed_b) = make_bare_and_seed("b");
+        let (bare_c, seed_c) = make_bare_and_seed("c");
+        let (bare_ro, seed_ro) = make_bare_and_seed("ro");
+
+        let mut head_shas = Vec::new();
+        for (bare, seed, idx) in [
+            (&bare_a, &seed_a, 0usize),
+            (&bare_b, &seed_b, 1),
+            (&bare_c, &seed_c, 2),
+            (&bare_ro, &seed_ro, 3),
+        ] {
+            std::fs::create_dir_all(bare).unwrap();
+            svc.run_git(tmp.path(), &[], &["init", "--bare", bare.to_str().unwrap()])
+                .await
+                .unwrap();
+            svc.run_git(
+                tmp.path(),
+                &[],
+                &["init", "-b", "main", seed.to_str().unwrap()],
+            )
+            .await
+            .unwrap();
+            svc.configure_git_repo_identity(seed).await.unwrap();
+            std::fs::write(seed.join(format!("file_{idx}.txt")), "v1\n").unwrap();
+            svc.run_git(seed, &[], &["add", "-A"]).await.unwrap();
+            svc.run_git(seed, &[], &["commit", "-m", "init"])
+                .await
+                .unwrap();
+            svc.run_git(
+                seed,
+                &[],
+                &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+            )
+            .await
+            .unwrap();
+            head_shas.push(svc.read_head_sha(seed).await.unwrap());
+        }
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "repo-a".into(),
+                    mount_path: "repo-a".into(),
+                    git_repo_url: bare_a.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "repo-b".into(),
+                    mount_path: "repo-b".into(),
+                    git_repo_url: bare_b.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "repo-c".into(),
+                    mount_path: "repo-c".into(),
+                    git_repo_url: bare_c.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "ref-ro".into(),
+                    mount_path: "ref-ro".into(),
+                    git_repo_url: bare_ro.to_string_lossy().to_string(),
+                    base_ref: "main".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    role: DataRepoRole::Dependency,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let out = svc
+            .checkout_data_repo("WS-DIFF-STAT", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        let data_dir = PathBuf::from(&out.active_data_dir);
+        let ws_dir = svc.workspace_dir("WS-DIFF-STAT", None);
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+
+        // Advance repo-a and repo-b with huge filenames/changes so diff stat truncation can be checked;
+        // leave repo-c clean & omit it from `data_base_shas`; make ref-ro dirty.
+        for i in 0..80 {
+            let long_name = format!("very_long_segment_for_diff_budget_check_{i:02}_abcdefghij.rs");
+            std::fs::write(data_dir.join("repo-a").join(&long_name), "pub fn x() {}\n").unwrap();
+            std::fs::write(data_dir.join("repo-b").join(&long_name), "pub fn y() {}\n").unwrap();
+        }
+        std::fs::write(data_dir.join("ref-ro/ro_dirty.txt"), "dirty ro\n").unwrap();
+
+        let mut base_shas = BTreeMap::new();
+        base_shas.insert("repo-a".to_string(), head_shas[0].clone());
+        base_shas.insert("repo-b".to_string(), head_shas[1].clone());
+
+        let status = svc
+            .inspect_workspace_git_status(&AgentWorkspaceGitStatusRequest {
+                workspace_id: "WS-DIFF-STAT".into(),
+                work_dir: None,
+                scope: taskflow_proto::GitStatusScopeFilter::Data,
+                refresh_remote: false,
+                force: true,
+                workspace_git_repo_url: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                workspace_scoped_git_token: None,
+                process_data_store: Some(pds),
+                data_expected_branch: None,
+                include_diff_stat: true,
+                base_sha: None,
+                workspace_base_sha: None,
+                data_base_sha: None,
+                repo_id: None,
+                data_base_shas: base_shas,
+            })
+            .await
+            .unwrap();
+
+        // Writable dirty_count = 80 (repo-a) + 80 (repo-b) = 160; ref-ro's dirty file excluded.
+        assert_eq!(status.data_repo.dirty_count, 160);
+        let ro_entry = status
+            .data_repos
+            .iter()
+            .find(|r| r.repo_id == "ref-ro")
+            .unwrap();
+        assert!(ro_entry.status.diff_stat_summary.is_none());
+        let c_entry = status
+            .data_repos
+            .iter()
+            .find(|r| r.repo_id == "repo-c")
+            .unwrap();
+        assert!(c_entry.status.diff_stat_summary.is_none());
+
+        let agg = status.data_repo.diff_stat_summary.as_deref().unwrap();
+        assert!(
+            agg.len() <= 4096,
+            "aggregated diff len {} > 4096",
+            agg.len()
+        );
+        assert!(agg.contains("=== [repo-a] diff ==="));
+    }
+
+    #[tokio::test]
+    async fn list_scoped_dir_recursive_live_respects_subrepo_gitignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let bare = tmp.path().join("api.git");
+        let seed = tmp.path().join("seed-api");
+        std::fs::create_dir_all(&bare).unwrap();
+        svc.run_git(tmp.path(), &[], &["init", "--bare", bare.to_str().unwrap()])
+            .await
+            .unwrap();
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &["init", "-b", "main", seed.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        std::fs::write(seed.join(".gitignore"), "generated_out/\n*.ignored\n").unwrap();
+        std::fs::create_dir_all(seed.join("src")).unwrap();
+        std::fs::write(seed.join("src/main.rs"), "fn main() {}\n").unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &seed,
+            &[],
+            &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        )
+        .await
+        .unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "api".into(),
+                mount_path: "services/api".into(),
+                git_repo_url: bare.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                role: DataRepoRole::Primary,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = svc
+            .checkout_data_repo("WS-REC-IGNORE", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        let data_dir = PathBuf::from(&out.active_data_dir);
+        std::fs::create_dir_all(data_dir.join("services/api/generated_out")).unwrap();
+        std::fs::write(
+            data_dir.join("services/api/generated_out/secret.txt"),
+            "ignored dir",
+        )
+        .unwrap();
+        std::fs::write(data_dir.join("services/api/foo.ignored"), "ignored file").unwrap();
+
+        let (_, _, entries, _) = svc
+            .list_scoped_dir_recursive_live(
+                "WS-REC-IGNORE",
+                None,
+                WorkspaceFileScope::Data,
+                None,
+                false,
+                true,
+                200,
+            )
+            .unwrap();
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"services/api/src/main.rs"));
+        assert!(!paths.iter().any(|p| p.contains("generated_out")));
+        assert!(!paths.iter().any(|p| p.ends_with("foo.ignored")));
     }
 }

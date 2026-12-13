@@ -7933,3 +7933,411 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test]
+async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let root_a = tmp.path().join("node-a-data");
+    let root_b = tmp.path().join("node-b-data");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} in {:?} failed: {}",
+            args,
+            dir,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let init_bare = |name: &str, fname: &str, body: &str| -> String {
+        let bare = tmp.path().join(format!("{name}.git"));
+        let seed = tmp.path().join(format!("seed-{name}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&seed, &["init", "-b", "main"]);
+        run_git(&seed, &["config", "user.name", "Seed Bot"]);
+        run_git(&seed, &["config", "user.email", "seed@local"]);
+        let url = format!("file://{}", bare.to_string_lossy());
+        run_git(&seed, &["remote", "add", "origin", &url]);
+        std::fs::write(seed.join(fname), body).unwrap();
+        run_git(&seed, &["add", "-A"]);
+        run_git(&seed, &["commit", "-m", &format!("init {name}")]);
+        run_git(&seed, &["push", "-u", "origin", "main"]);
+        url
+    };
+
+    let url_req = init_bare("reqclean", "req.txt", "req-v1\n");
+    let url_dep = init_bare("dep-ro", "dep.txt", "dep-v1\n");
+
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, None, Some("e2e-multi-mig-cls")).await;
+    let extra_a = format!(
+        "[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 10\nmin_free_mb = 1\n",
+        toml_path(&root_a),
+    );
+    let extra_b = format!(
+        "[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 10\nmin_free_mb = 1\n",
+        toml_path(&root_b),
+    );
+    let (agent_a, _) = start_agent_with_options(
+        "node-a",
+        &tmp.path().join("agent-a"),
+        &tmp.path().join("scratch-a"),
+        &ctrl_url,
+        Some("e2e-multi-mig-cls"),
+        false,
+        "",
+        &extra_a,
+    )
+    .await;
+    let (agent_b, _) = start_agent_with_options(
+        "node-b",
+        &tmp.path().join("agent-b"),
+        &tmp.path().join("scratch-b"),
+        &ctrl_url,
+        Some("e2e-multi-mig-cls"),
+        false,
+        "",
+        &extra_b,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, None, &["node-a", "node-b"]).await;
+
+    let (ws, _task, _item) =
+        create_ws_with_single_item(
+            &client,
+            &ctrl_url,
+            None,
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Multi Repo PAUSED Quiesce E2E".into(),
+                owner_group: "qa".into(),
+                common_goal:
+                    "Verify REQUIRE_CLEAN_AND_PUSH gate and READ_ONLY_PULL skip during migration"
+                        .into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("multi-mig-proj".into()),
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+                    repos: vec![
+                        taskflow_proto::DataRepoConfig {
+                            repo_id: "reqclean".into(),
+                            mount_path: "services/reqclean".into(),
+                            git_repo_url: url_req.clone(),
+                            base_ref: "main".into(),
+                            work_branch: Some("main".into()),
+                            sync_policy: DataRepoSyncPolicy::RequireCleanAndPush,
+                            ..Default::default()
+                        },
+                        taskflow_proto::DataRepoConfig {
+                            repo_id: "dep-ro".into(),
+                            mount_path: "libs/dep-ro".into(),
+                            git_repo_url: url_dep.clone(),
+                            base_ref: "main".into(),
+                            work_branch: Some("main".into()),
+                            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Long Sleep".into(),
+                exec_type: "PTY".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "sleep 30".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await;
+
+    let mig_init: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind node-a".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, None, &mig_init.order_id).await;
+
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Start,
+            expected_version: None,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("pause before multi-repo migrate".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut paused_ws = None;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Paused {
+            paused_ws = Some(d.workspace);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let paused_ws = paused_ws.expect("workspace should become Paused");
+    let data_dir_a = std::path::PathBuf::from(
+        paused_ws
+            .active_data_dir
+            .expect("active_data_dir on node-a"),
+    );
+
+    // Case A: Dirty REQUIRE_CLEAN_AND_PUSH must roll back BEFORE GC_SOURCE!
+    let dirty_path_a = data_dir_a.join("services/reqclean/dirty_uncommitted.txt");
+    std::fs::write(&dirty_path_a, b"uncommitted change\n").unwrap();
+
+    let mig_dirty: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "dirty reqclean should rollback".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut dirty_ord = None;
+    for _ in 0..100 {
+        let ord = client
+            .get(format!("{ctrl_url}/api/v1/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<MigrationOrder>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.order_id == mig_dirty.order_id)
+            .unwrap();
+        if matches!(
+            ord.phase,
+            MigrationPhase::RolledBack | MigrationPhase::Failed | MigrationPhase::Succeeded
+        ) {
+            dirty_ord = Some(ord);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let dirty_ord = dirty_ord.expect("dirty migration should finish");
+    assert_eq!(
+        dirty_ord.phase,
+        MigrationPhase::RolledBack,
+        "expected RolledBack, got: {dirty_ord:?}"
+    );
+    assert!(
+        dirty_path_a.exists(),
+        "dirty source repo must NOT be garbage collected after rollback"
+    );
+    let det_after_rb: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        det_after_rb.workspace.assigned_node_id.as_deref(),
+        Some("node-a")
+    );
+    assert_eq!(det_after_rb.workspace.status, WorkspaceStatus::Paused);
+
+    // Case B: Clean committed reqclean (unpushed yet) + dirty dep-ro (READ_ONLY_PULL) must succeed,
+    // seal exact reqclean SHA, skip dep-ro push, and reproduce reqclean SHA on node-b.
+    std::fs::remove_file(&dirty_path_a).unwrap();
+    let req_dir_a = data_dir_a.join("services/reqclean");
+    run_git(&req_dir_a, &["config", "user.name", "Worker A"]);
+    run_git(&req_dir_a, &["config", "user.email", "worker-a@local"]);
+    std::fs::write(req_dir_a.join("req_v2.txt"), b"req-v2-clean\n").unwrap();
+    run_git(&req_dir_a, &["add", "-A"]);
+    run_git(&req_dir_a, &["commit", "-m", "feat req v2"]);
+    let expected_req_sha = run_git(&req_dir_a, &["rev-parse", "HEAD"]);
+
+    std::fs::write(
+        data_dir_a.join("libs/dep-ro/ro_dirty.txt"),
+        b"ro local scratch\n",
+    )
+    .unwrap();
+
+    let mig_ok: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "clean reqclean + dirty read-only dep".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ok_ord = wait_migration_succeeded(&client, &ctrl_url, None, &mig_ok.order_id).await;
+    let sealed_req = ok_ord
+        .sealed_data_repos
+        .iter()
+        .find(|r| r.repo_id == "reqclean")
+        .expect("missing reqclean in sealed_data_repos");
+    assert_eq!(
+        sealed_req.commit_sha.as_deref(),
+        Some(expected_req_sha.as_str())
+    );
+    assert!(!sealed_req.skipped_read_only);
+    let sealed_ro = ok_ord
+        .sealed_data_repos
+        .iter()
+        .find(|r| r.repo_id == "dep-ro")
+        .expect("missing dep-ro in sealed_data_repos");
+    assert!(
+        sealed_ro.skipped_read_only,
+        "dep-ro must be marked skipped_read_only"
+    );
+
+    let det_b: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_b.workspace.assigned_node_id.as_deref(), Some("node-b"));
+    let data_dir_b = std::path::PathBuf::from(
+        det_b
+            .workspace
+            .active_data_dir
+            .expect("active_data_dir on node-b"),
+    );
+    assert_eq!(
+        run_git(
+            &data_dir_b.join("services/reqclean"),
+            &["rev-parse", "HEAD"]
+        ),
+        expected_req_sha
+    );
+    assert!(data_dir_b.join("services/reqclean/req_v2.txt").exists());
+    assert!(data_dir_b.join("libs/dep-ro/dep.txt").exists());
+    assert!(!data_dir_b.join("libs/dep-ro/ro_dirty.txt").exists());
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

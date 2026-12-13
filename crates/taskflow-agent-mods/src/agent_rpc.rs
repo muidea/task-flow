@@ -59,7 +59,7 @@ use taskflow_proto::{
     WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
-    WorkspaceTmpStatsResponse, normalize_and_validate_work_dir,
+    WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
@@ -1049,9 +1049,104 @@ async fn get_workspace_files_tree(
         }));
     }
 
+    let mut effective_dir_q = q.dir.clone();
+    let resolve_data_manifest_path = |data_root: &std::path::Path| -> PathBuf {
+        if let Ok(git) = s.git_handle.acquire() {
+            let ws_dir = git
+                .resolve_existing_workspace_dir(&ws_id, safe_work_dir.as_deref())
+                .unwrap_or_else(|_| git.workspace_dir(&ws_id, safe_work_dir.as_deref()));
+            let ws_manifest = ws_dir.join(".taskflow/data_repos.json");
+            if ws_manifest.is_file() {
+                return ws_manifest;
+            }
+        }
+        data_root.join(".taskflow-data-repos.json")
+    };
+    #[derive(Deserialize)]
+    struct ContainerRepoManifest {
+        #[serde(default)]
+        repos: Vec<ContainerRepoEntry>,
+    }
+    #[derive(Deserialize)]
+    struct ContainerRepoEntry {
+        repo_id: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        mount_path: String,
+        #[serde(default)]
+        git_repo_url: String,
+        #[serde(default)]
+        sync_policy: DataRepoSyncPolicy,
+        #[serde(default)]
+        role: DataRepoRole,
+    }
+
+    if q.scope == WorkspaceFileScope::Data
+        && let Some(raw_rid) = q
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let data_root = {
+            let git = s
+                .git_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            git.resolve_existing_data_dir(&ws_id, safe_work_dir.as_deref())?
+        };
+        let manifest_path = resolve_data_manifest_path(&data_root);
+        let manifest_bytes = tokio::fs::read(&manifest_path).await.map_err(|_| {
+            TaskFlowError::NotFound(format!(
+                "multi-repo manifest unavailable for repo_id '{raw_rid}' in workspace '{ws_id}'"
+            ))
+        })?;
+        let manifest =
+            serde_json::from_slice::<ContainerRepoManifest>(&manifest_bytes).map_err(|e| {
+                TaskFlowError::Internal(format!("parse multi-repo manifest failed: {e}"))
+            })?;
+        let Some(entry) = manifest
+            .repos
+            .iter()
+            .find(|r| r.repo_id.eq_ignore_ascii_case(raw_rid))
+        else {
+            return Err(TaskFlowError::NotFound(format!(
+                "repo_id '{raw_rid}' not found in workspace '{ws_id}'"
+            ))
+            .into());
+        };
+        let (clean_mount, _) = GitWorkspaceService::resolve_safe_subrepo_dir(
+            &data_root,
+            &entry.mount_path,
+            "repo_id",
+        )?;
+        let req_clean_dir = normalize_and_validate_dir_path(q.dir.as_deref())
+            .map_err(TaskFlowError::InvalidRequest)?;
+        let scoped_dir =
+            if req_clean_dir.is_empty() || req_clean_dir.eq_ignore_ascii_case(&clean_mount) {
+                clean_mount
+            } else if req_clean_dir
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", clean_mount.to_ascii_lowercase()))
+            {
+                let rest = &req_clean_dir[clean_mount.len() + 1..];
+                format!("{clean_mount}/{rest}")
+            } else {
+                format!("{clean_mount}/{req_clean_dir}")
+            };
+        let validated_scoped = normalize_and_validate_dir_path(Some(&scoped_dir))
+            .map_err(TaskFlowError::InvalidRequest)?;
+        let _ = GitWorkspaceService::resolve_safe_subrepo_dir(
+            &data_root,
+            &validated_scoped,
+            "scoped dir",
+        )?;
+        effective_dir_q = Some(validated_scoped);
+    }
+
     if q.recursive == Some(true) {
         let scope = q.scope;
-        let dir_q = q.dir.clone();
+        let dir_q = effective_dir_q.clone();
         let skip_ephemeral_and_vendor = q.hide_ignored.unwrap_or(scope == WorkspaceFileScope::Data);
         let bounded_limit = q.limit.unwrap_or(500).clamp(1, 5000);
         let (root_dir, clean_dir, entries, truncated) = tokio::task::spawn_blocking(move || {
@@ -1095,7 +1190,7 @@ async fn get_workspace_files_tree(
     }
 
     let scope = q.scope;
-    let dir_q = q.dir.clone();
+    let dir_q = effective_dir_q;
     let hide_ignored = q.hide_ignored.unwrap_or(scope == WorkspaceFileScope::Data);
     let limit = q.limit.unwrap_or(200);
     let offset = q.offset.unwrap_or(0);
@@ -1121,25 +1216,7 @@ async fn get_workspace_files_tree(
         if scope == WorkspaceFileScope::Data && listing.dir.is_empty() && offset == 0 {
             if let Ok(git) = s.git_handle.acquire() {
                 let root = listing.root_display_path.clone();
-                let manifest_path = root.join(".taskflow-data-repos.json");
-                #[derive(Deserialize)]
-                struct ContainerRepoManifest {
-                    #[serde(default)]
-                    repos: Vec<ContainerRepoEntry>,
-                }
-                #[derive(Deserialize)]
-                struct ContainerRepoEntry {
-                    repo_id: String,
-                    #[serde(default)]
-                    display_name: Option<String>,
-                    mount_path: String,
-                    #[serde(default)]
-                    git_repo_url: String,
-                    #[serde(default)]
-                    sync_policy: DataRepoSyncPolicy,
-                    #[serde(default)]
-                    role: DataRepoRole,
-                }
+                let manifest_path = resolve_data_manifest_path(&root);
                 if let Ok(bytes) = tokio::fs::read(&manifest_path).await
                     && let Ok(manifest) = serde_json::from_slice::<ContainerRepoManifest>(&bytes)
                 {
@@ -1386,7 +1463,12 @@ async fn post_push_data_repo(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
-    let lane_key = match req.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let lane_key = match req
+        .repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(rid) => format!("data-repo:{ws_id}:{}", rid.to_ascii_lowercase()),
         None => format!("data-repo:{ws_id}"),
     };
@@ -1419,7 +1501,12 @@ async fn post_refresh_data_repo(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
-    let lane_key = match req.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let lane_key = match req
+        .repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(rid) => format!("data-repo:{ws_id}:{}", rid.to_ascii_lowercase()),
         None => format!("data-repo:{ws_id}"),
     };

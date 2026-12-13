@@ -710,7 +710,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
     std::fs::create_dir_all(&agent_ws_root).unwrap();
     std::fs::create_dir_all(&agent_scratch).unwrap();
 
-    let init_bare = |name: &str, fname: &str, body: &str| -> (std::path::PathBuf, std::path::PathBuf, String, String) {
+    let init_bare = |name: &str,
+                     fname: &str,
+                     body: &str|
+     -> (std::path::PathBuf, std::path::PathBuf, String, String) {
         let bare = tmp.path().join(format!("{name}.git"));
         let seed = tmp.path().join(format!("seed-{name}"));
         std::fs::create_dir_all(&bare).unwrap();
@@ -731,7 +734,8 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
 
     let (_bare_api, _seed_api, url_api, _sha_api) = init_bare("api", "api.rs", "pub fn v1() {}\n");
     let (_bare_ext, _seed_ext, url_ext, _sha_ext) = init_bare("extra", "extra.txt", "extra\n");
-    let (_bare_lib, seed_lib, url_lib, _sha_lib) = init_bare("shared-lib", "lib.rs", "pub const V: u32 = 1;\n");
+    let (_bare_lib, seed_lib, url_lib, _sha_lib) =
+        init_bare("shared-lib", "lib.rs", "pub const V: u32 = 1;\n");
 
     let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-v26-e2e")).await;
     let (agent_handle, _agent_ep) = start_agent(
@@ -786,18 +790,37 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .send()
         .await
         .unwrap();
-    assert!(ws_resp.status().is_success(), "create ws failed: {:?}", ws_resp.text().await);
+    assert!(
+        ws_resp.status().is_success(),
+        "create ws failed: {:?}",
+        ws_resp.text().await
+    );
     let ws: Workspace = ws_resp.json().await.unwrap();
     let pds_created = ws.process_data_store.as_ref().unwrap();
-    assert_eq!(pds_created.layout_mode, taskflow_proto::DataStoreLayoutMode::MultiSubdir);
+    assert_eq!(
+        pds_created.layout_mode,
+        taskflow_proto::DataStoreLayoutMode::MultiSubdir
+    );
     assert_eq!(pds_created.repos.len(), 3);
-    assert_eq!(pds_created.repos[0].role, taskflow_proto::DataRepoRole::Primary);
-    assert_eq!(pds_created.repos[1].role, taskflow_proto::DataRepoRole::Component);
-    assert_eq!(pds_created.repos[2].role, taskflow_proto::DataRepoRole::Dependency);
+    assert_eq!(
+        pds_created.repos[0].role,
+        taskflow_proto::DataRepoRole::Primary
+    );
+    assert_eq!(
+        pds_created.repos[1].role,
+        taskflow_proto::DataRepoRole::Component
+    );
+    assert_eq!(
+        pds_created.repos[2].role,
+        taskflow_proto::DataRepoRole::Dependency
+    );
 
     // 2. C1: Switching layout_mode to SINGLE_ROOT -> 409 LAYOUT_MODE_IMMUTABLE
     let switch_res = client
-        .patch(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .patch(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
         .json(&json!({
             "process_data_store": {
                 "enabled": true,
@@ -810,11 +833,20 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     assert_eq!(switch_res.status(), reqwest::StatusCode::CONFLICT);
-    assert!(switch_res.text().await.unwrap().contains("LAYOUT_MODE_IMMUTABLE"));
+    assert!(
+        switch_res
+            .text()
+            .await
+            .unwrap()
+            .contains("LAYOUT_MODE_IMMUTABLE")
+    );
 
     // 3. Migrate to node-v26-a -> Succeeded
     let mig_order: MigrationOrder = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/migrate", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
         .json(&MigrateWorkspaceRequest {
             target_node_id: Some("node-v26-a".to_string()),
             mode: MigrationMode::ColdTakeover,
@@ -829,18 +861,29 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     let done = wait_migration_done(&client, &control_url, &mig_order.order_id).await;
-    assert_eq!(done.phase, MigrationPhase::Succeeded, "mig err: {:?}", done.error_detail);
+    assert_eq!(
+        done.phase,
+        MigrationPhase::Succeeded,
+        "mig err: {:?}",
+        done.error_detail
+    );
 
     // 4. Verify multi-repo GET /git-status
     let gs: WorkspaceGitStatusResponse = client
-        .get(format!("{control_url}/api/v1/workspaces/{}/git-status", ws.workspace_id))
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-status",
+            ws.workspace_id
+        ))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(gs.layout_mode, taskflow_proto::DataStoreLayoutMode::MultiSubdir);
+    assert_eq!(
+        gs.layout_mode,
+        taskflow_proto::DataStoreLayoutMode::MultiSubdir
+    );
     assert_eq!(gs.data_repos.len(), 3);
     let data_root = Path::new(gs.data_repo.local_path.as_deref().unwrap())
         .parent()
@@ -859,36 +902,67 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         ]
     });
     let guard_res = client
-        .patch(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .patch(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
         .json(&json!({ "process_data_store": two_repos_patch }))
         .send()
         .await
         .unwrap();
     assert_eq!(guard_res.status(), reqwest::StatusCode::CONFLICT);
-    assert!(guard_res.text().await.unwrap().contains("DIRTY_REPO_REMOVAL_GUARD"));
+    assert!(
+        guard_res
+            .text()
+            .await
+            .unwrap()
+            .contains("DIRTY_REPO_REMOVAL_GUARD")
+    );
 
     let force_res = client
-        .patch(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .patch(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
         .json(&json!({ "process_data_store": two_repos_patch, "force_remove_dirty": true }))
         .send()
         .await
         .unwrap();
-    assert!(force_res.status().is_success(), "force patch failed: {:?}", force_res.text().await);
-    assert!(!data_root.join("services/extra").exists(), "removed subrepo mount directory should be cleaned up");
+    assert!(
+        force_res.status().is_success(),
+        "force patch failed: {:?}",
+        force_res.text().await
+    );
+    assert!(
+        !data_root.join("services/extra").exists(),
+        "removed subrepo mount directory should be cleaned up"
+    );
 
     // 6. C2 ReadOnlyPull push rejected; writable `api` push succeeds; targeted refresh on `shared-lib` fast-forwards
     let push_ro = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/data-repo/push", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/data-repo/push",
+            ws.workspace_id
+        ))
         .json(&json!({ "repo_id": "shared-lib" }))
         .send()
         .await
         .unwrap();
     assert_eq!(push_ro.status(), reqwest::StatusCode::BAD_REQUEST);
-    assert!(push_ro.text().await.unwrap().contains("READ_ONLY_PULL_FORBIDS_PUSH"));
+    assert!(
+        push_ro
+            .text()
+            .await
+            .unwrap()
+            .contains("READ_ONLY_REPO_PUSH_FORBIDDEN")
+    );
 
     std::fs::write(data_root.join("services/api/api.rs"), "pub fn v2() {}\n").unwrap();
     let push_api: PushDataRepoResponse = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/data-repo/push", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/data-repo/push",
+            ws.workspace_id
+        ))
         .json(&json!({ "repo_id": "api", "message": "api v2" }))
         .send()
         .await
@@ -914,7 +988,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
     let lib_v2_sha = run_git_sync(&seed_lib, &["rev-parse", "HEAD"]);
 
     let ref_lib: taskflow_proto::RefreshDataRepoResponse = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/data-repo/refresh", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/data-repo/refresh",
+            ws.workspace_id
+        ))
         .json(&json!({ "repo_id": "shared-lib" }))
         .send()
         .await
@@ -930,7 +1007,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
     // 7. Harvest audit excludes READ_ONLY_PULL dirty tree -> remains OK when writable `api` is clean
     std::fs::write(data_root.join("libs/shared-lib/lib.rs"), "local ro edit\n").unwrap();
     let audit_val: serde_json::Value = client
-        .get(format!("{control_url}/api/v1/workspaces/{}/harvest-audit?refresh=true", ws.workspace_id))
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
         .send()
         .await
         .unwrap()
@@ -945,7 +1025,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .iter()
         .find(|c| c["key"] == "data_repo_anchor_parity")
         .unwrap();
-    assert_eq!(data_parity_chk["status"], "OK", "unexpected parity check: {data_parity_chk}");
+    assert_eq!(
+        data_parity_chk["status"], "OK",
+        "unexpected parity check: {data_parity_chk}"
+    );
 
     // 8. sync-delivery-state with commit_shas persists delivered_commits & flushes DRAFT.md cleanly
     let drf_created: serde_json::Value = client
@@ -975,7 +1058,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     let sync_deliv: serde_json::Value = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/sync-delivery-state", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
         .json(&json!({
             "draft_ids": [draft_id],
             "commit_shas": { "api": api_v2_sha }
@@ -1006,8 +1092,285 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     let md_text = draft_md["content"].as_str().unwrap();
-    assert!(md_text.contains("- 数据仓库分支 / Commit："), "missing anchor line in DRAFT.md:\n{md_text}");
-    assert!(md_text.contains(&format!("api={api_v2_sha}")), "missing api sha in DRAFT.md:\n{md_text}");
+    assert!(
+        md_text.contains("- 数据仓库分支 / Commit："),
+        "missing anchor line in DRAFT.md:\n{md_text}"
+    );
+    assert!(
+        md_text.contains(&format!("api={api_v2_sha}")),
+        "missing api sha in DRAFT.md:\n{md_text}"
+    );
+
+    // 8b. Verify ?repo_id= scoping (including 404 on unknown repo), subsession focus_repos
+    //     validation + BRIEF.md injection, PATCH enabled:true->false dirty guard, and
+    //     recovery-context credential isolation for unassigned nodes.
+    let scoped_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("repo_id", "api"), ("source", "live")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        scoped_tree.entries.iter().any(|e| e.name == "api.rs"),
+        "expected api.rs when repo_id=api, got: {:?}",
+        scoped_tree.entries
+    );
+    assert!(
+        !scoped_tree
+            .entries
+            .iter()
+            .any(|e| e.name == "lib.rs" || e.name == "shared-lib" || e.name == "libs"),
+        "repo_id=api listing must not include sibling repos: {:?}",
+        scoped_tree.entries
+    );
+
+    let bogus_tree_res = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "nonexistent"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bogus_tree_res.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let bad_sub_res = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .json(&json!({
+            "title": "Bad Focus Repo",
+            "goal": "Validate unknown focus_repos rejection",
+            "prompt": "Should fail validation",
+            "focus_repos": ["nonexistent-repo"],
+            "trigger_immediately": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sub_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let good_sub: taskflow_proto::CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .json(&json!({
+            "title": "API Focus",
+            "goal": "Update services/api only",
+            "prompt": "Implement endpoint validation in api",
+            "focus_repos": ["api"],
+            "trigger_immediately": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(good_sub.subsession.focus_repos, vec!["api".to_string()]);
+    let brief_val: serde_json::Value = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "workspace"),
+            ("path", good_sub.brief_path.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let brief_text = brief_val["content"].as_str().unwrap_or("");
+    assert!(
+        brief_text.contains("- 聚焦子仓 (focus_repos)：api"),
+        "missing focus_repos line in BRIEF.md:\n{brief_text}"
+    );
+    assert!(
+        brief_text.contains("READ_ONLY_PULL") && brief_text.contains("shared-lib"),
+        "missing read-only boundary line in BRIEF.md:\n{brief_text}"
+    );
+    let _ = client
+        .post(format!(
+            "{control_url}/api/v1/items/{}/actions",
+            good_sub.subsession.item_id
+        ))
+        .json(&json!({ "action": "SKIP" }))
+        .send()
+        .await;
+
+    std::fs::write(
+        data_root.join("services/api/dirty_disable.txt"),
+        "unsaved\n",
+    )
+    .unwrap();
+    let det_dirty_guard: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut pds_disable_api = det_dirty_guard.workspace.process_data_store.unwrap();
+    for r in &mut pds_disable_api.repos {
+        if r.repo_id == "api" {
+            r.enabled = false;
+        }
+    }
+    let disable_dirty_res = client
+        .patch(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .json(&json!({ "process_data_store": pds_disable_api }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        disable_dirty_res.status(),
+        reqwest::StatusCode::CONFLICT,
+        "disabling dirty sub-repo must fail with 409"
+    );
+    let disable_dirty_body = disable_dirty_res.text().await.unwrap();
+    assert!(
+        disable_dirty_body.contains("DIRTY_REPO_REMOVAL_GUARD"),
+        "expected DIRTY_REPO_REMOVAL_GUARD, got: {disable_dirty_body}"
+    );
+    std::fs::remove_file(data_root.join("services/api/dirty_disable.txt")).unwrap();
+
+    client
+        .post(format!("{control_url}/api/v1/credentials"))
+        .json(&taskflow_proto::CreateCredentialRequest {
+            credential_id: Some("CRED-V26-PDS".into()),
+            name: "V26 PDS Secret".into(),
+            owner_group: "default".into(),
+            tags: vec![],
+            description: "".into(),
+            payload: taskflow_proto::CredentialSecretPayload::ApiToken {
+                token: "secret-v26-pds-tok-9999".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let det_before_cred: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut pds_with_cred = det_before_cred.workspace.process_data_store.unwrap();
+    pds_with_cred.credential_ref = Some("cred:CRED-V26-PDS".into());
+    client
+        .patch(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .json(&json!({ "process_data_store": pds_with_cred }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let rc_unassigned: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{control_url}/internal/v1/workspaces/{}/recovery-context",
+            ws.workspace_id
+        ))
+        .query(&[("node_id", "unassigned-node")])
+        .header("X-TaskFlow-Cluster-Token", "cls-v26-e2e")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rc_unassigned.scoped_git_token.is_none());
+    assert!(rc_unassigned.orchestrator_token.is_none());
+    let rc_unassigned_pds = rc_unassigned.process_data_store.unwrap();
+    assert!(
+        rc_unassigned_pds.credential_ref.is_none(),
+        "MULTI_SUBDIR normalizes container credential_ref onto each repo"
+    );
+    assert!(!rc_unassigned_pds.repos.is_empty());
+    assert!(
+        rc_unassigned_pds
+            .repos
+            .iter()
+            .all(|r| r.credential_ref.as_deref() == Some("cred:CRED-V26-PDS")),
+        "unassigned node must NOT receive decrypted secrets: {:?}",
+        rc_unassigned_pds.repos
+    );
+
+    let rc_assigned: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{control_url}/internal/v1/workspaces/{}/recovery-context",
+            ws.workspace_id
+        ))
+        .query(&[("node_id", "node-v26-a")])
+        .header("X-TaskFlow-Cluster-Token", "cls-v26-e2e")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rc_assigned.scoped_git_token.is_some());
+    assert!(rc_assigned.orchestrator_token.is_some());
+    let rc_assigned_pds = rc_assigned.process_data_store.unwrap();
+    assert!(rc_assigned_pds.credential_ref.is_none());
+    assert!(
+        rc_assigned_pds
+            .repos
+            .iter()
+            .all(|r| r.credential_ref.as_deref()
+                == Some("__HDR__:Authorization: Bearer secret-v26-pds-tok-9999"))
+    );
 
     // 9. Skip the dispatched draft item, create PTY_CONSOLE `sleep 25` item & start -> verify ACTIVE blocks topology edit (409 TOPOLOGY_LOCKED_WHILE_ACTIVE), then pause
     if let Some(dispatched_iid) = disp_val
@@ -1016,13 +1379,18 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .or_else(|| disp_val["dispatched_item_id"].as_str())
     {
         let _ = client
-            .post(format!("{control_url}/api/v1/items/{dispatched_iid}/actions"))
+            .post(format!(
+                "{control_url}/api/v1/items/{dispatched_iid}/actions"
+            ))
             .json(&json!({ "action": "SKIP" }))
             .send()
             .await;
     } else {
         let det: taskflow_proto::WorkspaceDetailResponse = client
-            .get(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}",
+                ws.workspace_id
+            ))
             .send()
             .await
             .unwrap()
@@ -1038,7 +1406,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         }
     }
     let task_val: serde_json::Value = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/tasks", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
         .json(&json!({ "name": "hold active" }))
         .send()
         .await
@@ -1050,7 +1421,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .unwrap();
     let task_id = task_val["task_id"].as_str().unwrap().to_string();
     let sleep_item_val: serde_json::Value = client
-        .post(format!("{control_url}/api/v1/workspaces/{}/tasks/{task_id}/items", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/tasks/{task_id}/items",
+            ws.workspace_id
+        ))
         .json(&json!({
             "name": "sleep hold",
             "driver_mode": "PTY_CONSOLE",
@@ -1066,7 +1440,9 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .unwrap();
     let sleep_item_id = sleep_item_val["item_id"].as_str().unwrap().to_string();
     client
-        .post(format!("{control_url}/api/v1/items/{sleep_item_id}/actions"))
+        .post(format!(
+            "{control_url}/api/v1/items/{sleep_item_id}/actions"
+        ))
         .json(&json!({ "action": "START" }))
         .send()
         .await
@@ -1076,7 +1452,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
 
     for _ in 0..80 {
         let det: taskflow_proto::WorkspaceDetailResponse = client
-            .get(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}",
+                ws.workspace_id
+            ))
             .send()
             .await
             .unwrap()
@@ -1104,10 +1483,19 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     assert_eq!(topo_locked_res.status(), reqwest::StatusCode::CONFLICT);
-    assert!(topo_locked_res.text().await.unwrap().contains("TOPOLOGY_LOCKED_WHILE_ACTIVE"));
+    assert!(
+        topo_locked_res
+            .text()
+            .await
+            .unwrap()
+            .contains("TOPOLOGY_LOCKED_WHILE_ACTIVE")
+    );
 
     client
-        .post(format!("{control_url}/api/v1/workspaces/{}/actions", ws.workspace_id))
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
         .json(&json!({ "action": "PAUSE" }))
         .send()
         .await
@@ -1116,7 +1504,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .unwrap();
     for _ in 0..80 {
         let det: taskflow_proto::WorkspaceDetailResponse = client
-            .get(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}",
+                ws.workspace_id
+            ))
             .send()
             .await
             .unwrap()
@@ -1129,6 +1520,10 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let _ = agent_handle.shutdown_checked(ShutdownOptions::default()).await;
-    let _ = ctrl_handle.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = agent_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
 }

@@ -1272,6 +1272,7 @@ fn resolve_acp_path_contained(
     match resolve_workspace_path_contained(ws_dir, effective_raw) {
         Ok((clean, full)) => Ok((ws_dir.to_path_buf(), clean, full, AcpPathRoot::Workspace)),
         Err(ws_err) => {
+            let mut extra_err: Option<TaskFlowError> = None;
             if Path::new(effective_raw).is_absolute() {
                 for (var_name, root_kind) in extra_roots {
                     if let Some(dir_str) = ws_env
@@ -1280,15 +1281,19 @@ fn resolve_acp_path_contained(
                         .filter(|s| !s.is_empty())
                     {
                         let root_path = Path::new(dir_str);
-                        if let Ok((clean, full)) =
-                            resolve_workspace_path_contained(root_path, effective_raw)
-                        {
-                            return Ok((root_path.to_path_buf(), clean, full, root_kind));
+                        match resolve_workspace_path_contained(root_path, effective_raw) {
+                            Ok((clean, full)) => {
+                                return Ok((root_path.to_path_buf(), clean, full, root_kind));
+                            }
+                            Err(e) if !e.to_string().contains("escapes workspace root") => {
+                                extra_err = Some(e);
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
             }
-            Err(ws_err)
+            Err(extra_err.unwrap_or(ws_err))
         }
     }
 }
@@ -1384,6 +1389,12 @@ async fn handle_server_request(
                 return Err((
                     -32001,
                     "writing to '.git' directory is not permitted".to_string(),
+                ));
+            }
+            if root_kind == AcpPathRoot::Data && clean_lower == ".taskflow-data-repos.json" {
+                return Err((
+                    -32001,
+                    "writing to '.taskflow-data-repos.json' is not permitted".to_string(),
                 ));
             }
             if (root_kind == AcpPathRoot::Tmp
@@ -2376,5 +2387,51 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, -32001);
         assert!(err.1.contains(".git"), "unexpected error: {}", err.1);
+
+        // Case-insensitive `.GIT` inside nested sub-repo is also blocked.
+        let nested_upper_git = data_dir
+            .join("services/api/.GIT/HEAD")
+            .to_string_lossy()
+            .to_string();
+        let err_upper = super::handle_server_request(
+            "fs/write_text_file",
+            &json!({ "path": nested_upper_git, "content": "ref: refs/heads/main\n" }),
+            &ws_dir,
+            &ws_env,
+            &bridge_slot,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_upper.0, -32001);
+        assert!(
+            err_upper.1.contains(".git"),
+            "unexpected error: {}",
+            err_upper.1
+        );
+
+        // Writing legacy/internal `.taskflow-data-repos.json` at $DATA root is blocked.
+        let manifest_data_path = data_dir
+            .join(".taskflow-data-repos.json")
+            .to_string_lossy()
+            .to_string();
+        let err_manifest = super::handle_server_request(
+            "fs/write_text_file",
+            &json!({ "path": manifest_data_path, "content": "{}" }),
+            &ws_dir,
+            &ws_env,
+            &bridge_slot,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_manifest.0, -32001);
+        assert!(
+            err_manifest.1.contains(".taskflow-data-repos.json"),
+            "unexpected error: {}",
+            err_manifest.1
+        );
     }
 }

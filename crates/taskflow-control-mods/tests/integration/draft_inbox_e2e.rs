@@ -7538,6 +7538,7 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
             thought_level: None,
             permission_mode: None,
             trigger_immediately: Some(true),
+            ..Default::default()
         })
         .send()
         .await
@@ -13540,6 +13541,543 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
             .feature_context_map[0]
             .weight,
         "repeated preview weights must converge idempotently"
+    );
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_v26_multi_repo_harvest_diff_and_delivery_sync() {
+    use std::collections::BTreeMap;
+    use taskflow_proto::{
+        CompleteDraftRequest, DataRepoConfig, DataRepoSyncPolicy, DataStoreLayoutMode,
+        DraftDispatchMode, DraftDomain, DraftKind, DraftSource, DraftStatus, HarvestAuditLevel,
+        ProcessDataStoreConfig, SyncDeliveryStateRequest, SyncDeliveryStateResponse,
+        TaskItemStatus, Workspace, WorkspaceDetailResponse, WorkspaceFileContentResponse,
+        WorkspaceHarvestAuditReport, WorkspaceStatus,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+
+    let init_bare = |name: &str, fname: &str, body: &str| -> String {
+        let bare = tmp.path().join(format!("{name}.git"));
+        let seed = tmp.path().join(format!("seed-{name}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        v25_run_git(&bare, &["init", "--bare", "-b", "main"]);
+        v25_run_git(&seed, &["init", "-b", "main"]);
+        v25_run_git(&seed, &["config", "user.name", "Seed Bot"]);
+        v25_run_git(&seed, &["config", "user.email", "seed@localhost"]);
+        let url = format!("file://{}", bare.to_string_lossy());
+        v25_run_git(&seed, &["remote", "add", "origin", &url]);
+        std::fs::write(seed.join(fname), body).unwrap();
+        v25_run_git(&seed, &["add", "-A"]);
+        v25_run_git(&seed, &["commit", "-m", &format!("init {name}")]);
+        v25_run_git(&seed, &["push", "-u", "origin", "main"]);
+        url
+    };
+
+    let url_a = init_bare("svc-a", "a.txt", "a-v1\n");
+    let url_b = init_bare("svc-b", "b.txt", "b-v1\n");
+    let url_ro = init_bare("ro-dep", "ro.txt", "ro-v1\n");
+
+    let mock_script = tmp.path().join("mock_v26_multi_acp.py");
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, os, subprocess
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}", "configOptions": []}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "RO_ADVANCE_ONLY" in text:
+            data_dir = os.environ.get("TASKFLOW_DATA_DIR", "")
+            ro_dir = os.path.join(data_dir, "libs", "ro-dep")
+            if os.path.isdir(ro_dir):
+                with open(os.path.join(ro_dir, "ro_v2.txt"), "w", encoding="utf-8") as f:
+                    f.write("ro-v2\n")
+                subprocess.check_call(["git", "-C", ro_dir, "config", "user.name", "Mock"])
+                subprocess.check_call(["git", "-C", ro_dir, "config", "user.email", "mock@local"])
+                subprocess.check_call(["git", "-C", ro_dir, "add", "-A"])
+                subprocess.check_call(["git", "-C", ro_dir, "commit", "-m", "ro advance"])
+        reply = (
+            "多仓 ACP 轮次完成。\n\n"
+            "```taskflow-harvest\n"
+            '{"goal_alignment":"PASS","summary":"多仓执行完成","deliverables":{"workspace_docs":[]},"verification":["cargo test"],"open_items":[]}\n'
+            "```"
+        )
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-v26-multi";
+    let cls = "cls-v26-multi";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-v26-h",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v26-h").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v26-harvest".into()),
+            name: "v26-multi-harvest".into(),
+            owner_group: "core".into(),
+            common_goal: "verify multi-repo harvest audit and partial delivery merge".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v26-harvest".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: DataStoreLayoutMode::MultiSubdir,
+                repos: vec![
+                    DataRepoConfig {
+                        repo_id: "svc-a".into(),
+                        mount_path: "services/svc-a".into(),
+                        git_repo_url: url_a,
+                        base_ref: "main".into(),
+                        work_branch: Some("main".into()),
+                        sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                        ..Default::default()
+                    },
+                    DataRepoConfig {
+                        repo_id: "svc-b".into(),
+                        mount_path: "services/svc-b".into(),
+                        git_repo_url: url_b,
+                        base_ref: "main".into(),
+                        work_branch: Some("main".into()),
+                        sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                        ..Default::default()
+                    },
+                    DataRepoConfig {
+                        repo_id: "ro-dep".into(),
+                        mount_path: "libs/ro-dep".into(),
+                        git_repo_url: url_ro,
+                        base_ref: "main".into(),
+                        work_branch: Some("main".into()),
+                        sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v26-h".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind v26 harvest ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let det0: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data_dir = std::path::PathBuf::from(det0.workspace.active_data_dir.unwrap());
+
+    // Make READ_ONLY_PULL dirty and dispatch a turn where ONLY ro-dep advances.
+    std::fs::write(
+        data_dir.join("libs/ro-dep/ro_dirty.txt"),
+        "dirty ro local\n",
+    )
+    .unwrap();
+
+    let d_ro: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "RO_ADVANCE_ONLY check harvest ignores read-only repo".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("Multi Repo RO Audit".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            d_ro.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("ro advance task".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("main".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", d_ro.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.status == DraftStatus::Completed
+            && matches!(
+                det.workspace.status,
+                WorkspaceStatus::Idle | WorkspaceStatus::Completed
+            )
+        {
+            break;
+        }
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Completed)
+            && matches!(
+                det.workspace.status,
+                WorkspaceStatus::Idle | WorkspaceStatus::Completed
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting d_ro turn"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let d_ro_cur: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_ro.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let d_ro_done: DraftEntry = if d_ro_cur.status != DraftStatus::Completed {
+        client
+            .post(format!(
+                "{ctrl_url}/api/v1/drafts/{}/complete",
+                d_ro.draft_id
+            ))
+            .bearer_auth(adm)
+            .json(&CompleteDraftRequest {
+                resolution_summary: Some("done with ro-dep only".into()),
+                complete_acp_session: Some(false),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    } else {
+        d_ro_cur
+    };
+    assert_eq!(d_ro_done.status, DraftStatus::Completed);
+
+    // Re-dirty ro-dep after mock commit so audit_ro verifies BOTH dirty and committed ReadOnlyPull exclusion.
+    std::fs::write(
+        data_dir.join("libs/ro-dep/ro_dirty_after.txt"),
+        "dirty ro after commit\n",
+    )
+    .unwrap();
+
+    // Dirty ro-dep + advanced ro-dep commit alone must still yield Healthy harvest-audit!
+    let audit_ro: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        audit_ro.level,
+        HarvestAuditLevel::Healthy,
+        "dirty/advanced ReadOnlyPull repo must be ignored by harvest-audit: {audit_ro:?}"
+    );
+
+    // Commit changes on svc-a & svc-b and verify partial commit_shas merge across two sync-delivery-state calls.
+    let dir_a = data_dir.join("services/svc-a");
+    let dir_b = data_dir.join("services/svc-b");
+    v25_run_git(&dir_a, &["config", "user.name", "Worker"]);
+    v25_run_git(&dir_a, &["config", "user.email", "w@local"]);
+    std::fs::write(dir_a.join("a2.txt"), "a-v2\n").unwrap();
+    v25_run_git(&dir_a, &["add", "-A"]);
+    v25_run_git(&dir_a, &["commit", "-m", "feat a2"]);
+    let sha_a1 = v25_run_git(&dir_a, &["rev-parse", "HEAD"]);
+
+    v25_run_git(&dir_b, &["config", "user.name", "Worker"]);
+    v25_run_git(&dir_b, &["config", "user.email", "w@local"]);
+    std::fs::write(dir_b.join("b2.txt"), "b-v2\n").unwrap();
+    v25_run_git(&dir_b, &["add", "-A"]);
+    v25_run_git(&dir_b, &["commit", "-m", "feat b2"]);
+    let sha_b1 = v25_run_git(&dir_b, &["rev-parse", "HEAD"]);
+
+    let sync1: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![d_ro.draft_id.clone()]),
+            commit_shas: BTreeMap::from([("svc-a".into(), sha_a1.clone())]),
+            release_tag: Some("v2.6.0-rc1".into()),
+            include_completed: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync1.flushed_draft_md_ids, vec![d_ro.draft_id.clone()]);
+
+    let sync2: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![d_ro.draft_id.clone()]),
+            commit_shas: BTreeMap::from([("svc-b".into(), sha_b1.clone())]),
+            include_completed: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync2.flushed_draft_md_ids, vec![d_ro.draft_id.clone()]);
+
+    let d_synced: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_ro.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_synced.delivered_commits.get("svc-a"), Some(&sha_a1));
+    assert_eq!(d_synced.delivered_commits.get("svc-b"), Some(&sha_b1));
+    assert_eq!(
+        d_synced.delivered_release_tag.as_deref(),
+        Some("v2.6.0-rc1")
+    );
+
+    let md_resp: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[
+            ("scope", "workspace"),
+            (
+                "path",
+                format!("drafts/{}/DRAFT.md", d_ro.draft_id).as_str(),
+            ),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let md_txt = md_resp.content.unwrap_or_default();
+    assert!(
+        md_txt.contains(&format!("svc-a={sha_a1}")) && md_txt.contains(&format!("svc-b={sha_b1}")),
+        "partial commit_shas merge must retain both svc-a and svc-b in DRAFT.md:\n{md_txt}"
+    );
+
+    // Contrast: dirty writable repo (svc-a) DOES flag harvest-audit as Attention.
+    std::fs::write(dir_a.join("dirty_a.txt"), "uncommitted writable\n").unwrap();
+    let audit_dirty: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        audit_dirty.level,
+        HarvestAuditLevel::Drift,
+        "dirty writable repo must downgrade harvest-audit to Drift: {audit_dirty:?}"
+    );
+    assert!(
+        audit_dirty.checks.iter().any(|c| {
+            c.key == "data_repo_anchor_parity"
+                && c.status == "WARN"
+                && c.details.iter().any(|d| d.contains("dirty_a.txt"))
+        }),
+        "expected dirty_a.txt details in data_repo_anchor_parity: {audit_dirty:?}"
     );
 
     shutdown_app(agent_h).await;

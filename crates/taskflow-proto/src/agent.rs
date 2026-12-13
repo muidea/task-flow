@@ -320,6 +320,8 @@ pub struct PushDataRepoRequest {
     pub message: Option<String>,
     #[serde(default)]
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub enforce_sync_policy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +333,12 @@ pub struct PushDataRepoResponse {
     pub dirty_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<crate::api::DataRepoOpResult>,
+    #[serde(default)]
+    pub succeeded_count: usize,
+    #[serde(default)]
+    pub skipped_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

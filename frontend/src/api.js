@@ -358,6 +358,7 @@ export class TaskFlowApiClient {
       limit = 200,
       offset = 0,
       source = 'auto',
+      repoId = '',
     } = {}
   ) {
     const qs = new URLSearchParams();
@@ -371,6 +372,7 @@ export class TaskFlowApiClient {
     if (limit != null) qs.set('limit', String(limit));
     if (offset != null) qs.set('offset', String(offset));
     if (source) qs.set('source', source);
+    if (repoId) qs.set('repo_id', String(repoId));
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/tree?${qs.toString()}`);
   }
 
@@ -486,10 +488,16 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/refresh`, opts);
   }
 
-  normalizeWorkspaceDataRepoBranch(wsId) {
-    return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/normalize-branch`, {
-      method: 'POST',
-    });
+  normalizeWorkspaceDataRepoBranch(wsId, payload = null) {
+    const opts = { method: 'POST' };
+    if (payload && typeof payload === 'object') {
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = JSON.stringify(payload);
+    }
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/data-repo/normalize-branch`,
+      opts
+    );
   }
 
   getWorkspaceTmpStats(wsId) {

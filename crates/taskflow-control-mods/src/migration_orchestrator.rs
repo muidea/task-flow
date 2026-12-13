@@ -672,21 +672,19 @@ async fn run_migration_workflow(
                                         .sealed_data_repos
                                         .iter()
                                         .map(|sr| {
-                                            let prev_st = ws_before
-                                                .data_repos_state
-                                                .iter()
-                                                .find(|s| s.repo_id.eq_ignore_ascii_case(&sr.repo_id));
+                                            let prev_st =
+                                                ws_before.data_repos_state.iter().find(|s| {
+                                                    s.repo_id.eq_ignore_ascii_case(&sr.repo_id)
+                                                });
                                             DataRepoRuntimeState {
                                                 repo_id: sr.repo_id.clone(),
                                                 mount_path: sr.mount_path.clone(),
-                                                branch: sr
-                                                    .branch
-                                                    .clone()
-                                                    .or_else(|| prev_st.and_then(|p| p.branch.clone())),
-                                                head_sha: sr
-                                                    .commit_sha
-                                                    .clone()
-                                                    .or_else(|| prev_st.and_then(|p| p.head_sha.clone())),
+                                                branch: sr.branch.clone().or_else(|| {
+                                                    prev_st.and_then(|p| p.branch.clone())
+                                                }),
+                                                head_sha: sr.commit_sha.clone().or_else(|| {
+                                                    prev_st.and_then(|p| p.head_sha.clone())
+                                                }),
                                                 dirty_count: if sr.skipped_read_only {
                                                     prev_st.map(|p| p.dirty_count).unwrap_or(0)
                                                 } else {
@@ -750,13 +748,18 @@ async fn run_migration_workflow(
                         && let Some(ref pds) = ws_before.process_data_store
                         && pds.enabled
                         && if pds.is_multi_repo() {
-                            pds.effective_repos()
-                                .iter()
-                                .any(|r| r.sync_policy == DataRepoSyncPolicy::AutoCommitPush)
+                            pds.effective_repos().iter().any(|r| {
+                                !matches!(
+                                    r.sync_policy,
+                                    DataRepoSyncPolicy::ReadOnlyPull
+                                        | DataRepoSyncPolicy::ManualPushOnly
+                                )
+                            })
                         } else {
                             !matches!(
                                 pds.sync_policy,
-                                DataRepoSyncPolicy::ManualPushOnly | DataRepoSyncPolicy::ReadOnlyPull
+                                DataRepoSyncPolicy::ManualPushOnly
+                                    | DataRepoSyncPolicy::ReadOnlyPull
                             )
                         }
                     {
@@ -774,6 +777,7 @@ async fn run_migration_workflow(
                             process_data_store: resolved_pds,
                             message: Some(format!("pre-migrate paused flush ({})", order.reason)),
                             repo_id: None,
+                            enforce_sync_policy: true,
                         };
                         match agent_post_json::<_, PushDataRepoResponse>(
                             &http,
@@ -788,6 +792,74 @@ async fn run_migration_workflow(
                         .await
                         {
                             Ok(push_resp) => {
+                                let mut blocked_reasons: Vec<String> = Vec::new();
+                                if pds.is_multi_repo() {
+                                    for op in &push_resp.results {
+                                        let pol = pds
+                                            .effective_repos()
+                                            .into_iter()
+                                            .find(|r| r.repo_id.eq_ignore_ascii_case(&op.repo_id))
+                                            .map(|r| r.sync_policy)
+                                            .unwrap_or(DataRepoSyncPolicy::AutoCommitPush);
+                                        let is_ro = pol == DataRepoSyncPolicy::ReadOnlyPull
+                                            || op.status == "SKIPPED_READ_ONLY";
+                                        let is_manual = pol == DataRepoSyncPolicy::ManualPushOnly
+                                            || op.status == "SKIPPED_MANUAL_PUSH_ONLY";
+                                        if matches!(op.status.as_str(), "FAILED" | "ERROR")
+                                            || (!is_ro && !is_manual && op.dirty_count > 0)
+                                        {
+                                            let detail = op
+                                                .message
+                                                .as_deref()
+                                                .filter(|m| !m.trim().is_empty())
+                                                .unwrap_or(op.status.as_str());
+                                            blocked_reasons.push(format!(
+                                                "{} (dirty={}, status={}, {detail})",
+                                                op.repo_id, op.dirty_count, op.status
+                                            ));
+                                        }
+                                    }
+                                    if blocked_reasons.is_empty() && push_resp.failed_count > 0 {
+                                        blocked_reasons.push(format!(
+                                            "{} repositories failed pre-migrate push",
+                                            push_resp.failed_count
+                                        ));
+                                    }
+                                } else if push_resp.failed_count > 0
+                                    || (pds.sync_policy == DataRepoSyncPolicy::RequireCleanAndPush
+                                        && push_resp.dirty_count > 0)
+                                {
+                                    blocked_reasons.push(format!(
+                                        "failed_count={} dirty_count={}",
+                                        push_resp.failed_count, push_resp.dirty_count
+                                    ));
+                                }
+                                if !blocked_reasons.is_empty() {
+                                    let err_msg = format!(
+                                        "pre-migrate paused flush blocked migration: {}",
+                                        blocked_reasons.join("; ")
+                                    );
+                                    let _ = lease
+                                        .set_workspace_status(
+                                            &order.workspace_id,
+                                            prev_status,
+                                            Some(&err_msg),
+                                        )
+                                        .await;
+                                    let _ = lease
+                                        .update_migration_phase(
+                                            &order.order_id,
+                                            MigrationPhase::RolledBack,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(&format!(
+                                                "QUIESCING_SOURCE rolled back: {err_msg}"
+                                            )),
+                                        )
+                                        .await;
+                                    return;
+                                }
                                 let sha_opt = (!push_resp.head_commit_sha.is_empty())
                                     .then_some(push_resp.head_commit_sha.as_str());
                                 let mut sealed_repos: Vec<SealedDataRepoRef> = Vec::new();
@@ -798,19 +870,20 @@ async fn run_migration_workflow(
                                             .data_repos_state
                                             .iter()
                                             .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
-                                        if let Some(op) = push_resp
-                                            .results
-                                            .iter()
-                                            .find(|res| res.repo_id.eq_ignore_ascii_case(&r.repo_id))
-                                        {
-                                            let is_ro = r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                                        if let Some(op) = push_resp.results.iter().find(|res| {
+                                            res.repo_id.eq_ignore_ascii_case(&r.repo_id)
+                                        }) {
+                                            let is_ro = r.sync_policy
+                                                == DataRepoSyncPolicy::ReadOnlyPull
                                                 || op.status == "SKIPPED_READ_ONLY";
                                             let br_opt = (!op.branch.trim().is_empty())
                                                 .then(|| op.branch.clone())
                                                 .or_else(|| prev_st.and_then(|s| s.branch.clone()));
                                             let c_sha = (!op.head_commit_sha.trim().is_empty())
                                                 .then(|| op.head_commit_sha.clone())
-                                                .or_else(|| prev_st.and_then(|s| s.head_sha.clone()));
+                                                .or_else(|| {
+                                                    prev_st.and_then(|s| s.head_sha.clone())
+                                                });
                                             sealed_repos.push(SealedDataRepoRef {
                                                 repo_id: r.repo_id.clone(),
                                                 mount_path: op.mount_path.clone(),
@@ -826,12 +899,15 @@ async fn run_migration_workflow(
                                                 branch: br_opt,
                                                 head_sha: c_sha,
                                                 dirty_count: op.dirty_count,
-                                                disk_used_mb: prev_st.map(|s| s.disk_used_mb).unwrap_or(0),
+                                                disk_used_mb: prev_st
+                                                    .map(|s| s.disk_used_mb)
+                                                    .unwrap_or(0),
                                                 archive_warning: prev_st
                                                     .and_then(|s| s.archive_warning.clone()),
                                             });
                                         } else {
-                                            let is_ro = r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull;
+                                            let is_ro =
+                                                r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull;
                                             let br_opt = prev_st
                                                 .and_then(|s| s.branch.clone())
                                                 .or_else(|| r.effective_branch());
@@ -851,8 +927,12 @@ async fn run_migration_workflow(
                                                 mount_path,
                                                 branch: br_opt,
                                                 head_sha: c_sha,
-                                                dirty_count: prev_st.map(|s| s.dirty_count).unwrap_or(0),
-                                                disk_used_mb: prev_st.map(|s| s.disk_used_mb).unwrap_or(0),
+                                                dirty_count: prev_st
+                                                    .map(|s| s.dirty_count)
+                                                    .unwrap_or(0),
+                                                disk_used_mb: prev_st
+                                                    .map(|s| s.disk_used_mb)
+                                                    .unwrap_or(0),
                                                 archive_warning: prev_st
                                                     .and_then(|s| s.archive_warning.clone()),
                                             });
@@ -862,7 +942,8 @@ async fn run_migration_workflow(
                                 let _ = lease
                                     .update_migration_data_repos_seal(
                                         &order.order_id,
-                                        (!sealed_repos.is_empty()).then_some(sealed_repos.as_slice()),
+                                        (!sealed_repos.is_empty())
+                                            .then_some(sealed_repos.as_slice()),
                                         Some(push_resp.data_repo_branch.as_str()),
                                         sha_opt,
                                         None,
@@ -1183,57 +1264,57 @@ async fn activate_on_target(
     }
 
     let is_cold_takeover = updated_order.migration_mode == MigrationMode::ColdTakeover;
-    let expected_data_repos: Vec<SealedDataRepoRef> =
-        if let Some(ref pds) = ws_after.process_data_store
-            && pds.enabled
-            && pds.is_multi_repo()
-        {
-            if !updated_order.sealed_data_repos.is_empty() {
-                updated_order
-                    .sealed_data_repos
-                    .iter()
-                    .filter(|sr| {
-                        !sr.skipped_read_only
-                            && sr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
-                            && !(is_cold_takeover
-                                && sr.sync_policy == DataRepoSyncPolicy::ManualPushOnly
-                                && !sr.auto_committed)
+    let expected_data_repos: Vec<SealedDataRepoRef> = if let Some(ref pds) =
+        ws_after.process_data_store
+        && pds.enabled
+        && pds.is_multi_repo()
+    {
+        if !updated_order.sealed_data_repos.is_empty() {
+            updated_order
+                .sealed_data_repos
+                .iter()
+                .filter(|sr| {
+                    !sr.skipped_read_only
+                        && sr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                        && !(is_cold_takeover
+                            && sr.sync_policy == DataRepoSyncPolicy::ManualPushOnly
+                            && !sr.auto_committed)
+                })
+                .cloned()
+                .collect()
+        } else if !is_cold_takeover {
+            pds.effective_repos()
+                .into_iter()
+                .filter(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                .filter_map(|r| {
+                    let st = ws_after
+                        .data_repos_state
+                        .iter()
+                        .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
+                    let sha = st
+                        .and_then(|s| s.head_sha.clone())
+                        .filter(|s| !s.is_empty())?;
+                    let mount_path = r.effective_mount_path();
+                    let br = st
+                        .and_then(|s| s.branch.clone())
+                        .or_else(|| r.effective_branch());
+                    Some(SealedDataRepoRef {
+                        repo_id: r.repo_id,
+                        mount_path,
+                        branch: br,
+                        commit_sha: Some(sha),
+                        sync_policy: r.sync_policy,
+                        auto_committed: false,
+                        skipped_read_only: false,
                     })
-                    .cloned()
-                    .collect()
-            } else if !is_cold_takeover {
-                pds.effective_repos()
-                    .into_iter()
-                    .filter(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
-                    .filter_map(|r| {
-                        let st = ws_after
-                            .data_repos_state
-                            .iter()
-                            .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
-                        let sha = st
-                            .and_then(|s| s.head_sha.clone())
-                            .filter(|s| !s.is_empty())?;
-                        let mount_path = r.effective_mount_path();
-                        let br = st
-                            .and_then(|s| s.branch.clone())
-                            .or_else(|| r.effective_branch());
-                        Some(SealedDataRepoRef {
-                            repo_id: r.repo_id,
-                            mount_path,
-                            branch: br,
-                            commit_sha: Some(sha),
-                            sync_policy: r.sync_policy,
-                            auto_committed: false,
-                            skipped_read_only: false,
-                        })
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            }
+                })
+                .collect()
         } else {
             Vec::new()
-        };
+        }
+    } else {
+        Vec::new()
+    };
 
     let act_req = ActivateWorkspaceRequest {
         workspace_id: ws_after.workspace_id.clone(),
