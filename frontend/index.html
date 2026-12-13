@@ -878,11 +878,11 @@
 
   <!-- Create Workspace Modal (Streamlined Default + Supplemental .md + Collapsed Advanced) -->
   <div id="create-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
-    <form id="new-workspace-form" novalidate class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+    <form id="new-workspace-form" novalidate class="bg-white rounded-2xl max-w-3xl transition-[max-width] duration-200 w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
         <div>
           <h3 class="text-sm font-bold text-slate-900">新建工作区</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">填写名称与目标即可创建；可按需附加补充文档或展开高级设置</p>
+          <p class="text-[11px] text-slate-500 mt-0.5">填写名称与目标即可创建；启用中间数据目录支持单仓或多仓组合实时预览，按需展开高级选项</p>
         </div>
         <button type="button" data-close-modal="create-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
@@ -895,14 +895,15 @@
           </div>
           <button id="cw-unlink-draft-btn" type="button" class="px-2 py-0.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-700 font-semibold shrink-0">解除关联</button>
         </div>
-        <div>
-          <label class="block font-semibold text-slate-700 mb-1">工作区名称 <span class="text-rose-600">*</span></label>
-          <input id="cw-name" name="name" required placeholder="例如：智能索引重构工程" class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500" />
-        </div>
-
-        <div>
-          <label class="block font-semibold text-slate-700 mb-1">工作区目标 <span class="text-rose-600">*</span></label>
-          <textarea id="cw-goal" name="goal" rows="2" required placeholder="清晰描述终态交付目标，用于写入 .taskflow/context.json 与语义检索..." class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"></textarea>
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
+          <div class="md:col-span-5">
+            <label class="block font-semibold text-slate-700 mb-1">工作区名称 <span class="text-rose-600">*</span></label>
+            <input id="cw-name" name="name" required placeholder="例如：电商微服务组合开发" class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500" />
+          </div>
+          <div class="md:col-span-7">
+            <label class="block font-semibold text-slate-700 mb-1">工作区目标 <span class="text-rose-600">*</span></label>
+            <textarea id="cw-goal" name="goal" rows="2" required placeholder="清晰描述终态交付目标，用于写入 .taskflow/context.json 与语义检索..." class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"></textarea>
+          </div>
         </div>
 
         <div class="space-y-2">
@@ -924,6 +925,124 @@
               <select id="cw-ext-cred-pick" aria-label="从凭据库选用外部 Git 凭据" class="w-32 px-2 py-2 border border-slate-200 rounded-lg bg-white text-[11px]">
                 <option value="">凭据库...</option>
               </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Promoted Process Data Store (Single / Multi-Repo Wizard with Live Preview) -->
+        <div id="cw-pds-card" class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+          <label class="flex items-center justify-between gap-2 cursor-pointer">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-bold text-slate-800">中间数据目录（独立远程 Git 仓库 · $TASKFLOW_DATA_DIR）</span>
+                <span id="cw-pds-status-pill" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-500 text-[10px] font-semibold">未启用</span>
+              </div>
+              <p class="text-[11px] text-slate-500 mt-0.5">用于存放源码、构建/验证中间产物；支持单仓根目录（SINGLE_ROOT）或多 Git 仓库组合（MULTI_SUBDIR）与目录树实时预览。</p>
+            </div>
+            <input id="cw-pds-enabled" type="checkbox" class="rounded border-slate-300 shrink-0" />
+          </label>
+          <div id="cw-pds-fields" class="hidden pt-2.5 border-t border-slate-200">
+            <div class="pds-wizard-split">
+              <div class="space-y-2.5 min-w-0">
+                <div class="p-2.5 rounded-xl border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-[11px] font-bold text-slate-700">目录布局：</span>
+                    <div class="pds-seg" role="group" aria-label="中间数据目录布局模式">
+                      <button type="button" data-pds-prefix="cw" data-pds-layout-btn="SINGLE_ROOT" class="pds-seg-btn is-active">单仓库 (SINGLE_ROOT)</button>
+                      <button type="button" data-pds-prefix="cw" data-pds-layout-btn="MULTI_SUBDIR" class="pds-seg-btn">多仓库组合 (MULTI_SUBDIR)</button>
+                    </div>
+                    <span class="px-2 py-0.5 rounded-full border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-semibold">启用后不可互切</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 min-w-[230px] flex-1 sm:flex-initial justify-end">
+                    <span class="text-[11px] font-semibold text-slate-600 whitespace-nowrap">默认共享凭据(可选)：</span>
+                    <input id="cw-pds-cred" type="password" autocomplete="new-password" placeholder="Token 或 cred:..." class="w-36 sm:w-40 px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]" />
+                    <select id="cw-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-24 px-1.5 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
+                      <option value="">凭据库...</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="cw-pds-single-panel" class="space-y-2.5">
+                  <div class="px-2.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50/70 text-[11px] text-indigo-900">
+                    <strong>SINGLE_ROOT 模式（兼容既有单仓）：</strong>仅需填写单一仓库 URL、分支与策略；启用创建后同样锁定，不可运行期转为多仓。
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                    <div class="sm:col-span-6">
+                      <label class="block font-medium text-slate-600 mb-1">中间数据 Git 仓库地址 <span class="text-rose-600">*</span></label>
+                      <input id="cw-pds-url" placeholder="https://git.example.com/team/proj-data.git 或 file:///..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                    </div>
+                    <div class="sm:col-span-3">
+                      <label class="block font-medium text-slate-600 mb-1">Git 分支</label>
+                      <input id="cw-pds-base-ref" value="main" placeholder="例如 main / master" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                    </div>
+                    <div class="sm:col-span-3">
+                      <label class="block font-medium text-slate-600 mb-1">迁移推送策略</label>
+                      <select id="cw-pds-policy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                        <option value="AUTO_COMMIT_PUSH" selected>停机/迁移时自动提交并推送</option>
+                        <option value="REQUIRE_CLEAN_AND_PUSH">要求干净工作树并推送</option>
+                        <option value="MANUAL_PUSH_ONLY">仅手动推送（不自动提交）</option>
+                        <option value="READ_ONLY_PULL">仅拉取只读（不自动提交/禁止推送）</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="cw-pds-multi-panel" class="hidden space-y-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <strong id="cw-pds-repos-heading" class="text-xs text-slate-800">子仓库清单（0 / 16 仓 · 贴入 URL 自动填目录名）</strong>
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" data-pds-toggle-bulk="cw" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700">📋 批量粘贴 URL 导入</button>
+                      <button type="button" data-pds-add-repo="cw" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">+ 添加仓库</button>
+                    </div>
+                  </div>
+                  <div id="cw-pds-bulk-drawer" class="hidden p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/40 space-y-1.5">
+                    <textarea id="cw-pds-bulk-text" rows="3" placeholder="每行一个 Git URL（支持 # 注释与空行），例如：&#10;https://git.example.com/team/backend.git&#10;https://github.com/acme/portal-web.git" class="w-full px-2.5 py-1.5 border border-indigo-200 rounded-lg bg-white font-mono text-[11px]"></textarea>
+                    <div class="flex items-center justify-end gap-1.5">
+                      <button type="button" data-pds-cancel-bulk="cw" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] text-slate-600">收起</button>
+                      <button type="button" data-pds-apply-bulk="cw" class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">解析并追加</button>
+                    </div>
+                  </div>
+                  <div id="cw-pds-repos-list" class="space-y-2"></div>
+                  <div id="cw-pds-multi-err" class="hidden px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]"></div>
+                </div>
+
+                <details id="cw-pds-storage-details" class="rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5">
+                  <summary id="cw-pds-storage-summary" class="cursor-pointer text-[11px] font-semibold text-slate-600 select-none">▸ 存储与节点调度高级选项（默认留空：最低磁盘 0 MB · storage_tags 无限制）</summary>
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
+                    <div>
+                      <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
+                      <input id="cw-pds-disk" type="number" min="0" value="0" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                    </div>
+                    <div>
+                      <label class="block font-medium text-slate-600 mb-1">存储根亲和标签（逗号分隔）</label>
+                      <input id="cw-pds-tags" placeholder="nvme,large-disk" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label class="block font-medium text-slate-600 mb-1">浅克隆深度 (Clone Depth)</label>
+                      <input id="cw-pds-clone-depth" type="number" min="0" placeholder="0 = 完整历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                    </div>
+                  </div>
+                </details>
+
+                <div id="cw-pds-validation-summary"></div>
+              </div>
+
+              <div class="space-y-2.5 min-w-0">
+                <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
+                  <div class="flex items-center justify-between gap-2">
+                    <strong class="text-xs text-slate-800">$TASKFLOW_DATA_DIR 实时物理目录树预览</strong>
+                    <span id="cw-pds-preview-mode-pill" class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold shrink-0">SINGLE_ROOT</span>
+                  </div>
+                  <div id="cw-pds-tree-preview" class="pds-tree-box"></div>
+                </div>
+                <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
+                  <strong class="text-xs text-slate-800 block">系统自动推导生效清单（免手工填写）</strong>
+                  <div id="cw-pds-derived-preview" class="divide-y divide-dashed divide-slate-200"></div>
+                  <div class="px-2.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50/70 text-[11px] text-indigo-900">
+                    极简输入收益：多仓场景仅需填写 Git URL（或批量粘贴一次导入），目录名、角色（PRIMARY / COMPONENT / DEPENDENCY）与容器默认凭据继承均自动推导，按需展开「高级 ▾」微调。
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -966,7 +1085,7 @@
         <!-- Collapsed Advanced Options -->
         <div class="rounded-xl border border-slate-200 overflow-hidden">
           <button type="button" id="cw-adv-btn" class="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-left font-semibold text-slate-700">
-            <span id="cw-adv-label">▸ 高级选项（调度节点、中间数据目录、产物保留与试算、交互超时与资源配额）</span>
+            <span id="cw-adv-label">▸ 高级选项（调度节点、共享资产、产物保留与试算、交互超时与资源配额）</span>
             <span id="cw-adv-tag" class="text-[11px] text-slate-500 font-normal">已折叠</span>
           </button>
           <div id="cw-adv-body" class="hidden p-3.5 space-y-3 border-t border-slate-200 bg-white">
@@ -1016,91 +1135,6 @@
                 </div>
               </div>
               <div id="cw-node-compat" class="text-[11px]"></div>
-            </div>
-
-            <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
-              <label class="flex items-center justify-between gap-2 cursor-pointer">
-                <div>
-                  <span class="font-bold text-slate-700">中间数据目录（独立远程 Git 仓库）</span>
-                  <p class="text-[11px] text-slate-500 mt-0.5">用于存放源码、构建/验证中间产物；支持单仓根目录（SINGLE_ROOT）或多 Git 仓库组合（MULTI_SUBDIR）。</p>
-                </div>
-                <input id="cw-pds-enabled" type="checkbox" class="rounded border-slate-300 shrink-0" />
-              </label>
-              <div id="cw-pds-fields" class="hidden space-y-2.5 pt-2 border-t border-slate-200">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-2">
-                    <span class="text-[11px] font-medium text-slate-600">目录布局</span>
-                    <div class="pds-seg" role="group" aria-label="中间数据目录布局模式">
-                      <button type="button" data-pds-prefix="cw" data-pds-layout-btn="SINGLE_ROOT" class="pds-seg-btn is-active">单仓 (SINGLE_ROOT)</button>
-                      <button type="button" data-pds-prefix="cw" data-pds-layout-btn="MULTI_SUBDIR" class="pds-seg-btn">多仓组合 (MULTI_SUBDIR)</button>
-                    </div>
-                  </div>
-                  <span class="text-[10px] text-slate-500">启用创建后布局模式不可切换</span>
-                </div>
-                <div id="cw-pds-single-panel" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div class="sm:col-span-2">
-                    <label class="block font-medium text-slate-600 mb-1">中间数据 Git 仓库地址</label>
-                    <input id="cw-pds-url" placeholder="https://git.example.com/team/proj-data.git 或 file:///..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                  </div>
-                  <div>
-                    <label class="block font-medium text-slate-600 mb-1">Git 分支</label>
-                    <input id="cw-pds-base-ref" value="main" placeholder="例如 main / master" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                  </div>
-                  <div>
-                    <label class="block font-medium text-slate-600 mb-1">迁移推送策略</label>
-                    <select id="cw-pds-policy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-                      <option value="AUTO_COMMIT_PUSH" selected>停机/迁移时自动提交并推送</option>
-                      <option value="REQUIRE_CLEAN_AND_PUSH">要求干净工作树并推送</option>
-                      <option value="MANUAL_PUSH_ONLY">仅手动推送（不自动提交）</option>
-                      <option value="READ_ONLY_PULL">仅拉取只读（不自动提交/禁止推送）</option>
-                    </select>
-                  </div>
-                </div>
-                <div id="cw-pds-multi-panel" class="hidden space-y-2">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-[11px] text-slate-600">最多 16 个子仓，仅 Git URL 强必填，目录名自动推导</span>
-                    <div class="flex items-center gap-1.5">
-                      <button type="button" data-pds-toggle-bulk="cw" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700">批量粘贴 URL</button>
-                      <button type="button" data-pds-add-repo="cw" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">+ 添加仓库</button>
-                    </div>
-                  </div>
-                  <div id="cw-pds-bulk-drawer" class="hidden p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/40 space-y-1.5">
-                    <textarea id="cw-pds-bulk-text" rows="3" placeholder="每行一个 Git URL（支持 # 注释与空行），例如：&#10;https://git.example.com/team/backend.git&#10;https://github.com/acme/portal-web.git" class="w-full px-2.5 py-1.5 border border-indigo-200 rounded-lg bg-white font-mono text-[11px]"></textarea>
-                    <div class="flex items-center justify-end gap-1.5">
-                      <button type="button" data-pds-cancel-bulk="cw" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] text-slate-600">收起</button>
-                      <button type="button" data-pds-apply-bulk="cw" class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">解析并追加</button>
-                    </div>
-                  </div>
-                  <div id="cw-pds-repos-list" class="space-y-1.5"></div>
-                  <div id="cw-pds-multi-err" class="hidden px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]"></div>
-                </div>
-                <div>
-                  <label class="block font-medium text-slate-600 mb-1">默认访问凭证 / Token（可选，多仓默认继承）</label>
-                  <div class="flex gap-1.5">
-                    <input id="cw-pds-cred" type="password" autocomplete="new-password" placeholder="Token 或 cred:..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                    <select id="cw-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-28 px-2 py-1.5 border border-slate-200 rounded-lg bg-white text-[11px]">
-                      <option value="">凭据库...</option>
-                    </select>
-                  </div>
-                </div>
-                <details id="cw-pds-storage-details" class="rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5">
-                  <summary class="cursor-pointer text-[11px] font-semibold text-slate-600 select-none">存储与克隆高级选项（可选：预留空间 / 亲和标签 / 浅克隆深度）</summary>
-                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
-                    <div>
-                      <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
-                      <input id="cw-pds-disk" type="number" min="0" value="0" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
-                    </div>
-                    <div>
-                      <label class="block font-medium text-slate-600 mb-1">存储根亲和标签（逗号分隔）</label>
-                      <input id="cw-pds-tags" placeholder="nvme,large-disk" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                    </div>
-                    <div>
-                      <label class="block font-medium text-slate-600 mb-1">浅克隆深度 (Clone Depth)</label>
-                      <input id="cw-pds-clone-depth" type="number" min="0" placeholder="0 = 完整历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                    </div>
-                  </div>
-                </details>
-              </div>
             </div>
 
             <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
@@ -1475,7 +1509,7 @@
 
   <!-- Workspace Settings (PATCH) Modal -->
   <div id="patch-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
-    <form id="patch-workspace-form" novalidate class="bg-white rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+    <form id="patch-workspace-form" novalidate class="bg-white rounded-2xl max-w-3xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
         <h3 id="pm-title" class="text-sm font-bold text-slate-900">工作区设置</h3>
         <button type="button" data-close-modal="patch-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
@@ -1582,15 +1616,22 @@
             <input id="pm-pds-enabled" type="checkbox" class="rounded border-slate-300" />
           </label>
           <div id="pm-pds-fields" class="hidden space-y-2.5 pt-2 border-t border-slate-200">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
-                <span class="text-[11px] font-medium text-slate-600">目录布局</span>
+            <div class="p-2.5 rounded-xl border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[11px] font-semibold text-slate-600">目录布局</span>
                 <div class="pds-seg" role="group" aria-label="中间数据目录布局模式">
                   <button type="button" data-pds-prefix="pm" data-pds-layout-btn="SINGLE_ROOT" class="pds-seg-btn is-active">单仓 (SINGLE_ROOT)</button>
                   <button type="button" data-pds-prefix="pm" data-pds-layout-btn="MULTI_SUBDIR" class="pds-seg-btn">多仓组合 (MULTI_SUBDIR)</button>
                 </div>
+                <span id="pm-pds-layout-lock-badge" class="hidden px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">布局已锁定</span>
               </div>
-              <span id="pm-pds-layout-lock-badge" class="hidden px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">布局已锁定</span>
+              <div class="flex items-center gap-1.5 min-w-[230px] flex-1 sm:flex-initial justify-end">
+                <span class="text-[11px] font-medium text-slate-600 whitespace-nowrap">默认访问凭证 / Token(可选)：</span>
+                <input id="pm-pds-cred" type="password" autocomplete="new-password" placeholder="留空保留原有凭证，或 cred:..." class="w-40 sm:w-44 px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]" />
+                <select id="pm-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-24 px-1.5 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
+                  <option value="">凭据库...</option>
+                </select>
+              </div>
             </div>
             <p id="pm-pds-topology-lock-note" class="hidden text-[11px] text-amber-700"></p>
             <div id="pm-pds-single-panel" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1631,15 +1672,6 @@
               </div>
               <div id="pm-pds-repos-list" class="space-y-1.5"></div>
               <div id="pm-pds-multi-err" class="hidden px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]"></div>
-            </div>
-            <div>
-              <label class="block font-medium text-slate-600 mb-1">默认访问凭证 / Token（可选，多仓默认继承）</label>
-              <div class="flex gap-1.5">
-                <input id="pm-pds-cred" type="password" autocomplete="new-password" placeholder="留空保留原有凭证，或选用 cred:..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                <select id="pm-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-28 px-2 py-1.5 border border-slate-200 rounded-lg bg-white text-[11px]">
-                  <option value="">凭据库...</option>
-                </select>
-              </div>
             </div>
             <details id="pm-pds-storage-details" class="rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5">
               <summary class="cursor-pointer text-[11px] font-semibold text-slate-600 select-none">存储与克隆高级选项（可选：预留空间 / 亲和标签 / 浅克隆深度）</summary>

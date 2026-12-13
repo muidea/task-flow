@@ -399,7 +399,7 @@ function closeModal(id) {
         syncCredInputType(inp);
       }
     });
-    resetPdsFormState('cw');
+    resetCreatePdsModalUI();
   } else if (id === 'ws-file-preview-modal') {
     closeQuickFilePreview();
   } else if (id === 'patch-workspace-modal') {
@@ -954,13 +954,20 @@ function updateCreateDefaultsUI() {
     }
   }
 
+  const pdsEnabled = Boolean(document.getElementById('cw-pds-enabled')?.checked);
+  const pdsSt = pdsFormState.cw || { layoutMode: 'SINGLE_ROOT', rows: [] };
+  const pdsSuffix = !pdsEnabled
+    ? ''
+    : pdsSt.layoutMode === 'MULTI_SUBDIR'
+      ? ` · 中间数据：多仓组合 (${pdsSt.rows.length} 仓)`
+      : ` · 中间数据：单仓 (${(document.getElementById('cw-pds-base-ref')?.value || 'main').trim() || 'main'})`;
   const nodeLbl = sel.value ? `初始派发 ${sel.value}` : '自动调度';
   const retLbl = retMode === 'CONTEXT_ONLY' ? '仅保留上下文' : `保留 ${globs || '白名单产物'}`;
   const toLbl = timeoutPol === 'KEEP_WAITING' ? '持续等待人工输入' : timeoutPol;
   const mdSuffix = state.cwSeedFiles.length ? ` · 含 ${state.cwSeedFiles.length} 份补充 .md` : '';
   stripEl.textContent = `默认策略：${nodeLbl} · ${prio} · ${retLbl} · ${toLbl} · ${slots} 槽位 / ${(
     disk / 1024
-  ).toFixed(disk >= 1024 ? 0 : 1)}GB${mdSuffix}`;
+  ).toFixed(disk >= 1024 ? 0 : 1)}GB${mdSuffix}${pdsSuffix}`;
 
   const isDecl = retMode === 'GOAL_DECLARED_FILES';
   document.getElementById('cw-allow-wrap')?.classList.toggle('hidden', !isDecl);
@@ -995,11 +1002,25 @@ function updateCreateDefaultsUI() {
     }
   }
   document.getElementById('cw-cmd-extra')?.classList.toggle('hidden', !hasCmd);
-  const submitBtn = document.getElementById('cw-submit-btn');
-  if (submitBtn && !state.cwSubmitting) {
-    submitBtn.textContent = hasCmd ? '创建工作区并添加初始任务' : '创建工作区';
-  }
+  syncCreateSubmitButtonState();
   updateCwMdRetentionWarnOnly();
+}
+
+function syncCreateSubmitButtonState(valOverride = null) {
+  const submitBtn = document.getElementById('cw-submit-btn');
+  if (!submitBtn || state.cwSubmitting) return;
+  const enabled = Boolean(document.getElementById('cw-pds-enabled')?.checked);
+  const st = pdsFormState.cw || { layoutMode: 'SINGLE_ROOT', rows: [] };
+  const isMulti = st.layoutMode === 'MULTI_SUBDIR';
+  const val = enabled && isMulti ? valOverride || validateMultiRepoDraftRows(st.rows) : { ok: true, errors: [] };
+  if (enabled && isMulti && !val.ok) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '存在配置冲突，无法创建';
+    return;
+  }
+  submitBtn.disabled = false;
+  const hasCmd = Boolean((document.getElementById('cw-cmd')?.value || '').trim());
+  submitBtn.textContent = hasCmd ? '创建工作区并添加初始任务' : '创建工作区';
 }
 
 function renderCwDryRun() {
@@ -1400,12 +1421,242 @@ function getPdsLayoutButtons(prefix) {
   return Array.from(fieldsEl.querySelectorAll(`[data-pds-layout-btn][data-pds-prefix="${prefix}"]`));
 }
 
+function formatPdsEffectiveCredInfo(rowCred, defaultCred, opts = {}) {
+  const { hadCredOnServer = false, clearCred = false } = opts;
+  const rawRow = String(rowCred || '').trim();
+  if (rawRow) {
+    if (rawRow.startsWith('cred:')) {
+      return { display: rawRow, isRef: true, source: '覆盖', isEmpty: false };
+    }
+    return { display: '自定义 Token (已隐匿)', isRef: false, source: '覆盖', isEmpty: false };
+  }
+  if (hadCredOnServer && !clearCred) {
+    return { display: '已保存凭证 (已隐匿)', isRef: false, source: '沿用', isEmpty: false };
+  }
+  const rawDef = String(defaultCred || '').trim();
+  if (rawDef) {
+    if (rawDef.startsWith('cred:')) {
+      return { display: rawDef, isRef: true, source: '继承', isEmpty: false };
+    }
+    return { display: '容器默认 Token (已隐匿)', isRef: false, source: '继承', isEmpty: false };
+  }
+  return { display: '无（公开仓/SSH）', isRef: false, source: '', isEmpty: true };
+}
+
+function formatPdsCredSummaryHtml(info) {
+  if (!info || info.isEmpty) return '无';
+  if (info.isRef) {
+    return `<code class="font-mono text-slate-700">${esc(info.display)}</code>（${esc(info.source)}）`;
+  }
+  return `<span class="text-slate-700">${esc(info.display)}</span>（${esc(info.source)}）`;
+}
+
+function formatPdsCredSummaryText(info) {
+  if (!info || info.isEmpty) return '无';
+  return `${info.display}（${info.source}）`;
+}
+
+function renderCreatePdsPreview(valOverride = null) {
+  const enabled = Boolean(document.getElementById('cw-pds-enabled')?.checked);
+  const formEl = document.getElementById('new-workspace-form');
+  if (formEl?.classList) {
+    formEl.classList.toggle('max-w-6xl', enabled);
+    formEl.classList.toggle('max-w-3xl', !enabled);
+  }
+  const st = pdsFormState.cw || { layoutMode: 'SINGLE_ROOT', rows: [] };
+  const isMulti = st.layoutMode === 'MULTI_SUBDIR';
+
+  const statusPill = document.getElementById('cw-pds-status-pill');
+  if (statusPill) {
+    if (!enabled) {
+      statusPill.textContent = '未启用';
+      statusPill.className =
+        'px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-500 text-[10px] font-semibold';
+    } else if (isMulti) {
+      statusPill.textContent = `MULTI_SUBDIR · ${st.rows.length} 仓`;
+      statusPill.className =
+        'px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold';
+    } else {
+      statusPill.textContent = 'SINGLE_ROOT';
+      statusPill.className =
+        'px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold';
+    }
+  }
+
+  const modePill = document.getElementById('cw-pds-preview-mode-pill');
+  if (modePill) modePill.textContent = isMulti ? 'MULTI_SUBDIR' : 'SINGLE_ROOT';
+
+  const reposHeading = document.getElementById('cw-pds-repos-heading');
+  if (reposHeading) {
+    reposHeading.textContent = `子仓库清单（${st.rows.length} / 16 仓 · 贴入 URL 自动填目录名）`;
+  }
+
+  const diskMb = Math.max(0, Number(document.getElementById('cw-pds-disk')?.value || 0) || 0);
+  const tagsRaw = (document.getElementById('cw-pds-tags')?.value || '').trim();
+  const cloneDepth = Math.max(
+    0,
+    Number(document.getElementById('cw-pds-clone-depth')?.value || 0) || 0
+  );
+  const storageSummary = document.getElementById('cw-pds-storage-summary');
+  if (storageSummary) {
+    const depthPart = cloneDepth > 0 ? ` · depth=${cloneDepth}` : '';
+    storageSummary.textContent = `▸ 存储与节点调度高级选项（最低磁盘 ${diskMb} MB · storage_tags: ${tagsRaw || '无限制'}${depthPart}）`;
+  }
+
+  const val =
+    enabled && isMulti
+      ? valOverride || validateMultiRepoDraftRows(st.rows)
+      : { ok: true, errors: [], rowErrors: {} };
+  const treeEl = document.getElementById('cw-pds-tree-preview');
+  const derivedEl = document.getElementById('cw-pds-derived-preview');
+  const summaryEl = document.getElementById('cw-pds-validation-summary');
+  const defaultCred = (document.getElementById('cw-pds-cred')?.value || '').trim();
+
+  if (!enabled) {
+    if (treeEl) treeEl.innerHTML = '';
+    if (derivedEl) derivedEl.innerHTML = '';
+    if (summaryEl) summaryEl.innerHTML = '';
+    updateCreateDefaultsUI();
+    return;
+  }
+
+  const wsLabelRaw =
+    (document.getElementById('cw-work-dir')?.value || '').trim() ||
+    (document.getElementById('cw-id')?.value || '').trim() ||
+    'WS-NEW-PREVIEW';
+  const wsLabel = wsLabelRaw.replace(/[^a-zA-Z0-9._-]+/g, '-');
+
+  if (treeEl) {
+    const lines = [
+      `<span class="pds-tree-dim">/&lt;data-root&gt;/.workdata/${esc(wsLabel)}/  (${isMulti ? '容器根 · 无顶层 .git' : 'SINGLE_ROOT · 直接为 .git 根'})</span>`,
+    ];
+    if (!isMulti) {
+      const singleBranch =
+        (document.getElementById('cw-pds-base-ref')?.value || 'main').trim() || 'main';
+      const singlePolicy =
+        document.getElementById('cw-pds-policy')?.value || 'AUTO_COMMIT_PUSH';
+      lines.push(
+        `├── <span class="pds-tree-ok">.git/</span>  <span class="pds-tree-dim">(${esc(singleBranch)} · ${esc(singlePolicy)})</span>`
+      );
+      lines.push('├── <span class="pds-tree-dim">src/</span>');
+      lines.push('└── <span class="pds-tree-dim">docs/</span>');
+    } else if (!st.rows.length) {
+      lines.push('└── <span class="pds-tree-err">&lt;尚未配置子仓库&gt;</span>');
+    } else {
+      st.rows.forEach((r, i) => {
+        const mp = normalizePdsMountPath(r.mount_path || r.repo_id) || '<未命名>';
+        const branchPrefix = i === st.rows.length - 1 ? '└── ' : '├── ';
+        const hasErr = Boolean(val.rowErrors?.[i]?.length);
+        const cls = hasErr
+          ? 'pds-tree-err'
+          : r.sync_policy === 'READ_ONLY_PULL'
+            ? 'pds-tree-ro'
+            : r.sync_policy === 'REQUIRE_CLEAN_AND_PUSH'
+              ? 'pds-tree-warn'
+              : 'pds-tree-ok';
+        const br = (r.base_ref || 'main').trim() || 'main';
+        const pol = r.sync_policy || 'AUTO_COMMIT_PUSH';
+        const roTag = pol === 'READ_ONLY_PULL' ? ' [只读]' : '';
+        lines.push(
+          `${branchPrefix}<span class="${cls}">${esc(mp)}/</span> <span class="pds-tree-dim">(.git · ${esc(br)} · ${esc(pol)}${roTag})</span>`
+        );
+      });
+    }
+    treeEl.innerHTML = lines.join('\n');
+  }
+
+  if (derivedEl) {
+    if (!isMulti) {
+      const singlePolicy =
+        document.getElementById('cw-pds-policy')?.value || 'AUTO_COMMIT_PUSH';
+      const singleRole = singlePolicy === 'READ_ONLY_PULL' ? 'DEPENDENCY' : 'PRIMARY';
+      const rolePillCls =
+        singleRole === 'DEPENDENCY'
+          ? 'bg-sky-50 text-sky-700 border-sky-200'
+          : 'bg-indigo-50 text-indigo-700 border-indigo-200';
+      const credInfo = formatPdsEffectiveCredInfo('', defaultCred);
+      derivedEl.innerHTML = `
+        <div class="pds-derived-row">
+          <span class="font-mono text-slate-800">.</span>
+          <span class="flex items-center gap-1.5 flex-wrap justify-end">
+            <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${rolePillCls}">${esc(singleRole)}</span>
+            <span class="text-slate-600">${formatPdsCredSummaryHtml(credInfo)}</span>
+          </span>
+        </div>
+      `;
+    } else if (!st.rows.length) {
+      derivedEl.innerHTML =
+        '<div class="text-[11px] text-slate-400 py-1">请添加至少 1 个子仓库</div>';
+    } else {
+      const roles = deriveMultiRepoRoles(st.rows);
+      derivedEl.innerHTML = st.rows
+        .map((r, idx) => {
+          const role = roles[idx] || 'COMPONENT';
+          const rolePillCls =
+            role === 'PRIMARY'
+              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+              : role === 'DEPENDENCY'
+                ? 'bg-sky-50 text-sky-700 border-sky-200'
+                : 'bg-slate-100 text-slate-600 border-slate-200';
+          const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred);
+          const nameLbl = r.repo_id || normalizePdsMountPath(r.mount_path) || '<未命名>';
+          return `
+            <div class="pds-derived-row">
+              <span class="font-mono text-slate-800 truncate">${esc(nameLbl)}</span>
+              <span class="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+                <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${rolePillCls}">${esc(role)}</span>
+                <span class="text-slate-600">${formatPdsCredSummaryHtml(credInfo)}</span>
+              </span>
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  if (summaryEl) {
+    if (!isMulti) {
+      const singleUrl = (document.getElementById('cw-pds-url')?.value || '').trim();
+      summaryEl.innerHTML = singleUrl
+        ? '<div class="px-2.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]"><strong>✓ 单仓配置就绪：</strong><span>已填写远端 Git URL，可提交创建。</span></div>'
+        : '<div class="px-2.5 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]"><strong>请填写中间数据 Git 仓库地址：</strong><span>SINGLE_ROOT 模式下需要指定远端 Git 仓库 URL。</span></div>';
+    } else if (!val.ok) {
+      summaryEl.innerHTML = `<div class="px-2.5 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px]"><strong>⛔ 校验拦截（禁止提交创建）：</strong><span>${esc(val.errors[0] || '多仓配置存在冲突')}（共 ${val.errors.length} 项错误）</span></div>`;
+    } else {
+      summaryEl.innerHTML =
+        '<div class="px-2.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]"><strong>✓ 拓扑与路径校验通过</strong><span>所有子仓 ID、相对路径、主线分支与按仓凭据均符合 v2.6 规范，可提交创建。</span></div>';
+    }
+  }
+
+  updateCreateDefaultsUI();
+}
+
+function resetCreatePdsModalUI() {
+  const pdsChk = document.getElementById('cw-pds-enabled');
+  if (pdsChk) pdsChk.checked = false;
+  document.getElementById('cw-pds-fields')?.classList.add('hidden');
+  const urlEl = document.getElementById('cw-pds-url');
+  if (urlEl) urlEl.value = '';
+  const baseEl = document.getElementById('cw-pds-base-ref');
+  if (baseEl) baseEl.value = 'main';
+  const polEl = document.getElementById('cw-pds-policy');
+  if (polEl) polEl.value = 'AUTO_COMMIT_PUSH';
+  const diskEl = document.getElementById('cw-pds-disk');
+  if (diskEl) diskEl.value = '0';
+  const tagsEl = document.getElementById('cw-pds-tags');
+  if (tagsEl) tagsEl.value = '';
+  const depthEl = document.getElementById('cw-pds-clone-depth');
+  if (depthEl) depthEl.value = '';
+  resetPdsFormState('cw');
+}
+
 function syncPdsMultiValidationUI(prefix) {
   const st = pdsFormState[prefix];
   if (!st) return { ok: true, errors: [], rowErrors: {} };
   const isMulti = st.layoutMode === 'MULTI_SUBDIR';
   const val = isMulti ? validateMultiRepoDraftRows(st.rows) : { ok: true, errors: [], rowErrors: {} };
   const roles = deriveMultiRepoRoles(st.rows);
+  const defaultCred = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
   const errEl = document.getElementById(`${prefix}-pds-multi-err`);
   if (errEl) {
     const showErr = isMulti && !val.ok;
@@ -1417,24 +1668,57 @@ function syncPdsMultiValidationUI(prefix) {
     st.rows.forEach((r, idx) => {
       const rowBox = listEl.querySelector(`[data-pds-row-idx="${idx}"]`);
       if (!rowBox) return;
+      const qRow = sel => rowBox?.querySelector?.(sel) || listEl.querySelector?.(`[data-pds-row-idx="${idx}"]${sel}`);
       const rErrs = val.rowErrors[idx] || [];
       if (rowBox.classList) rowBox.classList.toggle('has-error', rErrs.length > 0);
-      const roleEl = rowBox.querySelector('[data-pds-role-badge]');
-      if (roleEl) roleEl.textContent = roles[idx] || 'COMPONENT';
-      const idInp = rowBox.querySelector('[data-pds-field="repo_id"]');
+      const role = roles[idx] || 'COMPONENT';
+      const roleEl = qRow('[data-pds-role-badge]');
+      if (roleEl) {
+        roleEl.textContent = `自动推导: ${role}`;
+        roleEl.className = `px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+          role === 'PRIMARY'
+            ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+            : role === 'DEPENDENCY'
+              ? 'bg-sky-50 text-sky-700 border-sky-200'
+              : 'bg-slate-100 text-slate-600 border-slate-200'
+        }`;
+      }
+      const credNoteEl = qRow('[data-pds-cred-note]');
+      if (credNoteEl) {
+        const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred, {
+          hadCredOnServer: Boolean(r.hadCredOnServer),
+          clearCred: Boolean(r.clearCred),
+        });
+        credNoteEl.textContent = `凭据：${formatPdsCredSummaryText(credInfo)}`;
+      }
+      const idInp = qRow('[data-pds-field="repo_id"]');
       if (idInp && !r.idManual && idInp !== document.activeElement) {
         idInp.value = r.repo_id || '';
       }
-      const mpInp = rowBox.querySelector('[data-pds-field="mount_path"]');
+      const mpInp = qRow('[data-pds-field="mount_path"]');
       if (mpInp && !r.mountManual && mpInp !== document.activeElement) {
         mpInp.value = r.mount_path || '';
       }
-      const rErrEl = rowBox.querySelector('[data-pds-row-err]');
+      const hasMountErr = rErrs.some(m => m.includes('挂载路径') || m.includes('mount_path'));
+      if (hasMountErr && !r.advOpen) {
+        r.advOpen = true;
+        if (rowBox.classList) rowBox.classList.add('adv-open');
+        const advPanel = qRow('[data-pds-row-adv-panel]');
+        if (advPanel?.classList) advPanel.classList.remove('hidden');
+        const advBtn =
+          rowBox?.querySelector?.(`[data-pds-row-adv="${idx}"]`) ||
+          listEl.querySelector?.(`[data-pds-row-adv="${idx}"]`);
+        if (advBtn) advBtn.textContent = '高级 ▴';
+      }
+      const rErrEl = qRow('[data-pds-row-err]');
       if (rErrEl) {
         rErrEl.classList.toggle('hidden', rErrs.length === 0);
         rErrEl.textContent = rErrs.join('；');
       }
     });
+  }
+  if (prefix === 'cw') {
+    renderCreatePdsPreview(val);
   }
   return val;
 }
@@ -1445,8 +1729,10 @@ function renderPdsMultiRows(prefix) {
   if (!st || !listEl) return;
   const credOpts = buildPdsCredPickerOptionsHtml();
   const roles = deriveMultiRepoRoles(st.rows);
+  const defaultCred = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
   const topoDis = st.topologyLocked || st.migratingLocked;
   const polDis = st.migratingLocked;
+  const rowRemoveDis = topoDis || (prefix === 'cw' && st.rows.length <= 1);
   if (!st.rows.length) {
     listEl.innerHTML =
       '<div class="p-3 rounded-lg border border-dashed border-slate-300 bg-white text-[11px] text-slate-500 text-center">暂未添加子仓库；点击右上角「+ 添加仓库」或「批量粘贴 URL」快速添加</div>';
@@ -1467,6 +1753,10 @@ function renderPdsMultiRows(prefix) {
       const credPh = r.hadCredOnServer && !r.clearCred
         ? '留空保留原有凭证（或默认凭证）'
         : '留空继承默认凭证，或输入 Token / cred:...';
+      const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred, {
+        hadCredOnServer: Boolean(r.hadCredOnServer),
+        clearCred: Boolean(r.clearCred),
+      });
       const rowIdentDis = topoDis || Boolean(st.hostedLocked && r.isExisting);
       const showRepoNormalize =
         prefix === 'pm' &&
@@ -1475,25 +1765,33 @@ function renderPdsMultiRows(prefix) {
         !topoDis &&
         !polDis;
       return `
-        <div data-pds-row-idx="${idx}" class="pds-repo-row space-y-1.5">
-          <div class="grid grid-cols-1 md:grid-cols-12 gap-1.5 items-center">
-            <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="git_repo_url" value="${esc(r.git_repo_url || '')}" ${rowIdentDis ? 'disabled' : ''} placeholder="Git 仓库地址 *" class="md:col-span-4 w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100 disabled:text-slate-400" />
-            <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="repo_id" value="${esc(r.repo_id || '')}" ${rowIdentDis ? 'disabled' : ''} placeholder="目录名 / ID" class="md:col-span-2 w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100 disabled:text-slate-400" />
-            <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="base_ref" value="${esc(r.base_ref || 'main')}" ${topoDis ? 'disabled' : ''} placeholder="分支 (main)" class="md:col-span-2 w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100 disabled:text-slate-400" />
-            <select data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="sync_policy" ${polDis ? 'disabled' : ''} class="md:col-span-2 w-full px-1.5 py-1 border border-slate-200 rounded bg-white text-[11px] disabled:bg-slate-100">
-              <option value="AUTO_COMMIT_PUSH" ${(r.sync_policy || 'AUTO_COMMIT_PUSH') === 'AUTO_COMMIT_PUSH' ? 'selected' : ''}>自动提交推送</option>
-              <option value="REQUIRE_CLEAN_AND_PUSH" ${r.sync_policy === 'REQUIRE_CLEAN_AND_PUSH' ? 'selected' : ''}>干净检查并推送</option>
-              <option value="MANUAL_PUSH_ONLY" ${r.sync_policy === 'MANUAL_PUSH_ONLY' ? 'selected' : ''}>仅手动推送</option>
-              <option value="READ_ONLY_PULL" ${r.sync_policy === 'READ_ONLY_PULL' ? 'selected' : ''}>仅拉取只读</option>
-            </select>
-            <div class="md:col-span-2 flex items-center justify-end gap-1">
-              <span data-pds-role-badge class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${roleCls}">${esc(role)}</span>
-              ${showRepoNormalize ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-normalize-repo="${esc(r.repo_id)}" title="检测到旧工作分支 ${esc(r.legacyWorkBranch)}，点击收口至 ${esc(r.base_ref || 'main')}" class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[10px] text-amber-800">收口旧分支</button>` : ''}
-              <button type="button" data-pds-prefix="${esc(prefix)}" data-pds-row-adv="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] text-slate-600">高级 ${r.advOpen ? '▴' : '▾'}</button>
-              <button type="button" data-pds-prefix="${esc(prefix)}" data-pds-row-remove="${idx}" ${topoDis ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-200 bg-white hover:bg-rose-50 text-[10px] text-rose-700 disabled:opacity-40">删除</button>
+        <div data-pds-row-idx="${idx}" class="pds-repo-row ${r.advOpen ? 'adv-open' : ''} space-y-1.5">
+          <div class="pds-repo-compact-grid">
+            <div class="pds-repo-url-cell min-w-0">
+              <span class="pds-field-lbl">Git URL *</span>
+              <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="git_repo_url" value="${esc(r.git_repo_url || '')}" ${rowIdentDis ? 'disabled' : ''} placeholder="https://.../repo.git" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100 disabled:text-slate-400" />
             </div>
+            <div class="min-w-0">
+              <span class="pds-field-lbl">目录名 (自动)</span>
+              <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="repo_id" value="${esc(r.repo_id || '')}" ${rowIdentDis ? 'disabled' : ''} placeholder="自动截取" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100 disabled:text-slate-400" />
+            </div>
+            <div class="min-w-0">
+              <span class="pds-field-lbl">分支</span>
+              <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="base_ref" value="${esc(r.base_ref || 'main')}" ${topoDis ? 'disabled' : ''} placeholder="main" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100 disabled:text-slate-400" />
+            </div>
+            <div class="min-w-0">
+              <span class="pds-field-lbl">策略</span>
+              <select data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="sync_policy" ${polDis ? 'disabled' : ''} class="w-full px-1.5 py-1 border border-slate-200 rounded bg-white text-[11px] disabled:bg-slate-100">
+                <option value="AUTO_COMMIT_PUSH" ${(r.sync_policy || 'AUTO_COMMIT_PUSH') === 'AUTO_COMMIT_PUSH' ? 'selected' : ''}>自动提交推送</option>
+                <option value="REQUIRE_CLEAN_AND_PUSH" ${r.sync_policy === 'REQUIRE_CLEAN_AND_PUSH' ? 'selected' : ''}>干净检查并推送</option>
+                <option value="MANUAL_PUSH_ONLY" ${r.sync_policy === 'MANUAL_PUSH_ONLY' ? 'selected' : ''}>仅手动推送</option>
+                <option value="READ_ONLY_PULL" ${r.sync_policy === 'READ_ONLY_PULL' ? 'selected' : ''}>仅拉取只读</option>
+              </select>
+            </div>
+            <button type="button" data-pds-prefix="${esc(prefix)}" data-pds-row-adv="${idx}" class="px-2 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] text-slate-600 whitespace-nowrap">高级 ${r.advOpen ? '▴' : '▾'}</button>
+            <button type="button" data-pds-prefix="${esc(prefix)}" data-pds-row-remove="${idx}" ${rowRemoveDis ? 'disabled' : ''} aria-label="删除仓库" class="px-2 py-1 rounded border border-rose-200 bg-white hover:bg-rose-50 text-[11px] text-rose-700 disabled:opacity-40">✕</button>
           </div>
-          <div data-pds-row-adv-panel class="${r.advOpen ? '' : 'hidden'} pt-1.5 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+          <div data-pds-row-adv-panel="${idx}" data-pds-row-idx="${idx}" class="pds-repo-adv-drawer ${r.advOpen ? '' : 'hidden'} text-[11px]">
             <div>
               <label class="block text-slate-500 mb-0.5">子目录挂载路径 (mount_path)</label>
               <input type="text" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="mount_path" value="${esc(r.mount_path || r.repo_id || '')}" ${rowIdentDis ? 'disabled' : ''} placeholder="默认等于 repo_id" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:bg-slate-100" />
@@ -1507,16 +1805,18 @@ function renderPdsMultiRows(prefix) {
             </div>
             <div class="flex items-end gap-2">
               <div class="flex-1 min-w-0">
-                <label class="block text-slate-500 mb-0.5">浅克隆深度</label>
-                <input type="number" min="0" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="clone_depth" value="${esc(r.clone_depth ? String(r.clone_depth) : '')}" ${topoDis ? 'disabled' : ''} placeholder="继承容器" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
+                <label class="block text-slate-500 mb-0.5">浅克隆深度 (clone_depth)</label>
+                <input type="number" min="0" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="clone_depth" value="${esc(r.clone_depth ? String(r.clone_depth) : '')}" ${topoDis ? 'disabled' : ''} placeholder="0 = 完整历史" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
               </div>
-              <label class="flex items-center gap-1 pb-1.5 text-slate-600 cursor-pointer shrink-0">
-                <input type="checkbox" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="enabled" ${r.enabled !== false ? 'checked' : ''} ${topoDis ? 'disabled' : ''} class="rounded border-slate-300" />
-                <span>启用</span>
-              </label>
+              ${prefix === 'pm' ? `<label class="flex items-center gap-1 pb-1.5 text-slate-600 cursor-pointer shrink-0"><input type="checkbox" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="enabled" ${r.enabled !== false ? 'checked' : ''} ${topoDis ? 'disabled' : ''} class="rounded border-slate-300" /><span>启用</span></label>` : ''}
             </div>
           </div>
-          <div data-pds-row-err class="hidden text-[11px] text-rose-700 bg-rose-50/80 px-2 py-1 rounded border border-rose-200"></div>
+          <div data-pds-row-status="${idx}" class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+            <span data-pds-role-badge="${idx}" data-pds-row-idx="${idx}" class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${roleCls}">自动推导: ${esc(role)}</span>
+            <span data-pds-cred-note="${idx}" data-pds-row-idx="${idx}" class="text-slate-500">凭据：${esc(formatPdsCredSummaryText(credInfo))}</span>
+            ${showRepoNormalize ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-normalize-repo="${esc(r.repo_id)}" title="检测到旧工作分支 ${esc(r.legacyWorkBranch)}，点击收口至 ${esc(r.base_ref || 'main')}" class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[10px] text-amber-800">收口旧分支</button>` : ''}
+          </div>
+          <div data-pds-row-err="${idx}" data-pds-row-idx="${idx}" class="hidden text-[11px] text-rose-700 bg-rose-50/80 px-2 py-1 rounded border border-rose-200"></div>
         </div>
       `;
     })
@@ -1569,6 +1869,9 @@ function renderPdsLayoutUI(prefix) {
     if (errEl) {
       errEl.textContent = '';
       errEl.classList.add('hidden');
+    }
+    if (prefix === 'cw') {
+      renderCreatePdsPreview();
     }
   }
 }
@@ -1701,6 +2004,7 @@ function updatePdsRowField(prefix, idx, field, value, inputEl = null) {
     row.credential_ref = String(value || '');
     if (row.credential_ref.trim()) row.clearCred = false;
     if (inputEl) syncCredInputType(inputEl);
+    syncPdsMultiValidationUI(prefix);
   } else if (field === 'clone_depth') {
     row.clone_depth = String(value || '').trim();
   } else if (field === 'enabled') {
@@ -1815,6 +2119,7 @@ function wirePdsFieldsEvents(prefix) {
           credInp.value = nextVal;
           syncCredInputType(credInp);
         }
+        syncPdsMultiValidationUI(prefix);
       }
       el.value = '';
       return;
@@ -14568,7 +14873,7 @@ document.getElementById('open-create-workspace-btn')?.addEventListener('click', 
   renderCwResSummary();
   populateCredentialPickers();
   updateCreateDefaultsUI();
-  resetPdsFormState('cw');
+  resetCreatePdsModalUI();
   syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', '', '');
   renderCwMdList();
   openModal('create-workspace-modal');
@@ -14630,7 +14935,7 @@ function setCwAdvOpen(open) {
   document.getElementById('cw-adv-body')?.classList.toggle('hidden', !state.cwAdvOpen);
   const lbl = document.getElementById('cw-adv-label');
   if (lbl) {
-    lbl.textContent = `${state.cwAdvOpen ? '▾' : '▸'} 高级选项（调度节点、中间数据目录、产物保留与试算、交互超时与资源配额）`;
+    lbl.textContent = `${state.cwAdvOpen ? '▾' : '▸'} 高级选项（调度节点、共享资产、产物保留与试算、交互超时与资源配额）`;
   }
   const tag = document.getElementById('cw-adv-tag');
   if (tag) tag.textContent = state.cwAdvOpen ? '已展开' : '已折叠';
@@ -14659,6 +14964,41 @@ document.getElementById('cw-test-path-btn')?.addEventListener('click', () => {
 document.getElementById('cw-timeout-policy')?.addEventListener('change', e => {
   document.getElementById('cw-timeout-secs-wrap')?.classList.toggle('hidden', e.target.value === 'KEEP_WAITING');
   updateCreateDefaultsUI();
+});
+
+[
+  'cw-pds-url',
+  'cw-pds-base-ref',
+  'cw-pds-policy',
+  'cw-pds-cred',
+  'cw-pds-disk',
+  'cw-pds-tags',
+  'cw-pds-clone-depth',
+  'cw-work-dir',
+  'cw-id',
+].forEach(id => {
+  const el = document.getElementById(id);
+  el?.addEventListener('input', () => {
+    if (id === 'cw-pds-cred') {
+      syncPdsMultiValidationUI('cw');
+    } else {
+      renderCreatePdsPreview();
+    }
+  });
+  el?.addEventListener('change', () => {
+    if (id === 'cw-pds-cred') {
+      syncPdsMultiValidationUI('cw');
+    } else {
+      renderCreatePdsPreview();
+    }
+  });
+});
+
+document.getElementById('pm-pds-cred')?.addEventListener('input', () => {
+  syncPdsMultiValidationUI('pm');
+});
+document.getElementById('pm-pds-cred')?.addEventListener('change', () => {
+  syncPdsMultiValidationUI('pm');
 });
 
 [
@@ -16882,12 +17222,10 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     if (pdsCreate.layout_mode === 'MULTI_SUBDIR') {
       const mVal = syncPdsMultiValidationUI('cw');
       if (!mVal.ok) {
-        setCwAdvOpen(true);
         toast(mVal.errors[0] || '多仓配置校验未通过', true);
         return;
       }
     } else if (!pdsCreate.git_repo_url) {
-      setCwAdvOpen(true);
       toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
       document.getElementById('cw-pds-url')?.focus();
       return;
@@ -16994,8 +17332,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     renderCwResSummary();
     setCwGitSource('BUILTIN_MANAGED');
     document.getElementById('cw-timeout-secs-wrap')?.classList.add('hidden');
-    document.getElementById('cw-pds-fields')?.classList.add('hidden');
-    resetPdsFormState('cw');
+    resetCreatePdsModalUI();
     renderCwMdList();
     closeModal('create-workspace-modal');
     if (followUpErr) {
@@ -21980,7 +22317,7 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
 
 document.getElementById('cw-pds-enabled')?.addEventListener('change', e => {
   document.getElementById('cw-pds-fields')?.classList.toggle('hidden', !e.target.checked);
-  if (e.target.checked) renderPdsLayoutUI('cw');
+  renderPdsLayoutUI('cw');
 });
 document.getElementById('pm-pds-enabled')?.addEventListener('change', e => {
   document.getElementById('pm-pds-fields')?.classList.toggle('hidden', !e.target.checked);
@@ -25527,7 +25864,7 @@ function openCreateWorkspacePrefill(draft) {
   renderCwResSummary();
   populateCredentialPickers();
   updateCreateDefaultsUI();
-  resetPdsFormState('cw');
+  resetCreatePdsModalUI();
   syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', '', '');
   renderCwMdList();
   openModal('create-workspace-modal');

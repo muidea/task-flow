@@ -307,6 +307,21 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'pm-max-mb-wrap',
     'pm-pds-layout-lock-badge',
     'pm-pds-topology-lock-note',
+    'new-workspace-form',
+    'cw-defaults-strip',
+    'cw-node-compat',
+    'cw-work-dir',
+    'cw-id',
+    'cw-cmd',
+    'cw-submit-btn',
+    'cw-pds-status-pill',
+    'cw-pds-preview-mode-pill',
+    'cw-pds-repos-heading',
+    'cw-pds-storage-summary',
+    'cw-pds-tree-preview',
+    'cw-pds-derived-preview',
+    'cw-pds-validation-summary',
+    'new-ws-node-select',
     'mig-ws-id',
     'mig-ws-badge',
     'mig-target-node',
@@ -493,7 +508,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, feRenderStatusBanners, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, feRenderStatusBanners, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1375,4 +1390,76 @@ test('openMigrateDialog includes PDS required disk and renders multi-repo dirty 
   assert.equal(hooks.feState.scope, 'data');
   assert.equal(hooks.feState.wsId, 'WS-MIG-MULTI');
   assert.ok(treeCalls.some(c => c.wsId === 'WS-MIG-MULTI' && c.opts.scope === 'data'));
+});
+
+test('create-workspace wizard promotes PDS onto main canvas, widens modal, renders live tree/derived preview with secret redaction, and auto-expands nested path conflicts', async () => {
+  const { hooks, domById } = createMultiRepoHarness();
+
+  const cwPdsCardIdx = indexHtmlRaw.indexOf('id="cw-pds-card"');
+  const cwAdvBtnIdx = indexHtmlRaw.indexOf('id="cw-adv-btn"');
+  const cwAdvBodyIdx = indexHtmlRaw.indexOf('id="cw-adv-body"');
+  assert.ok(cwPdsCardIdx > 0, 'index.html must contain #cw-pds-card');
+  assert.ok(cwAdvBtnIdx > cwPdsCardIdx, '#cw-pds-card must be promoted before #cw-adv-btn (outside advanced options)');
+  assert.ok(cwAdvBodyIdx > cwAdvBtnIdx);
+  assert.ok(indexHtmlRaw.includes('id="cw-pds-tree-preview"'));
+  assert.ok(indexHtmlRaw.includes('id="cw-pds-derived-preview"'));
+  assert.ok(indexHtmlRaw.includes('id="cw-pds-validation-summary"'));
+
+  const form = domById.get('new-workspace-form');
+  form.className = 'max-w-3xl';
+  const chk = domById.get('cw-pds-enabled');
+  chk.checked = true;
+  await chk.dispatchEvent({ type: 'change', target: chk });
+
+  assert.equal(form.classList.contains('max-w-6xl'), true);
+  assert.equal(form.classList.contains('max-w-3xl'), false);
+  assert.equal(domById.get('cw-pds-status-pill').textContent, 'SINGLE_ROOT');
+  assert.ok(domById.get('cw-pds-tree-preview').innerHTML.includes('SINGLE_ROOT'));
+
+  assert.equal(hooks.setPdsLayoutMode('cw', 'MULTI_SUBDIR'), true);
+  assert.equal(domById.get('cw-pds-status-pill').textContent, 'MULTI_SUBDIR · 1 仓');
+
+  // Verify raw token redaction in both derived manifest preview & row footer
+  domById.get('cw-pds-cred').value = 'raw-secret-xyz-1234';
+  hooks.updatePdsRowField('cw', 0, 'git_repo_url', 'https://git.corp/platform/backend.git');
+  const derivedRawHtml = domById.get('cw-pds-derived-preview').innerHTML;
+  assert.equal(derivedRawHtml.includes('raw-secret-xyz-1234'), false);
+  assert.ok(derivedRawHtml.includes('已隐匿'));
+  const row0CredNote = domById.get('cw-pds-repos-list').querySelector('[data-pds-row-idx="0"][data-pds-cred-note]');
+  assert.ok(row0CredNote);
+  assert.equal(row0CredNote.textContent.includes('raw-secret-xyz-1234'), false);
+  assert.ok(row0CredNote.textContent.includes('已隐匿'));
+
+  // Switch default cred to a safe cred:... ref, add second repo, test row raw-token redaction & nested conflict
+  domById.get('cw-pds-cred').value = 'cred:gitlab-internal';
+  hooks.addPdsRepoRow('cw', 'https://github.com/acme/sub.git');
+  hooks.updatePdsRowField('cw', 1, 'credential_ref', 'row-token-secret-888');
+  hooks.updatePdsRowField('cw', 1, 'mount_path', 'backend/sub');
+
+  const derivedSafeHtml = domById.get('cw-pds-derived-preview').innerHTML;
+  assert.equal(derivedSafeHtml.includes('row-token-secret-888'), false);
+  assert.ok(derivedSafeHtml.includes('cred:gitlab-internal'));
+  assert.ok(derivedSafeHtml.includes('PRIMARY'));
+
+  assert.equal(hooks.pdsFormState.cw.rows[1].advOpen, true, 'nested mount_path error must auto-expand row advanced drawer');
+  const row1Adv = domById.get('cw-pds-repos-list').querySelector('[data-pds-row-idx="1"][data-pds-row-adv-panel]');
+  assert.ok(row1Adv);
+  assert.equal(row1Adv.classList.contains('hidden'), false);
+  assert.ok(domById.get('cw-pds-tree-preview').innerHTML.includes('pds-tree-err'));
+  assert.ok(domById.get('cw-pds-validation-summary').innerHTML.includes('⛔'));
+  assert.equal(domById.get('cw-submit-btn').disabled, true);
+  assert.equal(domById.get('cw-submit-btn').textContent, '存在配置冲突，无法创建');
+
+  // Resolving conflict restores submit button & emerald validation summary
+  hooks.updatePdsRowField('cw', 1, 'mount_path', 'frontend');
+  assert.equal(domById.get('cw-submit-btn').disabled, false);
+  assert.equal(domById.get('cw-submit-btn').textContent, '创建工作区');
+  assert.ok(domById.get('cw-pds-validation-summary').innerHTML.includes('✓'));
+
+  // Unchecking cw-pds-enabled collapses width back to max-w-3xl & re-enables submit
+  chk.checked = false;
+  await chk.dispatchEvent({ type: 'change', target: chk });
+  assert.equal(form.classList.contains('max-w-3xl'), true);
+  assert.equal(form.classList.contains('max-w-6xl'), false);
+  assert.equal(domById.get('cw-pds-status-pill').textContent, '未启用');
 });
