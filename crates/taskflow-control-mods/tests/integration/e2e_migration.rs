@@ -415,6 +415,50 @@ async fn wait_migration_succeeded(
     );
 }
 
+async fn post_workspace_action_with_version_retry(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    admin_tok: &str,
+    workspace_id: &str,
+    action: WorkspaceAction,
+    mut expected_version: i64,
+    reason: &str,
+) -> reqwest::StatusCode {
+    let mut last_status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+    for _ in 0..3 {
+        let resp = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{workspace_id}/actions"
+            ))
+            .bearer_auth(admin_tok)
+            .json(&WorkspaceActionRequest {
+                action,
+                expected_version: Some(expected_version),
+                reason: Some(reason.to_string()),
+            })
+            .send()
+            .await
+            .unwrap();
+        last_status = resp.status();
+        if last_status != reqwest::StatusCode::CONFLICT {
+            break;
+        }
+        let refreshed: Value = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{workspace_id}"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        expected_version = refreshed["workspace"]["version"]
+            .as_i64()
+            .unwrap_or(expected_version);
+    }
+    last_status
+}
+
 async fn create_ws_with_single_item(
     client: &reqwest::Client,
     control_url: &str,
@@ -2881,21 +2925,17 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
     }
     assert!(ws_ver > 0);
 
-    let pause_resp = client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/actions",
-            ws_paused.workspace_id
-        ))
-        .bearer_auth(admin_tok)
-        .json(&WorkspaceActionRequest {
-            action: WorkspaceAction::Pause,
-            expected_version: Some(ws_ver),
-            reason: Some("pause before testing input & migrate".to_string()),
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(pause_resp.status(), reqwest::StatusCode::OK);
+    let pause_status = post_workspace_action_with_version_retry(
+        &client,
+        &ctrl_url,
+        admin_tok,
+        &ws_paused.workspace_id,
+        WorkspaceAction::Pause,
+        ws_ver,
+        "pause before testing input & migrate",
+    )
+    .await;
+    assert_eq!(pause_status, reqwest::StatusCode::OK);
 
     // Wait briefly so heartbeat fencing removes the PAUSED workspace from node-a memory.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -3103,21 +3143,17 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
     }
     assert!(r_ver > 0);
 
-    let pause_r = client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/actions",
-            ws_resume.workspace_id
-        ))
-        .bearer_auth(admin_tok)
-        .json(&WorkspaceActionRequest {
-            action: WorkspaceAction::Pause,
-            expected_version: Some(r_ver),
-            reason: Some("pause then resume".to_string()),
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(pause_r.status(), reqwest::StatusCode::OK);
+    let pause_r_status = post_workspace_action_with_version_retry(
+        &client,
+        &ctrl_url,
+        admin_tok,
+        &ws_resume.workspace_id,
+        WorkspaceAction::Pause,
+        r_ver,
+        "pause then resume",
+    )
+    .await;
+    assert_eq!(pause_r_status, reqwest::StatusCode::OK);
 
     // Wait until heartbeat fencing removes ws_resume from node-a memory (runtime returns 404).
     let mut fenced_off_agent = false;
@@ -3156,21 +3192,17 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
     assert_eq!(paused_latest["workspace"]["status"], json!("PAUSED"));
     let latest_paused_ver = paused_latest["workspace"]["version"].as_i64().unwrap();
 
-    let resume_r = client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/actions",
-            ws_resume.workspace_id
-        ))
-        .bearer_auth(admin_tok)
-        .json(&WorkspaceActionRequest {
-            action: WorkspaceAction::Resume,
-            expected_version: Some(latest_paused_ver),
-            reason: Some("resume fenced paused workspace".to_string()),
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resume_r.status(), reqwest::StatusCode::OK);
+    let resume_r_status = post_workspace_action_with_version_retry(
+        &client,
+        &ctrl_url,
+        admin_tok,
+        &ws_resume.workspace_id,
+        WorkspaceAction::Resume,
+        latest_paused_ver,
+        "resume fenced paused workspace",
+    )
+    .await;
+    assert_eq!(resume_r_status, reqwest::StatusCode::OK);
 
     let mut resumed_completed = false;
     for _ in 0..100 {
@@ -5277,7 +5309,153 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         "Turn 3 must succeed via Scheme A lazy reactivation fallback"
     );
 
-    let _ = agent_a3.shutdown_checked(ShutdownOptions::default()).await;
+    // Wait until ws1 returns to IDLE and runtime_state.json exists before testing stream lazy reattach.
+    let mut ws1_idle_ready = false;
+    for _ in 0..100 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Idle && state_path.exists() {
+            ws1_idle_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ws1_idle_ready, "ws1 must settle to IDLE after Turn 3");
+
+    agent_a3
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+
+    // 7) Induce another HEAD mismatch so agent_a4 discards warm reattach, then verify
+    //    GET /api/v1/workspaces/{id}/stream transparently triggers idle lazy reattach.
+    let commit_out2 = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "local-head-mismatch-for-stream-reattach",
+        ])
+        .current_dir(&ws1_dir)
+        .output()
+        .unwrap();
+    assert!(
+        commit_out2.status.success(),
+        "git empty commit for stream reattach failed: {}",
+        String::from_utf8_lossy(&commit_out2.stderr)
+    );
+
+    let (agent_a4, url_a4) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        Some(cls_tok),
+        false,
+        &profiles_a,
+    )
+    .await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let mut state_removed2 = false;
+    for _ in 0..50 {
+        if !state_path.exists() {
+            state_removed2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        state_removed2,
+        "runtime_state.json must be removed after second HEAD mismatch discard"
+    );
+
+    let rt_before_stream = client
+        .get(format!(
+            "{url_a4}/agent/v1/workspaces/{}/runtime",
+            ws1.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rt_before_stream.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "ws1 should not be hosted on agent_a4 before opening SSE stream"
+    );
+
+    let stream_resp = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stream_resp.status(),
+        reqwest::StatusCode::OK,
+        "GET /stream must lazily re-attach hosted IDLE workspace on 404"
+    );
+    let content_type = stream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected text/event-stream content-type, got {content_type}"
+    );
+    drop(stream_resp);
+
+    let rt_after_stream = client
+        .get(format!(
+            "{url_a4}/agent/v1/workspaces/{}/runtime",
+            ws1.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rt_after_stream.status(),
+        reqwest::StatusCode::OK,
+        "ws1 must be hosted on agent_a4 immediately after lazy stream reattach"
+    );
+    assert!(
+        state_path.exists(),
+        "runtime_state.json must be recreated after lazy stream reattach"
+    );
+
+    let paused_stream_resp = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream",
+            ws2.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        paused_stream_resp.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "PAUSED workspace must not be lazily re-attached via GET /stream"
+    );
+
+    let _ = agent_a4.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

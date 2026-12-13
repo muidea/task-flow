@@ -1323,6 +1323,23 @@ impl TaskFlowRepo {
                 continue;
             }
 
+            // Allow the active owner a 30s grace window (15s stop grace + 15s checkpoint/push
+            // headroom) to finish graceful stop + NodeQuiesce checkpoint before heartbeat fencing
+            // evicts it. Once Agent reports status == Paused (quiesce finished), evict immediately.
+            let recent_pause_quiesce_grace = owner_match
+                && status == "PAUSED"
+                && report.status != WorkspaceStatus::Paused
+                && chrono::DateTime::parse_from_rfc3339(&ws_updated_at)
+                    .ok()
+                    .zip(chrono::DateTime::parse_from_rfc3339(&now).ok())
+                    .is_some_and(|(updated, cur)| {
+                        let age_secs = (cur - updated).num_seconds();
+                        (0..=30).contains(&age_secs)
+                    });
+            if recent_pause_quiesce_grace {
+                continue;
+            }
+
             let completed_idle_owner = owner_match
                 && status == "COMPLETED"
                 && !just_completed_migration
@@ -4697,6 +4714,19 @@ impl TaskFlowRepo {
         workspace_id: &str,
         item_id: &str,
     ) -> TaskFlowResult<bool> {
+        Ok(self
+            .mark_session_idle_item_running_seq(workspace_id, item_id)
+            .await?
+            .is_some())
+    }
+
+    /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` and returns the workspace's
+    /// updated `runtime_seq` reservation (or `None` if the item was not in `SESSION_IDLE`).
+    pub async fn mark_session_idle_item_running_seq(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+    ) -> TaskFlowResult<Option<u64>> {
         let mut tx = self.begin_write().await?;
         let cur_item_row: Option<(String,)> =
             sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
@@ -4716,7 +4746,7 @@ impl TaskFlowRepo {
                     )
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
         let now = now_utc_str();
         let res = sqlx::query(
@@ -4738,13 +4768,29 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         let changed = res.rows_affected() == 1;
-        if changed {
+        let next_seq = if changed {
+            sqlx::query(
+                "UPDATE workspaces SET runtime_seq = CASE WHEN runtime_seq > 0 THEN runtime_seq + 1 ELSE 0 END WHERE workspace_id = ?",
+            )
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let (seq,): (i64,) =
+                sqlx::query_as("SELECT runtime_seq FROM workspaces WHERE workspace_id = ?")
+                    .bind(workspace_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
             crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
                 .await?;
-        }
+            Some(seq.max(0) as u64)
+        } else {
+            None
+        };
         tx.commit().await.map_err(db_err)?;
-        Ok(changed)
+        Ok(next_seq)
     }
 
     /// Reverts a `RUNNING` ACP item back to `SESSION_IDLE` when pre-marked turn dispatch fails
@@ -4753,6 +4799,18 @@ impl TaskFlowRepo {
         &self,
         workspace_id: &str,
         item_id: &str,
+    ) -> TaskFlowResult<bool> {
+        self.revert_running_item_to_session_idle_with_seq(workspace_id, item_id, None)
+            .await
+    }
+
+    /// Reverts a `RUNNING` ACP item back to `SESSION_IDLE`, rolling back `runtime_seq` by 1 only
+    /// when `workspaces.runtime_seq` still matches `expected_runtime_seq` to preserve monotonicity.
+    pub async fn revert_running_item_to_session_idle_with_seq(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        expected_runtime_seq: Option<u64>,
     ) -> TaskFlowResult<bool> {
         let mut tx = self.begin_write().await?;
         let cur_item_row: Option<(String, Option<String>)> = sqlx::query_as(
@@ -4824,6 +4882,18 @@ impl TaskFlowRepo {
         };
         let changed = res.rows_affected() == 1;
         if changed {
+            if let Some(exp_seq) = expected_runtime_seq.filter(|&s| s > 1)
+                && let Ok(exp_i64) = i64::try_from(exp_seq)
+            {
+                sqlx::query(
+                    "UPDATE workspaces SET runtime_seq = runtime_seq - 1 WHERE workspace_id = ? AND runtime_seq = ?",
+                )
+                .bind(workspace_id)
+                .bind(exp_i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
             crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
                 .await?;
@@ -5618,8 +5688,14 @@ impl TaskFlowRepo {
                                 | TaskItemStatus::AwaitingInput
                         )
                     );
-                let causal_item_update_allowed =
-                    !stale_runtime_seq || distinct_item_late_terminal_outcome;
+                let pre_reported_session_idle_over_running = req.item_status
+                    == Some(TaskItemStatus::SessionIdle)
+                    && cur_item_st == Some(TaskItemStatus::Running)
+                    && (req.item_status_already_reported
+                        || (req.runtime_seq > 0 && req.runtime_seq == db_runtime_seq));
+                let causal_item_update_allowed = (!stale_runtime_seq
+                    && !pre_reported_session_idle_over_running)
+                    || distinct_item_late_terminal_outcome;
                 let allow_status_update = causal_item_update_allowed
                     && match (cur_item_st, req.item_status) {
                         (Some(cur_st), Some(next_st)) => {

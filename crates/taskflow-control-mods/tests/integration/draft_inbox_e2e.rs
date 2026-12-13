@@ -10961,7 +10961,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     }
 
     // 2. Run a `"main"` turn so Agent's active_item becomes `main_turn` in SessionIdle.
-    let main_turn: SubmitWorkspaceTurnResponse = client
+    let main_turn_resp = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/turns",
             ws.workspace_id
@@ -10980,12 +10980,14 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         })
         .send()
         .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let main_turn_status = main_turn_resp.status();
+    let main_turn_body = main_turn_resp.text().await.unwrap();
+    assert!(
+        main_turn_status.is_success(),
+        "submit main turn failed: status={main_turn_status} body={main_turn_body}"
+    );
+    let main_turn: SubmitWorkspaceTurnResponse = serde_json::from_str(&main_turn_body).unwrap();
     let m_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let det: WorkspaceDetailResponse = client

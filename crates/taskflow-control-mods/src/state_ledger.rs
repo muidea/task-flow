@@ -4,9 +4,9 @@ use crate::{
         MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg,
         WorkspaceCreateMsg, WorkspaceDeleteMsg, WorkspaceDispatchNextMsg,
         WorkspaceFlushDeliveryMdMsg, WorkspaceFlushDeliveryMdResult, WorkspaceHandoverMsg,
-        WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg,
-        WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_agent_http_error,
-        extract_payload, reply_result,
+        WorkspaceProposalsMsg, WorkspaceReattachIdleMsg, WorkspaceReclaimSubsessionsMsg,
+        WorkspaceReportMsg, WorkspaceSchedulableEvent, WorkspaceStateCommitMsg,
+        decode_agent_http_error, extract_payload, reply_result,
     },
 };
 use modorch::{prelude::*, *};
@@ -20,9 +20,9 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     DraftDispatchMode, DraftStatus, ExecuteWorkspaceItemRequest, GitRepoSource,
-    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, TaskFlowError, TaskItemAction, TaskItemStatus, TaskStatus,
-    UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
+    MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskItemAction,
+    TaskItemStatus, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -38,6 +38,7 @@ pub const CONTROL_WORKSPACES_CONTEXT_MUTATE: &str = "control/workspaces/context-
 pub const CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS: &str =
     "control/workspaces/reclaim-subsessions/v1";
 pub const CONTROL_WORKSPACES_FLUSH_DELIVERY_MD: &str = "control/workspaces/flush-delivery-md/v1";
+pub const CONTROL_WORKSPACES_REATTACH_IDLE: &str = "control/workspaces/reattach-idle/v1";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StateLedgerConfig {
@@ -181,7 +182,8 @@ impl Module for StateLedgerModule {
                 SubscriptionSpec::new(208, target.clone(), CONTROL_WORKSPACES_DISPATCH_NEXT),
                 SubscriptionSpec::new(209, target.clone(), CONTROL_WORKSPACES_CONTEXT_MUTATE),
                 SubscriptionSpec::new(210, target.clone(), CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS),
-                SubscriptionSpec::new(211, target, CONTROL_WORKSPACES_FLUSH_DELIVERY_MD),
+                SubscriptionSpec::new(211, target.clone(), CONTROL_WORKSPACES_FLUSH_DELIVERY_MD),
+                SubscriptionSpec::new(212, target, CONTROL_WORKSPACES_REATTACH_IDLE),
             ],
         }))
     }
@@ -728,7 +730,6 @@ impl SerialHandler for StateLedgerHandler {
                                 let http = self.http.clone();
                                 let repo_handle = self.repo_handle.clone();
                                 let dispatch_locks = self.dispatch_locks.clone();
-                                let expected_ws_version = updated.version;
                                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                                 if let Ok(mut cancels) = self.pending_pause_cancels.lock()
                                     && let Some(prev_cancel) =
@@ -757,7 +758,6 @@ impl SerialHandler for StateLedgerHandler {
                                     if let Ok(lease) = repo_handle.acquire()
                                         && let Ok(cur_ws) = lease.get_workspace(&ws_id).await
                                         && (cur_ws.status != WorkspaceStatus::Paused
-                                            || cur_ws.version != expected_ws_version
                                             || cur_ws.current_epoch != rpc_req.epoch
                                             || cur_ws.instance_token.as_deref()
                                                 != Some(rpc_req.instance_token.as_str()))
@@ -1548,14 +1548,27 @@ impl SerialHandler for StateLedgerHandler {
                         .get_workspace(&msg.workspace_id)
                         .await
                         .is_ok_and(|ws| ws.status == WorkspaceStatus::AwaitingInput);
+                    let items = lease
+                        .list_workspace_items(&msg.workspace_id)
+                        .await
+                        .unwrap_or_default();
+                    if items.iter().any(|it| {
+                        it.item_id == *pref_id
+                            && matches!(
+                                it.status,
+                                TaskItemStatus::Running
+                                    | TaskItemStatus::AwaitingInput
+                                    | TaskItemStatus::SessionIdle
+                                    | TaskItemStatus::Completed
+                            )
+                    }) {
+                        return reply_result(Ok(serde_json::json!({
+                            "dispatched": true,
+                            "deferred": false
+                        })));
+                    }
                     let busy_now = ws_awaiting_input
-                        || lease
-                            .list_workspace_items(&msg.workspace_id)
-                            .await
-                            .map(|items| {
-                                items.into_iter().any(|it| it.is_blocking_serial_dispatch())
-                            })
-                            .unwrap_or(false);
+                        || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
                     if busy_now {
                         self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
                         return reply_result(Ok(serde_json::json!({
@@ -1582,6 +1595,20 @@ impl SerialHandler for StateLedgerHandler {
                         Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
                     )
                 {
+                    if lease.get_task_item(pref_id).await.is_ok_and(|it| {
+                        matches!(
+                            it.status,
+                            TaskItemStatus::Running
+                                | TaskItemStatus::AwaitingInput
+                                | TaskItemStatus::SessionIdle
+                                | TaskItemStatus::Completed
+                        )
+                    }) {
+                        return reply_result(Ok(serde_json::json!({
+                            "dispatched": true,
+                            "deferred": false
+                        })));
+                    }
                     self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
                     return reply_result(Ok(serde_json::json!({
                         "dispatched": false,
@@ -1604,6 +1631,20 @@ impl SerialHandler for StateLedgerHandler {
                         &msg.interaction,
                     )
                     .await;
+                reply_result(res)
+            }
+            CONTROL_WORKSPACES_REATTACH_IDLE => {
+                let msg = extract_payload::<WorkspaceReattachIdleMsg>(&message)?;
+                let res = reattach_workspace_idle_on_agent(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.http,
+                    &self.config.cluster_token,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                )
+                .await;
                 reply_result(res)
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
@@ -2046,42 +2087,18 @@ pub(crate) async fn resolve_activation_runnable_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn reactivate_fenced_workspace(
-    repo_handle: &ServiceHandle<TaskFlowRepo>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+async fn build_activate_workspace_request(
+    lease: &TaskFlowRepo,
+    ws: &taskflow_proto::Workspace,
     control_advertise_url: Option<&str>,
-    ep: &str,
-    workspace_id: &str,
-    expected_node_id: &str,
-    expected_epoch: i64,
-    expected_instance_token: Option<&str>,
     git_repo_url: String,
     git_base_ref: String,
     scoped_git_token: Option<String>,
-    preferred_item_id: Option<&str>,
-) -> Result<(), TaskFlowError> {
-    let Ok(lease) = repo_handle.acquire() else {
-        return Err(TaskFlowError::Internal(
-            "storage repo handle unavailable".into(),
-        ));
-    };
-    let ws = lease.get_workspace(workspace_id).await?;
-    if !matches!(
-        ws.status,
-        WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
-    ) || ws.assigned_node_id.as_deref() != Some(expected_node_id)
-        || ws.current_epoch != expected_epoch
-        || expected_instance_token.is_some_and(|tok| ws.instance_token.as_deref() != Some(tok))
-    {
-        return Ok(());
-    }
-    let (active_task, active_item) =
-        resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;
-    let active_item_id = active_item.as_ref().map(|i| i.item_id.clone());
-    let has_active_item = active_item.is_some();
+    active_task: Option<taskflow_proto::WorkTask>,
+    active_item: Option<taskflow_proto::TaskItem>,
+) -> ActivateWorkspaceRequest {
     let mut completed_task_refs = std::collections::BTreeMap::new();
-    if let Ok(all_tasks) = lease.list_work_tasks(workspace_id).await {
+    if let Ok(all_tasks) = lease.list_work_tasks(&ws.workspace_id).await {
         for t in all_tasks {
             if t.status == TaskStatus::Completed {
                 completed_task_refs.insert(
@@ -2097,7 +2114,7 @@ pub(crate) async fn reactivate_fenced_workspace(
         None
     };
     let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
-        &lease,
+        lease,
         ws.process_data_store.as_ref(),
     )
     .await;
@@ -2110,9 +2127,9 @@ pub(crate) async fn reactivate_fenced_workspace(
         None
     };
     let effective_scoped_tok =
-        crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, scoped_git_token)
+        crate::resource_sync::resolve_external_git_token(lease, &ws.git_source, scoped_git_token)
             .await;
-    let act_req = ActivateWorkspaceRequest {
+    ActivateWorkspaceRequest {
         workspace_id: ws.workspace_id.clone(),
         new_epoch: ws.current_epoch,
         instance_token: ws.instance_token.clone().unwrap_or_default(),
@@ -2155,7 +2172,307 @@ pub(crate) async fn reactivate_fenced_workspace(
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
         initial_runtime_seq: ws.runtime_seq,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_activate_workspace_response(
+    lease: &TaskFlowRepo,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    ep: &str,
+    ws: &taskflow_proto::Workspace,
+    act_req: &ActivateWorkspaceRequest,
+    act_resp: &ActivateWorkspaceResponse,
+    active_item_id: Option<&str>,
+) {
+    if !act_resp.checked_out_sha.trim().is_empty()
+        && ws.node_synced_commit_sha.as_deref() != Some(act_resp.checked_out_sha.as_str())
+    {
+        let _ = lease
+            .mark_workspace_node_synced(&ws.workspace_id, &act_resp.checked_out_sha)
+            .await;
+    }
+    if let Some(ref res_payload) = act_req.resolved_resources {
+        if let Err(err) = lease
+            .mark_workspace_resource_synced(
+                &ws.workspace_id,
+                act_req.new_epoch,
+                res_payload.bundle_digest.as_deref(),
+            )
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                epoch = act_req.new_epoch,
+                error = %err,
+                "failed persisting synced resource digest after reactivation"
+            );
+        }
+    } else if ws.resource_bundle_digest.is_some() {
+        if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
+            lease,
+            http,
+            cluster_token,
+            ws,
+            ep,
+        )
+        .await
+        {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "post-reactivate resources/sync failed; heartbeat will retry"
+            );
+        }
+    }
+    if act_resp.active_data_dir.is_some()
+        || act_resp.checked_out_data_sha.is_some()
+        || !act_resp.data_repos_state.is_empty()
+    {
+        let _ = lease
+            .update_workspace_data_repos_state(
+                &ws.workspace_id,
+                act_resp.active_data_dir.as_deref(),
+                act_resp.data_repo_branch.as_deref(),
+                act_resp.checked_out_data_sha.as_deref(),
+                act_resp.data_repo_dirty_count,
+                act_resp.data_disk_used_mb,
+                (!act_resp.data_repos_state.is_empty())
+                    .then_some(act_resp.data_repos_state.as_slice()),
+            )
+            .await;
+    }
+    if let Some(iid) = active_item_id {
+        let primary_sha = act_resp
+            .checked_out_data_sha
+            .as_deref()
+            .or(ws.data_repo_head_sha.as_deref());
+        let mut heads_map = std::collections::BTreeMap::new();
+        let source_states = if !act_resp.data_repos_state.is_empty() {
+            &act_resp.data_repos_state
+        } else {
+            &ws.data_repos_state
+        };
+        for st in source_states {
+            let is_ro = ws
+                .process_data_store
+                .as_ref()
+                .and_then(|p| {
+                    p.effective_repos()
+                        .into_iter()
+                        .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                })
+                .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
+            if !is_ro
+                && let Some(ref sha) = st.head_sha
+                && !sha.trim().is_empty()
+            {
+                heads_map.insert(st.repo_id.clone(), sha.clone());
+            }
+        }
+        if primary_sha.is_some() || !heads_map.is_empty() {
+            let _ = lease
+                .backfill_draft_dispatched_data_heads_if_missing(
+                    &ws.workspace_id,
+                    iid,
+                    primary_sha,
+                    &heads_map,
+                )
+                .await;
+        }
+    }
+}
+
+/// Lazily re-attaches a hosted workspace onto its assigned online agent without starting or
+/// dispatching any task item, so live console SSE streams recover transparently after an agent
+/// restart discarded warm reattach (for example due to a git HEAD mismatch).
+#[allow(clippy::too_many_arguments)]
+async fn reattach_workspace_idle_on_agent(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+) -> Result<bool, TaskFlowError> {
+    let Ok(lease) = repo_handle.acquire() else {
+        return Err(TaskFlowError::Internal(
+            "storage repo handle unavailable".into(),
+        ));
     };
+    let ws_preflight = lease.get_workspace(workspace_id).await?;
+    if !matches!(
+        ws_preflight.status,
+        WorkspaceStatus::Idle
+            | WorkspaceStatus::Active
+            | WorkspaceStatus::AwaitingInput
+            | WorkspaceStatus::Blocked
+    ) || ws_preflight.current_epoch <= 0
+        || ws_preflight.assigned_node_id.is_none()
+    {
+        return Ok(false);
+    }
+
+    let _ws_guard = acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+    let ws = lease.get_workspace(workspace_id).await?;
+    if !matches!(
+        ws.status,
+        WorkspaceStatus::Idle
+            | WorkspaceStatus::Active
+            | WorkspaceStatus::AwaitingInput
+            | WorkspaceStatus::Blocked
+    ) || ws.current_epoch <= 0
+    {
+        return Ok(false);
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return Ok(false);
+    };
+    if lease
+        .get_active_update_job(UpdateRole::Agent, node_id)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let Ok(node_view) = lease.get_node(node_id).await else {
+        return Ok(false);
+    };
+    if node_view.node.admin_status != NodeAdminStatus::Online
+        || node_view.node.health_status != NodeHealthStatus::Healthy
+    {
+        return Ok(false);
+    }
+    let ep = node_view.node.endpoint.trim_end_matches('/').to_string();
+    if ep.is_empty() || ep.starts_with("sim://") {
+        return Ok(false);
+    }
+
+    let (git_repo_url, git_base_ref, scoped_git_token) = resolve_git_activation_source_async(
+        git_handle,
+        &ws.git_source,
+        &ws.workspace_id,
+        node_id,
+        ws.current_epoch,
+        control_advertise_url,
+        &ep,
+    )
+    .await;
+    let act_req = build_activate_workspace_request(
+        &lease,
+        &ws,
+        control_advertise_url,
+        git_repo_url,
+        git_base_ref,
+        scoped_git_token,
+        None,
+        None,
+    )
+    .await;
+
+    let url = format!("{ep}/agent/v1/workspaces/activate");
+    let mut builder = http
+        .post(&url)
+        .timeout(Duration::from_secs(60))
+        .json(&act_req);
+    if !cluster_token.trim().is_empty() {
+        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
+    }
+    match builder.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
+                persist_activate_workspace_response(
+                    &lease,
+                    http,
+                    cluster_token,
+                    &ep,
+                    &ws,
+                    &act_req,
+                    &act_resp,
+                    None,
+                )
+                .await;
+            }
+            tracing::info!(
+                workspace_id = %ws.workspace_id,
+                node_id = %node_id,
+                epoch = ws.current_epoch,
+                "lazily re-attached idle workspace on agent for live stream"
+            );
+            Ok(true)
+        }
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                node_id = %node_id,
+                status = %st,
+                body = %body,
+                "lazy workspace re-attach on agent returned non-success"
+            );
+            Ok(false)
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                node_id = %node_id,
+                error = %err,
+                "lazy workspace re-attach request to agent failed"
+            );
+            Ok(false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reactivate_fenced_workspace(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    ep: &str,
+    workspace_id: &str,
+    expected_node_id: &str,
+    expected_epoch: i64,
+    expected_instance_token: Option<&str>,
+    git_repo_url: String,
+    git_base_ref: String,
+    scoped_git_token: Option<String>,
+    preferred_item_id: Option<&str>,
+) -> Result<(), TaskFlowError> {
+    let Ok(lease) = repo_handle.acquire() else {
+        return Err(TaskFlowError::Internal(
+            "storage repo handle unavailable".into(),
+        ));
+    };
+    let ws = lease.get_workspace(workspace_id).await?;
+    if !matches!(
+        ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+    ) || ws.assigned_node_id.as_deref() != Some(expected_node_id)
+        || ws.current_epoch != expected_epoch
+        || expected_instance_token.is_some_and(|tok| ws.instance_token.as_deref() != Some(tok))
+    {
+        return Ok(());
+    }
+    let (active_task, active_item) =
+        resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;
+    let active_item_id = active_item.as_ref().map(|i| i.item_id.clone());
+    let has_active_item = active_item.is_some();
+    let act_req = build_activate_workspace_request(
+        &lease,
+        &ws,
+        control_advertise_url,
+        git_repo_url,
+        git_base_ref,
+        scoped_git_token,
+        active_task,
+        active_item,
+    )
+    .await;
 
     let url = format!("{ep}/agent/v1/workspaces/activate");
     let mut builder = http
@@ -2168,100 +2485,17 @@ pub(crate) async fn reactivate_fenced_workspace(
     match builder.send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
-                let _ = lease
-                    .mark_workspace_node_synced(&ws.workspace_id, &act_resp.checked_out_sha)
-                    .await;
-                if let Some(ref res_payload) = act_req.resolved_resources {
-                    if let Err(err) = lease
-                        .mark_workspace_resource_synced(
-                            &ws.workspace_id,
-                            act_req.new_epoch,
-                            res_payload.bundle_digest.as_deref(),
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            workspace_id = %ws.workspace_id,
-                            epoch = act_req.new_epoch,
-                            error = %err,
-                            "failed persisting synced resource digest after reactivation"
-                        );
-                    }
-                } else if ws.resource_bundle_digest.is_some() {
-                    if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
-                        &lease,
-                        http,
-                        cluster_token,
-                        &ws,
-                        ep,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            workspace_id = %ws.workspace_id,
-                            error = %err,
-                            "post-reactivate resources/sync failed; heartbeat will retry"
-                        );
-                    }
-                }
-                if act_resp.active_data_dir.is_some()
-                    || act_resp.checked_out_data_sha.is_some()
-                    || !act_resp.data_repos_state.is_empty()
-                {
-                    let _ = lease
-                        .update_workspace_data_repos_state(
-                            &ws.workspace_id,
-                            act_resp.active_data_dir.as_deref(),
-                            act_resp.data_repo_branch.as_deref(),
-                            act_resp.checked_out_data_sha.as_deref(),
-                            act_resp.data_repo_dirty_count,
-                            act_resp.data_disk_used_mb,
-                            (!act_resp.data_repos_state.is_empty())
-                                .then_some(act_resp.data_repos_state.as_slice()),
-                        )
-                        .await;
-                }
-                if let Some(iid) = active_item_id.as_deref() {
-                    let primary_sha = act_resp
-                        .checked_out_data_sha
-                        .as_deref()
-                        .or(ws.data_repo_head_sha.as_deref());
-                    let mut heads_map = std::collections::BTreeMap::new();
-                    let source_states = if !act_resp.data_repos_state.is_empty() {
-                        &act_resp.data_repos_state
-                    } else {
-                        &ws.data_repos_state
-                    };
-                    for st in source_states {
-                        let is_ro = ws
-                            .process_data_store
-                            .as_ref()
-                            .and_then(|p| {
-                                p.effective_repos()
-                                    .into_iter()
-                                    .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
-                            })
-                            .is_some_and(|r| {
-                                r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
-                            });
-                        if !is_ro
-                            && let Some(ref sha) = st.head_sha
-                            && !sha.trim().is_empty()
-                        {
-                            heads_map.insert(st.repo_id.clone(), sha.clone());
-                        }
-                    }
-                    if primary_sha.is_some() || !heads_map.is_empty() {
-                        let _ = lease
-                            .backfill_draft_dispatched_data_heads_if_missing(
-                                &ws.workspace_id,
-                                iid,
-                                primary_sha,
-                                &heads_map,
-                            )
-                            .await;
-                    }
-                }
+                persist_activate_workspace_response(
+                    &lease,
+                    http,
+                    cluster_token,
+                    ep,
+                    &ws,
+                    &act_req,
+                    &act_resp,
+                    active_item_id.as_deref(),
+                )
+                .await;
                 tracing::info!(
                     workspace_id = %workspace_id,
                     epoch = act_resp.epoch,

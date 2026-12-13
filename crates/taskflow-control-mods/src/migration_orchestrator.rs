@@ -1723,6 +1723,11 @@ async fn agent_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwne
     let status = res.status();
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(TaskFlowError::NotFound(format!(
+                "agent {url} returned {status}: {text}"
+            )));
+        }
         return Err(TaskFlowError::GitSyncFailed(format!(
             "agent {url} returned {status}: {text}"
         )));

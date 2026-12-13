@@ -1949,19 +1949,9 @@ async fn handle_push_data_repo(
     git_lease: &GitWorkspaceService,
     req: &PushDataRepoRequest,
 ) -> TaskFlowResult<PushDataRepoResponse> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(&req.workspace_id)
-        .cloned()
-        .ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on node",
-                req.workspace_id
-            ))
-        })?;
+    let rt_opt = workspaces.read().await.get(&req.workspace_id).cloned();
     let mut effective_req = req.clone();
-    {
+    if let Some(ref rt) = rt_opt {
         let g = rt.lock().await;
         if req.epoch > 0 && g.epoch != req.epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -1978,9 +1968,19 @@ async fn handle_push_data_repo(
         if effective_req.work_dir.is_none() {
             effective_req.work_dir = g.work_dir.clone();
         }
+    } else if req.epoch > 0 {
+        let ws_dir = git_lease.workspace_dir(&req.workspace_id, req.work_dir.as_deref());
+        if let Some(disk_epoch) = GitWorkspaceService::read_local_epoch_marker(&ws_dir).await
+            && disk_epoch != req.epoch
+        {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} is at disk epoch {}, expected {}",
+                req.workspace_id, disk_epoch, req.epoch
+            )));
+        }
     }
     let resp = git_lease.push_data_repo_now(&effective_req).await?;
-    {
+    if let Some(ref rt) = rt_opt {
         let mut g = rt.lock().await;
         apply_multi_or_single_repo_op_state(
             &mut g,
@@ -3493,6 +3493,7 @@ async fn spawn_item_into_runtime(
                         item_err.clone(),
                         dbranch,
                         dsha,
+                        false,
                     )
                     .await
                     {
@@ -4897,6 +4898,7 @@ async fn quiesce_workspace_inner_impl(
             None,
             data_repo_branch_out.clone(),
             final_data_commit_sha_out.clone(),
+            false,
         )
         .await
         {
@@ -6428,6 +6430,7 @@ async fn post_workspace_state_commit(
     item_error: Option<String>,
     data_repo_branch: Option<String>,
     data_repo_commit_sha: Option<String>,
+    item_status_already_reported: bool,
 ) -> TaskFlowResult<Option<String>> {
     let url = format!(
         "{}/internal/v1/workspaces/{}/states",
@@ -6455,6 +6458,7 @@ async fn post_workspace_state_commit(
         data_repo_commit_sha,
         data_repos_snapshot: ckpt.context_file.process_data_anchors.clone(),
         runtime_seq,
+        item_status_already_reported,
     };
     const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
     let mut attempt = 0usize;
@@ -10321,6 +10325,7 @@ async fn launch_acp_turn(
                         None,
                         Some(err_msg),
                         false,
+                        false,
                         Some(outcome_guard),
                         None,
                         BTreeMap::new(),
@@ -11654,7 +11659,7 @@ async fn launch_acp_turn(
             let redacted_item_err = item_err
                 .as_deref()
                 .map(|s| ring.lock().unwrap().redactor().redact_str(s));
-            report_acp_turn_status_fast(
+            let fast_report_ok = report_acp_turn_status_fast(
                 &http,
                 &config,
                 &ws_id,
@@ -11759,6 +11764,7 @@ async fn launch_acp_turn(
                 outcome_val,
                 item_err,
                 false,
+                fast_report_ok && item_status == TaskItemStatus::SessionIdle,
                 outcome_commit_guard,
                 pre_turn_data_head_sha_snap,
                 pre_turn_repo_heads_snap,
@@ -11796,7 +11802,7 @@ async fn report_acp_turn_status_fast(
     item_status: TaskItemStatus,
     final_pct: u8,
     last_error: Option<String>,
-) {
+) -> bool {
     let req = ReportWorkspaceStatusRequest {
         epoch,
         instance_token: instance_token.to_string(),
@@ -11818,7 +11824,7 @@ async fn report_acp_turn_status_fast(
     )
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => true,
         Ok(Err(err)) => {
             tracing::warn!(
                 workspace_id = %ws_id,
@@ -11826,6 +11832,7 @@ async fn report_acp_turn_status_fast(
                 error = %err,
                 "pre-checkpoint ACP status report failed; state-commit will reconcile"
             );
+            false
         }
         Err(_) => {
             tracing::warn!(
@@ -11833,6 +11840,7 @@ async fn report_acp_turn_status_fast(
                 item_id = %item_id,
                 "pre-checkpoint ACP status report timed out; state-commit will reconcile"
             );
+            false
         }
     }
 }
@@ -11905,6 +11913,7 @@ async fn commit_acp_turn_outcome(
     mut outcome_val: Option<Value>,
     mut item_err: Option<String>,
     emit_fast_status_report: bool,
+    item_status_already_reported: bool,
     outcome_commit_guard: Option<OutcomeCommitGuard>,
     pre_turn_data_head_sha: Option<String>,
     pre_turn_repo_heads: BTreeMap<String, String>,
@@ -11924,7 +11933,7 @@ async fn commit_acp_turn_outcome(
         g.workspace_dir.clone()
     };
 
-    if emit_fast_status_report {
+    let emit_fast_ok = if emit_fast_status_report {
         report_acp_turn_status_fast(
             http,
             config,
@@ -11940,8 +11949,12 @@ async fn commit_acp_turn_outcome(
             final_pct,
             item_err.clone(),
         )
-        .await;
-    }
+        .await
+    } else {
+        false
+    };
+    let eff_item_status_already_reported = item_status_already_reported
+        || (emit_fast_ok && item_status == TaskItemStatus::SessionIdle);
 
     let ckpt_lock = {
         let g = rt.lock().await;
@@ -12083,7 +12096,7 @@ async fn commit_acp_turn_outcome(
             };
 
             if let Ok((ckpt, reason)) = checkpoint_res {
-                let (cursor, dbranch, dsha, commit_seq) = {
+                let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
                     let mut g = rt.lock().await;
                     if g.epoch != epoch || g.instance_token != instance_token {
                         break;
@@ -12091,9 +12104,9 @@ async fn commit_acp_turn_outcome(
                     g.local_head_sha = Some(ckpt.git_commit_sha.clone());
                     g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
                     g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
-                    let commit_seq = if g.item_transition_seqs.get(item_id).copied()
-                        == Some(expected_item_seq)
-                    {
+                    let item_still_at_expected_seq =
+                        g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq);
+                    let commit_seq = if item_still_at_expected_seq {
                         let s = g.next_item_runtime_seq(item_id);
                         expected_item_seq = s;
                         s
@@ -12105,6 +12118,7 @@ async fn commit_acp_turn_outcome(
                         g.data_repo_branch.clone(),
                         g.data_repo_head_sha.clone(),
                         commit_seq,
+                        item_still_at_expected_seq,
                     )
                 };
                 match post_workspace_state_commit(
@@ -12120,12 +12134,21 @@ async fn commit_acp_turn_outcome(
                     cursor,
                     reason,
                     &ckpt,
-                    Some(item_status),
-                    Some(final_pct),
-                    outcome_val.clone(),
-                    item_err.clone(),
+                    item_still_at_expected_seq.then_some(item_status),
+                    item_still_at_expected_seq.then_some(final_pct),
+                    if item_still_at_expected_seq {
+                        outcome_val.clone()
+                    } else {
+                        None
+                    },
+                    if item_still_at_expected_seq {
+                        item_err.clone()
+                    } else {
+                        None
+                    },
                     dbranch,
                     dsha,
+                    eff_item_status_already_reported && item_still_at_expected_seq,
                 )
                 .await
                 {
@@ -12683,6 +12706,7 @@ async fn handle_acp_complete_session_turn(
         Some(outcome_val),
         None,
         true,
+        false,
         Some(outcome_commit_guard),
         None,
         BTreeMap::new(),
@@ -13267,6 +13291,7 @@ async fn commit_idle_maintenance_checkpoint(
                     None,
                     dbranch,
                     dsha,
+                    false,
                 )
                 .await
                 {
@@ -13512,6 +13537,7 @@ async fn handle_acp_close_session(
             Some(outcome_val),
             None,
             true,
+            false,
             close_outcome_guard,
             None,
             BTreeMap::new(),
@@ -16911,6 +16937,7 @@ while True:
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("503 followed by 201 should succeed");
@@ -16945,6 +16972,7 @@ while True:
             None,
             None,
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -16985,6 +17013,7 @@ while True:
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("duplicate state commit on retry should resolve cleanly");
@@ -17104,6 +17133,7 @@ while True:
             None,
             None,
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -17141,6 +17171,7 @@ while True:
             None,
             None,
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -17622,6 +17653,7 @@ while True:
             Some(json!({"summary": "done"})),
             None,
             true,
+            false,
             None,
             None,
             BTreeMap::new(),
@@ -17676,6 +17708,7 @@ while True:
             Some(json!({"summary": "done"})),
             None,
             true,
+            false,
             None,
             None,
             BTreeMap::new(),

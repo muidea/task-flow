@@ -1320,10 +1320,11 @@ async fn dispatch_prepared_main_turn(
         )
         .await;
 
-        let marked_running = lease
-            .mark_session_idle_item_running(workspace_id, &updated_item.item_id)
+        let marked_running_seq = lease
+            .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
             .await
-            .unwrap_or(false);
+            .ok()
+            .flatten();
 
         let cmd = WorkspaceInputCommand {
             expected_epoch: ws_latest.current_epoch,
@@ -1367,11 +1368,12 @@ async fn dispatch_prepared_main_turn(
                         true
                     }
                     _ => {
-                        if marked_running {
+                        if marked_running_seq.is_some() {
                             let _ = lease
-                                .revert_running_item_to_session_idle(
+                                .revert_running_item_to_session_idle_with_seq(
                                     workspace_id,
                                     &updated_item.item_id,
+                                    marked_running_seq,
                                 )
                                 .await;
                         }
@@ -1380,9 +1382,13 @@ async fn dispatch_prepared_main_turn(
                 }
             }
             Err(e) => {
-                if marked_running {
+                if marked_running_seq.is_some() {
                     let _ = lease
-                        .revert_running_item_to_session_idle(workspace_id, &updated_item.item_id)
+                        .revert_running_item_to_session_idle_with_seq(
+                            workspace_id,
+                            &updated_item.item_id,
+                            marked_running_seq,
+                        )
                         .await;
                 }
                 return Err(TaskFlowError::GitSyncFailed(format!(
@@ -1393,7 +1399,7 @@ async fn dispatch_prepared_main_turn(
 
         if need_exec_fallback {
             let mut exec_item = updated_item.clone();
-            if marked_running {
+            if marked_running_seq.is_some() {
                 exec_item.status = TaskItemStatus::Running;
             }
             let exec_url = format!(
@@ -1449,11 +1455,12 @@ async fn dispatch_prepared_main_turn(
                 Ok(resp) => {
                     let st = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    if marked_running {
+                    if marked_running_seq.is_some() {
                         let _ = lease
-                            .revert_running_item_to_session_idle(
+                            .revert_running_item_to_session_idle_with_seq(
                                 workspace_id,
                                 &updated_item.item_id,
+                                marked_running_seq,
                             )
                             .await;
                     }
@@ -1464,11 +1471,12 @@ async fn dispatch_prepared_main_turn(
                     ));
                 }
                 Err(e) => {
-                    if marked_running {
+                    if marked_running_seq.is_some() {
                         let _ = lease
-                            .revert_running_item_to_session_idle(
+                            .revert_running_item_to_session_idle_with_seq(
                                 workspace_id,
                                 &updated_item.item_id,
+                                marked_running_seq,
                             )
                             .await;
                     }

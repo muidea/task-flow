@@ -3116,12 +3116,12 @@ async fn trigger_draft(
             .await
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let reply_val = decode_reply::<Value>(reply)?;
-        if reply_val.get("deferred").and_then(Value::as_bool) == Some(true) {
-            "QUEUED_FOR_NEXT_IDLE".to_string()
-        } else if reply_val.get("dispatched").and_then(Value::as_bool) == Some(true)
+        if reply_val.get("dispatched").and_then(Value::as_bool) == Some(true)
             || item_already_dispatched(&lease, &item.item_id).await
         {
             "DISPATCHED".to_string()
+        } else if reply_val.get("deferred").and_then(Value::as_bool) == Some(true) {
+            "QUEUED_FOR_NEXT_IDLE".to_string()
         } else {
             return Err(TaskFlowError::Conflict(format!(
                 "workspace '{}' could not dispatch item '{}' immediately (bound node may be offline, upgrading, or busy)",
@@ -3585,14 +3585,14 @@ async fn followup_draft(
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             match handle.wait(Duration::from_secs(60)).await {
                 Ok(reply) => match decode_reply::<Value>(reply) {
-                    Ok(v) if v.get("deferred").and_then(Value::as_bool) == Some(true) => {
-                        "QUEUED_FOR_NEXT_IDLE".to_string()
-                    }
                     Ok(v) if v.get("dispatched").and_then(Value::as_bool) == Some(true) => {
                         "DISPATCHED".to_string()
                     }
                     _ if item_already_dispatched(&lease, &created.item_id).await => {
                         "DISPATCHED".to_string()
+                    }
+                    Ok(v) if v.get("deferred").and_then(Value::as_bool) == Some(true) => {
+                        "QUEUED_FOR_NEXT_IDLE".to_string()
                     }
                     _ => "QUEUED".to_string(),
                 },

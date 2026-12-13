@@ -10,13 +10,14 @@ use crate::{
         NodeRegisterMsg, RuntimeHealthSlot, TaskItemActionMsg, WorkspaceActionMsg,
         WorkspaceContextMutateMsg, WorkspaceCreateMsg, WorkspaceDeleteMsg,
         WorkspaceDispatchNextMsg, WorkspaceFlushDeliveryMdMsg, WorkspaceFlushDeliveryMdResult,
-        WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg,
-        WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply, map_hub_err,
+        WorkspaceProposalsMsg, WorkspaceReattachIdleMsg, WorkspaceReclaimSubsessionsMsg,
+        WorkspaceReportMsg, WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply,
+        map_hub_err,
     },
     state_ledger::{
         CONTROL_WORKSPACES_CONTEXT_MUTATE, CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE,
         CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
-        CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
+        CONTROL_WORKSPACES_REATTACH_IDLE, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
     },
     update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
 };
@@ -6731,6 +6732,36 @@ struct ControlStreamQuery {
     ticket: Option<String>,
 }
 
+async fn request_proxy_stream(
+    s: &HttpState,
+    ws_id: &str,
+    since_seq: u64,
+    last_event_id: Option<String>,
+) -> Result<taskflow_proto::TaskFlowResult<Response>, AppHttpError> {
+    let handle = s
+        .external
+        .request::<_, ProxyStreamResponseSlot>(
+            HOSTING_PROXY_STREAM,
+            Destination::Component(ComponentRef::module("hosting-proxy")),
+            ProxyStreamMsg {
+                workspace_id: ws_id.to_string(),
+                since_seq,
+                last_event_id,
+            },
+            MessageOptions::default(),
+        )
+        .map_err(map_hub_err)?;
+    let slot = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_hub_err)?;
+    slot.result
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| AppHttpError(TaskFlowError::Internal("empty stream proxy slot".into())))
+}
+
 async fn get_workspace_stream(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -6769,29 +6800,31 @@ async fn get_workspace_stream(
         .or_else(|| last_event_id.as_deref().and_then(|v| v.trim().parse().ok()))
         .unwrap_or(0);
 
-    let handle = s
-        .external
-        .request::<_, ProxyStreamResponseSlot>(
-            HOSTING_PROXY_STREAM,
-            Destination::Component(ComponentRef::module("hosting-proxy")),
-            ProxyStreamMsg {
-                workspace_id: ws_id,
-                since_seq,
-                last_event_id,
+    let mut res = request_proxy_stream(&s, &ws_id, since_seq, last_event_id.clone()).await?;
+    if let Err(TaskFlowError::NotFound(ref msg)) = res
+        && msg.to_ascii_lowercase().contains("not hosted")
+    {
+        let reattach_ok = match s.external.request::<_, Value>(
+            CONTROL_WORKSPACES_REATTACH_IDLE,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceReattachIdleMsg {
+                workspace_id: ws_id.clone(),
             },
-            MessageOptions::default(),
-        )
-        .map_err(map_hub_err)?;
-    let slot = handle
-        .wait(Duration::from_secs(15))
-        .await
-        .map_err(map_hub_err)?;
-    let res = slot
-        .result
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| TaskFlowError::Internal("empty stream proxy slot".into()))?;
+            MessageOptions {
+                lane_key: Some(format!("action:{ws_id}")),
+                ..Default::default()
+            },
+        ) {
+            Ok(h) => match h.wait(Duration::from_secs(60)).await {
+                Ok(reply) => decode_reply::<bool>(reply).unwrap_or(false),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        if reattach_ok {
+            res = request_proxy_stream(&s, &ws_id, since_seq, last_event_id).await?;
+        }
+    }
     res.map_err(AppHttpError)
 }
 
@@ -8177,10 +8210,11 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 .await;
         }
 
-        let marked_running = lease
-            .mark_session_idle_item_running(&ws_id, &item.item_id)
+        let marked_running_seq = lease
+            .mark_session_idle_item_running_seq(&ws_id, &item.item_id)
             .await
-            .unwrap_or(false);
+            .ok()
+            .flatten();
 
         let idem =
             idempotency_key.unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
@@ -8227,9 +8261,13 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 });
             }
             Err(AppHttpError(TaskFlowError::NotFound(_))) => {
-                if marked_running {
+                if marked_running_seq.is_some() {
                     let _ = lease
-                        .revert_running_item_to_session_idle(&ws_id, &item.item_id)
+                        .revert_running_item_to_session_idle_with_seq(
+                            &ws_id,
+                            &item.item_id,
+                            marked_running_seq,
+                        )
                         .await;
                 }
                 fallback_execute_acp_turn(s, lease, ws, task, item).await?;
@@ -8246,9 +8284,13 @@ pub(crate) async fn execute_prepared_workspace_turn(
             | Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
                 if is_recoverable_send_turn_conflict(msg) =>
             {
-                if marked_running {
+                if marked_running_seq.is_some() {
                     let _ = lease
-                        .revert_running_item_to_session_idle(&ws_id, &item.item_id)
+                        .revert_running_item_to_session_idle_with_seq(
+                            &ws_id,
+                            &item.item_id,
+                            marked_running_seq,
+                        )
                         .await;
                 }
                 fallback_execute_acp_turn(s, lease, ws, task, item).await?;
@@ -8262,9 +8304,13 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 });
             }
             Err(e) => {
-                if marked_running {
+                if marked_running_seq.is_some() {
                     let _ = lease
-                        .revert_running_item_to_session_idle(&ws_id, &item.item_id)
+                        .revert_running_item_to_session_idle_with_seq(
+                            &ws_id,
+                            &item.item_id,
+                            marked_running_seq,
+                        )
                         .await;
                 }
                 return Err(e);

@@ -1050,6 +1050,8 @@ pub struct CommitWorkspaceStateRequest {
     pub data_repos_snapshot: Vec<DataRepoAnchor>,
     #[serde(default)]
     pub runtime_seq: u64,
+    #[serde(default)]
+    pub item_status_already_reported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

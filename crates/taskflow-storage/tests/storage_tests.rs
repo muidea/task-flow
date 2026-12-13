@@ -331,6 +331,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 data_repo_commit_sha: None,
                 data_repos_snapshot: vec![],
                 runtime_seq: 0,
+                item_status_already_reported: false,
             },
         )
         .await
@@ -2059,6 +2060,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -2917,6 +2919,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             data_repo_commit_sha: Some(data_sha.clone()),
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -3115,6 +3118,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             data_repo_commit_sha: Some(sha1_hex('f')),
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -4317,6 +4321,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -4465,6 +4470,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -4699,6 +4705,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -6329,6 +6336,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 1,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -7100,6 +7108,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -7496,6 +7505,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -8698,6 +8708,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 1,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -8988,6 +8999,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             data_repo_commit_sha: Some(sha1_hex('d')),
             data_repos_snapshot: vec![],
             runtime_seq: 6,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -9032,6 +9044,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 data_repo_commit_sha: None,
                 data_repos_snapshot: vec![],
                 runtime_seq: stale_seq,
+                item_status_already_reported: false,
             },
         )
         .await
@@ -9712,6 +9725,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 2,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -9811,6 +9825,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 4,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -9844,6 +9859,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 4,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -10570,6 +10586,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -10606,6 +10623,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -12266,6 +12284,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 0,
+            item_status_already_reported: false,
         },
     )
     .await
@@ -14456,4 +14475,459 @@ async fn ensure_session_turn_item_prefers_active_item_when_multiple_session_idle
         .unwrap();
     assert!(reused_idle);
     assert_eq!(selected.item_id, item_new.item_id);
+}
+
+#[tokio::test]
+async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running_turn() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-seq".into()),
+        name: "Seq Guard Node".into(),
+        endpoint: "http://127.0.0.1:9025".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Seq Guard Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Guard premarked running turn".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-seq".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-seq".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-seq"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    let (task, item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 1",
+        )
+        .await
+        .unwrap();
+
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 5,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let marked_seq = repo
+        .mark_session_idle_item_running_seq(&ws.workspace_id, &item.item_id)
+        .await
+        .unwrap();
+    assert_eq!(marked_seq, Some(6));
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .runtime_seq,
+        6
+    );
+
+    // 1) Delayed Turn 1 checkpoint STATE_COMMIT arrives with commit_seq = end_seq + 1 = 6:
+    //    because mark_session_idle_item_running bumped db_runtime_seq from 5 -> 6,
+    //    same_seq_session_idle_over_premarked_running blocks overwriting Running -> SessionIdle.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-1", ws.workspace_id),
+            git_commit_sha: sha1_hex('e'),
+            context_digest_sha256: sha256_hex('f'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-seq".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(25),
+            structured_outcome: Some(json!({"turn_count": 1})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 6,
+            item_status_already_reported: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let item_after_delayed = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(item_after_delayed.status, TaskItemStatus::Running);
+    assert!(item_after_delayed.structured_outcome.is_none());
+
+    // 2) Stale Turn 1 STATE_COMMIT (runtime_seq = 5 < db_runtime_seq = 6) also must not overwrite.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 2,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-1", ws.workspace_id),
+            git_commit_sha: sha1_hex('1'),
+            context_digest_sha256: sha256_hex('2'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-seq".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(25),
+            structured_outcome: Some(json!({"turn_count": 1})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 5,
+            item_status_already_reported: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let item_after_stale = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(item_after_stale.status, TaskItemStatus::Running);
+    assert!(item_after_stale.structured_outcome.is_none());
+
+    // 3) If dispatch fails before reaching Agent, revert_running_item_to_session_idle_with_seq restores
+    //    SESSION_IDLE and decrements runtime_seq back from 6 -> 5 cleanly when still at 6.
+    let reverted = repo
+        .revert_running_item_to_session_idle_with_seq(&ws.workspace_id, &item.item_id, marked_seq)
+        .await
+        .unwrap();
+    assert!(reverted);
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .runtime_seq,
+        5
+    );
+
+    // Subsequent Turn 2 startup report with runtime_seq = 6 transitions SessionIdle -> Running.
+    let (_ws_after_turn2, changed) = repo
+        .report_workspace_status_checked(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(0),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 6,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .runtime_seq,
+        6
+    );
+
+    // 4) Even if a delayed Turn 1 STATE_COMMIT arrives with a higher runtime_seq (99 > 6) because
+    //    sync_workspace_files or context_revision retry bumped Agent's runtime_seq,
+    //    item_status_already_reported = true still prevents clobbering Running -> SessionIdle.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 3,
+            instance_token: tok,
+            git_branch: format!("ws/{}/epoch-1", ws.workspace_id),
+            git_commit_sha: sha1_hex('3'),
+            context_digest_sha256: sha256_hex('4'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-seq".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(25),
+            structured_outcome: Some(json!({"turn_count": 1})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 99,
+            item_status_already_reported: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let item_after_prereported = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(item_after_prereported.status, TaskItemStatus::Running);
+    assert!(item_after_prereported.structured_outcome.is_none());
+
+    // 5) Once runtime_seq has moved forward to 99 concurrently, reverting with stale expected_seq=Some(6)
+    //    must restore SESSION_IDLE without regressing workspaces.runtime_seq below 99.
+    let reverted_no_regress = repo
+        .revert_running_item_to_session_idle_with_seq(&ws.workspace_id, &item.item_id, marked_seq)
+        .await
+        .unwrap();
+    assert!(reverted_no_regress);
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .runtime_seq,
+        99
+    );
+}
+
+#[tokio::test]
+async fn paused_workspace_heartbeat_grace_protects_in_flight_quiesce_then_fences_once_paused() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pause".into()),
+        name: "Pause Grace Node".into(),
+        endpoint: "http://127.0.0.1:9026".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Pause Grace Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Protect in-flight Pause quiesce from heartbeat fencing".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-pause".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pause".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-pause"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    repo.apply_workspace_action(
+        &ws.workspace_id,
+        WorkspaceAction::Pause,
+        None,
+        Some("test pause"),
+    )
+    .await
+    .unwrap();
+
+    // While Agent has not yet finished quiescing (report.status == Active), matching owner
+    // gets the 15s grace window so Pause/NodeQuiesce can complete.
+    let hb_active = repo
+        .record_heartbeat(
+            "n-pause",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 10.0,
+                mem_usage_pct: 20.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Active,
+                    active_item_id: None,
+                    local_context_revision: 1,
+                    local_head_sha: None,
+                    has_active_execution: true,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hb_active.response.fenced_workspace_ids.is_empty(),
+        "recent PAUSED workspace still quiescing must not be fenced: {:?}",
+        hb_active.response.fenced_workspace_ids
+    );
+
+    // Once Agent finishes quiescing and reports status == Paused, fence immediately.
+    let hb_paused = repo
+        .record_heartbeat(
+            "n-pause",
+            NodeHeartbeatRequest {
+                report_seq: 2,
+                cpu_usage_pct: 10.0,
+                mem_usage_pct: 20.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok,
+                    status: WorkspaceStatus::Paused,
+                    active_item_id: None,
+                    local_context_revision: 2,
+                    local_head_sha: None,
+                    has_active_execution: false,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_paused.response.fenced_workspace_ids,
+        vec![ws.workspace_id]
+    );
 }

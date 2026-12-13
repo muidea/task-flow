@@ -99,6 +99,11 @@ pub struct WorkspaceDispatchNextMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct WorkspaceReattachIdleMsg {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceSchedulableEvent {
     pub workspace_id: String,
 }
