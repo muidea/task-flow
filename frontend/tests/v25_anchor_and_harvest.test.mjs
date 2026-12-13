@@ -2469,3 +2469,197 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
   assert.equal(app.state.workspaces[0].metadata_version, 10, 'workspace cache must still update even after forced close');
   assert.equal(getCtxCalls, 0, 'open context drawer must refresh via renderContextDrawer without re-fetching');
 });
+
+test('simulateContextAnchorPreview aligns T2 index packing & newest-first order and Step 3 batch-adopts feature suggestions', async () => {
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    previewWorkspaceContextRefresh: async wsId => ({
+      workspace_id: wsId,
+      metadata_version: 5,
+      workspace_status: 'IDLE',
+      scan_source: 'LIVE_NODE',
+      effective_mode: 'LLM',
+      llm_available: true,
+      common_goal: 'Deliver TaskFlow cleanly',
+      current_manifest: {
+        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+        tier2_index_files: [
+          'README.md',
+          'artifacts/delivery_status_and_release_checklist.md',
+          'artifacts/acp_workspace_model_effort_evaluation.md',
+          'docs/taskflow_system_design_v1.0.md',
+          'docs/taskflow_system_design.md',
+        ],
+        feature_context_map: [
+          {
+            feature_key: 'feat-a',
+            match_keywords: Array.from({ length: 23 }, (_, i) => `k-${i}`),
+            spec_files: ['artifacts/dead_link.md'],
+            test_commands: ['cargo test -p taskflow-agent-mods --lib'],
+            weight: 90,
+          },
+          {
+            feature_key: 'feat-b',
+            match_keywords: ['wizard'],
+            spec_files: ['docs/wiz_old.md'],
+            test_commands: ['node frontend/tests/run.mjs'],
+            weight: 85,
+          },
+          {
+            feature_key: 'feat-clean',
+            match_keywords: ['already-synced'],
+            spec_files: ['docs/already.md'],
+            test_commands: [],
+            weight: 80,
+          },
+        ],
+        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      },
+      proposed_manifest: {
+        tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+        tier2_index_files: [
+          'README.md',
+          'artifacts/delivery_status_and_release_checklist.md',
+          'artifacts/acp_workspace_model_effort_evaluation.md',
+          'docs/taskflow_system_design_v1.0.md',
+          'docs/taskflow_system_design.md',
+        ],
+        feature_context_map: [
+          {
+            feature_key: 'feat-a',
+            match_keywords: Array.from({ length: 23 }, (_, i) => `k-${i}`),
+            spec_files: ['artifacts/dead_link.md'],
+            test_commands: ['cargo test -p taskflow-agent-mods --lib'],
+            weight: 90,
+          },
+          {
+            feature_key: 'feat-b',
+            match_keywords: ['wizard'],
+            spec_files: ['docs/wiz_old.md'],
+            test_commands: ['node frontend/tests/run.mjs'],
+            weight: 85,
+          },
+          {
+            feature_key: 'feat-clean',
+            match_keywords: ['already-synced'],
+            spec_files: ['docs/already.md'],
+            test_commands: [],
+            weight: 80,
+          },
+        ],
+        tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      },
+      tier0_signals: [],
+      feature_suggestions: [
+        {
+          entry: { feature_key: 'feat-a', weight: 90 },
+          stale_spec_files: ['artifacts/dead_link.md'],
+          suggested_spec_files: ['docs/feat_a_new.md'],
+          suggested_keywords: ['K-0', 'k-24-fit', 'k-25-drop'],
+        },
+        {
+          entry: { feature_key: 'feat-b', weight: 85 },
+          stale_spec_files: [],
+          suggested_spec_files: ['docs/feat_b_new.md'],
+          suggested_keywords: ['batch', 'Wizard'],
+        },
+        {
+          entry: { feature_key: 'feat-clean', weight: 80 },
+          stale_spec_files: [],
+          suggested_spec_files: ['docs/already.md'],
+          suggested_keywords: ['ALREADY-SYNCED'],
+        },
+      ],
+      unassigned_docs: [],
+      tier2_signals: [],
+      tier3_signals: [],
+      recent_deliveries: [
+        { key: 'k0', task_id: 'TSK-0', summary: 'Oldest entry dropped cleanly', open_items: [] },
+        { key: 'k1', task_id: 'TSK-1', summary: 'Turn 170 earlier milestone summary', open_items: ['gap-1'] },
+        { key: 'k2', task_id: 'TSK-2', summary: 'Turn 171 intermediate summary', open_items: [] },
+        { key: 'k3', task_id: 'TSK-3', summary: `Turn 172 latest live audit milestone ${'Z'.repeat(80)}`, open_items: ['gap-a', 'gap-b'] },
+        { key: 'k4', task_id: 'TSK-4', summary: '   ', open_items: ['blank-ignored'] },
+      ],
+      warnings: [],
+      scanned_at: '2026-12-13T03:00:00Z',
+    }),
+  });
+
+  const wsObj = {
+    workspace_id: 'WS-T2-PACK',
+    name: 'T2 Pack',
+    status: 'IDLE',
+    common_goal: 'Deliver TaskFlow cleanly',
+    metadata_version: 5,
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+  await app.openContextRefreshWizard('WS-T2-PACK');
+
+  // 1. Simulator produces packed Index ,+N and newest-first Recent with 72-char clip & open=N
+  const sim = app.simulateContextAnchorPreview(
+    app.state.ctxRefreshWizard.draft,
+    app.state.ctxRefreshWizard.preview,
+    wsObj
+  );
+  assert.ok(Array.from(sim).length <= 1600);
+  const t2Line = sim.split('\n').find(l => l.startsWith('[T2 Memory'));
+  assert.ok(t2Line, `missing T2 line in ${sim}`);
+  assert.ok(t2Line.includes(',+'), `expected packed Index,+N in ${t2Line}`);
+  const pLatest = t2Line.indexOf('TSK-3:');
+  const pMid = t2Line.indexOf('TSK-2:');
+  assert.ok(pLatest > 0, `expected newest TSK-3 in ${t2Line}`);
+  assert.ok(pMid === -1 || pLatest < pMid, `newest TSK-3 must precede TSK-2: ${t2Line}`);
+  assert.equal(t2Line.includes('TSK-0:'), false);
+  assert.equal(t2Line.includes('TSK-4:'), false);
+  assert.ok(t2Line.includes('(open=2)') || t2Line.includes('Turn 172 latest'));
+
+  // Even under T0+T1 saturation + pinned notes, newest TSK-3 survives
+  const satDraft = {
+    ...app.state.ctxRefreshWizard.draft,
+    commonGoal: 'Long core project goal '.repeat(20),
+    charterNotes: ['Redline A must stay intact', 'Redline B must stay intact'],
+    pinnedT2Notes: ['Sprint sprint note A long text', 'Sprint note B long text'],
+  };
+  const simSat = app.simulateContextAnchorPreview(satDraft, app.state.ctxRefreshWizard.preview, wsObj);
+  assert.ok(Array.from(simSat).length <= 1600);
+  const t2Sat = simSat.split('\n').find(l => l.startsWith('[T2 Memory'));
+  assert.ok(t2Sat && t2Sat.includes('TSK-3:'), `saturated simulator must preserve TSK-3: ${t2Sat}`);
+
+  // 2. Step 3 shows batch adopt button with exact pending feature count (2), applies all respecting caps & dedup, and hides afterward
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  const step3Before = domById.get('crw-body').innerHTML;
+  assert.ok(step3Before.includes('data-crw-action="apply-all-feature-suggestions"'));
+  assert.ok(step3Before.includes('一键采纳全部特性建议 (2)'));
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
+  const featuresAfter = app.state.ctxRefreshWizard.draft.features;
+  assert.equal(app.state.ctxRefreshWizard.draft.dirty, true);
+  assert.deepEqual(Array.from(featuresAfter[0].spec_files), ['docs/feat_a_new.md']);
+  assert.equal(featuresAfter[0].match_keywords.length, 24);
+  assert.ok(featuresAfter[0].match_keywords.includes('k-24-fit'));
+  assert.equal(featuresAfter[0].match_keywords.includes('k-25-drop'), false);
+  assert.deepEqual(Array.from(featuresAfter[1].spec_files), ['docs/wiz_old.md', 'docs/feat_b_new.md']);
+  assert.deepEqual(Array.from(featuresAfter[1].match_keywords), ['wizard', 'batch']);
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('2 项特性建议')));
+
+  const step3After = domById.get('crw-body').innerHTML;
+  assert.equal(step3After.includes('apply-all-feature-suggestions'), false);
+});

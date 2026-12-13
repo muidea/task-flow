@@ -6642,28 +6642,32 @@ fn format_recent_deliveries_t2(shared_facts: &Value, max_entries: usize) -> Stri
     else {
         return "none".to_string();
     };
-    if arr.is_empty() {
+    if arr.is_empty() || max_entries == 0 {
         return "none".to_string();
     }
-    let start = arr.len().saturating_sub(max_entries);
     let mut parts = Vec::new();
-    for item in &arr[start..] {
+    // Iterate newest-first so right-hand budget truncation never evicts the latest milestone.
+    for item in arr.iter().rev() {
         let tid = item.get("task_id").and_then(Value::as_str).unwrap_or("-");
         let sum = item
             .get("summary")
             .and_then(Value::as_str)
             .map(|s| clip_chars_budget(s, 72))
             .unwrap_or_default();
+        if sum.is_empty() {
+            continue;
+        }
         let open_count = item
             .get("open_items")
             .and_then(Value::as_array)
             .map_or(0, |v| v.len());
-        if !sum.is_empty() {
-            if open_count > 0 {
-                parts.push(format!("{tid}: {sum} (open={open_count})"));
-            } else {
-                parts.push(format!("{tid}: {sum}"));
-            }
+        if open_count > 0 {
+            parts.push(format!("{tid}: {sum} (open={open_count})"));
+        } else {
+            parts.push(format!("{tid}: {sum}"));
+        }
+        if parts.len() >= max_entries {
+            break;
         }
     }
     if parts.is_empty() {
@@ -6671,6 +6675,124 @@ fn format_recent_deliveries_t2(shared_facts: &Value, max_entries: usize) -> Stri
     } else {
         parts.join("; ")
     }
+}
+
+fn fit_t2_index_files(files: &[String], budget: usize) -> String {
+    let mut entries: Vec<&str> = files
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        entries.push("README.md");
+    }
+    let full = entries.join(",");
+    if full.chars().count() <= budget {
+        return full;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used_chars = 0usize;
+    for (i, &p) in entries.iter().enumerate() {
+        let sep = if kept.is_empty() { 0 } else { 1 };
+        let p_len = p.chars().count();
+        let rem = entries.len().saturating_sub(i + 1);
+        let suffix_len = if rem > 0 {
+            format!(",+{rem}").chars().count()
+        } else {
+            0
+        };
+        if used_chars + sep + p_len + suffix_len <= budget {
+            used_chars += sep + p_len;
+            kept.push(p);
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        let rem = entries.len().saturating_sub(1);
+        let suffix = if rem > 0 {
+            format!(",+{rem}")
+        } else {
+            String::new()
+        };
+        let suffix_len = suffix.chars().count();
+        return if rem > 0 && budget > suffix_len + 4 {
+            format!(
+                "{}{suffix}",
+                clip_chars_budget(entries[0], budget - suffix_len)
+            )
+        } else {
+            clip_chars_budget(entries[0], budget)
+        };
+    }
+    let rem = entries.len().saturating_sub(kept.len());
+    if rem > 0 {
+        format!("{},+{rem}", kept.join(","))
+    } else {
+        kept.join(",")
+    }
+}
+
+fn format_t2_memory_line(
+    t2_weight: u8,
+    tier2_index_files: &[String],
+    pinned_t2_notes: &[String],
+    recent: &str,
+    budget: usize,
+) -> String {
+    let prefix = format!("[T2 Memory (Weight {t2_weight})] Index: ");
+    let pinned_t2: Vec<String> = pinned_t2_notes
+        .iter()
+        .map(|s| clip_chars_budget(s.trim(), 120))
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect();
+    let prefix_len = prefix.chars().count();
+    let recent_hdr_len = " | Recent: ".chars().count();
+
+    let (index_budget, pinned_budget) = if pinned_t2.is_empty() {
+        let idx_b = if recent == "none" {
+            budget
+                .saturating_sub(prefix_len + recent_hdr_len + 4)
+                .max(budget.min(32))
+        } else {
+            let min_recent_keep = recent.chars().count().min(48);
+            let avail_idx = budget.saturating_sub(prefix_len + recent_hdr_len + min_recent_keep);
+            ((budget * 40) / 100)
+                .clamp(budget.min(32), 160)
+                .min(avail_idx.max(budget.min(24)))
+        };
+        (idx_b, 0usize)
+    } else {
+        let min_recent_keep = if recent == "none" {
+            4
+        } else {
+            recent.chars().count().min(48)
+        };
+        let avail_idx_and_pin =
+            budget.saturating_sub(prefix_len + recent_hdr_len + min_recent_keep);
+        let raw_idx = ((budget * 40) / 100).clamp(budget.min(32), 160);
+        let raw_pin = ((budget * 28) / 100).clamp(budget.min(28), 120);
+        if raw_idx + raw_pin <= avail_idx_and_pin {
+            (raw_idx, raw_pin)
+        } else {
+            let idx_b = ((avail_idx_and_pin * 58) / 100).max(avail_idx_and_pin.min(24));
+            let pin_b = avail_idx_and_pin.saturating_sub(idx_b);
+            (idx_b, pin_b)
+        }
+    };
+
+    let idx_desc = fit_t2_index_files(tier2_index_files, index_budget);
+    let pinned_desc = if pinned_t2.is_empty() || pinned_budget <= 12 {
+        String::new()
+    } else {
+        let pinned_raw = format!(" | Pinned: {}", pinned_t2.join("; "));
+        clip_chars_budget(&pinned_raw, pinned_budget)
+    };
+    clip_chars_budget(
+        &format!("{prefix}{idx_desc}{pinned_desc} | Recent: {recent}"),
+        budget,
+    )
 }
 
 struct GoalAnchorInput<'a> {
@@ -6885,33 +7007,19 @@ fn compose_budgeted_goal_anchor_with_meta(
     );
     let t1_line = clip_chars_budget(&t1_raw, _t1_cap_budget);
 
+    let recent = if isolated {
+        String::new()
+    } else {
+        format_recent_deliveries_t2(inp.shared_facts, 3)
+    };
     let t2_line = if isolated {
         String::new()
     } else {
-        let idx_desc = if inp.manifest.tier2_index_files.is_empty() {
-            "README.md".to_string()
-        } else {
-            inp.manifest.tier2_index_files.join(",")
-        };
-        let pinned_t2: Vec<String> = inp
-            .manifest
-            .pinned_t2_notes
-            .iter()
-            .map(|s| clip_chars_budget(s.trim(), 120))
-            .filter(|s| !s.is_empty())
-            .take(5)
-            .collect();
-        let pinned_desc = if pinned_t2.is_empty() {
-            String::new()
-        } else {
-            format!(" | Pinned: {}", pinned_t2.join("; "))
-        };
-        let recent = format_recent_deliveries_t2(inp.shared_facts, 3);
-        clip_chars_budget(
-            &format!(
-                "[T2 Memory (Weight {})] Index: {idx_desc}{pinned_desc} | Recent: {recent}",
-                tw.t2
-            ),
+        format_t2_memory_line(
+            tw.t2,
+            &inp.manifest.tier2_index_files,
+            &inp.manifest.pinned_t2_notes,
+            &recent,
             t2_budget,
         )
     };
@@ -6948,8 +7056,18 @@ fn compose_budgeted_goal_anchor_with_meta(
         lines.push(fitted_t1);
     }
     if !t2_line.is_empty() && avail > 24 {
-        let t2_budget = avail.saturating_sub(1);
-        let fitted_t2 = clip_chars_budget(&t2_line, t2_budget);
+        let final_t2_budget = avail.saturating_sub(1).min(t2_budget);
+        let fitted_t2 = if final_t2_budget < t2_line.chars().count() {
+            format_t2_memory_line(
+                tw.t2,
+                &inp.manifest.tier2_index_files,
+                &inp.manifest.pinned_t2_notes,
+                &recent,
+                final_t2_budget,
+            )
+        } else {
+            t2_line
+        };
         lines.push(fitted_t2);
     }
     lines.push(footer);
@@ -18840,5 +18958,120 @@ while True:
             t2_line.chars().count()
         );
         assert!(hi_t2_anchor.chars().count() <= 1600);
+    }
+
+    #[test]
+    fn t2_memory_prioritizes_newest_deliveries_and_packs_long_index_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path();
+
+        // 1. format_recent_deliveries_t2 emits newest-first, skips blank summaries, clips to 72 chars, preserves open=N
+        let facts = json!({
+            "recent_deliveries": [
+                { "task_id": "TSK-0", "summary": "Too old to keep" },
+                { "task_id": "TSK-1", "summary": "First kept delivery summary", "open_items": [] },
+                { "task_id": "TSK-2", "summary": "Second kept delivery summary", "open_items": ["gap-1"] },
+                { "task_id": "TSK-3", "summary": format!("Newest milestone delivery {}", "X".repeat(80)), "open_items": ["gap-a", "gap-b"] },
+                { "task_id": "TSK-4", "summary": "   ", "open_items": ["ignored"] }
+            ]
+        });
+        let recent = super::format_recent_deliveries_t2(&facts, 3);
+        let pos_3 = recent.find("TSK-3:").expect("newest TSK-3 present");
+        let pos_2 = recent.find("TSK-2:").expect("TSK-2 present");
+        let pos_1 = recent.find("TSK-1:").expect("TSK-1 present");
+        assert!(
+            pos_3 < pos_2 && pos_2 < pos_1,
+            "must be newest-first: {recent}"
+        );
+        assert!(!recent.contains("TSK-0:"), "oldest dropped: {recent}");
+        assert!(!recent.contains("TSK-4:"), "blank skipped: {recent}");
+        assert!(recent.contains("(open=2)") && recent.contains("(open=1)"));
+
+        // 2. Five long T2 index paths + 3 chronological deliveries under default weights must pack Index with `,+N`
+        // and preserve newest delivery ahead of older deliveries.
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier2_index_files: vec![
+                "README.md".into(),
+                "artifacts/delivery_status_and_release_checklist.md".into(),
+                "artifacts/acp_workspace_model_effort_evaluation.md".into(),
+                "docs/taskflow_system_design_v1.0.md".into(),
+                "docs/taskflow_system_design.md".into(),
+            ],
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "ctx-wizard".into(),
+                match_keywords: vec!["budget".into()],
+                spec_files: vec!["artifacts/long_feature_specification_document_alpha.md".into()],
+                test_commands: vec![
+                    "cargo test -p taskflow-agent-mods --lib".into(),
+                    "cargo test -p taskflow-control-mods --test integration".into(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let facts_chrono = json!({
+            "recent_deliveries": [
+                { "task_id": "TSK-1", "summary": "Turn 170 historical summary that should trail", "open_items": ["o1"] },
+                { "task_id": "TSK-2", "summary": "Turn 171 intermediate summary", "open_items": [] },
+                { "task_id": "TSK-3", "summary": "Turn 172 latest live audit summary must survive", "open_items": ["o2", "o3"] }
+            ]
+        });
+        let anchor_def = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: "Deliver TaskFlow cleanly",
+            manifest: &manifest,
+            task_id: "TSK-5390CFDF",
+            item_id: "ITM-1",
+            item_name: "Check T2 packing",
+            prompt_text: "Verify budget packing",
+            workspace_dir: ws_dir,
+            shared_facts: &facts_chrono,
+            inherited_feature_keys: &[],
+        });
+        assert!(anchor_def.chars().count() <= 1600);
+        let t2_def = anchor_def
+            .lines()
+            .find(|l| l.starts_with("[T2 Memory"))
+            .unwrap();
+        assert!(t2_def.contains(",+"), "expected packed Index,+N: {t2_def}");
+        let p_latest = t2_def
+            .find("TSK-3: Turn 172 latest live audit")
+            .expect("newest preserved");
+        if let Some(p_mid) = t2_def.find("TSK-2:") {
+            assert!(p_latest < p_mid, "newest must precede older: {t2_def}");
+        }
+
+        // 3. Saturated T0+T1 + long pinned_t2_notes compresses T2 down toward MIN_T2_RESERVED yet still keeps TSK-3
+        let mut sat_manifest = manifest.clone();
+        sat_manifest.charter_notes = vec![
+            "Charter invariant A: keep three directories isolated.".into(),
+            "Charter invariant B: never auto-complete drafts.".into(),
+        ];
+        sat_manifest.pinned_t2_notes = vec![
+            "Pinned sprint milestone note exceeding typical short line length for T2 testing"
+                .into(),
+            "Second pinned sprint constraint note for budget pressure validation".into(),
+        ];
+        let anchor_sat = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: &"Core project goal with extensive charter text ".repeat(15),
+            manifest: &sat_manifest,
+            task_id: "TSK-5390CFDF",
+            item_id: "ITM-2",
+            item_name: "Heavy saturation with budget keyword",
+            prompt_text: "Check T2 budget under saturation",
+            workspace_dir: ws_dir,
+            shared_facts: &facts_chrono,
+            inherited_feature_keys: &[],
+        });
+        assert!(anchor_sat.chars().count() <= 1600);
+        let t2_sat = anchor_sat
+            .lines()
+            .find(|l| l.starts_with("[T2 Memory"))
+            .unwrap();
+        assert!(
+            t2_sat.contains("Pinned:") && t2_sat.contains("TSK-3:"),
+            "saturated T2 must keep Pinned and newest TSK-3: {t2_sat}"
+        );
     }
 }

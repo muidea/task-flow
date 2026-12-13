@@ -24762,6 +24762,176 @@ function assignContextWizardUnassignedDoc(docPath, choice) {
   draft.dirty = true;
 }
 
+function getPendingFeatureSuggestions(feat, sug) {
+  if (!feat || !sug) {
+    return { staleSpecs: [], newSpecs: [], newKws: [], hasPending: false };
+  }
+  const curSpecs = Array.isArray(feat.spec_files) ? feat.spec_files : [];
+  const staleLowerSet = new Set(
+    (Array.isArray(sug.stale_spec_files) ? sug.stale_spec_files : [])
+      .map(s => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const staleSpecs = curSpecs.filter(sp =>
+    staleLowerSet.has(String(sp || '').trim().toLowerCase())
+  );
+  const keptSpecs = curSpecs.filter(
+    sp => !staleLowerSet.has(String(sp || '').trim().toLowerCase())
+  );
+  const seenSpecs = new Set(
+    keptSpecs.map(sp => String(sp || '').trim().toLowerCase()).filter(Boolean)
+  );
+  let specSlots = Math.max(0, MAX_MANIFEST_FEATURE_ITEMS - keptSpecs.length);
+  const newSpecs = [];
+  for (const np of Array.isArray(sug.suggested_spec_files) ? sug.suggested_spec_files : []) {
+    if (specSlots <= 0) break;
+    const trimmed = String(np || '').trim();
+    const norm = trimmed.toLowerCase();
+    if (norm && !seenSpecs.has(norm)) {
+      seenSpecs.add(norm);
+      newSpecs.push(trimmed);
+      specSlots--;
+    }
+  }
+  const curKws = Array.isArray(feat.match_keywords) ? feat.match_keywords : [];
+  const seenKws = new Set(
+    curKws.map(k => String(k || '').trim().toLowerCase()).filter(Boolean)
+  );
+  let kwSlots = Math.max(0, MAX_MANIFEST_FEATURE_KEYWORDS - curKws.length);
+  const newKws = [];
+  for (const kw of Array.isArray(sug.suggested_keywords) ? sug.suggested_keywords : []) {
+    if (kwSlots <= 0) break;
+    const trimmed = String(kw || '').trim();
+    const norm = trimmed.toLowerCase();
+    if (norm && !seenKws.has(norm)) {
+      seenKws.add(norm);
+      newKws.push(trimmed);
+      kwSlots--;
+    }
+  }
+  return {
+    staleSpecs,
+    newSpecs,
+    newKws,
+    hasPending: staleSpecs.length > 0 || newSpecs.length > 0 || newKws.length > 0,
+  };
+}
+
+function applyFeatureSuggestionsForEntry(feat, sug) {
+  const pending = getPendingFeatureSuggestions(feat, sug);
+  if (!pending.hasPending) {
+    return { changed: false, staleRemoved: 0, specsAdded: 0, kwsAdded: 0 };
+  }
+  const staleLowerSet = new Set(
+    pending.staleSpecs.map(s => String(s || '').trim().toLowerCase())
+  );
+  const nextSpecs = (Array.isArray(feat.spec_files) ? feat.spec_files : []).filter(
+    sp => !staleLowerSet.has(String(sp || '').trim().toLowerCase())
+  );
+  for (const np of pending.newSpecs) {
+    if (nextSpecs.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
+    nextSpecs.push(np);
+  }
+  feat.spec_files = nextSpecs;
+
+  const nextKws = [...(Array.isArray(feat.match_keywords) ? feat.match_keywords : [])];
+  for (const kw of pending.newKws) {
+    if (nextKws.length >= MAX_MANIFEST_FEATURE_KEYWORDS) break;
+    nextKws.push(kw);
+  }
+  feat.match_keywords = nextKws;
+  return {
+    changed: true,
+    staleRemoved: pending.staleSpecs.length,
+    specsAdded: pending.newSpecs.length,
+    kwsAdded: pending.newKws.length,
+  };
+}
+
+function fitT2IndexFiles(files, budget) {
+  const entries = (Array.isArray(files) ? files : [])
+    .map(s => String(s || '').trim())
+    .filter(Boolean);
+  if (!entries.length) entries.push('README.md');
+  const full = entries.join(',');
+  if (unicodeCharLen(full) <= budget) return full;
+  const kept = [];
+  let usedChars = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const p = entries[i];
+    const sep = kept.length ? 1 : 0;
+    const pLen = unicodeCharLen(p);
+    const rem = Math.max(0, entries.length - (i + 1));
+    const suffixLen = rem > 0 ? unicodeCharLen(`,+${rem}`) : 0;
+    if (usedChars + sep + pLen + suffixLen <= budget) {
+      usedChars += sep + pLen;
+      kept.push(p);
+    } else {
+      break;
+    }
+  }
+  if (!kept.length) {
+    const rem = Math.max(0, entries.length - 1);
+    const suffix = rem > 0 ? `,+${rem}` : '';
+    const suffixLen = unicodeCharLen(suffix);
+    if (rem > 0 && budget > suffixLen + 4) {
+      return `${clipUnicodeChars(entries[0], budget - suffixLen)}${suffix}`;
+    }
+    return clipUnicodeChars(entries[0], budget);
+  }
+  const rem = Math.max(0, entries.length - kept.length);
+  return rem > 0 ? `${kept.join(',')},+${rem}` : kept.join(',');
+}
+
+function formatT2MemoryLine(t2Weight, tier2Files, pinnedT2Notes, recentDesc, budget) {
+  const prefix = `[T2 Memory (Weight ${t2Weight})] Index: `;
+  const pinnedArr = (Array.isArray(pinnedT2Notes) ? pinnedT2Notes : [])
+    .map(s => clipUnicodeChars(String(s || '').trim(), 120))
+    .filter(Boolean)
+    .slice(0, 5);
+  const prefixLen = unicodeCharLen(prefix);
+  const recentHdrLen = unicodeCharLen(' | Recent: ');
+  const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  let indexBudget;
+  let pinnedBudget = 0;
+  if (!pinnedArr.length) {
+    if (recentDesc === 'none') {
+      indexBudget = Math.max(
+        Math.min(budget, 32),
+        Math.max(0, budget - (prefixLen + recentHdrLen + 4))
+      );
+    } else {
+      const minRecentKeep = Math.min(unicodeCharLen(recentDesc), 48);
+      const availIdx = Math.max(0, budget - (prefixLen + recentHdrLen + minRecentKeep));
+      indexBudget = Math.min(
+        Math.max(Math.min(budget, 24), availIdx),
+        clampVal(Math.floor((budget * 40) / 100), Math.min(budget, 32), 160)
+      );
+    }
+  } else {
+    const minRecentKeep = recentDesc === 'none' ? 4 : Math.min(unicodeCharLen(recentDesc), 48);
+    const availIdxAndPin = Math.max(0, budget - (prefixLen + recentHdrLen + minRecentKeep));
+    const rawIdx = clampVal(Math.floor((budget * 40) / 100), Math.min(budget, 32), 160);
+    const rawPin = clampVal(Math.floor((budget * 28) / 100), Math.min(budget, 28), 120);
+    if (rawIdx + rawPin <= availIdxAndPin) {
+      indexBudget = rawIdx;
+      pinnedBudget = rawPin;
+    } else {
+      indexBudget = Math.max(
+        Math.min(availIdxAndPin, 24),
+        Math.floor((availIdxAndPin * 58) / 100)
+      );
+      pinnedBudget = Math.max(0, availIdxAndPin - indexBudget);
+    }
+  }
+  const idxDesc = fitT2IndexFiles(tier2Files, indexBudget);
+  const pinnedDesc =
+    pinnedArr.length && pinnedBudget > 12
+      ? clipUnicodeChars(` | Pinned: ${pinnedArr.join('; ')}`, pinnedBudget)
+      : '';
+  return clipUnicodeChars(`${prefix}${idxDesc}${pinnedDesc} | Recent: ${recentDesc}`, budget);
+}
+
 function simulateContextAnchorPreview(draft, preview, ws) {
   if (!draft) return '';
   const TOTAL_BUDGET = 1600;
@@ -24817,21 +24987,27 @@ function simulateContextAnchorPreview(draft, preview, ws) {
   const t1Raw = `[T1 Scope (Weight ${w.t1})] task=ACTIVE_TASK item=NEXT_ITEM draft=- | Features: ${featDesc} | Guard: ${guardDesc} | Accept: -`;
   const t1Line = clipUnicodeChars(t1Raw, budgets.t1Max);
 
-  const t2Docs = (draft.tier2Files || []).filter(Boolean).join(',') || 'README.md';
-  const pinnedArr = (draft.pinnedT2Notes || [])
-    .map(s => clipUnicodeChars(s, 120))
-    .filter(Boolean)
-    .slice(0, 5);
-  const pinnedSeg = pinnedArr.length ? ` | Pinned: ${pinnedArr.join('; ')}` : '';
   const pruned = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
-  const keptDeliveries =
-    (preview?.recent_deliveries || [])
-      .filter(d => !pruned.has(d.key))
-      .slice(0, 3)
-      .map(d => `${d.task_id}: ${d.summary}`)
-      .join('; ') || 'none';
-  const t2Raw = `[T2 Memory (Weight ${w.t2})] Index: ${t2Docs}${pinnedSeg} | Recent: ${keptDeliveries}`;
-  const t2Line = clipUnicodeChars(t2Raw, budgets.t2Max);
+  const deliveryParts = [];
+  const allDeliveries = Array.isArray(preview?.recent_deliveries) ? preview.recent_deliveries : [];
+  for (let i = allDeliveries.length - 1; i >= 0; i--) {
+    const d = allDeliveries[i];
+    if (!d || pruned.has(d.key)) continue;
+    const sum = clipUnicodeChars(d.summary, 72);
+    if (!sum) continue;
+    const tid = String(d.task_id || '').trim() || '-';
+    const openCount = Array.isArray(d.open_items) ? d.open_items.length : 0;
+    deliveryParts.push(openCount > 0 ? `${tid}: ${sum} (open=${openCount})` : `${tid}: ${sum}`);
+    if (deliveryParts.length >= 3) break;
+  }
+  const keptDeliveries = deliveryParts.join('; ') || 'none';
+  let t2Line = formatT2MemoryLine(
+    w.t2,
+    draft.tier2Files,
+    draft.pinnedT2Notes,
+    keptDeliveries,
+    budgets.t2Max
+  );
 
   const fixedLen = unicodeCharLen(header) + 1 + unicodeCharLen(t0Line) + 1 + unicodeCharLen(footer);
   let avail = Math.max(0, TOTAL_BUDGET - fixedLen);
@@ -24850,8 +25026,17 @@ function simulateContextAnchorPreview(draft, preview, ws) {
     lines.push(fittedT1);
   }
   if (t2Line && avail > 24) {
-    const t2FinalBudget = Math.max(0, avail - 1);
-    lines.push(clipUnicodeChars(t2Line, t2FinalBudget));
+    const t2FinalBudget = Math.min(budgets.t2Max, Math.max(0, avail - 1));
+    if (t2FinalBudget < unicodeCharLen(t2Line)) {
+      t2Line = formatT2MemoryLine(
+        w.t2,
+        draft.tier2Files,
+        draft.pinnedT2Notes,
+        keptDeliveries,
+        t2FinalBudget
+      );
+    }
+    lines.push(t2Line);
   }
   lines.push(footer);
   return lines.join('\n');
@@ -25394,6 +25579,10 @@ function renderContextRefreshWizard() {
     const featSugByKey = new Map(
       (p.feature_suggestions || []).map(fs => [fs.entry?.feature_key, fs])
     );
+    const pendingFeatSugCount = draft.features.reduce((cnt, feat) => {
+      const pending = getPendingFeatureSuggestions(feat, featSugByKey.get(feat?.feature_key));
+      return cnt + (pending.hasPending ? 1 : 0);
+    }, 0);
     const unassigned = Array.isArray(p.unassigned_docs) ? p.unassigned_docs : [];
     const featureKeys = draft.features.map(f => String(f?.feature_key || '').trim()).filter(Boolean);
     const hasAdoptableRecs = unassigned.some(
@@ -25401,17 +25590,21 @@ function renderContextRefreshWizard() {
     );
     bodyHtml += `
       <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">1. T1 特性上下文映射与加权排序 (${draft.features.length}/64)</div>
-          <button type="button" data-crw-action="add-feature" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold">+ 新增特性</button>
+          <div class="flex flex-wrap items-center gap-2">
+            ${pendingFeatSugCount > 0 ? `<button type="button" data-crw-action="apply-all-feature-suggestions" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">一键采纳全部特性建议 (${pendingFeatSugCount})</button>` : ''}
+            <button type="button" data-crw-action="add-feature" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold">+ 新增特性</button>
+          </div>
         </div>
         <div class="space-y-2.5">
           ${draft.features
             .map((feat, idx) => {
               const sug = featSugByKey.get(feat.feature_key);
-              const staleSpecs = Array.isArray(sug?.stale_spec_files) ? sug.stale_spec_files : [];
-              const newSpecs = Array.isArray(sug?.suggested_spec_files) ? sug.suggested_spec_files : [];
-              const newKws = Array.isArray(sug?.suggested_keywords) ? sug.suggested_keywords : [];
+              const pending = getPendingFeatureSuggestions(feat, sug);
+              const staleSpecs = pending.staleSpecs;
+              const newSpecs = pending.newSpecs;
+              const newKws = pending.newKws;
               const weightVal =
                 feat._weightText !== undefined ? feat._weightText : String(feat.weight ?? 80);
               const kwCount = normalizeManifestStringList(feat.match_keywords).length;
@@ -25445,7 +25638,7 @@ function renderContextRefreshWizard() {
                     <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
                     <textarea rows="2" data-crw-feat-idx="${idx}" data-crw-feat-field="test_commands" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]">${esc((feat.test_commands || []).join('\n'))}</textarea>
                   </div>
-                  ${(staleSpecs.length || newSpecs.length || newKws.length) ? `
+                  ${pending.hasPending ? `
                     <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
                       <div class="space-x-2">
                         ${staleSpecs.length ? `<span class="text-rose-700">失效路径: ${staleSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
@@ -26013,31 +26206,37 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     const sug = (wiz.preview?.feature_suggestions || []).find(
       s => s.entry?.feature_key === feat?.feature_key
     );
-    if (feat && sug) {
-      const stale = new Set((sug.stale_spec_files || []).map(s => String(s).toLowerCase()));
-      const cur = (feat.spec_files || []).filter(sp => !stale.has(String(sp).toLowerCase()));
-      const seenSpecs = new Set(cur.map(sp => String(sp).trim().toLowerCase()));
-      for (const np of sug.suggested_spec_files || []) {
-        if (cur.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
-        const nNorm = String(np || '').trim().toLowerCase();
-        if (nNorm && !seenSpecs.has(nNorm)) {
-          seenSpecs.add(nNorm);
-          cur.push(np);
-        }
-      }
-      feat.spec_files = cur;
-      const curKw = [...(feat.match_keywords || [])];
-      const seenKws = new Set(curKw.map(k => String(k).trim().toLowerCase()));
-      for (const kw of sug.suggested_keywords || []) {
-        if (curKw.length >= MAX_MANIFEST_FEATURE_KEYWORDS) break;
-        const kNorm = String(kw || '').trim().toLowerCase();
-        if (kNorm && !seenKws.has(kNorm)) {
-          seenKws.add(kNorm);
-          curKw.push(kw);
-        }
-      }
-      feat.match_keywords = curKw;
+    if (feat && sug && applyFeatureSuggestionsForEntry(feat, sug).changed) {
       draft.dirty = true;
+      renderContextRefreshWizard();
+    }
+  } else if (act === 'apply-all-feature-suggestions') {
+    const featSugByKey = new Map(
+      (wiz.preview?.feature_suggestions || []).map(s => [s.entry?.feature_key, s])
+    );
+    let appliedFeatures = 0;
+    let totalStaleRemoved = 0;
+    let totalSpecsAdded = 0;
+    let totalKwsAdded = 0;
+    for (const feat of draft.features || []) {
+      const sug = featSugByKey.get(feat?.feature_key);
+      const res = applyFeatureSuggestionsForEntry(feat, sug);
+      if (res.changed) {
+        appliedFeatures++;
+        totalStaleRemoved += res.staleRemoved;
+        totalSpecsAdded += res.specsAdded;
+        totalKwsAdded += res.kwsAdded;
+      }
+    }
+    if (appliedFeatures > 0) {
+      draft.dirty = true;
+      const details = [];
+      if (totalKwsAdded > 0) details.push(`+${totalKwsAdded} 关键词`);
+      if (totalSpecsAdded > 0) details.push(`+${totalSpecsAdded} 文档`);
+      if (totalStaleRemoved > 0) details.push(`清理 ${totalStaleRemoved} 死链`);
+      toast(
+        `已一键应用 ${appliedFeatures} 项特性建议${details.length ? `（${details.join('，')}）` : ''}`
+      );
       renderContextRefreshWizard();
     }
   } else if (act === 'adopt-all-unassigned') {
