@@ -14112,3 +14112,348 @@ async fn multi_repo_storage_hardening_c1_migrating_branch_guard_merge_and_focus_
         .unwrap();
     assert_eq!(loaded_sub.focus_repos, vec!["api".to_string()]);
 }
+
+#[tokio::test]
+async fn blocked_start_deduplicates_failed_multiturn_items_per_session_key() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-dedup".into()),
+        name: "Dedup Node".into(),
+        endpoint: "http://127.0.0.1:9023".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Dedup Blocked ACP Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Deduplicate failed multiturn items".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-dedup".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-dedup".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-dedup"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    let (task, item_old, reused) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Old turn",
+        )
+        .await
+        .unwrap();
+    assert!(!reused);
+
+    // Create a second MultiTurn item for the same session_key="main" at step 2.
+    let item_new = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "ACP 会话 (main)".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "permission_mode": "AUTO_IN_WORKSPACE",
+                    "prompt": "New turn"
+                })),
+                exec_command: "New turn".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Fail the older item first, then fail the newer active item and mark workspace BLOCKED.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_old.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("old timeout".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_new.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("checkpoint failed".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let recovered = repo
+        .apply_workspace_action(&ws.workspace_id, WorkspaceAction::Start, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recovered.status, WorkspaceStatus::Idle);
+    assert!(recovered.last_error.is_none());
+
+    let new_after = repo.get_task_item(&item_new.item_id).await.unwrap();
+    assert_eq!(new_after.status, TaskItemStatus::SessionIdle);
+    assert!(new_after.last_error.is_none());
+
+    let old_after = repo.get_task_item(&item_old.item_id).await.unwrap();
+    assert_eq!(old_after.status, TaskItemStatus::Completed);
+    assert!(old_after.last_error.is_none());
+    assert!(old_after.completed_at.is_some());
+}
+
+#[tokio::test]
+async fn ensure_session_turn_item_prefers_active_item_when_multiple_session_idle_exist() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pref".into()),
+        name: "Prefer Active Node".into(),
+        endpoint: "http://127.0.0.1:9024".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Prefer Active ACP Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Prefer active item".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-pref".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pref".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-pref"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    let (task, item_old, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 1",
+        )
+        .await
+        .unwrap();
+    let item_new = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "ACP 会话 (main)".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "permission_mode": "AUTO_IN_WORKSPACE",
+                    "prompt": "Turn 2"
+                })),
+                exec_command: "Turn 2".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_old.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_new.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, selected, reused_idle) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 3",
+        )
+        .await
+        .unwrap();
+    assert!(reused_idle);
+    assert_eq!(selected.item_id, item_new.item_id);
+}

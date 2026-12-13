@@ -27,13 +27,14 @@ use taskflow_proto::{
     GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode, NamedRepoGitStatus,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
     PushDataRepoRequest, PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
-    RepoGitStatus, SealedDataRepoRef, SyncDataRepoConfigRequest, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TurnAttachmentRef,
-    UploadChatAttachmentsResponse, WorkspaceContextFile, WorkspaceFileContentResponse,
-    WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileZone, WorkspaceGitStatusResponse, WorkspaceRetentionPolicy,
-    WorkspaceTmpStatsResponse, build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    RepoGitStatus, SealedDataRepoRef, SessionUpdateRecord, SyncDataRepoConfigRequest,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
+    TurnAttachmentRef, UploadChatAttachmentsResponse, WorkspaceContextFile,
+    WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
+    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    compact_session_update_payload, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_repo_mount_path,
     normalize_and_validate_work_dir, normalize_and_validate_workspace_file_path,
     resolve_preview_mode_and_limit, sanitize_attachment_filename, sanitize_git_url_for_display,
@@ -382,6 +383,228 @@ impl WorkspaceSanitizer {
 
 fn is_transient_taskflow_tmp(rel: &str) -> bool {
     rel.starts_with(".taskflow/") && rel.ends_with(".tmp")
+}
+
+const SESSION_JSONL_COMPACT_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
+const SESSION_JSONL_TARGET_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SESSION_JSONL_MAX_RAW_LINE_BYTES: usize = 64 * 1024;
+
+struct RemoveFileOnDrop(Option<PathBuf>);
+
+impl RemoveFileOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn next_compact_tmp_path(target: &Path, tag: &str) -> PathBuf {
+    static COMPACT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COMPACT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session.jsonl");
+    target.with_file_name(format!("{fname}.{}.{seq}.{tag}.tmp", std::process::id()))
+}
+
+fn compact_and_write_jsonl_line<W: std::io::Write>(
+    writer: &mut W,
+    raw_line: &[u8],
+) -> std::io::Result<()> {
+    let mut trimmed = raw_line;
+    while trimmed.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Ok(mut rec) = serde_json::from_slice::<SessionUpdateRecord>(trimmed) {
+        compact_session_update_payload(rec.kind, &mut rec.payload);
+        if let Ok(encoded) = serde_json::to_vec(&rec) {
+            writer.write_all(&encoded)?;
+            writer.write_all(b"\n")?;
+            return Ok(());
+        }
+    }
+    if trimmed.len() <= SESSION_JSONL_MAX_RAW_LINE_BYTES {
+        writer.write_all(trimmed)?;
+        writer.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn replace_file_sync(tmp_path: &Path, dst_path: &Path) -> std::io::Result<()> {
+    const BACKOFFS_MS: [u64; 4] = [15, 30, 60, 120];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(tmp_path, dst_path) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_fs_sharing_error(&err) && attempt < BACKOFFS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(BACKOFFS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Compacts an oversized `.taskflow/sessions/*.jsonl` file in two passes:
+/// 1) Re-applies `compact_session_update_payload` to every line so historical bloated tool diffs
+///    shrink losslessly.
+/// 2) If still over `trigger_bytes`, retains the newest `target_max_bytes` aligned on a newline
+///    boundary and preserves any lines appended while compaction ran.
+fn compact_session_jsonl_file_sync(
+    path: &Path,
+    trigger_bytes: u64,
+    target_max_bytes: usize,
+) -> std::io::Result<Option<(u64, u64, bool)>> {
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+
+    let start_len = fs::metadata(path)?.len();
+    if start_len <= trigger_bytes {
+        return Ok(None);
+    }
+
+    let tmp1_path = next_compact_tmp_path(path, "compact");
+    let mut active_guard = RemoveFileOnDrop::new(tmp1_path.clone());
+    {
+        let src = fs::File::open(path)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, src.take(start_len));
+        let dst = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp1_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+        let mut line_buf = Vec::with_capacity(4096);
+        loop {
+            line_buf.clear();
+            let n = reader.read_until(b'\n', &mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            compact_and_write_jsonl_line(&mut writer, &line_buf)?;
+        }
+        writer.flush()?;
+    }
+
+    let pass1_len = fs::metadata(&tmp1_path)?.len();
+    let mut active_tmp = tmp1_path;
+    let mut trimmed_head = false;
+    if pass1_len > trigger_bytes {
+        let keep_bytes = (target_max_bytes as u64).min(pass1_len);
+        let skip_offset = pass1_len.saturating_sub(keep_bytes);
+        let tmp2_path = next_compact_tmp_path(path, "tail");
+        let tmp2_guard = RemoveFileOnDrop::new(tmp2_path.clone());
+        {
+            let mut src = fs::File::open(&active_tmp)?;
+            src.seek(SeekFrom::Start(skip_offset))?;
+            let mut reader = BufReader::with_capacity(64 * 1024, src);
+            if skip_offset > 0 {
+                let mut discard = Vec::new();
+                let _ = reader.read_until(b'\n', &mut discard)?;
+            }
+            let dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp2_path)?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+            std::io::copy(&mut reader, &mut writer)?;
+            writer.flush()?;
+        }
+        drop(active_guard);
+        active_guard = tmp2_guard;
+        active_tmp = tmp2_path;
+        trimmed_head = true;
+    }
+
+    let end_len = fs::metadata(path)?.len();
+    if end_len > start_len {
+        let mut src = fs::File::open(path)?;
+        src.seek(SeekFrom::Start(start_len))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, src.take(end_len - start_len));
+        let dst = fs::OpenOptions::new().append(true).open(&active_tmp)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+        let mut line_buf = Vec::with_capacity(4096);
+        loop {
+            line_buf.clear();
+            let n = reader.read_until(b'\n', &mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            compact_and_write_jsonl_line(&mut writer, &line_buf)?;
+        }
+        writer.flush()?;
+    }
+
+    replace_file_sync(&active_tmp, path)?;
+    active_guard.disarm();
+    let final_len = fs::metadata(path)?.len();
+    Ok(Some((start_len, final_len, trimmed_head)))
+}
+
+async fn compact_oversized_session_jsonls_async(ws_dir: PathBuf, workspace_id: String) {
+    let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+    let results = tokio::task::spawn_blocking(move || {
+        let mut reports = Vec::new();
+        let Ok(entries) = fs::read_dir(&sessions_dir) else {
+            return reports;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let is_jsonl = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.ends_with(".jsonl") && !name.ends_with(".tmp"));
+            if !is_jsonl {
+                continue;
+            }
+            let res = compact_session_jsonl_file_sync(
+                &p,
+                SESSION_JSONL_COMPACT_TRIGGER_BYTES,
+                SESSION_JSONL_TARGET_MAX_BYTES,
+            );
+            reports.push((p, res));
+        }
+        reports
+    })
+    .await
+    .unwrap_or_default();
+
+    for (path, res) in results {
+        match res {
+            Ok(Some((before_bytes, after_bytes, trimmed_head))) => {
+                tracing::info!(
+                    workspace_id = %workspace_id,
+                    file = %path.display(),
+                    before_bytes,
+                    after_bytes,
+                    trimmed_head,
+                    "compacted oversized session jsonl before checkpoint"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    file = %path.display(),
+                    error = %err,
+                    "failed to compact oversized session jsonl"
+                );
+            }
+        }
+    }
 }
 
 fn is_taskflow_runtime_dir_path(rel: &str) -> bool {
@@ -6309,6 +6532,7 @@ impl GitWorkspaceService {
             let _ = self.run_git(&dir, &[], &["merge", "--abort"]).await;
         }
         Self::ensure_workspace_layout(&dir).await?;
+        compact_oversized_session_jsonls_async(dir.clone(), workspace_id.to_string()).await;
 
         // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
         let mut sanitize_stats =
@@ -12439,5 +12663,131 @@ mod tests {
         assert!(paths.contains(&"services/api/src/main.rs"));
         assert!(!paths.iter().any(|p| p.contains("generated_out")));
         assert!(!paths.iter().any(|p| p.ends_with("foo.ignored")));
+    }
+
+    #[test]
+    fn compact_session_jsonl_shrinks_oversized_tool_payloads_losslessly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl_path = tmp.path().join("main.jsonl");
+        let big_prefix = "const x = 1;\n".repeat(12_000);
+        let big_suffix = "// end\n".repeat(8_000);
+        let rec1 = SessionUpdateRecord {
+            seq: 1,
+            workspace_id: "WS-COMPACT".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            kind: taskflow_proto::SessionUpdateKind::UserPrompt,
+            payload: json!({"text": "run edit"}),
+            timestamp: "2026-12-13T10:00:00Z".into(),
+        };
+        let rec2 = SessionUpdateRecord {
+            seq: 2,
+            workspace_id: "WS-COMPACT".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            kind: taskflow_proto::SessionUpdateKind::ToolCallUpdate,
+            payload: json!({
+                "sessionUpdate": "tool_call_update",
+                "kind": "edit",
+                "rawInput": {"Edits": [{"Target": "a", "Replacement": "b"}], "pad": "z".repeat(40_000)},
+                "content": [{
+                    "type": "diff",
+                    "path": "src/main.rs",
+                    "oldText": format!("{big_prefix}let v = 1;\n{big_suffix}"),
+                    "newText": format!("{big_prefix}let v = 2;\n{big_suffix}")
+                }]
+            }),
+            timestamp: "2026-12-13T10:00:01Z".into(),
+        };
+        let rec3 = SessionUpdateRecord {
+            seq: 3,
+            workspace_id: "WS-COMPACT".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 1,
+            kind: taskflow_proto::SessionUpdateKind::TurnCompleted,
+            payload: json!({"stop_reason": "end_turn", "turn_count": 1}),
+            timestamp: "2026-12-13T10:00:02Z".into(),
+        };
+
+        let raw = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&rec1).unwrap(),
+            serde_json::to_string(&rec2).unwrap(),
+            serde_json::to_string(&rec3).unwrap()
+        );
+        std::fs::write(&jsonl_path, raw.as_bytes()).unwrap();
+
+        let outcome = compact_session_jsonl_file_sync(&jsonl_path, 64 * 1024, 32 * 1024)
+            .unwrap()
+            .expect("oversized file should be compacted");
+        let (before_bytes, after_bytes, trimmed_head) = outcome;
+        assert!(before_bytes > 64 * 1024);
+        assert!(after_bytes < before_bytes);
+        assert!(after_bytes <= 64 * 1024);
+        assert!(!trimmed_head);
+
+        let lines: Vec<SessionUpdateRecord> = std::fs::read_to_string(&jsonl_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].seq, 1);
+        assert_eq!(lines[1].seq, 2);
+        assert_eq!(lines[2].seq, 3);
+        assert_eq!(
+            lines[1]
+                .payload
+                .get("rawInput")
+                .and_then(|v| v.get("truncated"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn compact_session_jsonl_trims_oldest_lines_when_still_above_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl_path = tmp.path().join("main.jsonl");
+        let mut raw = String::new();
+        for seq in 1..=120u64 {
+            let rec = SessionUpdateRecord {
+                seq,
+                workspace_id: "WS-TRIM".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: seq as u32,
+                kind: taskflow_proto::SessionUpdateKind::AgentMessageChunk,
+                payload: json!({"content": {"type": "text", "text": format!("msg-{seq}-{}", "a".repeat(120))}}),
+                timestamp: "2026-12-13T10:00:00Z".into(),
+            };
+            raw.push_str(&serde_json::to_string(&rec).unwrap());
+            raw.push('\n');
+        }
+        std::fs::write(&jsonl_path, raw.as_bytes()).unwrap();
+
+        let (before_bytes, after_bytes, trimmed_head) =
+            compact_session_jsonl_file_sync(&jsonl_path, 8 * 1024, 4 * 1024)
+                .unwrap()
+                .expect("file over 8KiB should be trimmed");
+        assert!(before_bytes > 8 * 1024);
+        assert!(trimmed_head);
+        assert!(after_bytes <= 4 * 1024);
+
+        let lines: Vec<SessionUpdateRecord> = std::fs::read_to_string(&jsonl_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(!lines.is_empty());
+        assert_eq!(lines.last().unwrap().seq, 120);
+        assert!(lines.first().unwrap().seq > 1);
     }
 }

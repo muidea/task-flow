@@ -6802,6 +6802,15 @@ async fn post_workspace_input(
     Json(cmd): Json<WorkspaceInputCommand>,
 ) -> Result<Json<WorkspaceInputAck>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    if let WorkspaceInputPayload::Interrupt { ref item_id } = cmd.payload {
+        tracing::info!(
+            workspace_id = %ws_id,
+            expected_epoch = cmd.expected_epoch,
+            idempotency_key = %cmd.idempotency_key,
+            item_id = ?item_id,
+            "forwarding workspace Interrupt input to agent"
+        );
+    }
     let close_session_info = match &cmd.payload {
         WorkspaceInputPayload::CloseSession {
             session_key, purge, ..
@@ -8217,8 +8226,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     epoch: ws.current_epoch,
                 });
             }
-            Err(AppHttpError(TaskFlowError::Conflict(_)))
-            | Err(AppHttpError(TaskFlowError::NotFound(_))) => {
+            Err(AppHttpError(TaskFlowError::NotFound(_))) => {
                 if marked_running {
                     let _ = lease
                         .revert_running_item_to_session_idle(&ws_id, &item.item_id)
@@ -8234,8 +8242,9 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     epoch: ws.current_epoch,
                 });
             }
-            Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
-                if msg.contains("no active") || msg.contains("not hosted") =>
+            Err(AppHttpError(TaskFlowError::Conflict(ref msg)))
+            | Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
+                if is_recoverable_send_turn_conflict(msg) =>
             {
                 if marked_running {
                     let _ = lease
@@ -8460,6 +8469,15 @@ pub(crate) async fn submit_workspace_turn_inner(
         main_system_context,
     )
     .await
+}
+
+fn is_recoverable_send_turn_conflict(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no active")
+        || lower.contains("not hosted")
+        || lower.contains("not currently hosted")
+        || lower.contains("does not match expected item")
+        || lower.contains("is not acp_agent")
 }
 
 async fn fallback_execute_acp_turn(
@@ -10273,5 +10291,31 @@ mod tests {
         );
         assert_eq!(lvl_e, HarvestAuditLevel::Healthy);
         assert_eq!(chk_e.status, "OK");
+    }
+
+    #[test]
+    fn recoverable_send_turn_conflict_matches_expected_reasons() {
+        assert!(super::is_recoverable_send_turn_conflict(
+            "active item ITM-92768CA0 does not match expected item ITM-F8C2B00A"
+        ));
+        assert!(super::is_recoverable_send_turn_conflict(
+            "workspace WS-1 has no active MultiTurn ACP item"
+        ));
+        assert!(super::is_recoverable_send_turn_conflict(
+            "workspace WS-1 is not currently hosted on node n1"
+        ));
+        assert!(super::is_recoverable_send_turn_conflict(
+            "active item ITM-1 is not ACP_AGENT"
+        ));
+
+        assert!(!super::is_recoverable_send_turn_conflict(
+            "workspace WS-1 already has a turn running"
+        ));
+        assert!(!super::is_recoverable_send_turn_conflict(
+            "workspace WS-1 is paused or quiescing"
+        ));
+        assert!(!super::is_recoverable_send_turn_conflict(
+            "epoch/token mismatch"
+        ));
     }
 }

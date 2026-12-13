@@ -581,7 +581,7 @@ impl HostingProxyService {
                     .await;
             }
             if status == StatusCode::CONFLICT {
-                return Err(TaskFlowError::EpochFenced(text));
+                return Err(classify_agent_input_conflict(&text));
             }
             if status == StatusCode::NOT_FOUND {
                 return Err(TaskFlowError::Conflict(format!(
@@ -599,5 +599,62 @@ impl HostingProxyService {
             .map_err(|e| TaskFlowError::Internal(format!("decode agent input ack: {e}")))?;
         ack.created_item_ids = created_item_ids;
         Ok(ack)
+    }
+}
+
+fn classify_agent_input_conflict(text: &str) -> TaskFlowError {
+    if let Ok(api_err) = serde_json::from_str::<taskflow_proto::ApiErrorBody>(text) {
+        let code = api_err.code.trim();
+        if code == "ERR_CONFLICT" {
+            let clean_msg = api_err
+                .message
+                .strip_prefix("conflict: ")
+                .unwrap_or(&api_err.message)
+                .to_string();
+            return TaskFlowError::Conflict(clean_msg);
+        }
+        if code == "ERR_EPOCH_FENCED" {
+            let clean_msg = api_err
+                .message
+                .strip_prefix("epoch fenced: ")
+                .unwrap_or(&api_err.message)
+                .to_string();
+            return TaskFlowError::EpochFenced(clean_msg);
+        }
+    }
+    TaskFlowError::EpochFenced(text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_agent_input_conflict_preserves_conflict_vs_epoch_fenced() {
+        let conflict_body = serde_json::json!({
+            "code": "ERR_CONFLICT",
+            "message": "conflict: active item ITM-92768CA0 does not match expected item ITM-F8C2B00A"
+        })
+        .to_string();
+        assert!(matches!(
+            classify_agent_input_conflict(&conflict_body),
+            TaskFlowError::Conflict(ref m)
+                if m == "active item ITM-92768CA0 does not match expected item ITM-F8C2B00A"
+        ));
+
+        let fenced_body = serde_json::json!({
+            "code": "ERR_EPOCH_FENCED",
+            "message": "epoch fenced: workspace WS-1 epoch mismatch"
+        })
+        .to_string();
+        assert!(matches!(
+            classify_agent_input_conflict(&fenced_body),
+            TaskFlowError::EpochFenced(ref m) if m == "workspace WS-1 epoch mismatch"
+        ));
+
+        assert!(matches!(
+            classify_agent_input_conflict("raw conflict body"),
+            TaskFlowError::EpochFenced(ref m) if m == "raw conflict body"
+        ));
     }
 }

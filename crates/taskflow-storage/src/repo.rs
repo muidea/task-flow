@@ -2538,35 +2538,121 @@ impl TaskFlowRepo {
                 .map_err(db_err)?;
 
                 if ws.status == WorkspaceStatus::Blocked {
-                    let failed_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-                        "SELECT item_id, driver_mode, driver_config_json FROM task_items WHERE workspace_id = ? AND status = 'FAILED'",
+                    let idle_rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                        "SELECT item_id, driver_config_json FROM task_items WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT' ORDER BY updated_at DESC, step_index DESC, item_id DESC",
                     )
                     .bind(workspace_id)
                     .fetch_all(&mut *tx)
                     .await
                     .map_err(db_err)?;
 
+                    let mut existing_idle_by_key: HashMap<String, Vec<String>> = HashMap::new();
+                    for (iid, cfg_json) in idle_rows {
+                        let sk = cfg_json
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<AcpDriverConfig>(raw).ok())
+                            .and_then(|cfg| cfg.session_key)
+                            .map(|k| sanitize_session_key(&k))
+                            .unwrap_or_else(|| "main".to_string());
+                        existing_idle_by_key.entry(sk).or_default().push(iid);
+                    }
+
+                    let failed_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                        "SELECT item_id, driver_mode, driver_config_json FROM task_items WHERE workspace_id = ? AND status = 'FAILED' ORDER BY updated_at DESC, step_index DESC, item_id DESC",
+                    )
+                    .bind(workspace_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+
+                    let mut failed_multiturn_by_key: HashMap<String, Vec<String>> = HashMap::new();
                     for (item_id, driver_mode, driver_cfg_json) in failed_rows {
-                        let is_multiturn_acp = driver_mode
-                            == ExecutionDriverMode::AcpAgent.as_str()
-                            && driver_cfg_json
+                        let multiturn_sk = if driver_mode == ExecutionDriverMode::AcpAgent.as_str()
+                        {
+                            driver_cfg_json
                                 .as_deref()
                                 .and_then(|raw| serde_json::from_str::<AcpDriverConfig>(raw).ok())
-                                .is_some_and(|cfg| cfg.session_mode == SessionMode::MultiTurn);
-                        let restored_status = if is_multiturn_acp {
-                            TaskItemStatus::SessionIdle.as_str()
+                                .filter(|cfg| cfg.session_mode == SessionMode::MultiTurn)
+                                .map(|cfg| {
+                                    cfg.session_key
+                                        .as_deref()
+                                        .map(sanitize_session_key)
+                                        .unwrap_or_else(|| "main".to_string())
+                                })
                         } else {
-                            TaskItemStatus::Ready.as_str()
+                            None
                         };
-                        sqlx::query(
-                            "UPDATE task_items SET status = ?, last_error = NULL, completed_at = NULL, updated_at = ? WHERE item_id = ?",
-                        )
-                        .bind(restored_status)
-                        .bind(&now)
-                        .bind(&item_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(db_err)?;
+                        if let Some(sk) = multiturn_sk {
+                            failed_multiturn_by_key.entry(sk).or_default().push(item_id);
+                        } else {
+                            sqlx::query(
+                                "UPDATE task_items SET status = ?, last_error = NULL, completed_at = NULL, updated_at = ? WHERE item_id = ?",
+                            )
+                            .bind(TaskItemStatus::Ready.as_str())
+                            .bind(&now)
+                            .bind(&item_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+                    }
+
+                    let active_item_ref = ws.active_item_id.as_deref();
+                    for (sk, failed_ids) in failed_multiturn_by_key {
+                        let existing_idle = existing_idle_by_key.remove(&sk).unwrap_or_default();
+                        let active_in_failed = active_item_ref
+                            .and_then(|aid| failed_ids.iter().find(|id| id.as_str() == aid))
+                            .cloned();
+
+                        let (winner_id, winner_was_existing) = if let Some(aid) = active_in_failed {
+                            (aid, false)
+                        } else if !existing_idle.is_empty() {
+                            let keep = active_item_ref
+                                .and_then(|aid| existing_idle.iter().find(|id| id.as_str() == aid))
+                                .cloned()
+                                .unwrap_or_else(|| existing_idle[0].clone());
+                            (keep, true)
+                        } else {
+                            (failed_ids[0].clone(), false)
+                        };
+
+                        for dup_idle_id in existing_idle {
+                            if dup_idle_id != winner_id {
+                                sqlx::query(
+                                    "UPDATE task_items SET status = 'COMPLETED', completed_at = ?, updated_at = ? WHERE item_id = ?",
+                                )
+                                .bind(&now)
+                                .bind(&now)
+                                .bind(&dup_idle_id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                            }
+                        }
+
+                        for fid in failed_ids {
+                            if !winner_was_existing && fid == winner_id {
+                                sqlx::query(
+                                    "UPDATE task_items SET status = ?, last_error = NULL, completed_at = NULL, updated_at = ? WHERE item_id = ?",
+                                )
+                                .bind(TaskItemStatus::SessionIdle.as_str())
+                                .bind(&now)
+                                .bind(&fid)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                            } else {
+                                sqlx::query(
+                                    "UPDATE task_items SET status = 'COMPLETED', last_error = NULL, completed_at = ?, updated_at = ? WHERE item_id = ?",
+                                )
+                                .bind(&now)
+                                .bind(&now)
+                                .bind(&fid)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                            }
+                        }
                     }
                 }
             }
@@ -4110,6 +4196,7 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         let existing_session_task_id = existing_task.as_ref().map(|r| r.task_id.as_str());
 
+        let active_item_ref = ws.active_item_id.as_deref();
         let mut session_idle_match: Option<&TaskItem> = None;
         let mut pending_ready_match: Option<&TaskItem> = None;
         for it in &existing_items {
@@ -4126,10 +4213,28 @@ impl TaskFlowRepo {
                 let it_key = acp_cfg
                     .as_ref()
                     .and_then(|c| c.session_key.as_deref())
-                    .unwrap_or("main");
+                    .map(sanitize_session_key)
+                    .unwrap_or_else(|| "main".to_string());
                 if it_key == clean_key {
-                    if it.status == TaskItemStatus::SessionIdle && session_idle_match.is_none() {
-                        session_idle_match = Some(it);
+                    if it.status == TaskItemStatus::SessionIdle {
+                        let better = session_idle_match.is_none_or(|cur| {
+                            let it_active = active_item_ref == Some(it.item_id.as_str());
+                            let cur_active = active_item_ref == Some(cur.item_id.as_str());
+                            (
+                                it_active,
+                                it.updated_at.as_str(),
+                                it.step_index,
+                                it.item_id.as_str(),
+                            ) > (
+                                cur_active,
+                                cur.updated_at.as_str(),
+                                cur.step_index,
+                                cur.item_id.as_str(),
+                            )
+                        });
+                        if better {
+                            session_idle_match = Some(it);
+                        }
                     } else if matches!(
                         it.status,
                         TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Failed
@@ -4138,9 +4243,29 @@ impl TaskFlowRepo {
                         && acp_cfg
                             .as_ref()
                             .is_some_and(|c| c.session_mode == SessionMode::MultiTurn)
-                        && pending_ready_match.is_none()
                     {
-                        pending_ready_match = Some(it);
+                        let better = pending_ready_match.is_none_or(|cur| {
+                            let it_active = active_item_ref == Some(it.item_id.as_str());
+                            let cur_active = active_item_ref == Some(cur.item_id.as_str());
+                            let it_non_failed = it.status != TaskItemStatus::Failed;
+                            let cur_non_failed = cur.status != TaskItemStatus::Failed;
+                            (
+                                it_active,
+                                it_non_failed,
+                                it.updated_at.as_str(),
+                                it.step_index,
+                                it.item_id.as_str(),
+                            ) > (
+                                cur_active,
+                                cur_non_failed,
+                                cur.updated_at.as_str(),
+                                cur.step_index,
+                                cur.item_id.as_str(),
+                            )
+                        });
+                        if better {
+                            pending_ready_match = Some(it);
+                        }
                     }
                 }
             }

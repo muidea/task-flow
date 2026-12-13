@@ -5447,7 +5447,17 @@ async fn handle_workspace_input_inner(
                 run.process.resize(cols, rows)?;
             }
         }
-        WorkspaceInputPayload::Interrupt { .. } => {
+        WorkspaceInputPayload::Interrupt { item_id } => {
+            let active_item_id = g.active_item.as_ref().map(|i| i.item_id.as_str());
+            tracing::info!(
+                workspace_id = %workspace_id,
+                idempotency_key = %idempotency_key,
+                requested_item_id = ?item_id,
+                active_item_id = ?active_item_id,
+                has_active_acp_turn = g.active_acp_turn.is_some(),
+                has_active_run = g.active_run.is_some(),
+                "received workspace Interrupt input"
+            );
             if let Some(ref run) = g.active_run {
                 run.process.interrupt().await;
             }
@@ -5456,11 +5466,13 @@ async fn handle_workspace_input_inner(
             }
             g.pending_interaction = None;
             if let Some(ref turn) = g.active_acp_turn {
-                if let (Some(c), Some(sid)) = (&turn.client, &turn.acp_session_id) {
+                let sent_to_loop = turn
+                    .stop_tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(StopReason::Cancel).is_ok());
+                if !sent_to_loop && let (Some(c), Some(sid)) = (&turn.client, &turn.acp_session_id)
+                {
                     let _ = c.session_cancel(sid);
-                }
-                if let Some(ref tx) = turn.stop_tx {
-                    let _ = tx.send(StopReason::Cancel);
                 }
             }
         }
@@ -5582,7 +5594,9 @@ fn is_transient_checkpoint_error(err: &TaskFlowError) -> bool {
             !(lower.contains("symlink")
                 || lower.contains("dirty files remained")
                 || lower.contains("repository not found")
-                || lower.contains("not a git repository"))
+                || lower.contains("not a git repository")
+                || lower.contains("exceeds limit")
+                || lower.contains("remote unpack failed"))
         }
         TaskFlowError::Conflict(_) | TaskFlowError::Internal(_) => true,
         _ => false,
@@ -11116,14 +11130,15 @@ async fn launch_acp_turn(
                             stop_rx_open = false;
                             continue;
                         };
-                        let _ = client.session_cancel(&acp_session_id);
                         if matches!(reason, StopReason::Fenced | StopReason::PauseAndUnbind | StopReason::Quiesce) {
+                            let _ = client.session_cancel(&acp_session_id);
                             stopped_reason = Some(reason);
                             client.terminate().await;
                             break;
                         }
                         if reason == StopReason::Cancel && !cancel_requested {
                             cancel_requested = true;
+                            let _ = client.session_cancel(&acp_session_id);
                             {
                                 let mut g = rt.lock().await;
                                 g.pending_interaction = None;
@@ -16615,6 +16630,11 @@ while True:
         ));
         assert!(!is_transient_checkpoint_error(
             &TaskFlowError::GitSyncFailed("repository not found".into())
+        ));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::GitSyncFailed(
+                "remote unpack failed: delta result size 272712347 exceeds limit 268435456".into()
+            )
         ));
         assert!(is_transient_checkpoint_error(
             &TaskFlowError::GitSyncFailed("Unable to create '.git/index.lock': File exists".into())
