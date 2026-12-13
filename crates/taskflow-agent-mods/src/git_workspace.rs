@@ -1241,6 +1241,8 @@ type WorkspaceRedactorMap =
 type RemoteProbeCacheKey = (String, GitRepoScope, Option<String>);
 type RemoteProbeCacheMap = Mutex<HashMap<RemoteProbeCacheKey, RemoteProbeCacheEntry>>;
 
+type DataRepoLockKey = (String, String);
+
 pub struct GitWorkspaceService {
     workspace_root: PathBuf,
     scratch_root: PathBuf,
@@ -1249,6 +1251,7 @@ pub struct GitWorkspaceService {
     git_user_email: String,
     remote_status_cooldown: Duration,
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    data_repo_locks: Mutex<HashMap<DataRepoLockKey, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
     remote_probe_cache: RemoteProbeCacheMap,
     workspace_redactors: WorkspaceRedactorMap,
@@ -1299,6 +1302,7 @@ impl GitWorkspaceService {
             git_user_email: cfg.git_user_email.clone(),
             remote_status_cooldown: Duration::from_secs(15),
             workspace_locks: Mutex::new(HashMap::new()),
+            data_repo_locks: Mutex::new(HashMap::new()),
             writability_cache: Mutex::new(HashMap::new()),
             remote_probe_cache: Mutex::new(HashMap::new()),
             workspace_redactors: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -1744,6 +1748,17 @@ impl GitWorkspaceService {
     pub(crate) async fn lock_for_workspace(&self, workspace_id: &str) -> Arc<Mutex<()>> {
         let mut map = self.workspace_locks.lock().await;
         map.entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) async fn lock_for_data_repo(
+        &self,
+        workspace_id: &str,
+        repo_id: &str,
+    ) -> Arc<Mutex<()>> {
+        let mut map = self.data_repo_locks.lock().await;
+        map.entry((workspace_id.to_string(), repo_id.to_ascii_lowercase()))
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
@@ -2359,6 +2374,63 @@ impl GitWorkspaceService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn checkout_single_with_ro_fallback(
+        &self,
+        workspace_id: &str,
+        target_dir: &Path,
+        cfg: &ProcessDataStoreConfig,
+        expected_branch: Option<&str>,
+        expected_sha: Option<&str>,
+        repo_label: &str,
+    ) -> TaskFlowResult<(String, Option<String>, u32, u64)> {
+        if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+            && let Some(sha) = expected_sha.filter(|s| !s.trim().is_empty())
+        {
+            match self
+                .checkout_single_data_dir(
+                    workspace_id,
+                    target_dir,
+                    cfg,
+                    expected_branch,
+                    Some(sha),
+                    true,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        repo = %repo_label,
+                        sealed_sha = %sha,
+                        error = %err,
+                        "READ_ONLY_PULL best-effort sealed SHA checkout fell back to configured branch"
+                    );
+                    return self
+                        .checkout_single_data_dir(
+                            workspace_id,
+                            target_dir,
+                            cfg,
+                            expected_branch,
+                            None,
+                            true,
+                        )
+                        .await;
+                }
+            }
+        }
+        self.checkout_single_data_dir(
+            workspace_id,
+            target_dir,
+            cfg,
+            expected_branch,
+            expected_sha,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn checkout_data_repo_with_sealed(
         &self,
         workspace_id: &str,
@@ -2379,13 +2451,13 @@ impl GitWorkspaceService {
 
         if !cfg.is_multi_repo() {
             let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
-                .checkout_single_data_dir(
+                .checkout_single_with_ro_fallback(
                     workspace_id,
                     &data_dir,
                     cfg,
                     expected_branch,
                     expected_sha,
-                    true,
+                    "default",
                 )
                 .await?;
             return Ok(DataRepoCheckoutOutput {
@@ -2418,70 +2490,22 @@ impl GitWorkspaceService {
                 .iter()
                 .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id));
             let repo_expected_branch = sealed.and_then(|s| s.branch.as_deref());
+            let repo_expected_sha = sealed.and_then(|s| s.commit_sha.as_deref());
             let single_cfg = repo.to_single_root_view_with_defaults(
                 cfg.required_disk_mb,
                 &cfg.storage_tags,
                 cfg.clone_depth,
             );
-            let (resolved_branch, head_sha, dirty_count, disk_used_mb) = if repo.sync_policy
-                == DataRepoSyncPolicy::ReadOnlyPull
-            {
-                let sealed_sha = sealed.and_then(|s| s.commit_sha.as_deref());
-                if let Some(sha) = sealed_sha.filter(|s| !s.trim().is_empty()) {
-                    match self
-                        .checkout_single_data_dir(
-                            workspace_id,
-                            &sub_dir,
-                            &single_cfg,
-                            repo_expected_branch,
-                            Some(sha),
-                            true,
-                        )
-                        .await
-                    {
-                        Ok(res) => res,
-                        Err(err) => {
-                            tracing::warn!(
-                                workspace_id = %workspace_id,
-                                repo_id = %repo.repo_id,
-                                sealed_sha = %sha,
-                                error = %err,
-                                "READ_ONLY_PULL best-effort sealed SHA checkout fell back to configured branch"
-                            );
-                            self.checkout_single_data_dir(
-                                workspace_id,
-                                &sub_dir,
-                                &single_cfg,
-                                repo_expected_branch,
-                                None,
-                                true,
-                            )
-                            .await?
-                        }
-                    }
-                } else {
-                    self.checkout_single_data_dir(
-                        workspace_id,
-                        &sub_dir,
-                        &single_cfg,
-                        repo_expected_branch,
-                        None,
-                        true,
-                    )
-                    .await?
-                }
-            } else {
-                let repo_expected_sha = sealed.and_then(|s| s.commit_sha.as_deref());
-                self.checkout_single_data_dir(
+            let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
+                .checkout_single_with_ro_fallback(
                     workspace_id,
                     &sub_dir,
                     &single_cfg,
                     repo_expected_branch,
                     repo_expected_sha,
-                    true,
+                    &repo.repo_id,
                 )
-                .await?
-            };
+                .await?;
             total_dirty = total_dirty.saturating_add(dirty_count);
             total_disk = total_disk.saturating_add(disk_used_mb);
             if repo.role == DataRepoRole::Primary || primary_branch.is_none() {
@@ -2852,6 +2876,23 @@ impl GitWorkspaceService {
                         &["checkout", "-B", &target_branch, &origin_ref],
                     )
                     .await;
+            } else if !cfg.git_repo_url.trim().is_empty() {
+                let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
+                let refspec =
+                    format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
+                if self
+                    .run_git(repo_dir, &auth, &["fetch", "origin", &refspec])
+                    .await
+                    .is_ok()
+                {
+                    let _ = self
+                        .run_git(
+                            repo_dir,
+                            &[],
+                            &["checkout", "-B", &target_branch, &origin_ref],
+                        )
+                        .await;
+                }
             }
         }
         self.cleanup_merged_legacy_taskflow_branch(repo_dir, workspace_id, &target_branch)
@@ -3099,8 +3140,14 @@ impl GitWorkspaceService {
                 archive_warning: None,
             });
         }
-        self.write_data_repos_manifest(&req.workspace_id, None, data_dir, cfg, &states)
-            .await?;
+        self.write_data_repos_manifest(
+            &req.workspace_id,
+            req.work_dir.as_deref(),
+            data_dir,
+            cfg,
+            &states,
+        )
+        .await?;
         let container_disk_mb = self
             .compute_dir_size_mb_bounded(data_dir, Duration::from_secs(60), Duration::from_secs(2))
             .await
@@ -3637,7 +3684,18 @@ impl GitWorkspaceService {
             ));
         }
         validate_process_data_store_config(&req.process_data_store)?;
-        let lock = self.lock_for_workspace(&req.workspace_id).await;
+        let target_filter = req
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let lock = if req.process_data_store.is_multi_repo()
+            && let Some(tid) = target_filter
+        {
+            self.lock_for_data_repo(&req.workspace_id, tid).await
+        } else {
+            self.lock_for_workspace(&req.workspace_id).await
+        };
         let _guard = lock.lock().await;
         let data_dir =
             self.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())?;
@@ -3704,11 +3762,6 @@ impl GitWorkspaceService {
             });
         }
 
-        let target_filter = req
-            .repo_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let mut all_repos = req.process_data_store.effective_repos();
         all_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
         let selected: Vec<&DataRepoConfig> = if let Some(tid) = target_filter {
@@ -4086,7 +4139,18 @@ impl GitWorkspaceService {
             ));
         }
         validate_process_data_store_config(&req.process_data_store)?;
-        let lock = self.lock_for_workspace(&req.workspace_id).await;
+        let target_filter = req
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let lock = if req.process_data_store.is_multi_repo()
+            && let Some(tid) = target_filter
+        {
+            self.lock_for_data_repo(&req.workspace_id, tid).await
+        } else {
+            self.lock_for_workspace(&req.workspace_id).await
+        };
         let _guard = lock.lock().await;
         let data_dir =
             self.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())?;
@@ -4102,11 +4166,6 @@ impl GitWorkspaceService {
                 .await;
         }
 
-        let target_filter = req
-            .repo_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let all_repos = req.process_data_store.effective_repos();
         let selected: Vec<&DataRepoConfig> = if let Some(tid) = target_filter {
             let found = all_repos
@@ -7571,6 +7630,30 @@ impl GitWorkspaceService {
         hide_ignored: bool,
         limit: usize,
     ) -> TaskFlowResult<WorkspaceFileSearchResponse> {
+        self.search_scoped_files_live_in_dir(
+            workspace_id,
+            work_dir,
+            scope,
+            None,
+            query,
+            include_hidden,
+            hide_ignored,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_scoped_files_live_in_dir(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+        sub_prefix: Option<&str>,
+        query: &str,
+        include_hidden: bool,
+        hide_ignored: bool,
+        limit: usize,
+    ) -> TaskFlowResult<WorkspaceFileSearchResponse> {
         const MAX_VISITED: usize = 20_000;
         const MAX_DEPTH: usize = 16;
         const COMMON_IGNORED_DIRS: &[&str] = &[
@@ -7598,10 +7681,66 @@ impl GitWorkspaceService {
             });
         }
 
+        let mut stack: Vec<(PathBuf, String, usize)> = if let Some(raw_sub) =
+            sub_prefix.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let clean_sub = normalize_and_validate_dir_path(Some(raw_sub))
+                .map_err(TaskFlowError::InvalidRequest)?;
+            if clean_sub.is_empty() {
+                vec![(root_dir.clone(), String::new(), 0)]
+            } else {
+                let canon_root = fs::canonicalize(&root_dir).map_err(|e| {
+                    TaskFlowError::NotFound(format!("scoped root {:?} unavailable: {e}", root_dir))
+                })?;
+                let mut cur = root_dir.clone();
+                let mut exists = true;
+                for seg in clean_sub.split('/') {
+                    cur.push(seg);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "symlink directory access is not permitted: '{clean_sub}'"
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            exists = false;
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(TaskFlowError::Internal(format!(
+                                "stat '{clean_sub}' failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                if !exists {
+                    return Ok(WorkspaceFileSearchResponse {
+                        workspace_id: workspace_id.to_string(),
+                        scope,
+                        source: WorkspaceFileSource::AgentLive,
+                        query: query.to_string(),
+                        entries: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                let canon_sub = fs::canonicalize(&cur).map_err(|e| {
+                    TaskFlowError::NotFound(format!("directory '{clean_sub}' unavailable: {e}"))
+                })?;
+                if !canon_sub.starts_with(&canon_root) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "directory '{clean_sub}' escapes root"
+                    )));
+                }
+                vec![(cur, clean_sub, 0)]
+            }
+        } else {
+            vec![(root_dir.clone(), String::new(), 0)]
+        };
+
         let mut matches = Vec::new();
         let mut truncated = false;
         let mut visited = 0usize;
-        let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_dir.clone(), String::new(), 0)];
 
         while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
             if truncated {
@@ -12380,6 +12519,7 @@ mod tests {
         };
         let fail_req = SyncDataRepoConfigRequest {
             workspace_id: "WS-ATOMIC-SYNC".into(),
+            work_dir: None,
             epoch: 1,
             instance_token: String::new(),
             process_data_store: Some(kept_none.clone()),
@@ -12409,6 +12549,7 @@ mod tests {
         };
         let force_req = SyncDataRepoConfigRequest {
             workspace_id: "WS-ATOMIC-SYNC".into(),
+            work_dir: None,
             epoch: 1,
             instance_token: String::new(),
             process_data_store: Some(keep_api.clone()),
@@ -12793,5 +12934,141 @@ mod tests {
         assert!(!lines.is_empty());
         assert_eq!(lines.last().unwrap().seq, 120);
         assert!(lines.first().unwrap().seq > 1);
+    }
+
+    #[tokio::test]
+    async fn sync_data_repos_config_uses_work_dir_fetches_remote_branch_and_search_scopes_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare_root = tmp.path().join("bare-repo.git");
+        let seed_root = tmp.path().join("seed-repo");
+        let ws_root = tmp.path().join("ws-root");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let status = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&bare_root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let status = std::process::Command::new("git")
+            .args(["clone"])
+            .arg(&bare_root)
+            .arg(&seed_root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        for args in [
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["checkout", "-B", "main"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&seed_root)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::create_dir_all(seed_root.join("a/b/c/d/e")).unwrap();
+        std::fs::write(seed_root.join("a/b/c/d/e/deep.txt"), b"deep-ok").unwrap();
+        for args in [
+            vec!["add", "."],
+            vec!["commit", "-m", "init main"],
+            vec!["push", "-u", "origin", "main"],
+            vec!["checkout", "-B", "release-v2"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&seed_root)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::write(seed_root.join("release.txt"), b"from-release").unwrap();
+        for args in [
+            vec!["add", "."],
+            vec!["commit", "-m", "release commit"],
+            vec!["push", "-u", "origin", "release-v2"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&seed_root)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            git_user_name: "Test".into(),
+            git_user_email: "test@example.com".into(),
+            ..Default::default()
+        });
+        let ws_dir = ws_root.join("workspaces/custom-portfolio");
+        let data_dir = ws_root.join(".workdata/custom-portfolio");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let sub_a = data_dir.join("services/api");
+        let st = std::process::Command::new("git")
+            .args(["clone", "--branch", "main", "--single-branch"])
+            .arg(&bare_root)
+            .arg(&sub_a)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let sub_b = data_dir.join("services/other");
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::write(sub_b.join("deep.txt"), b"other-repo").unwrap();
+
+        let mut cfg = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "api".into(),
+                mount_path: "services/api".into(),
+                git_repo_url: bare_root.to_string_lossy().to_string(),
+                base_ref: "release-v2".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.normalize_and_derive_roles();
+
+        let req = SyncDataRepoConfigRequest {
+            workspace_id: "WS-CUSTOM-DIR".into(),
+            work_dir: Some("custom-portfolio".into()),
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: Some(cfg.clone()),
+            force_remove_dirty: false,
+            removed_repo_mounts: Vec::new(),
+        };
+        let out = svc
+            .sync_data_repos_config(&req, &data_dir, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(out.data_repo_branch, "release-v2");
+        assert!(sub_a.join("release.txt").exists());
+        assert!(ws_dir.join(".taskflow/data_repos.json").is_file());
+        assert!(!ws_root.join("workspaces/WS-CUSTOM-DIR").exists());
+
+        let res = svc
+            .search_scoped_files_live_in_dir(
+                "WS-CUSTOM-DIR",
+                Some("custom-portfolio"),
+                WorkspaceFileScope::Data,
+                Some("services/api"),
+                "deep",
+                false,
+                false,
+                50,
+            )
+            .unwrap();
+        assert_eq!(res.entries.len(), 1);
+        assert_eq!(res.entries[0].path, "services/api/a/b/c/d/e/deep.txt");
     }
 }

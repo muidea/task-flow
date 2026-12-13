@@ -879,16 +879,24 @@ async fn run_migration_workflow(
                                             let br_opt = (!op.branch.trim().is_empty())
                                                 .then(|| op.branch.clone())
                                                 .or_else(|| prev_st.and_then(|s| s.branch.clone()));
-                                            let c_sha = (!op.head_commit_sha.trim().is_empty())
+                                            let live_sha = (!op.head_commit_sha.trim().is_empty())
                                                 .then(|| op.head_commit_sha.clone())
                                                 .or_else(|| {
                                                     prev_st.and_then(|s| s.head_sha.clone())
                                                 });
+                                            let sealed_sha = if r.sync_policy
+                                                == DataRepoSyncPolicy::ManualPushOnly
+                                                && !op.pushed_changes
+                                            {
+                                                None
+                                            } else {
+                                                live_sha.clone()
+                                            };
                                             sealed_repos.push(SealedDataRepoRef {
                                                 repo_id: r.repo_id.clone(),
                                                 mount_path: op.mount_path.clone(),
                                                 branch: br_opt.clone(),
-                                                commit_sha: c_sha.clone(),
+                                                commit_sha: sealed_sha,
                                                 sync_policy: r.sync_policy,
                                                 auto_committed: op.pushed_changes && !is_ro,
                                                 skipped_read_only: is_ro,
@@ -897,7 +905,7 @@ async fn run_migration_workflow(
                                                 repo_id: r.repo_id,
                                                 mount_path: op.mount_path.clone(),
                                                 branch: br_opt,
-                                                head_sha: c_sha,
+                                                head_sha: live_sha,
                                                 dirty_count: op.dirty_count,
                                                 disk_used_mb: prev_st
                                                     .map(|s| s.disk_used_mb)
@@ -912,11 +920,18 @@ async fn run_migration_workflow(
                                                 .and_then(|s| s.branch.clone())
                                                 .or_else(|| r.effective_branch());
                                             let c_sha = prev_st.and_then(|s| s.head_sha.clone());
+                                            let sealed_sha = if r.sync_policy
+                                                == DataRepoSyncPolicy::ManualPushOnly
+                                            {
+                                                None
+                                            } else {
+                                                c_sha.clone()
+                                            };
                                             sealed_repos.push(SealedDataRepoRef {
                                                 repo_id: r.repo_id.clone(),
                                                 mount_path: r.effective_mount_path(),
                                                 branch: br_opt.clone(),
-                                                commit_sha: c_sha.clone(),
+                                                commit_sha: sealed_sha,
                                                 sync_policy: r.sync_policy,
                                                 auto_committed: false,
                                                 skipped_read_only: is_ro,
@@ -1286,7 +1301,12 @@ async fn activate_on_target(
         } else if !is_cold_takeover {
             pds.effective_repos()
                 .into_iter()
-                .filter(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                .filter(|r| {
+                    !matches!(
+                        r.sync_policy,
+                        DataRepoSyncPolicy::ReadOnlyPull | DataRepoSyncPolicy::ManualPushOnly
+                    )
+                })
                 .filter_map(|r| {
                     let st = ws_after
                         .data_repos_state
@@ -1352,9 +1372,11 @@ async fn activate_on_target(
                 .sealed_data_branch
                 .clone()
                 .or_else(|| ws_after.data_repo_branch.clone()),
-            expected_data_sha: if ws_after.process_data_store.as_ref().is_some_and(|p| {
-                p.sync_policy == DataRepoSyncPolicy::ReadOnlyPull || p.is_multi_repo()
-            }) {
+            expected_data_sha: if ws_after
+                .process_data_store
+                .as_ref()
+                .is_some_and(|p| p.is_multi_repo())
+            {
                 None
             } else if is_cold_takeover
                 || ws_after
@@ -1387,7 +1409,15 @@ async fn activate_on_target(
         initial_runtime_seq: ws_after.runtime_seq,
     };
 
-    let expected_data_sha_strict = act_req.runtime_spec.expected_data_sha.clone();
+    let expected_data_sha_strict = if ws_after
+        .process_data_store
+        .as_ref()
+        .is_some_and(|p| p.sync_policy == DataRepoSyncPolicy::ReadOnlyPull || p.is_multi_repo())
+    {
+        None
+    } else {
+        act_req.runtime_spec.expected_data_sha.clone()
+    };
 
     match agent_post_json::<_, ActivateWorkspaceResponse>(
         http,
@@ -1427,7 +1457,11 @@ async fn activate_on_target(
                 return Err(TaskFlowError::DigestMismatch(msg));
             }
             for exp in &expected_data_repos {
-                if exp.skipped_read_only || exp.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                if exp.skipped_read_only
+                    || exp.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                    || (exp.sync_policy == DataRepoSyncPolicy::ManualPushOnly
+                        && !exp.auto_committed)
+                {
                     continue;
                 }
                 let Some(ref exp_sha) = exp.commit_sha else {

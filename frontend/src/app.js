@@ -290,6 +290,7 @@ const state = {
   wsGitStatusById: {},
   wsGitStatusLoading: {},
   wsGitStatusSeq: {},
+  wsGitPartialSeq: {},
   wsGitStatusInflight: {},
   wsGitDirtyExpanded: {},
   wsHarvestAuditById: {},
@@ -301,6 +302,8 @@ const state = {
   wsHarvestAuditCleaningByWs: {},
   wsHarvestAuditDraftInputs: {},
   wsHarvestAuditErrorToast: {},
+  patchWsSubmitting: false,
+  confirmCancelCallback: null,
   patchInitialManifestExtras: null,
   ctxRefreshWizard: {
     open: false,
@@ -380,7 +383,25 @@ function closeModal(id) {
   el.classList.add('hidden');
   el.classList.remove('flex');
   if (id === 'confirm-modal') {
+    const cancelCb = state.confirmCancelCallback;
     state.confirmCallback = null;
+    state.confirmCancelCallback = null;
+    const checkWrap = document.getElementById('confirm-modal-check-wrap');
+    const checkEl = document.getElementById('confirm-modal-check');
+    const checkLabel = document.getElementById('confirm-modal-check-label');
+    if (checkWrap) checkWrap.classList.add('hidden');
+    if (checkEl) {
+      checkEl.checked = false;
+      checkEl.onchange = null;
+    }
+    if (checkLabel) checkLabel.textContent = '';
+    const okBtn = document.getElementById('confirm-modal-ok');
+    if (okBtn) okBtn.disabled = false;
+    if (typeof cancelCb === 'function') {
+      try {
+        cancelCb();
+      } catch (_) {}
+    }
   } else if (id === 'credential-editor-modal') {
     resetSecretInputs('ce');
   } else if (id === 'credential-rotate-modal') {
@@ -403,6 +424,8 @@ function closeModal(id) {
   } else if (id === 'ws-file-preview-modal') {
     closeQuickFilePreview();
   } else if (id === 'patch-workspace-modal') {
+    state.patchWsId = null;
+    state.patchWsSubmitting = false;
     state.patchCtxFeatures = [];
     state.patchInitialContextManifestJson = '';
     state.patchInitialManifestExtras = null;
@@ -416,6 +439,14 @@ function closeModal(id) {
     if (listEl) listEl.innerHTML = '';
     const detailsEl = document.getElementById('pm-ctx-manifest-details');
     if (detailsEl) detailsEl.open = false;
+    const storageDetailsEl = document.getElementById('pm-pds-storage-details');
+    if (storageDetailsEl) storageDetailsEl.open = false;
+    const applyInheritedWrap = document.getElementById('pm-pds-cred-apply-inherited-wrap');
+    if (applyInheritedWrap) applyInheritedWrap.classList.add('hidden');
+    const applyInheritedChk = document.getElementById('pm-pds-cred-apply-inherited');
+    if (applyInheritedChk) applyInheritedChk.checked = false;
+    const pmSubmitBtn = document.getElementById('pm-submit-btn');
+    if (pmSubmitBtn) pmSubmitBtn.disabled = false;
     const inp = document.getElementById('pm-pds-cred');
     if (inp) {
       inp.value = '';
@@ -430,6 +461,7 @@ function closeModal(id) {
     if (bodyEl?.dataset) {
       bodyEl.dataset.wsId = '';
       delete bodyEl.dataset.defaultCommit;
+      delete bodyEl.dataset.defaultCommitShas;
     }
   }
   draftsMod?.cleanupModal?.(id);
@@ -442,12 +474,17 @@ function openConfirm({
   target = '',
   confirmText = '确认',
   danger = true,
+  requireCheckboxLabel = '',
   onConfirm,
+  onCancel,
 }) {
   const titleEl = document.getElementById('confirm-modal-title');
   const subEl = document.getElementById('confirm-modal-sub');
   const msgEl = document.getElementById('confirm-modal-msg');
   const targetEl = document.getElementById('confirm-modal-target');
+  const checkWrap = document.getElementById('confirm-modal-check-wrap');
+  const checkEl = document.getElementById('confirm-modal-check');
+  const checkLabel = document.getElementById('confirm-modal-check-label');
   const okBtn = document.getElementById('confirm-modal-ok');
   if (titleEl) titleEl.textContent = title;
   if (subEl) subEl.textContent = sub;
@@ -456,13 +493,26 @@ function openConfirm({
     targetEl.textContent = target;
     targetEl.classList.toggle('hidden', !target);
   }
+  const needCheck = Boolean(String(requireCheckboxLabel || '').trim());
+  if (checkWrap) checkWrap.classList.toggle('hidden', !needCheck);
+  if (checkLabel) checkLabel.textContent = needCheck ? String(requireCheckboxLabel).trim() : '';
+  if (checkEl) {
+    checkEl.checked = false;
+    checkEl.onchange = needCheck
+      ? () => {
+          if (okBtn) okBtn.disabled = !checkEl.checked;
+        }
+      : null;
+  }
   if (okBtn) {
     okBtn.textContent = confirmText;
+    okBtn.disabled = needCheck;
     okBtn.className = danger
-      ? 'px-4 py-2 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700'
-      : 'px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700';
+      ? 'px-4 py-2 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed'
+      : 'px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed';
   }
   state.confirmCallback = typeof onConfirm === 'function' ? onConfirm : null;
+  state.confirmCancelCallback = typeof onCancel === 'function' ? onCancel : null;
   openModal('confirm-modal');
 }
 
@@ -532,6 +582,39 @@ function evalNodeCompat(node, req) {
   const caps = (node.capability_tags || []).map(x => String(x).toLowerCase());
   const miss = (req.affinity_tags || []).filter(t => !caps.includes(String(t).toLowerCase()));
   if (miss.length) errs.push(`缺少标签 ${miss.join(', ')}`);
+  const pds = req?.process_data_store;
+  if (pds && pds.enabled) {
+    const dataRoots = Array.isArray(node?.host_info?.data_roots) ? node.host_info.data_roots : [];
+    const reqPdsDisk = Number(pds.required_disk_mb || 0);
+    const storageTags = (Array.isArray(pds.storage_tags) ? pds.storage_tags : [])
+      .map(t => String(t || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (dataRoots.length === 0) {
+      if (storageTags.length > 0) {
+        errs.push(`节点未配置支持存储标签 [${storageTags.join(', ')}] 的数据盘根目录`);
+      } else if (reqPdsDisk > 0 && typeof node.disk_free_mb === 'number' && node.disk_free_mb < reqPdsDisk) {
+        errs.push(`过程数据磁盘不足 (${node.disk_free_mb}MB / ${reqPdsDisk}MB)`);
+      }
+    } else {
+      const matched = dataRoots.some(root => {
+        if (!root || !root.writable) return false;
+        if (
+          reqPdsDisk > 0 &&
+          (Number(root.total_mb || 0) === 0 || Number(root.available_mb || 0) < reqPdsDisk)
+        ) {
+          return false;
+        }
+        const rootTags = (Array.isArray(root.tags) ? root.tags : []).map(t =>
+          String(t || '').trim().toLowerCase()
+        );
+        return storageTags.every(reqTag => rootTags.includes(reqTag));
+      });
+      if (!matched) {
+        const tagPart = storageTags.length ? ` 且含标签 [${storageTags.join(', ')}]` : '';
+        errs.push(`缺少可写且可用 ≥ ${reqPdsDisk}MB${tagPart} 的数据盘根目录`);
+      }
+    }
+  }
   return errs;
 }
 
@@ -945,7 +1028,15 @@ function updateCreateDefaultsUI() {
   if (msgEl) {
     if (sel.value) {
       const n = state.nodes.find(x => x.node_id === sel.value);
-      const errs = n ? evalNodeCompat(n, { required_slots: slots, disk_quota_mb: disk, affinity_tags: tags }) : [];
+      const pdsEnabledCw = Boolean(document.getElementById('cw-pds-enabled')?.checked);
+      const errs = n
+        ? evalNodeCompat(n, {
+            required_slots: slots,
+            disk_quota_mb: disk,
+            affinity_tags: tags,
+            process_data_store: pdsEnabledCw ? readProcessDataStoreForm('cw') : null,
+          })
+        : [];
       msgEl.innerHTML = errs.length
         ? `<span class="text-rose-600 font-semibold">不匹配：${esc(errs.join('；'))}</span>`
         : `<span class="text-emerald-700 font-semibold">节点 ${esc(sel.value)} 资源与标签兼容</span>`;
@@ -1021,6 +1112,22 @@ function syncCreateSubmitButtonState(valOverride = null) {
   submitBtn.disabled = false;
   const hasCmd = Boolean((document.getElementById('cw-cmd')?.value || '').trim());
   submitBtn.textContent = hasCmd ? '创建工作区并添加初始任务' : '创建工作区';
+}
+
+function syncPatchSubmitButtonState(valOverride = null) {
+  const submitBtn = document.getElementById('pm-submit-btn');
+  if (!submitBtn || state.patchWsSubmitting) return;
+  const enabled = Boolean(document.getElementById('pm-pds-enabled')?.checked);
+  const st = pdsFormState.pm || { layoutMode: 'SINGLE_ROOT', rows: [] };
+  const isMulti = st.layoutMode === 'MULTI_SUBDIR';
+  const val = enabled && isMulti ? valOverride || validateMultiRepoDraftRows(st.rows) : { ok: true, errors: [] };
+  if (enabled && isMulti && !val.ok) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '存在配置冲突，无法保存';
+    return;
+  }
+  submitBtn.disabled = false;
+  submitBtn.textContent = '保存';
 }
 
 function renderCwDryRun() {
@@ -1229,6 +1336,11 @@ const pdsFormState = {
     bulkOpen: false,
     rows: [],
     existingById: {},
+    hadDefaultCredOnServer: false,
+    clearDefaultCred: false,
+    initialDefaultCred: '',
+    removedExistingRows: [],
+    runtimeState: null,
   },
   pm: {
     layoutMode: 'SINGLE_ROOT',
@@ -1239,12 +1351,19 @@ const pdsFormState = {
     bulkOpen: false,
     rows: [],
     existingById: {},
+    hadDefaultCredOnServer: false,
+    clearDefaultCred: false,
+    initialDefaultCred: '',
+    removedExistingRows: [],
+    runtimeState: null,
   },
 };
 
 function normalizePdsMountPath(raw) {
   return String(raw || '')
+    .trim()
     .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
     .replace(/^\/+|\/+$/g, '')
     .replace(/\/{2,}/g, '/');
 }
@@ -1349,17 +1468,59 @@ function validateMultiRepoDraftRows(rows) {
     }
     if (!baseRef) {
       addRowErr(idx, '主线分支不能为空');
+    } else if (
+      /^taskflow\//i.test(baseRef) ||
+      baseRef === '.' ||
+      baseRef === '..' ||
+      baseRef.includes('..') ||
+      /[\s~^:?*\\[]/.test(baseRef)
+    ) {
+      addRowErr(idx, '主线分支格式无效或禁止使用 taskflow/ 前缀');
+    }
+    const rawWorkBranch = String(r?.work_branch || '').trim();
+    if (rawWorkBranch && /^taskflow\//i.test(rawWorkBranch)) {
+      addRowErr(idx, '工作分支禁止使用 taskflow/ 前缀');
     }
     if (rawMount.startsWith('/') || rawMount.startsWith('\\')) {
       addRowErr(idx, '挂载路径必须是相对 $TASKFLOW_DATA_DIR 的相对路径，不能以 / 开头');
+    }
+    if (/^[a-zA-Z]:/.test(rawMount)) {
+      addRowErr(idx, '挂载路径不能包含盘符前缀');
+    }
+    if (rawMount.includes('//') || rawMount.includes('\\\\')) {
+      addRowErr(idx, '挂载路径不能包含连续斜杠 //');
     }
     const normMount = normalizePdsMountPath(rawMount || rid);
     if (!normMount) {
       addRowErr(idx, '挂载路径不能为空');
     } else {
+      if (normMount.length > 128) {
+        addRowErr(idx, '挂载路径长度不能超过 128 个字符');
+      }
       const segs = normMount.split('/');
-      if (segs.some(s => s === '.' || s === '..' || s.toLowerCase() === '.git')) {
-        addRowErr(idx, '挂载路径禁止包含 .、.. 或 .git 目录段');
+      if (segs.length > 4) {
+        addRowErr(idx, '挂载路径层级深度不能超过 4 级');
+      }
+      if (
+        segs.some(
+          s => s === '.' || s === '..' || s.toLowerCase() === '.git' || s.toLowerCase() === '.taskflow'
+        )
+      ) {
+        addRowErr(idx, '挂载路径禁止包含 .、..、.git 或 .taskflow 目录段');
+      }
+      if (segs.some(s => /[:*?"<>|\x00-\x1f]/.test(s))) {
+        addRowErr(idx, '挂载路径包含非法字符 (:*?"<>| 或控制字符)');
+      }
+      if (segs.some(s => s.endsWith('.') || s.endsWith(' '))) {
+        addRowErr(idx, '挂载路径目录段不能以句点 . 或空格结尾');
+      }
+      if (
+        segs.some(s => {
+          const stem = (s.split('.')[0] || '').toLowerCase();
+          return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(stem);
+        })
+      ) {
+        addRowErr(idx, '挂载路径包含 Windows 保留设备名');
       }
       mountEntries.push({ idx, norm: normMount.toLowerCase(), raw: normMount });
     }
@@ -1399,7 +1560,9 @@ function createEmptyPdsRow() {
     mountManual: false,
     advOpen: false,
     hadCredOnServer: false,
+    hadCredRef: false,
     clearCred: false,
+    runtime: null,
   };
 }
 
@@ -1422,7 +1585,7 @@ function getPdsLayoutButtons(prefix) {
 }
 
 function formatPdsEffectiveCredInfo(rowCred, defaultCred, opts = {}) {
-  const { hadCredOnServer = false, clearCred = false } = opts;
+  const { hadCredOnServer = false, clearCred = false, hadDefaultCredOnServer = false } = opts;
   const rawRow = String(rowCred || '').trim();
   if (rawRow) {
     if (rawRow.startsWith('cred:')) {
@@ -1439,6 +1602,9 @@ function formatPdsEffectiveCredInfo(rowCred, defaultCred, opts = {}) {
       return { display: rawDef, isRef: true, source: '继承', isEmpty: false };
     }
     return { display: '容器默认 Token (已隐匿)', isRef: false, source: '继承', isEmpty: false };
+  }
+  if (hadDefaultCredOnServer) {
+    return { display: '容器默认凭证 (已隐匿)', isRef: false, source: '继承', isEmpty: false };
   }
   return { display: '无（公开仓/SSH）', isRef: false, source: '', isEmpty: true };
 }
@@ -1647,7 +1813,38 @@ function resetCreatePdsModalUI() {
   if (tagsEl) tagsEl.value = '';
   const depthEl = document.getElementById('cw-pds-clone-depth');
   if (depthEl) depthEl.value = '';
+  const storageDetailsEl = document.getElementById('cw-pds-storage-details');
+  if (storageDetailsEl) storageDetailsEl.open = false;
   resetPdsFormState('cw');
+}
+
+function syncPmDefaultCredControls() {
+  const st = pdsFormState.pm;
+  if (!st) return;
+  const credEl = document.getElementById('pm-pds-cred');
+  const credVal = String(credEl?.value || '').trim();
+  const clearBtn = document.getElementById('pm-pds-cred-clear');
+  if (clearBtn) {
+    const showClear =
+      !st.migratingLocked &&
+      (Boolean(credVal) || (st.hadDefaultCredOnServer && !st.clearDefaultCred));
+    clearBtn.classList.toggle('hidden', !showClear);
+    clearBtn.disabled = Boolean(st.migratingLocked);
+  }
+  const applyWrap = document.getElementById('pm-pds-cred-apply-inherited-wrap');
+  if (applyWrap) {
+    const isMulti = st.layoutMode === 'MULTI_SUBDIR';
+    const changed =
+      Boolean(st.clearDefaultCred) ||
+      credVal !== String(st.initialDefaultCred || '') ||
+      (credVal !== '' && st.hadDefaultCredOnServer && !st.initialDefaultCred);
+    const showApply =
+      !st.migratingLocked &&
+      isMulti &&
+      st.hadDefaultCredOnServer &&
+      changed;
+    applyWrap.classList.toggle('hidden', !showApply);
+  }
 }
 
 function syncPdsMultiValidationUI(prefix) {
@@ -1657,9 +1854,20 @@ function syncPdsMultiValidationUI(prefix) {
   const val = isMulti ? validateMultiRepoDraftRows(st.rows) : { ok: true, errors: [], rowErrors: {} };
   const roles = deriveMultiRepoRoles(st.rows);
   const defaultCred = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
+  const hasDefOnServer = Boolean(st.hadDefaultCredOnServer && !st.clearDefaultCred);
+  const reposHeading = document.getElementById(`${prefix}-pds-repos-heading`);
+  if (reposHeading && isMulti) {
+    reposHeading.textContent =
+      prefix === 'cw'
+        ? `子仓库清单（${st.rows.length} / 16 仓 · 贴入 URL 自动填目录名）`
+        : `子仓库清单（${st.rows.length} / 16 仓 · 仅 Git URL 强必填，目录名自动推导）`;
+  }
   const errEl = document.getElementById(`${prefix}-pds-multi-err`);
   if (errEl) {
-    const showErr = isMulti && !val.ok;
+    const hasSummary = Boolean(
+      prefix === 'cw' && document.getElementById('cw-pds-validation-summary')
+    );
+    const showErr = isMulti && !val.ok && !hasSummary;
     errEl.classList.toggle('hidden', !showErr);
     errEl.textContent = showErr ? val.errors.join('；') : '';
   }
@@ -1688,6 +1896,7 @@ function syncPdsMultiValidationUI(prefix) {
         const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred, {
           hadCredOnServer: Boolean(r.hadCredOnServer),
           clearCred: Boolean(r.clearCred),
+          hadDefaultCredOnServer: hasDefOnServer,
         });
         credNoteEl.textContent = `凭据：${formatPdsCredSummaryText(credInfo)}`;
       }
@@ -1699,7 +1908,9 @@ function syncPdsMultiValidationUI(prefix) {
       if (mpInp && !r.mountManual && mpInp !== document.activeElement) {
         mpInp.value = r.mount_path || '';
       }
-      const hasMountErr = rErrs.some(m => m.includes('挂载路径') || m.includes('mount_path'));
+      const hasMountErr = rErrs.some(
+        m => (m.includes('挂载路径') || m.includes('mount_path')) && !m.includes('不能为空')
+      );
       if (hasMountErr && !r.advOpen) {
         r.advOpen = true;
         if (rowBox.classList) rowBox.classList.add('adv-open');
@@ -1719,6 +1930,10 @@ function syncPdsMultiValidationUI(prefix) {
   }
   if (prefix === 'cw') {
     renderCreatePdsPreview(val);
+    syncCreateSubmitButtonState(val);
+  } else if (prefix === 'pm') {
+    syncPmDefaultCredControls();
+    syncPatchSubmitButtonState(val);
   }
   return val;
 }
@@ -1730,9 +1945,10 @@ function renderPdsMultiRows(prefix) {
   const credOpts = buildPdsCredPickerOptionsHtml();
   const roles = deriveMultiRepoRoles(st.rows);
   const defaultCred = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
+  const hasDefOnServer = Boolean(st.hadDefaultCredOnServer && !st.clearDefaultCred);
   const topoDis = st.topologyLocked || st.migratingLocked;
   const polDis = st.migratingLocked;
-  const rowRemoveDis = topoDis || (prefix === 'cw' && st.rows.length <= 1);
+  const rowRemoveDis = topoDis || st.rows.length <= 1;
   if (!st.rows.length) {
     listEl.innerHTML =
       '<div class="p-3 rounded-lg border border-dashed border-slate-300 bg-white text-[11px] text-slate-500 text-center">暂未添加子仓库；点击右上角「+ 添加仓库」或「批量粘贴 URL」快速添加</div>';
@@ -1753,9 +1969,12 @@ function renderPdsMultiRows(prefix) {
       const credPh = r.hadCredOnServer && !r.clearCred
         ? '留空保留原有凭证（或默认凭证）'
         : '留空继承默认凭证，或输入 Token / cred:...';
+      const canClearRowCred =
+        !polDis && (Boolean(credVal.trim()) || (Boolean(r.hadCredOnServer) && !r.clearCred));
       const credInfo = formatPdsEffectiveCredInfo(r.credential_ref, defaultCred, {
         hadCredOnServer: Boolean(r.hadCredOnServer),
         clearCred: Boolean(r.clearCred),
+        hadDefaultCredOnServer: hasDefOnServer,
       });
       const rowIdentDis = topoDis || Boolean(st.hostedLocked && r.isExisting);
       const showRepoNormalize =
@@ -1764,6 +1983,18 @@ function renderPdsMultiRows(prefix) {
         Boolean(r.legacyWorkBranch && r.legacyWorkBranch.startsWith('taskflow/')) &&
         !topoDis &&
         !polDis;
+      const rt = prefix === 'pm' ? r.runtime : null;
+      const rtBranchBadge = rt?.branch
+        ? `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 font-mono text-[10px]">${esc(rt.branch)}</span>`
+        : '';
+      const rtDirtyBadge =
+        rt && Number(rt.dirty_count || 0) > 0
+          ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">dirty:${esc(String(rt.dirty_count))}</span>`
+          : '';
+      const rtAheadBadge =
+        rt && Number(rt.ahead_count || 0) > 0
+          ? `<span class="px-1.5 py-0.5 rounded border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold">ahead:${esc(String(rt.ahead_count))}</span>`
+          : '';
       return `
         <div data-pds-row-idx="${idx}" class="pds-repo-row ${r.advOpen ? 'adv-open' : ''} space-y-1.5">
           <div class="pds-repo-compact-grid">
@@ -1801,6 +2032,7 @@ function renderPdsMultiRows(prefix) {
               <div class="flex gap-1">
                 <input type="${credInpType}" autocomplete="new-password" data-pds-prefix="${esc(prefix)}" data-pds-row-idx="${idx}" data-pds-field="credential_ref" value="${esc(credVal)}" ${polDis ? 'disabled' : ''} placeholder="${esc(credPh)}" class="flex-1 min-w-0 px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
                 <select data-pds-prefix="${esc(prefix)}" data-pds-row-cred-pick="${idx}" ${polDis ? 'disabled' : ''} aria-label="选用子仓凭证" class="w-24 px-1 py-1 border border-slate-200 rounded bg-white text-[10px]">${credOpts}</select>
+                ${canClearRowCred ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-clear-cred="${idx}" class="px-1.5 py-1 rounded border border-rose-200 bg-white hover:bg-rose-50 text-[10px] text-rose-700 whitespace-nowrap">清除</button>` : ''}
               </div>
             </div>
             <div class="flex items-end gap-2">
@@ -1813,6 +2045,7 @@ function renderPdsMultiRows(prefix) {
           </div>
           <div data-pds-row-status="${idx}" class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
             <span data-pds-role-badge="${idx}" data-pds-row-idx="${idx}" class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${roleCls}">自动推导: ${esc(role)}</span>
+            ${rtBranchBadge}${rtDirtyBadge}${rtAheadBadge}
             <span data-pds-cred-note="${idx}" data-pds-row-idx="${idx}" class="text-slate-500">凭据：${esc(formatPdsCredSummaryText(credInfo))}</span>
             ${showRepoNormalize ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-normalize-repo="${esc(r.repo_id)}" title="检测到旧工作分支 ${esc(r.legacyWorkBranch)}，点击收口至 ${esc(r.base_ref || 'main')}" class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[10px] text-amber-800">收口旧分支</button>` : ''}
           </div>
@@ -1846,12 +2079,22 @@ function renderPdsLayoutUI(prefix) {
     if (enEl) enEl.disabled = Boolean(st.hostedLocked || st.migratingLocked);
     const urlEl = document.getElementById('pm-pds-url');
     if (urlEl) urlEl.disabled = Boolean(st.hostedLocked || st.migratingLocked);
+    ['pm-pds-base-ref', 'pm-pds-policy', 'pm-pds-cred', 'pm-pds-cred-pick', 'pm-pds-disk', 'pm-pds-tags', 'pm-pds-clone-depth'].forEach(cid => {
+      const el = document.getElementById(cid);
+      if (!el) return;
+      el.disabled = cid === 'pm-pds-base-ref' ? Boolean(st.migratingLocked || st.topologyLocked) : Boolean(st.migratingLocked);
+    });
     const lockBadge = document.getElementById('pm-pds-layout-lock-badge');
-    if (lockBadge) lockBadge.classList.toggle('hidden', !st.layoutLocked);
+    if (lockBadge) {
+      lockBadge.classList.toggle('hidden', !st.layoutLocked);
+      if (st.layoutLocked) {
+        lockBadge.textContent = `布局模式: ${st.layoutMode} 🔒 已锁定`;
+      }
+    }
     const topoNote = document.getElementById('pm-pds-topology-lock-note');
     if (topoNote) {
-      if (isMulti && st.migratingLocked) {
-        topoNote.textContent = '工作区迁移中，暂不可调整多仓列表或配置';
+      if (st.migratingLocked) {
+        topoNote.textContent = '工作区迁移中，暂不可调整过程数据配置或同步策略';
         topoNote.classList.remove('hidden');
       } else if (isMulti && st.topologyLocked) {
         topoNote.textContent = '工作区运行或待交互中：禁止增删子仓或修改路径/分支，仅可修改同步策略与凭证';
@@ -1861,6 +2104,7 @@ function renderPdsLayoutUI(prefix) {
         topoNote.classList.add('hidden');
       }
     }
+    syncPmDefaultCredControls();
   }
   if (isMulti) {
     renderPdsMultiRows(prefix);
@@ -1872,6 +2116,8 @@ function renderPdsLayoutUI(prefix) {
     }
     if (prefix === 'cw') {
       renderCreatePdsPreview();
+    } else if (prefix === 'pm') {
+      syncPatchSubmitButtonState();
     }
   }
 }
@@ -1887,6 +2133,11 @@ function resetPdsFormState(prefix) {
   st.bulkOpen = false;
   st.rows = [];
   st.existingById = {};
+  st.hadDefaultCredOnServer = false;
+  st.clearDefaultCred = false;
+  st.initialDefaultCred = '';
+  st.removedExistingRows = [];
+  st.runtimeState = null;
   const bulkTa = document.getElementById(`${prefix}-pds-bulk-text`);
   if (bulkTa) bulkTa.value = '';
   const listEl = document.getElementById(`${prefix}-pds-repos-list`);
@@ -1936,9 +2187,9 @@ function applyPdsBulkUrls(prefix) {
   }
   let added = 0;
   for (const url of urls) {
-    if (st.rows.length >= 16) break;
     const reuseEmpty =
       st.rows.length === 1 && !st.rows[0].git_repo_url && !st.rows[0].repo_id && !st.rows[0].idManual;
+    if (!reuseEmpty && st.rows.length >= 16) break;
     const targetRow = reuseEmpty ? st.rows[0] : createEmptyPdsRow();
     const existingIds = st.rows.filter(r => r !== targetRow).map(r => r.repo_id).filter(Boolean);
     const derived = deriveRepoIdFromGitUrl(url, existingIds);
@@ -1948,10 +2199,20 @@ function applyPdsBulkUrls(prefix) {
     if (!reuseEmpty) st.rows.push(targetRow);
     added++;
   }
+  if (added === 0) {
+    toast('已达 16 个子仓库上限，未追加新仓库', true);
+    return 0;
+  }
   st.bulkOpen = false;
   if (ta) ta.value = '';
   renderPdsLayoutUI(prefix);
-  toast(`已解析并追加 ${added} 个子仓库`);
+  const ignored = urls.length - added;
+  toast(
+    ignored > 0
+      ? `已解析并追加 ${added} 个子仓库，超出 16 仓上限的 ${ignored} 条已忽略`
+      : `已解析并追加 ${added} 个子仓库`,
+    ignored > 0
+  );
   return added;
 }
 
@@ -1959,7 +2220,15 @@ function removePdsRepoRow(prefix, idx) {
   const st = pdsFormState[prefix];
   if (!st || st.topologyLocked || st.migratingLocked) return false;
   if (idx < 0 || idx >= st.rows.length) return false;
-  st.rows.splice(idx, 1);
+  if (st.rows.length <= 1) {
+    toast('MULTI_SUBDIR 模式至少保留 1 个子仓库', true);
+    return false;
+  }
+  const [removed] = st.rows.splice(idx, 1);
+  if (prefix === 'pm' && removed?.isExisting) {
+    st.removedExistingRows = Array.isArray(st.removedExistingRows) ? st.removedExistingRows : [];
+    st.removedExistingRows.push({ idx, row: { ...removed } });
+  }
   renderPdsLayoutUI(prefix);
   return true;
 }
@@ -2002,7 +2271,11 @@ function updatePdsRowField(prefix, idx, field, value, inputEl = null) {
     syncPdsMultiValidationUI(prefix);
   } else if (field === 'credential_ref') {
     row.credential_ref = String(value || '');
-    if (row.credential_ref.trim()) row.clearCred = false;
+    if (row.credential_ref.trim()) {
+      row.clearCred = false;
+    } else if (row.hadCredRef) {
+      row.clearCred = true;
+    }
     if (inputEl) syncCredInputType(inputEl);
     syncPdsMultiValidationUI(prefix);
   } else if (field === 'clone_depth') {
@@ -2066,12 +2339,14 @@ function wirePdsFieldsEvents(prefix) {
         .normalizeWorkspaceDataRepoBranch(wsId, { repo_id: repoId })
         .then(async updatedWs => {
           await refreshData();
+          if (state.patchWsId !== wsId) return;
           populateProcessDataStoreForm('pm', updatedWs.process_data_store, updatedWs.data_repo_branch, {
             branchLocked: state.patchPdsBranchLocked,
             layoutLocked: state.patchPdsLayoutLocked,
             topologyLocked: state.patchPdsBranchLocked,
             migratingLocked: state.patchPdsMigratingLocked,
             hostedLocked: state.patchPdsHostedLocked,
+            runtimeRepos: state.wsGitStatusById[wsId]?.data_repos || updatedWs.data_repos_state || [],
           });
           state.patchHasLegacyPdsBranch = Boolean(
             updatedWs.process_data_store?.enabled &&
@@ -2088,6 +2363,19 @@ function wirePdsFieldsEvents(prefix) {
           normRepoBtn.disabled = false;
           toast(`子仓分支归一失败：${err.message}`, true);
         });
+    }
+    const clearCredBtn =
+      t.closest?.('[data-pds-clear-cred]') || (t.getAttribute?.('data-pds-clear-cred') ? t : null);
+    if (clearCredBtn) {
+      const idx = Number(clearCredBtn.getAttribute('data-pds-clear-cred'));
+      const row = pdsFormState[prefix]?.rows?.[idx];
+      if (row) {
+        row.credential_ref = '';
+        row.clearCred = true;
+        row.hadCredRef = false;
+        renderPdsMultiRows(prefix);
+      }
+      return;
     }
     const rmBtn = t.closest?.('[data-pds-row-remove]') || (t.getAttribute?.('data-pds-row-remove') ? t : null);
     if (rmBtn) {
@@ -2146,7 +2434,22 @@ function readProcessDataStoreForm(prefix, existingConfig = null) {
   }
   const st = pdsFormState[prefix] || { layoutMode: 'SINGLE_ROOT', rows: [], existingById: {} };
   const credInput = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
-  const credRef = credInput || existingConfig?.credential_ref || undefined;
+  const credRef = st.clearDefaultCred ? undefined : credInput || existingConfig?.credential_ref || undefined;
+  const applyInheritedEl = prefix === 'pm' ? document.getElementById('pm-pds-cred-apply-inherited') : null;
+  const defaultCredChanged =
+    prefix === 'pm' &&
+    st.layoutMode === 'MULTI_SUBDIR' &&
+    Boolean(st.hadDefaultCredOnServer) &&
+    (Boolean(st.clearDefaultCred) ||
+      credInput !== String(st.initialDefaultCred || '') ||
+      (credInput !== '' && !st.initialDefaultCred));
+  const keepOldInheritedCred =
+    defaultCredChanged &&
+    applyInheritedEl &&
+    applyInheritedEl.checked === false &&
+    existingConfig?.credential_ref
+      ? existingConfig.credential_ref
+      : undefined;
   const diskMb = Math.max(0, Number(document.getElementById(`${prefix}-pds-disk`)?.value || 0) || 0);
   const cloneDepthVal = Math.max(0, Number(document.getElementById(`${prefix}-pds-clone-depth`)?.value || 0) || 0);
   const cloneDepth = cloneDepthVal > 0 ? cloneDepthVal : undefined;
@@ -2169,7 +2472,9 @@ function readProcessDataStoreForm(prefix, existingConfig = null) {
         ? String(prev.work_branch || '').trim() || undefined
         : undefined;
       const rawRowCred = String(r.credential_ref || '').trim();
-      const rowCred = rawRowCred || (r.clearCred ? undefined : prev?.credential_ref || undefined);
+      const rowCred =
+        rawRowCred ||
+        (r.clearCred ? undefined : prev?.credential_ref || keepOldInheritedCred || undefined);
       const rowDepthNum = Math.max(0, Number(r.clone_depth || 0) || 0);
       return {
         repo_id: rid,
@@ -2229,9 +2534,13 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
     topologyLocked = false,
     migratingLocked = false,
     hostedLocked = false,
+    runtimeRepos = [],
   } = opts;
   const enabled = Boolean(pds && pds.enabled);
   const st = pdsFormState[prefix];
+  const rawDefCred = String(pds?.credential_ref || '').trim();
+  const isDefCredRef = rawDefCred.startsWith('cred:');
+  const rtList = Array.isArray(runtimeRepos) ? runtimeRepos : [];
   if (st) {
     const mode = pds?.layout_mode === 'MULTI_SUBDIR' ? 'MULTI_SUBDIR' : 'SINGLE_ROOT';
     st.layoutMode = mode;
@@ -2241,6 +2550,11 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
     st.hostedLocked = Boolean(hostedLocked);
     st.bulkOpen = false;
     st.existingById = {};
+    st.hadDefaultCredOnServer = Boolean(rawDefCred);
+    st.clearDefaultCred = false;
+    st.initialDefaultCred = isDefCredRef ? rawDefCred : '';
+    st.removedExistingRows = [];
+    st.runtimeState = rtList.length ? rtList : null;
     const existingRepos = Array.isArray(pds?.repos) ? pds.repos : [];
     st.rows = existingRepos.map(r => {
       const rid = String(r.repo_id || '').trim();
@@ -2249,13 +2563,18 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
         String(r.base_ref || '').trim() ||
         (r.work_branch && !String(r.work_branch).startsWith('taskflow/') ? String(r.work_branch).trim() : '') ||
         'main';
+      const rawRowCred = String(r.credential_ref || '').trim();
+      const isRowCredRef = rawRowCred.startsWith('cred:');
+      const rtMatch =
+        rtList.find(x => String(x?.repo_id || '').trim().toLowerCase() === rid.toLowerCase()) ||
+        null;
       return {
         repo_id: rid,
         mount_path: String(r.mount_path || rid).trim(),
         git_repo_url: String(r.git_repo_url || '').trim(),
         base_ref: effBranch,
         sync_policy: r.sync_policy || 'AUTO_COMMIT_PUSH',
-        credential_ref: '',
+        credential_ref: isRowCredRef ? rawRowCred : '',
         clone_depth: r.clone_depth ? String(r.clone_depth) : '',
         enabled: r.enabled !== false,
         isExisting: true,
@@ -2263,8 +2582,10 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
         idManual: Boolean(rid),
         mountManual: Boolean(r.mount_path && r.mount_path !== rid),
         advOpen: false,
-        hadCredOnServer: Boolean(r.credential_ref),
+        hadCredOnServer: Boolean(rawRowCred),
+        hadCredRef: isRowCredRef,
         clearCred: false,
+        runtime: rtMatch,
       };
     });
     if (mode === 'MULTI_SUBDIR' && st.rows.length === 0) {
@@ -2317,8 +2638,14 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
   if (polEl) polEl.value = pds?.sync_policy || 'AUTO_COMMIT_PUSH';
   const credEl = document.getElementById(`${prefix}-pds-cred`);
   if (credEl) {
-    credEl.value = '';
+    credEl.value = isDefCredRef ? rawDefCred : '';
     syncCredInputType(credEl);
+  }
+  if (prefix === 'pm') {
+    const applyWrap = document.getElementById('pm-pds-cred-apply-inherited-wrap');
+    if (applyWrap) applyWrap.classList.add('hidden');
+    const applyChk = document.getElementById('pm-pds-cred-apply-inherited');
+    if (applyChk) applyChk.checked = true;
   }
   const diskEl = document.getElementById(`${prefix}-pds-disk`);
   if (diskEl) diskEl.value = String(pds?.required_disk_mb ?? 0);
@@ -2920,6 +3247,7 @@ function openPatchWorkspaceModal(wsId) {
     topologyLocked: pdsBranchLocked,
     migratingLocked: pdsMigratingLocked,
     hostedLocked: pdsHostedLocked,
+    runtimeRepos: state.wsGitStatusById[wsId]?.data_repos || ws.data_repos_state || [],
   });
   state.patchPdsBranchLocked = pdsBranchLocked;
   state.patchPdsLayoutLocked = pdsLayoutLocked;
@@ -4566,8 +4894,17 @@ async function loadWorkspaceGitStatus(
   { refreshRemote = false, scope = 'all', force = false, silent = true, repoId = null } = {}
 ) {
   if (!wsId) return null;
-  const reqSeq = (state.wsGitStatusSeq[wsId] || 0) + 1;
-  state.wsGitStatusSeq[wsId] = reqSeq;
+  const cleanRepoId = repoId ? String(repoId).trim() : '';
+  const partialKey = cleanRepoId ? `${wsId}:${cleanRepoId.toLowerCase()}` : '';
+  const fullSeqAtStart = state.wsGitStatusSeq[wsId] || 0;
+  let reqSeq = 0;
+  if (partialKey) {
+    reqSeq = (state.wsGitPartialSeq[partialKey] || 0) + 1;
+    state.wsGitPartialSeq[partialKey] = reqSeq;
+  } else {
+    reqSeq = fullSeqAtStart + 1;
+    state.wsGitStatusSeq[wsId] = reqSeq;
+  }
   state.wsGitStatusInflight[wsId] = (state.wsGitStatusInflight[wsId] || 0) + 1;
   state.wsGitStatusLoading[wsId] = true;
   if (feState.open && feState.wsId === wsId) {
@@ -4577,48 +4914,80 @@ async function loadWorkspaceGitStatus(
     renderWsDetail({ preserveForm: true });
   }
   try {
-    const resp = await api.getWorkspaceGitStatus(wsId, { refreshRemote, scope, force, repoId });
-    if (state.wsGitStatusSeq[wsId] !== reqSeq) {
+    const resp = await api.getWorkspaceGitStatus(wsId, {
+      refreshRemote,
+      scope,
+      force,
+      repoId: cleanRepoId || null,
+    });
+    if (partialKey) {
+      if (
+        state.wsGitPartialSeq[partialKey] !== reqSeq ||
+        (state.wsGitStatusSeq[wsId] || 0) !== fullSeqAtStart
+      ) {
+        return resp;
+      }
+    } else if (state.wsGitStatusSeq[wsId] !== reqSeq) {
       return resp;
     }
     const prev = state.wsGitStatusById[wsId];
+    const wsObj =
+      state.allWorkspaces.find(w => w.workspace_id === wsId) ||
+      state.workspaces.find(w => w.workspace_id === wsId) ||
+      (state.wsDetail?.workspace?.workspace_id === wsId ? state.wsDetail.workspace : null);
     if (prev && scope === 'workspace' && resp.data_repo?.source === 'CONTROL_CACHE' && prev.data_repo?.source === 'AGENT_LIVE') {
       resp.data_repo = prev.data_repo;
       if (Array.isArray(prev.data_repos) && prev.data_repos.length) {
         resp.data_repos = prev.data_repos;
       }
     }
-    if (
-      prev &&
-      repoId &&
-      Array.isArray(prev.data_repos) &&
-      prev.data_repos.length &&
-      Array.isArray(resp.data_repos)
-    ) {
-      const incomingById = new Map();
-      for (const item of resp.data_repos) {
-        const key = String(item?.repo_id || '').trim().toLowerCase();
-        if (key) incomingById.set(key, item);
-      }
-      const seen = new Set();
-      const merged = prev.data_repos.map(item => {
-        const key = String(item?.repo_id || '').trim().toLowerCase();
-        if (key && incomingById.has(key)) {
-          seen.add(key);
-          return incomingById.get(key);
+    if (cleanRepoId && Array.isArray(resp.data_repos)) {
+      const seedRepos =
+        prev && Array.isArray(prev.data_repos) && prev.data_repos.length
+          ? prev.data_repos
+          : wsObj?.process_data_store?.layout_mode === 'MULTI_SUBDIR'
+            ? buildFallbackMultiDataReposForWs(wsObj)
+            : [];
+      if (seedRepos.length) {
+        const incomingById = new Map();
+        for (const item of resp.data_repos) {
+          const key = String(item?.repo_id || '').trim().toLowerCase();
+          if (key) incomingById.set(key, item);
         }
-        return item;
-      });
-      for (const item of resp.data_repos) {
-        const key = String(item?.repo_id || '').trim().toLowerCase();
-        if (!key || !seen.has(key)) merged.push(item);
+        const seen = new Set();
+        const merged = seedRepos.map(item => {
+          const key = String(item?.repo_id || '').trim().toLowerCase();
+          if (key && incomingById.has(key)) {
+            seen.add(key);
+            return incomingById.get(key);
+          }
+          return item;
+        });
+        for (const item of resp.data_repos) {
+          const key = String(item?.repo_id || '').trim().toLowerCase();
+          if (!key || !seen.has(key)) merged.push(item);
+        }
+        resp.data_repos = merged;
       }
-      resp.data_repos = merged;
+      if (prev) {
+        if (prev.workspace_repo && resp.workspace_repo?.source !== 'AGENT_LIVE' && prev.workspace_repo?.source === 'AGENT_LIVE') {
+          resp.workspace_repo = prev.workspace_repo;
+        }
+        if (prev.data_repo && resp.data_repo?.source !== 'AGENT_LIVE' && prev.data_repo?.source === 'AGENT_LIVE') {
+          resp.data_repo = prev.data_repo;
+        }
+      }
     }
     if (prev && scope === 'data' && resp.workspace_repo?.source === 'CONTROL_CACHE' && prev.workspace_repo?.source === 'AGENT_LIVE') {
       resp.workspace_repo = prev.workspace_repo;
     }
     state.wsGitStatusById[wsId] = resp;
+    if (
+      state.liveConsole?.wsId === wsId &&
+      !document.getElementById('wc-git-popover')?.classList.contains('hidden')
+    ) {
+      renderWorkspaceConsoleGitPopover(wsId);
+    }
     if (!silent) {
       const checkedRepos = [];
       if (scope === 'all' || scope === 'workspace') checkedRepos.push(resp.workspace_repo);
@@ -5002,19 +5371,97 @@ function renderWsDetailGitStatusSection(w) {
   `;
 }
 
+function renderWorkspaceConsoleGitPopover(wsId) {
+  const pop = document.getElementById('wc-git-popover');
+  if (!pop) return;
+  const gs = state.wsGitStatusById[wsId];
+  const wsObj =
+    state.allWorkspaces.find(x => x.workspace_id === wsId) ||
+    state.workspaces.find(x => x.workspace_id === wsId) ||
+    (state.wsDetail?.workspace?.workspace_id === wsId ? state.wsDetail.workspace : null);
+  if (!gs) {
+    setInnerHtmlIfChanged(
+      pop,
+      '<div class="text-slate-500 text-center py-2">暂无 Git 状态快照</div>'
+    );
+    return;
+  }
+  const rows = [];
+  const pushRow = (title, repo, scopeKey, { repoId = '', policy = '' } = {}) => {
+    if (!repo || !repo.enabled || !repo.is_git_repo) return;
+    const isRo = policy === 'READ_ONLY_PULL';
+    const branch = repo.detached_head ? '游离HEAD' : repo.branch || 'main';
+    const sha = repo.head_sha ? String(repo.head_sha).slice(0, 8) : '--';
+    const badges = [];
+    if (isRo) badges.push('<span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]">只读</span>');
+    if (repo.conflicted_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">${repo.conflicted_count} 冲突</span>`);
+    else if (!isRo && repo.dirty_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">${repo.dirty_count} 未提交</span>`);
+    if (repo.sync_state === 'AHEAD') badges.push(`<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">↑${repo.ahead_count ?? '?'}</span>`);
+    else if (repo.sync_state === 'BEHIND') badges.push(`<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">↓${repo.behind_count ?? '?'}</span>`);
+    else if (repo.sync_state === 'DIVERGED') badges.push('<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">分叉</span>');
+    else if (repo.sync_state === 'REMOTE_UNREACHABLE') badges.push('<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">远端失败</span>');
+    else if (repo.sync_state === 'DETACHED_HEAD') badges.push('<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">游离HEAD</span>');
+    else if (!badges.length) badges.push('<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">已同步</span>');
+
+    rows.push(`
+      <div class="p-2 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="font-semibold text-slate-800 truncate">${esc(title)}</span>
+            <span class="font-mono text-[10px] text-slate-500">${esc(branch)}@${esc(sha)}</span>
+          </div>
+          <button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 shrink-0">文件浏览</button>
+        </div>
+        <div class="flex flex-wrap gap-1">${badges.join('')}</div>
+      </div>
+    `);
+  };
+  pushRow('工作目录 ($TASKFLOW_WORKSPACE_DIR)', gs.workspace_repo, 'workspace');
+  const isMulti = gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos) && gs.data_repos.length;
+  if (isMulti) {
+    for (const nr of gs.data_repos) {
+      if (nr && nr.enabled !== false && nr.status) {
+        pushRow(`数据子仓 · ${nr.repo_id}`, nr.status, 'data', {
+          repoId: nr.repo_id,
+          policy: nr.sync_policy || '',
+        });
+      }
+    }
+  } else if (gs.data_repo?.enabled) {
+    pushRow('过程数据目录 ($TASKFLOW_DATA_DIR)', gs.data_repo, 'data', {
+      policy: wsObj?.process_data_store?.sync_policy || '',
+    });
+  }
+  const hasData = Boolean(isMulti || gs.data_repo?.enabled);
+  const html = `
+    <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+      <span class="font-bold text-slate-800">Git 与数据仓库实时态</span>
+      <div class="flex items-center gap-1.5">
+        <button type="button" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700">检查远端</button>
+        ${hasData ? `<button type="button" data-wc-git-pull-all="${esc(wsId)}" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[10px] font-semibold text-emerald-800">一键全部拉取</button>` : ''}
+      </div>
+    </div>
+    <div class="max-h-72 overflow-y-auto space-y-1.5">${rows.join('') || '<div class="text-slate-400 text-center py-2">无启用仓库</div>'}</div>
+  `;
+  setInnerHtmlIfChanged(pop, html);
+}
+
 function renderWorkspaceConsoleGitPill() {
   const pill = document.getElementById('wc-git-pill');
+  const pop = document.getElementById('wc-git-popover');
   if (!pill) return;
   const wsId = state.liveConsole?.wsId;
   if (!wsId) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
+    if (pop) pop.classList.add('hidden');
     return;
   }
   const gs = state.wsGitStatusById[wsId];
   if (!gs) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
+    if (pop) pop.classList.add('hidden');
     return;
   }
   const wsObj =
@@ -5023,7 +5470,7 @@ function renderWorkspaceConsoleGitPill() {
     (state.wsDetail?.workspace?.workspace_id === wsId ? state.wsDetail.workspace : null);
   const alertStates = new Set(['AHEAD', 'BEHIND', 'DIVERGED', 'NO_TRACKING_REF', 'REMOTE_UNREACHABLE', 'DETACHED_HEAD']);
   const chips = [];
-  const collect = (repo, label, scopeKey, syncPolicy = null) => {
+  const collect = (repo, label, syncPolicy = null) => {
     if (!repo || !repo.enabled || repo.source !== 'AGENT_LIVE' || !repo.is_git_repo) return;
     const isReadOnly = syncPolicy === 'READ_ONLY_PULL';
     const parts = [];
@@ -5049,11 +5496,11 @@ function renderWorkspaceConsoleGitPill() {
         ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
         : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
       chips.push(
-        `<button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击前往文件浏览器查看 Git 状态">${esc(label)}: ${esc(parts.join(' · '))}</button>`
+        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击查看 Git 仓库汇总与快捷操作">${esc(label)}: ${esc(parts.join(' · '))}</button>`
       );
     }
   };
-  collect(gs.workspace_repo, '工作目录', 'workspace');
+  collect(gs.workspace_repo, '工作目录');
   if (gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos) && gs.data_repos.length) {
     const liveRepos = gs.data_repos.filter(
       nr => nr && nr.enabled !== false && nr.status?.enabled && nr.status?.source === 'AGENT_LIVE' && nr.status?.is_git_repo
@@ -5065,6 +5512,7 @@ function renderWorkspaceConsoleGitPill() {
     let diverged = 0;
     let unreachable = 0;
     let noTrack = 0;
+    let detached = 0;
     let alertRepoCnt = 0;
     for (const nr of liveRepos) {
       const r = nr.status;
@@ -5100,6 +5548,7 @@ function renderWorkspaceConsoleGitPill() {
         noTrack++;
         repoHasAlert = true;
       } else if (r.sync_state === 'DETACHED_HEAD') {
+        detached++;
         repoHasAlert = true;
       }
       if (repoHasAlert) alertRepoCnt++;
@@ -5111,6 +5560,7 @@ function renderWorkspaceConsoleGitPill() {
     if (behind > 0) parts.push(`↓${behind}`);
     if (diverged > 0) parts.push(`${diverged} 仓分叉`);
     if (noTrack > 0) parts.push(`${noTrack} 仓无追踪`);
+    if (detached > 0) parts.push(`${detached} 仓游离HEAD`);
     if (unreachable > 0) parts.push(`${unreachable} 仓远端失败`);
     if (parts.length) {
       const urgent = conflicted > 0 || diverged > 0 || unreachable > 0;
@@ -5118,18 +5568,22 @@ function renderWorkspaceConsoleGitPill() {
         ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
         : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
       chips.push(
-        `<button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="data" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击前往文件浏览器查看多仓 Git 状态">${esc(`数据目录(${alertRepoCnt}/${liveRepos.length}仓)`)}: ${esc(parts.join(' · '))}</button>`
+        `<button type="button" data-wc-git-popover-toggle="${esc(wsId)}" aria-haspopup="true" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击查看多仓 Git 汇总与快捷操作">${esc(`数据目录(${alertRepoCnt}/${liveRepos.length}仓)`)}: ${esc(parts.join(' · '))}</button>`
       );
     }
   } else {
-    collect(gs.data_repo, '数据目录', 'data', wsObj?.process_data_store?.sync_policy || null);
+    collect(gs.data_repo, '数据目录', wsObj?.process_data_store?.sync_policy || null);
   }
   if (!chips.length) {
     pill.classList.add('hidden');
     setInnerHtmlIfChanged(pill, '');
+    if (pop) pop.classList.add('hidden');
   } else {
     pill.classList.remove('hidden');
     setInnerHtmlIfChanged(pill, chips.join(''));
+    if (pop && !pop.classList.contains('hidden')) {
+      renderWorkspaceConsoleGitPopover(wsId);
+    }
   }
 }
 
@@ -5269,7 +5723,11 @@ function renderHarvestAuditModal(wsId, opts = {}) {
     refreshBtn.classList?.toggle?.('opacity-50', busy);
   }
 
-  const ws = (state.allWorkspaces || []).find(w => w.workspace_id === targetWsId);
+  const ws =
+    (state.wsDetail?.workspace?.workspace_id === targetWsId ? state.wsDetail.workspace : null) ||
+    (state.allWorkspaces || []).find(w => w.workspace_id === targetWsId) ||
+    (state.workspaces || []).find(w => w.workspace_id === targetWsId) ||
+    null;
   if (titleEl) {
     titleEl.textContent = ws ? `${ws.name} · 交付合规核对` : `交付合规与目标对齐核对 (${targetWsId || '-'})`;
   }
@@ -5288,6 +5746,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
     if (bodyEl.dataset) {
       bodyEl.dataset.wsId = '';
       delete bodyEl.dataset.defaultCommit;
+      delete bodyEl.dataset.defaultCommitShas;
     }
     const errToast = targetWsId ? state.wsHarvestAuditErrorToast?.[targetWsId] : null;
     bodyEl.innerHTML = `${errToast ? `<div id="ha-sync-error-banner" class="mb-2 px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(errToast)}</div>` : ''}<div class="py-8 text-center text-slate-500">${loading ? '正在采集交付合规核对数据…' : '暂无审计数据，点击右上角「实时刷新」获取最新状态。'}</div>`;
@@ -5309,6 +5768,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
     const curCommitEl = document.getElementById('ha-sync-commit-inp');
     const curTagEl = document.getElementById('ha-sync-tag-inp');
     const curRepoEls = Array.from(bodyEl.querySelectorAll?.('[data-ha-repo-sha]') || []);
+    const curCheckEls = Array.from(bodyEl.querySelectorAll?.('[data-ha-commit-repo-check]') || []);
     const prevDefaultCommit = String(bodyEl.dataset?.defaultCommit ?? '');
     const prevDefaultShas = (() => {
       try {
@@ -5317,29 +5777,40 @@ function renderHarvestAuditModal(wsId, opts = {}) {
         return {};
       }
     })();
-    const prevSaved = state.wsHarvestAuditDraftInputs[targetWsId];
-    const curCommitVal = curCommitEl ? String(curCommitEl.value || '') : '';
-    const curTagVal = curTagEl ? String(curTagEl.value || '') : '';
-    const commitModified = Boolean(
-      prevSaved?.commit !== undefined || (curCommitEl && curCommitVal !== prevDefaultCommit)
-    );
-    const tagModified = Boolean(prevSaved?.tag !== undefined || (curTagEl && curTagVal !== ''));
+    const prevSaved = state.wsHarvestAuditDraftInputs[targetWsId] || null;
+    const hasPrevCommit = Boolean(prevSaved && Object.prototype.hasOwnProperty.call(prevSaved, 'commit'));
+    const hasPrevTag = Boolean(prevSaved && Object.prototype.hasOwnProperty.call(prevSaved, 'tag'));
+    const curCommitVal = curCommitEl ? String(curCommitEl.value ?? '') : '';
+    const curTagVal = curTagEl ? String(curTagEl.value ?? '') : '';
+    const commitModified = Boolean(hasPrevCommit || (curCommitEl && curCommitVal !== prevDefaultCommit));
+    const tagModified = Boolean(hasPrevTag || (curTagEl && curTagVal !== ''));
     let nextCommitShas = prevSaved?.commitShas ? { ...prevSaved.commitShas } : null;
     let shasModified = Boolean(prevSaved?.commitShas);
     for (const el of curRepoEls) {
       const rid = el.getAttribute('data-ha-repo-sha') || el.dataset?.haRepoSha;
       if (!rid) continue;
-      const v = String(el.value || '');
+      const v = String(el.value ?? '');
       if (v !== String(prevDefaultShas[rid] ?? '')) shasModified = true;
       if (!nextCommitShas) nextCommitShas = {};
       nextCommitShas[rid] = v;
     }
-    if (commitModified || tagModified || shasModified) {
-      state.wsHarvestAuditDraftInputs[targetWsId] = {
-        commit: commitModified ? (curCommitEl ? curCommitVal : prevSaved?.commit) : prevSaved?.commit,
-        tag: tagModified ? (curTagEl ? curTagVal : prevSaved?.tag) : prevSaved?.tag,
-        ...(shasModified && nextCommitShas ? { commitShas: nextCommitShas } : {}),
-      };
+    let nextCommitChecks = prevSaved?.commitChecks ? { ...prevSaved.commitChecks } : null;
+    let checksModified = Boolean(prevSaved?.commitChecks);
+    for (const chk of curCheckEls) {
+      const rid = chk.getAttribute('data-ha-commit-repo-check') || chk.dataset?.haCommitRepoCheck;
+      if (!rid) continue;
+      const cVal = Boolean(chk.checked);
+      if (!cVal) checksModified = true;
+      if (!nextCommitChecks) nextCommitChecks = {};
+      nextCommitChecks[rid] = cVal;
+    }
+    if (commitModified || tagModified || shasModified || checksModified) {
+      const nextDraft = {};
+      if (commitModified) nextDraft.commit = curCommitEl ? curCommitVal : prevSaved?.commit;
+      if (tagModified) nextDraft.tag = curTagEl ? curTagVal : prevSaved?.tag;
+      if (shasModified && nextCommitShas) nextDraft.commitShas = nextCommitShas;
+      if (checksModified && nextCommitChecks) nextDraft.commitChecks = nextCommitChecks;
+      state.wsHarvestAuditDraftInputs[targetWsId] = nextDraft;
     }
   }
 
@@ -5373,23 +5844,46 @@ function renderHarvestAuditModal(wsId, opts = {}) {
     })
     .join('');
 
+  const isMultiPds = Boolean(
+    ws?.process_data_store?.enabled && ws?.process_data_store?.layout_mode === 'MULTI_SUBDIR'
+  );
+  const singleIsRo = Boolean(
+    ws?.process_data_store?.enabled &&
+      !isMultiPds &&
+      ws?.process_data_store?.sync_policy === 'READ_ONLY_PULL'
+  );
   const liveDataSha = targetWsId ? state.wsGitStatusById?.[targetWsId]?.data_repo?.head_sha || '' : '';
-  const defaultSha = liveDataSha || ws?.data_repo_head_sha || '';
+  const defaultSha = singleIsRo ? '' : liveDataSha || ws?.data_repo_head_sha || '';
   const savedInputs = targetWsId ? state.wsHarvestAuditDraftInputs[targetWsId] : null;
-  const commitVal = esc(savedInputs?.commit !== undefined ? savedInputs.commit : defaultSha);
-  const tagVal = esc(savedInputs?.tag !== undefined ? savedInputs.tag : '');
-  const isMultiPds = ws?.process_data_store?.layout_mode === 'MULTI_SUBDIR';
-  const writableMultiRepos = isMultiPds
-    ? (ws.process_data_store?.repos || []).filter(r => r && r.enabled !== false && r.sync_policy !== 'READ_ONLY_PULL')
+  const commitVal = esc(
+    savedInputs && Object.prototype.hasOwnProperty.call(savedInputs, 'commit')
+      ? savedInputs.commit ?? ''
+      : defaultSha
+  );
+  const tagVal = esc(
+    savedInputs && Object.prototype.hasOwnProperty.call(savedInputs, 'tag')
+      ? savedInputs.tag ?? ''
+      : ''
+  );
+  const enabledMultiRepos = isMultiPds
+    ? (ws.process_data_store?.repos || []).filter(r => r && r.enabled !== false)
     : [];
+  const writableMultiRepos = enabledMultiRepos.filter(r => r.sync_policy !== 'READ_ONLY_PULL');
+  const roMultiRepos = enabledMultiRepos.filter(r => r.sync_policy === 'READ_ONLY_PULL');
   const defaultMultiShas = {};
+  const roMultiShas = {};
   if (isMultiPds) {
     const liveRepos = state.wsGitStatusById?.[targetWsId]?.data_repos || [];
     const rtRepos = ws?.data_repos_state || [];
-    for (const r of writableMultiRepos) {
-      const lr = liveRepos.find(x => x.repo_id === r.repo_id);
-      const rt = rtRepos.find(x => x.repo_id === r.repo_id);
-      defaultMultiShas[r.repo_id] = lr?.status?.head_sha || rt?.head_sha || '';
+    for (const r of enabledMultiRepos) {
+      const lr = liveRepos.find(x => String(x?.repo_id || '').toLowerCase() === String(r.repo_id || '').toLowerCase());
+      const rt = rtRepos.find(x => String(x?.repo_id || '').toLowerCase() === String(r.repo_id || '').toLowerCase());
+      const sha = lr?.status?.head_sha || rt?.head_sha || '';
+      if (r.sync_policy === 'READ_ONLY_PULL') {
+        roMultiShas[r.repo_id] = sha;
+      } else {
+        defaultMultiShas[r.repo_id] = sha;
+      }
     }
   }
   const errToast = targetWsId ? state.wsHarvestAuditErrorToast?.[targetWsId] : null;
@@ -5407,25 +5901,46 @@ function renderHarvestAuditModal(wsId, opts = {}) {
   }
   const commitSectionHtml = isMultiPds
     ? `<div class="space-y-1.5">
-        <div class="text-[11px] text-slate-500">可写子仓 Commit SHA（自动排除 READ_ONLY_PULL 只读参考仓）</div>
+        <div class="text-[11px] text-slate-500">可写子仓 Commit SHA（勾选纳入同步；自动排除 READ_ONLY_PULL 只读参考仓）</div>
         ${
           writableMultiRepos.length
             ? writableMultiRepos
                 .map(r => {
-                  const v =
-                    savedInputs?.commitShas?.[r.repo_id] !== undefined
-                      ? savedInputs.commitShas[r.repo_id]
-                      : defaultMultiShas[r.repo_id] || '';
-                  return `<div class="flex items-center gap-2"><span class="badge-mono text-[11px] text-slate-700 w-32 truncate shrink-0" title="${esc(r.repo_id)}">${esc(r.repo_id)} (${esc(r.base_ref || 'main')})</span><input id="ha-sync-repo-sha-${esc(r.repo_id)}" data-ha-repo-sha="${esc(r.repo_id)}" type="text" value="${esc(v)}" ${syncing ? 'disabled' : ''} placeholder="7-40 位 Commit SHA（可选）" class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" /></div>`;
+                  const hasSavedSha = Boolean(
+                    savedInputs?.commitShas &&
+                      Object.prototype.hasOwnProperty.call(savedInputs.commitShas, r.repo_id)
+                  );
+                  const v = hasSavedSha
+                    ? savedInputs.commitShas[r.repo_id] ?? ''
+                    : defaultMultiShas[r.repo_id] || '';
+                  const isChecked =
+                    savedInputs?.commitChecks &&
+                    Object.prototype.hasOwnProperty.call(savedInputs.commitChecks, r.repo_id)
+                      ? Boolean(savedInputs.commitChecks[r.repo_id])
+                      : true;
+                  return `<div class="flex items-center gap-2"><input id="ha-sync-repo-chk-${esc(r.repo_id)}" data-ha-commit-repo-check="${esc(r.repo_id)}" type="checkbox" ${isChecked ? 'checked' : ''} ${syncing ? 'disabled' : ''} class="rounded border-slate-300 shrink-0" /><span class="badge-mono text-[11px] text-slate-700 w-28 truncate shrink-0" title="${esc(r.repo_id)}">${esc(r.repo_id)} (${esc(r.base_ref || 'main')})</span><input id="ha-sync-repo-sha-${esc(r.repo_id)}" data-ha-repo-sha="${esc(r.repo_id)}" type="text" value="${esc(v)}" ${syncing ? 'disabled' : ''} placeholder="7-40 位 Commit SHA（可选）" class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" /></div>`;
                 })
                 .join('')
             : '<div class="text-[11px] text-slate-400">当前多仓均配置为 READ_ONLY_PULL，仅需按需填写 Release Tag。</div>'
         }
+        ${
+          roMultiRepos.length
+            ? roMultiRepos
+                .map(r => {
+                  const roShaShort = roMultiShas[r.repo_id] ? String(roMultiShas[r.repo_id]).slice(0, 8) : '--';
+                  return `<div class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-500"><span class="badge-mono truncate">${esc(r.repo_id)} (${esc(r.base_ref || 'main')})</span><span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px]">READ_ONLY_PULL · 只读跳过 (${esc(roShaShort)})</span></div>`;
+                })
+                .join('')
+            : ''
+        }
         <input id="ha-sync-tag-inp" type="text" value="${tagVal}" ${syncing ? 'disabled' : ''} placeholder="发布 Release Tag，如 v0.2.0-rc.50（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" />
       </div>`
-    : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <input id="ha-sync-commit-inp" type="text" value="${commitVal}" ${syncing ? 'disabled' : ''} placeholder="7-40 位数据仓 Commit SHA（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" />
-        <input id="ha-sync-tag-inp" type="text" value="${tagVal}" ${syncing ? 'disabled' : ''} placeholder="发布 Release Tag，如 v0.2.0-rc.50（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" />
+    : `<div class="space-y-1.5">
+        ${singleIsRo ? '<div class="text-[11px] text-sky-700">单仓当前为 READ_ONLY_PULL 只读模式，已跳过交付 Commit 预填（可按需填写 Release Tag）。</div>' : ''}
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <input id="ha-sync-commit-inp" type="text" value="${commitVal}" ${syncing ? 'disabled' : ''} placeholder="7-40 位数据仓 Commit SHA（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" />
+          <input id="ha-sync-tag-inp" type="text" value="${tagVal}" ${syncing ? 'disabled' : ''} placeholder="发布 Release Tag，如 v0.2.0-rc.50（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs disabled:bg-slate-100 disabled:text-slate-400" />
+        </div>
       </div>`;
   bodyEl.innerHTML = `
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -5449,7 +5964,10 @@ function renderHarvestAuditModal(wsId, opts = {}) {
     <div class="text-[11px] text-slate-400">最近审计时间：${esc(report.audited_at || '-')}</div>
     <div class="space-y-2">${checksHtml}</div>
     <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
-      <div class="font-semibold text-slate-800">两阶段交付状态同步（同步 Commit / 发布 Tag 至工作区 DRAFT.md）</div>
+      <div>
+        <div class="font-semibold text-slate-800">两阶段交付状态同步（同步 Commit / 发布 Tag 至工作区 DRAFT.md）</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">仅同步交付 Commit / Tag 锚点与 DRAFT.md，不自动结单 DISPATCHED 草案；待验收草案仍需人工点击「验收完成」。</div>
+      </div>
       ${commitSectionHtml}
       ${errToast ? `<div id="ha-sync-error-banner" class="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(errToast)}</div>` : ''}
       <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -12764,6 +13282,7 @@ function closeLiveConsole() {
   cancelPendingAcpSubmit({ restore: false, silent: true });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
+  document.getElementById('wc-git-popover')?.classList.add('hidden');
   if (_consoleRenderTimerId) {
     clearTimeout(_consoleRenderTimerId);
     _consoleRenderTimerId = 0;
@@ -14405,6 +14924,146 @@ function getFilteredMigrations() {
   });
 }
 
+function extractMigrationErrorRepoId(errorDetail, wsId) {
+  const text = String(errorDetail || '');
+  if (!text) return '';
+  const ws =
+    (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+    (state.workspaces || []).find(w => w.workspace_id === wsId);
+  const repos = Array.isArray(ws?.process_data_store?.repos) ? ws.process_data_store.repos : [];
+  const ids = repos
+    .map(r => String(r?.repo_id || '').trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const rid of ids) {
+    const escaped = rid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(`(^|[^a-zA-Z0-9_-])${escaped}([^a-zA-Z0-9_-]|$)`, 'i');
+    if (rx.test(text)) return rid;
+  }
+  return '';
+}
+
+function isMigrationDataRelatedError(m) {
+  return Boolean(
+    (m?.phase === 'ROLLED_BACK' || m?.phase === 'FAILED') &&
+      m?.error_detail &&
+      /(data|dirty|push|QUIESCING_SOURCE|PRE_FETCHING|ACTIVATING_TARGET|DigestMismatch|REQUIRE_CLEAN_AND_PUSH|MANUAL_PUSH_ONLY|DATA_REPO|过程数据|未提交)/i.test(
+        m.error_detail
+      )
+  );
+}
+
+function openMigrationDetailModal(orderId) {
+  const m = (state.migrations || []).find(x => x.order_id === orderId);
+  if (!m) {
+    toast(`未找到迁移工单 ${orderId || ''}`, true);
+    return;
+  }
+  const pm = PHASE_META[m.phase] || { label: m.phase, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  const actionLabel = ACTION_META[m.action_type] || m.action_type;
+  const modeLabel = MODE_META[m.migration_mode] || m.migration_mode;
+  const titleEl = document.getElementById('mig-detail-title');
+  if (titleEl) titleEl.textContent = `迁移工单执行明细 · ${m.order_id}`;
+  const subEl = document.getElementById('mig-detail-sub');
+  if (subEl) subEl.textContent = `${m.workspace_id} · ${actionLabel} · ${modeLabel} · ${pm.label}`;
+  const footerEl = document.getElementById('mig-detail-footer-meta');
+  if (footerEl) {
+    footerEl.textContent = `${m.started_at || '-'} -> ${m.finished_at || '进行中'}`;
+  }
+
+  const isFailed = m.phase === 'FAILED' || m.phase === 'ROLLED_BACK';
+  const stepOrder = ['INITIATED', 'PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET', 'SUCCEEDED'];
+  const curIdxRaw = stepOrder.indexOf(m.phase);
+  const curIdx = isFailed ? stepOrder.length - 1 : curIdxRaw;
+  const stepLabels = {
+    INITIATED: '1. 创建工单',
+    PRE_FETCHING: '2. 目标节点预检',
+    QUIESCING_SOURCE: '3. 冻结源与封存',
+    ACTIVATING_TARGET: '4. 目标节点激活',
+    SUCCEEDED: isFailed ? `5. ${pm.label}` : '5. 迁移完成',
+  };
+  const stepperHtml = `
+    <div class="mig-stepper">
+      ${stepOrder
+        .map((ph, idx) => {
+          let cls = 'mig-step';
+          if (m.phase === 'SUCCEEDED' || (curIdx >= 0 && idx < curIdx && !isFailed)) {
+            cls += ' is-done';
+          } else if (isFailed && idx < curIdx) {
+            cls += ' is-done';
+          } else if (isFailed && idx === curIdx) {
+            cls += ' is-err';
+          } else if (idx === curIdx) {
+            cls += ' is-active';
+          }
+          return `<div class="${cls}">${esc(stepLabels[ph] || ph)}</div>`;
+        })
+        .join('')}
+    </div>
+  `;
+
+  const sealedRepos = Array.isArray(m.sealed_data_repos) ? m.sealed_data_repos : [];
+  const dataSectionHtml = sealedRepos.length
+    ? `
+      <div class="rounded-xl border border-slate-200 overflow-hidden">
+        <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">封存过程数据子仓明细 (${sealedRepos.length})</div>
+        <table class="w-full text-left text-[11px]">
+          <thead class="bg-slate-50/70 text-slate-500 border-b border-slate-200">
+            <tr>
+              <th class="py-1.5 px-3">子仓 ID</th>
+              <th class="py-1.5 px-3">分支</th>
+              <th class="py-1.5 px-3">封存 Commit SHA</th>
+              <th class="py-1.5 px-3">状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${sealedRepos
+              .map(r => {
+                const sha = r.commit_sha ? String(r.commit_sha) : '--';
+                const statusBadge = r.skipped_read_only
+                  ? '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]">只读跳过</span>'
+                  : '<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 text-[10px]">已封存推远</span>';
+                return `
+                  <tr class="border-t border-slate-100">
+                    <td class="py-1.5 px-3 font-mono font-semibold text-slate-800">${esc(r.repo_id)}</td>
+                    <td class="py-1.5 px-3 font-mono text-slate-600">${esc(r.branch || '-')}</td>
+                    <td class="py-1.5 px-3 font-mono text-slate-700">${esc(sha.slice(0, 12))}</td>
+                    <td class="py-1.5 px-3">${statusBadge}</td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `
+    : m.sealed_data_commit_sha
+      ? `<div class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-cyan-800">单仓过程数据封存：${esc(m.sealed_data_branch || '-')} @ ${esc(m.sealed_data_commit_sha)}</div>`
+      : '';
+
+  const matchedRepoId = extractMigrationErrorRepoId(m.error_detail, m.workspace_id);
+  const jumpBtnHtml = isMigrationDataRelatedError(m)
+    ? `<button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" ${matchedRepoId ? `data-repo-id="${esc(matchedRepoId)}"` : ''} class="mt-2 px-2.5 py-1 rounded-lg border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[11px] text-cyan-800 font-semibold">${matchedRepoId ? `排查子仓 ${esc(matchedRepoId)} 过程数据` : '查看过程数据目录'}</button>`
+    : '';
+
+  const bodyEl = document.getElementById('mig-detail-body');
+  if (bodyEl) {
+    bodyEl.innerHTML = `
+      ${stepperHtml}
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px]">
+        <div><span class="text-slate-500">源节点 -> 目标节点：</span><span class="font-mono font-semibold text-slate-800">${esc(m.source_node_id || '待调度池')} -> ${esc(m.target_node_id || '待调度池')}</span></div>
+        <div><span class="text-slate-500">Epoch / Context Rev：</span><span class="font-mono font-semibold text-slate-800">${m.from_epoch} -> ${m.to_epoch} (v${m.base_context_revision} -> ${m.sealed_context_revision ?? '-'})</span></div>
+        <div class="sm:col-span-2 break-all"><span class="text-slate-500">工作区封存 Commit：</span><span class="font-mono text-slate-800">${esc(m.sealed_commit_sha || '--')}</span></div>
+        <div class="sm:col-span-2 break-all"><span class="text-slate-500">上下文摘要 Digest：</span><span class="font-mono text-slate-800">${esc(m.sealed_context_digest || '--')}</span></div>
+        <div class="sm:col-span-2"><span class="text-slate-500">操作备注：</span><span class="text-slate-700">${esc(m.reason || '-')}</span></div>
+      </div>
+      ${dataSectionHtml}
+      ${m.error_detail ? `<div class="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-rose-700 text-[11px]"><div class="font-semibold mb-0.5">失败 / 回滚详情</div><div class="break-all">${esc(m.error_detail)}</div>${jumpBtnHtml}</div>` : ''}
+    `;
+  }
+  openModal('migration-detail-modal');
+}
+
 function renderMigrations() {
   const statsEl = document.getElementById('audit-stats-strip');
   const tbody = document.getElementById('migrations-tbody');
@@ -14479,18 +15138,28 @@ function renderMigrations() {
             <span>· ${esc(digestShort)}</span>
           </div>
           ${Array.isArray(m.sealed_data_repos) && m.sealed_data_repos.length
-            ? `<div class="mt-0.5 flex flex-wrap gap-1">${m.sealed_data_repos.map(r => r.skipped_read_only
-                ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]" title="只读参考仓跳过推送">${esc(r.repo_id)} (只读跳过)</span>`
-                : `<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 text-[10px]" title="过程数据子仓封存 ${esc(r.branch || '')}@${esc(r.commit_sha || '')}">${esc(r.repo_id)}@${esc((r.commit_sha || '').slice(0, 8))}</span>`
-              ).join('')}</div>`
+            ? `<div class="mt-0.5 flex flex-wrap gap-1">${m.sealed_data_repos.map(r => {
+                const rShaShort = r.commit_sha ? String(r.commit_sha).slice(0, 8) : '';
+                if (r.skipped_read_only) {
+                  const roLbl = rShaShort ? `${r.repo_id}@${rShaShort} (只读跳过)` : `${r.repo_id} (只读跳过)`;
+                  return `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]" title="只读参考仓跳过推送 ${esc(r.commit_sha || '')}">${esc(roLbl)}</span>`;
+                }
+                return `<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 text-[10px]" title="过程数据子仓封存 ${esc(r.branch || '')}@${esc(r.commit_sha || '')}">${esc(r.repo_id)}@${esc(rShaShort)}</span>`;
+              }).join('')}</div>`
             : (m.sealed_data_commit_sha ? `<div class="text-[10px] text-cyan-700 mt-0.5" title="过程数据封存提交">数据:${esc(m.sealed_data_branch || '')}@${esc(m.sealed_data_commit_sha.slice(0, 8))}</div>` : '')}
         </td>
         <td class="py-2.5 px-4 text-slate-600">
           <div>${esc(m.reason || '-')}</div>
           ${m.error_detail ? `<div class="text-rose-600 text-[11px] mt-0.5">${esc(m.error_detail)}</div>` : ''}
-          ${(m.phase === 'ROLLED_BACK' || m.phase === 'FAILED') && m.error_detail && /(data|dirty|push|QUIESCING_SOURCE|过程数据|未提交)/i.test(m.error_detail)
-            ? `<div class="mt-1"><button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" class="px-2 py-0.5 rounded border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[10px] text-cyan-800 font-medium">查看过程数据目录</button></div>`
-            : ''}
+          <div class="mt-1 flex flex-wrap items-center gap-1.5">
+            <button type="button" data-action="open-migration-detail" data-id="${esc(m.order_id)}" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[10px] text-indigo-700 font-medium">明细</button>
+            ${isMigrationDataRelatedError(m)
+              ? (() => {
+                  const errRepoId = extractMigrationErrorRepoId(m.error_detail, m.workspace_id);
+                  return `<button type="button" data-action="open-ws-data-files" data-id="${esc(m.workspace_id)}" ${errRepoId ? `data-repo-id="${esc(errRepoId)}"` : ''} class="px-2 py-0.5 rounded border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-[10px] text-cyan-800 font-medium">查看过程数据目录</button>`;
+                })()
+              : ''}
+          </div>
         </td>
       </tr>
     `;
@@ -14658,11 +15327,16 @@ function openMigrateDialog(wsId) {
   const sel = document.getElementById('mig-target-node');
   const pds = ws?.process_data_store;
   const isMultiPds = Boolean(pds?.enabled && pds?.layout_mode === 'MULTI_SUBDIR');
+  const liveGit = state.wsGitStatusById?.[wsId];
   const summaryEl = document.getElementById('mig-pds-summary');
   if (summaryEl) {
     if (isMultiPds) {
       const repos = Array.isArray(pds.repos) ? pds.repos.filter(r => r && r.enabled !== false) : [];
-      const states = Array.isArray(ws?.data_repos_state) ? ws.data_repos_state : [];
+      const states = Array.isArray(liveGit?.data_repos) && liveGit.data_repos.length
+        ? liveGit.data_repos
+        : Array.isArray(ws?.data_repos_state)
+          ? ws.data_repos_state
+          : [];
       const policyCounts = {};
       const dirtyWritable = [];
       for (const r of repos) {
@@ -14670,8 +15344,9 @@ function openMigrateDialog(wsId) {
         policyCounts[pol] = (policyCounts[pol] || 0) + 1;
         if (pol !== 'READ_ONLY_PULL') {
           const st = states.find(s => String(s?.repo_id || '').toLowerCase() === String(r.repo_id || '').toLowerCase());
-          if (st && Number(st.dirty_count || 0) > 0) {
-            dirtyWritable.push({ repo_id: r.repo_id, dirty: Number(st.dirty_count), requireClean: pol === 'REQUIRE_CLEAN_AND_PUSH' });
+          const dirtyCnt = Number(st?.status?.dirty_count ?? st?.dirty_count ?? 0);
+          if (st && dirtyCnt > 0) {
+            dirtyWritable.push({ repo_id: r.repo_id, dirty: dirtyCnt, requireClean: pol === 'REQUIRE_CLEAN_AND_PUSH' });
           }
         }
       }
@@ -14682,23 +15357,36 @@ function openMigrateDialog(wsId) {
         : '';
       summaryEl.innerHTML = `<div class="font-semibold text-cyan-800">多子仓过程数据：${repos.length} 个启用子仓 · 数据配额 ${Number(pds.required_disk_mb || 0)}MB${tagsStr}</div><div class="text-slate-600 text-[11px]">同步策略：${esc(policyStr)}</div>${dirtyWarnHtml}`;
       summaryEl.classList.remove('hidden');
+    } else if (pds?.enabled) {
+      const pol = pds.sync_policy || 'AUTO_COMMIT_PUSH';
+      const br = pds.base_ref || pds.work_branch || ws?.data_repo_branch || 'main';
+      const tagsStr = Array.isArray(pds.storage_tags) && pds.storage_tags.length ? ` · 存储标签 [${pds.storage_tags.map(t => esc(t)).join(', ')}]` : '';
+      const singleDirty = Number(liveGit?.data_repo?.dirty_count ?? ws?.data_repo_dirty_count ?? 0);
+      const dirtyWarnHtml =
+        pol !== 'READ_ONLY_PULL' && singleDirty > 0
+          ? `<div class="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800 text-[11px]">⚠ 单仓存在 ${singleDirty} 项未提交变更${pol === 'REQUIRE_CLEAN_AND_PUSH' ? '（REQUIRE_CLEAN_AND_PUSH 需先干净提交）' : ''}</div>`
+          : '';
+      summaryEl.innerHTML = `<div class="font-semibold text-cyan-800">单仓过程数据 (SINGLE_ROOT)：分支 ${esc(br)} · 数据配额 ${Number(pds.required_disk_mb || 0)}MB${tagsStr}</div><div class="text-slate-600 text-[11px]">同步策略：${esc(pol)}</div>${dirtyWarnHtml}`;
+      summaryEl.classList.remove('hidden');
     } else {
       summaryEl.innerHTML = '';
       summaryEl.classList.add('hidden');
     }
   }
   const affinity = new Set((ws && ws.affinity_tags) || []);
-  const reqSlots = ws ? ws.required_slots : 1;
-  const reqDisk = (ws ? ws.disk_quota_mb : 128) + (pds?.enabled ? Number(pds.required_disk_mb || 0) : 0);
+  const reqSpec = ws || { required_slots: 1, disk_quota_mb: 128, affinity_tags: [] };
 
   const nodeOptions = state.nodes.map(n => {
-    const ok = n.admin_status === 'ONLINE' && n.health_status === 'HEALTHY' && n.available_slots >= reqSlots && n.disk_free_mb >= reqDisk;
+    const compatErrs = evalNodeCompat(n, reqSpec);
+    const ok = compatErrs.length === 0;
     const hits = (n.capability_tags || []).filter(t => affinity.has(t)).length;
     const matchInfo = affinity.size > 0 ? ` · 标签匹配 ${hits}/${affinity.size}` : '';
     const adm = (ADMIN_META[n.admin_status] || { label: n.admin_status }).label;
     const hlth = (HEALTH_META[n.health_status] || { label: n.health_status }).label;
-    const disabled = !ok || (ws && ws.assigned_node_id === n.node_id);
-    return `<option value="${esc(n.node_id)}" ${disabled ? 'disabled' : ''}>${esc(n.name)} (${esc(n.node_id)}) · 空闲槽位 ${n.available_slots}/${n.max_slots} · 磁盘 ${n.disk_free_mb}MB${matchInfo} [${adm}/${hlth}]</option>`;
+    const isCurrent = Boolean(ws && ws.assigned_node_id === n.node_id);
+    const disabled = !ok || isCurrent;
+    const reasonSuffix = !ok ? ` — ⚠ ${compatErrs[0]}` : isCurrent ? ' — 当前节点' : '';
+    return `<option value="${esc(n.node_id)}" ${disabled ? 'disabled' : ''}>${esc(n.name)} (${esc(n.node_id)}) · 空闲槽位 ${n.available_slots}/${n.max_slots} · 磁盘 ${n.disk_free_mb}MB${matchInfo} [${adm}/${hlth}]${esc(reasonSuffix)}</option>`;
   }).join('');
 
   if (sel) sel.innerHTML = `<option value="">退回待调度池（解绑）</option>${nodeOptions}`;
@@ -14711,6 +15399,17 @@ async function openStatesModal(wsId) {
     document.getElementById('states-modal-sub').textContent = `工作区 ${wsId} 共 ${states.length} 条权威检查点快照`;
     document.getElementById('states-list').innerHTML = states.map(s => {
       const reasonLabel = REASON_META[s.commit_reason] || s.commit_reason;
+      const snapRepos = Array.isArray(s.data_repos_snapshot) ? s.data_repos_snapshot : [];
+      const dataSnapHtml = snapRepos.length
+        ? `<div class="flex flex-wrap gap-1 pt-0.5">${snapRepos.map(r => {
+            const shaShort = r.commit_sha ? String(r.commit_sha).slice(0, 8) : '--';
+            const brPart = r.branch ? ` (${esc(r.branch)})` : '';
+            const roPart = r.skipped_read_only ? ' · 只读跳过' : '';
+            return `<span class="badge-mono px-1.5 py-0.5 rounded border text-[10px] ${r.skipped_read_only ? 'bg-slate-100 border-slate-200 text-slate-600' : 'bg-cyan-50 border-cyan-200 text-cyan-800'}">${esc(r.repo_id)}@${esc(shaShort)}${brPart}${roPart}</span>`;
+          }).join('')}</div>`
+        : s.data_repo_commit_sha
+          ? `<div class="badge-mono text-[11px] text-cyan-700 break-all">数据仓库: ${esc(s.data_repo_branch || '-')} @ ${esc(String(s.data_repo_commit_sha).slice(0, 8))}</div>`
+          : '';
       return `
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -14726,6 +15425,7 @@ async function openStatesModal(wsId) {
           </div>
           <div class="badge-mono text-[11px] text-slate-500 break-all">Digest: ${esc(s.context_digest_sha256)}</div>
           <div class="badge-mono text-[11px] text-slate-500 break-all">游标: ${esc(JSON.stringify(s.active_item_cursor))}</div>
+          ${dataSnapHtml}
         </div>
       `;
     }).join('') || '<div class="py-6 text-center text-slate-400">暂无权威检查点记录</div>';
@@ -14808,6 +15508,8 @@ document.getElementById('wc-open-mobile-sidebar')?.addEventListener('click', () 
 
 document.getElementById('confirm-modal-ok')?.addEventListener('click', async () => {
   const cb = state.confirmCallback;
+  state.confirmCallback = null;
+  state.confirmCancelCallback = null;
   closeModal('confirm-modal');
   if (typeof cb === 'function') {
     await cb();
@@ -14994,10 +15696,31 @@ document.getElementById('cw-timeout-policy')?.addEventListener('change', e => {
   });
 });
 
-document.getElementById('pm-pds-cred')?.addEventListener('input', () => {
+const handlePmPdsCredChanged = () => {
+  const v = String(document.getElementById('pm-pds-cred')?.value || '').trim();
+  const st = pdsFormState.pm;
+  if (st) {
+    if (v) {
+      st.clearDefaultCred = false;
+    } else if (st.initialDefaultCred) {
+      st.clearDefaultCred = true;
+    }
+  }
+  syncPmDefaultCredControls();
   syncPdsMultiValidationUI('pm');
-});
-document.getElementById('pm-pds-cred')?.addEventListener('change', () => {
+};
+document.getElementById('pm-pds-cred')?.addEventListener('input', handlePmPdsCredChanged);
+document.getElementById('pm-pds-cred')?.addEventListener('change', handlePmPdsCredChanged);
+document.getElementById('pm-pds-cred-clear')?.addEventListener('click', () => {
+  const st = pdsFormState.pm;
+  if (!st || st.migratingLocked) return;
+  st.clearDefaultCred = true;
+  const inp = document.getElementById('pm-pds-cred');
+  if (inp) {
+    inp.value = '';
+    syncCredInputType(inp);
+  }
+  syncPmDefaultCredControls();
   syncPdsMultiValidationUI('pm');
 });
 
@@ -15126,6 +15849,7 @@ document.getElementById('pm-ctx-features-list')?.addEventListener('click', e => 
 });
 document.getElementById('patch-workspace-form')?.addEventListener('submit', async e => {
   e.preventDefault();
+  if (state.patchWsSubmitting) return;
   const wsId = state.patchWsId;
   if (!wsId) return;
   const pmName = document.getElementById('pm-name')?.value.trim() || '';
@@ -15178,10 +15902,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   const pmWorkDirVal = document.getElementById('pm-work-dir')?.disabled
     ? undefined
     : (document.getElementById('pm-work-dir')?.value.trim() || undefined);
-  const prevWs =
-    state.allWorkspaces.find(x => x.workspace_id === wsId) ||
-    state.workspaces.find(x => x.workspace_id === wsId);
-  const pdsPayload = readProcessDataStoreForm('pm', prevWs?.process_data_store);
+  const pdsPayload = readProcessDataStoreForm('pm', existingWs?.process_data_store);
   const pdsChanged = JSON.stringify(pdsPayload) !== state.patchInitialPdsJson;
   const includePds = pdsChanged || (!state.patchPdsBranchLocked && state.patchHasLegacyPdsBranch);
   if (includePds && pdsPayload.enabled) {
@@ -15237,8 +15958,22 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       await loadWorkspaceFilesTree({ preservePath: true });
     }
   };
+  const runPatchAttempt = async (forceRemoveDirty = false) => {
+    const pmSubBtn = document.getElementById('pm-submit-btn');
+    state.patchWsSubmitting = true;
+    if (pmSubBtn) {
+      pmSubBtn.disabled = true;
+      pmSubBtn.textContent = '保存中...';
+    }
+    try {
+      await sendPatch(forceRemoveDirty);
+    } finally {
+      state.patchWsSubmitting = false;
+      syncPatchSubmitButtonState();
+    }
+  };
   try {
-    await sendPatch(false);
+    await runPatchAttempt(false);
   } catch (err) {
     const isDirtyRemovalErr = Boolean(
       err?.body?.code === 'DIRTY_REPO_REMOVAL_GUARD' ||
@@ -15252,11 +15987,36 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
         target: wsId,
         confirmText: '强制移除',
         danger: true,
+        requireCheckboxLabel: '我已确认上述未提交/未推送变更将被永久删除且不可恢复',
         onConfirm: async () => {
+          if (state.patchWsSubmitting) return;
           try {
-            await sendPatch(true);
+            await runPatchAttempt(true);
           } catch (retryErr) {
             toast(retryErr.message, true);
+          }
+        },
+        onCancel: () => {
+          const st = pdsFormState.pm;
+          const removedList = Array.isArray(st?.removedExistingRows) ? st.removedExistingRows : [];
+          if (st && removedList.length) {
+            const existingKeys = new Set(
+              st.rows.map(r => String(r?.repo_id || '').trim().toLowerCase()).filter(Boolean)
+            );
+            removedList
+              .slice()
+              .sort((a, b) => Number(a.idx) - Number(b.idx))
+              .forEach(item => {
+                const key = String(item?.row?.repo_id || '').trim().toLowerCase();
+                if (!key || !existingKeys.has(key)) {
+                  const pos = Math.min(Math.max(0, Number(item.idx) || 0), st.rows.length);
+                  st.rows.splice(pos, 0, { ...item.row });
+                  if (key) existingKeys.add(key);
+                }
+              });
+            st.removedExistingRows = [];
+            renderPdsLayoutUI('pm');
+            toast('已取消移除并恢复未删除的子仓库配置');
           }
         },
       });
@@ -16716,7 +17476,16 @@ document.addEventListener('click', async e => {
     } else if (action === 'open-files') {
       await openWorkspaceFilesView(btn.dataset.id);
     } else if (action === 'open-ws-data-files') {
-      await openWorkspaceFilesView(btn.dataset.id, { scope: 'data' });
+      const migDetEl = document.getElementById('migration-detail-modal');
+      if (migDetEl && !migDetEl.classList.contains('hidden')) {
+        closeModal('migration-detail-modal');
+      }
+      await openWorkspaceFilesView(btn.dataset.id, {
+        scope: 'data',
+        ...(btn.dataset.repoId ? { repoId: btn.dataset.repoId } : {}),
+      });
+    } else if (action === 'open-migration-detail') {
+      openMigrationDetailModal(btn.dataset.id);
     } else if (action === 'open-console') {
       await openLiveConsole(btn.dataset.id, btn.dataset.session ? { sessionKey: btn.dataset.session, channel: 'acp' } : {});
     } else if (action === 'wc-start-acp') {
@@ -19486,6 +20255,7 @@ async function fetchRichPreviewData(
   {
     scope = 'workspace',
     source = 'auto',
+    repoId = '',
     largeMode = 'head',
     prevData = null,
     prevMediaSig = '',
@@ -19495,13 +20265,16 @@ async function fetchRichPreviewData(
     allowScripts = false,
   } = {}
 ) {
+  const effectiveRepoId = scope === 'data' && repoId && repoId !== 'ALL' ? String(repoId) : '';
   if (feDetectKind(filePath) === 'image') {
     const buildMetaSig = m =>
-      m ? [wsId, scope, filePath, m.size_bytes ?? '', m.mtime || '', m.sha256 || ''].join('\x1f') : '';
+      m
+        ? [wsId, scope, effectiveRepoId, filePath, m.size_bytes ?? '', m.mtime || '', m.sha256 || ''].join('\x1f')
+        : '';
     let latestMeta = null;
     if (silent && prevObjectUrl) {
       latestMeta = await api
-        .getWorkspaceFileContent(wsId, filePath, { scope, mode: 'head', source })
+        .getWorkspaceFileContent(wsId, filePath, { scope, mode: 'head', source, repoId: effectiveRepoId })
         .catch(() => null);
       const nextSig = buildMetaSig(latestMeta || entryMeta);
       if (latestMeta && nextSig && nextSig === prevMediaSig) {
@@ -19509,14 +20282,16 @@ async function fetchRichPreviewData(
       }
     }
     const [{ blob, contentType }, probedMeta] = await Promise.all([
-      api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source }),
+      api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source, repoId: effectiveRepoId }),
       latestMeta
         ? Promise.resolve(latestMeta)
-        : api.getWorkspaceFileContent(wsId, filePath, { scope, mode: 'head', source }).catch(() => null),
+        : api
+            .getWorkspaceFileContent(wsId, filePath, { scope, mode: 'head', source, repoId: effectiveRepoId })
+            .catch(() => null),
     ]);
     const effMeta = probedMeta || entryMeta;
     const metaSig =
-      buildMetaSig(effMeta) || [wsId, scope, filePath, blob.size].join('\x1f');
+      buildMetaSig(effMeta) || [wsId, scope, effectiveRepoId, filePath, blob.size].join('\x1f');
     const nextUrl = URL.createObjectURL(blob);
     return {
       unchanged: false,
@@ -19541,6 +20316,7 @@ async function fetchRichPreviewData(
     scope,
     mode: largeMode,
     source,
+    repoId: effectiveRepoId,
   });
   const sameHash =
     prevData &&
@@ -19566,7 +20342,11 @@ async function fetchRichPreviewData(
 
   if (kind === 'svg' && data && !data.is_binary) {
     if (data.truncated && data.size_bytes <= MAX_RICH_PREVIEW_BLOB_BYTES) {
-      const { blob } = await api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source });
+      const { blob } = await api.fetchWorkspaceFileBlob(wsId, filePath, {
+        scope,
+        source,
+        repoId: effectiveRepoId,
+      });
       const svgBlob = blob.type === 'image/svg+xml' ? blob : new Blob([blob], { type: 'image/svg+xml' });
       nextSvgUrl = URL.createObjectURL(svgBlob);
     } else if (!data.truncated && typeof data.content === 'string') {
@@ -19577,7 +20357,11 @@ async function fetchRichPreviewData(
     if (!data.truncated) {
       htmlFullText = data.content || '';
     } else if (data.size_bytes <= MAX_RICH_PREVIEW_BLOB_BYTES) {
-      const { blob } = await api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source });
+      const { blob } = await api.fetchWorkspaceFileBlob(wsId, filePath, {
+        scope,
+        source,
+        repoId: effectiveRepoId,
+      });
       htmlFullText = await blob.text();
     } else {
       htmlFullTooLarge = true;
@@ -20731,7 +21515,17 @@ function feRenderStatusBanners(w, treeResp) {
         if (!rec || rec.wsId !== w.workspace_id || !Array.isArray(rec.results) || !rec.results.length) {
           return '';
         }
-        const opTitle = rec.op === 'push' ? '批量推送结果' : '批量拉取刷新结果';
+        const opTitle = rec.repoId
+          ? rec.op === 'push'
+            ? `子仓 ${rec.repoId} 推送回执`
+            : `子仓 ${rec.repoId} 同步回执`
+          : rec.results.length === 1 && rec.results[0]?.repo_id && !rec.isBatch
+            ? rec.op === 'push'
+              ? `子仓 ${rec.results[0].repo_id} 推送回执`
+              : `子仓 ${rec.results[0].repo_id} 同步回执`
+            : rec.op === 'push'
+              ? '多子仓批量推送回执'
+              : '多子仓批量拉取回执';
         const rowsHtml = rec.results
           .map(it => {
             const stUpper = String(it.status || '').toUpperCase();
@@ -20740,7 +21534,9 @@ function feRenderStatusBanners(w, treeResp) {
               stUpper === 'PUSHED' ||
               stUpper === 'FAST_FORWARDED' ||
               stUpper === 'ALREADY_UP_TO_DATE' ||
-              stUpper === 'UP_TO_DATE';
+              stUpper === 'UP_TO_DATE' ||
+              stUpper === 'REFRESHED' ||
+              stUpper === 'NO_CHANGES';
             const isSkip = stUpper.includes('SKIP');
             const badgeCls = isOk
               ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
@@ -20750,7 +21546,7 @@ function feRenderStatusBanners(w, treeResp) {
             return `<div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded bg-white border border-slate-200 text-[11px]"><div class="flex items-center gap-1.5 min-w-0"><span class="badge-mono font-bold text-slate-800">${esc(it.repo_id || '--')}</span><span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${badgeCls}">${esc(it.status || '--')}</span><span class="badge-mono text-slate-500">${esc(it.branch || '--')} @ ${esc((it.head_commit_sha || '--').slice(0, 8))}</span></div><span class="text-slate-600 truncate max-w-md">${esc(it.message || '')}</span></div>`;
           })
           .join('');
-        return `<div class="w-full p-2 rounded-lg border border-cyan-200 bg-white/90 space-y-1"><div class="flex items-center justify-between gap-2"><span class="font-bold text-[11px] text-cyan-900">${esc(opTitle)}</span><button type="button" data-fe-clear-data-receipt class="text-[10px] text-slate-500 hover:text-slate-800">收起</button></div>${rowsHtml}</div>`;
+        return `<div class="w-full p-2 rounded-lg border border-cyan-200 bg-white/90 space-y-1"><div class="flex items-center justify-between gap-2"><span class="font-bold text-[11px] text-cyan-900">${esc(opTitle)}</span><button type="button" data-fe-clear-data-receipt="1" class="text-[10px] text-slate-500 hover:text-slate-800">收起</button></div>${rowsHtml}</div>`;
       };
 
       if (isMulti && multiRepos.length) {
@@ -20767,15 +21563,25 @@ function feRenderStatusBanners(w, treeResp) {
             multiRepos.map(r => {
               const active = selectedId === r.repo_id;
               const isRo = r.sync_policy === 'READ_ONLY_PULL';
-              const dCnt = Number(r.status?.dirty_count || 0);
-              const badge = isRo
-                ? '只读'
-                : dCnt > 0
-                  ? `${dCnt}改`
-                  : r.status?.sync_state === 'AHEAD'
-                    ? `↑${r.status?.ahead_count ?? '?'}`
-                    : '';
-              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" class="px-2 py-0.5 rounded-full border text-[11px] font-medium ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">${esc(r.repo_id)}${badge ? ` · ${esc(badge)}` : ''}</button>`;
+              const st = r.status || {};
+              const cCnt = Number(st.conflicted_count || 0);
+              const dCnt = Number(st.dirty_count || 0);
+              const br = st.detached_head ? '游离' : st.branch || '';
+              const parts = [];
+              if (br) parts.push(br);
+              if (isRo) {
+                parts.push('只读');
+                if (st.sync_state === 'REMOTE_UNREACHABLE') parts.push('断连');
+              } else {
+                if (cCnt > 0) parts.push(`${cCnt}冲`);
+                else if (dCnt > 0) parts.push(`${dCnt}改`);
+                if (st.sync_state === 'AHEAD') parts.push(`↑${st.ahead_count ?? '?'}`);
+                else if (st.sync_state === 'BEHIND') parts.push(`↓${st.behind_count ?? '?'}`);
+                else if (st.sync_state === 'DIVERGED') parts.push('分叉');
+                else if (st.sync_state === 'REMOTE_UNREACHABLE') parts.push('断连');
+                else if (st.sync_state === 'DETACHED_HEAD') parts.push('游离HEAD');
+              }
+              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" class="px-2 py-0.5 rounded-full border text-[11px] font-medium ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'}">${esc(r.repo_id)}${parts.length ? ` · ${esc(parts.join(' '))}` : ''}</button>`;
             })
           )
           .join('');
@@ -20823,6 +21629,15 @@ function feRenderStatusBanners(w, treeResp) {
           const totalDiskMb =
             w.data_disk_used_mb ??
             (treeMultiSummaries.reduce((acc, s) => acc + (Number(s.summary?.disk_used_mb || 0) || 0), 0) || 0);
+          const cardsHtml = multiRepos
+            .map(r => {
+              const st = r.status || {};
+              const isRo = r.sync_policy === 'READ_ONLY_PULL';
+              const br = st.detached_head ? '游离HEAD' : st.branch || 'main';
+              const polShort = DATA_POLICY_LABELS[r.sync_policy] || r.sync_policy || 'AUTO';
+              return `<button type="button" data-fe-select-repo="${esc(r.repo_id)}" class="text-left p-2 rounded-lg border border-slate-200 bg-white/90 hover:border-cyan-300 hover:bg-cyan-50/40 space-y-1 transition"><div class="flex items-center justify-between gap-1.5"><span class="badge-mono font-bold text-slate-800 truncate">${esc(r.repo_id)}</span><span class="px-1.5 py-0.5 rounded border text-[10px] ${isRo ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-slate-100 border-slate-200 text-slate-600'}">${esc(isRo ? '只读' : r.role || 'COMPONENT')}</span></div><div class="text-[10px] font-mono text-slate-500 truncate">${esc(br)} · ${esc(polShort)}</div><div class="flex flex-wrap gap-1">${renderGitLocalBadge(st)}${renderGitRemoteBadge(st)}</div></button>`;
+            })
+            .join('');
           dataGitBar.innerHTML =
             `<div class="w-full flex flex-wrap items-center gap-1.5">${pillsHtml}</div>` +
             `<div class="flex flex-wrap items-center gap-2 min-w-0">` +
@@ -20833,8 +21648,9 @@ function feRenderStatusBanners(w, treeResp) {
             `<div class="flex items-center gap-1.5 shrink-0">` +
             `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="data" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查全部远端'}</button>` +
             `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="逐仓拉取远端最新提交（含 READ_ONLY_PULL）" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 全部拉取刷新</button>` +
-            `<button type="button" id="fe-data-push-btn" ${!canLive || allReadOnly ? 'disabled' : ''} title="${allReadOnly ? '所有子仓均为 READ_ONLY_PULL 只读参考仓，禁止推送' : '推送全部可写子仓（自动跳过只读参考仓）'}" class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">${allReadOnly ? '全部只读禁推' : '推送可写仓'}</button>` +
+            `<button type="button" id="fe-data-push-btn" ${!canLive || allReadOnly ? 'disabled' : ''} title="${allReadOnly ? '所有子仓均为 READ_ONLY_PULL 只读参考仓，禁止推送' : '推送全部可写子仓（自动跳过只读参考仓）'}" class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">${allReadOnly ? '全部只读禁推' : '全部推送（跳过只读仓）'}</button>` +
             `</div>` +
+            `<div class="w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">${cardsHtml}</div>` +
             renderReceiptHtml() +
             renderDataSyncGuidanceBanner(w, null, null, multiRepos);
         }
@@ -20987,11 +21803,19 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+function feEffectiveRepoId(scopeOverride = null) {
+  const sc = scopeOverride || feState.scope;
+  if (sc !== 'data') return '';
+  const rid = String(feState.selectedRepoId || '').trim();
+  return rid && rid !== 'ALL' ? rid : '';
+}
+
 async function feLoadDirLevel(dirPath, { append = false, renderAfter = true } = {}) {
   if (!feState.open || !feState.wsId) return null;
   const ctx = {
     wsId: feState.wsId,
     scope: feState.scope,
+    repoId: feEffectiveRepoId(),
     treeSeq: feState.treeSeq,
     showHidden: feState.showHidden,
     hideIgnored: feState.hideIgnored,
@@ -21007,6 +21831,7 @@ async function feLoadDirLevel(dirPath, { append = false, renderAfter = true } = 
     feState.open &&
     feState.wsId === ctx.wsId &&
     feState.scope === ctx.scope &&
+    feEffectiveRepoId(ctx.scope) === ctx.repoId &&
     feState.treeSeq === ctx.treeSeq &&
     feState.showHidden === ctx.showHidden &&
     feState.hideIgnored === ctx.hideIgnored &&
@@ -21022,6 +21847,7 @@ async function feLoadDirLevel(dirPath, { append = false, renderAfter = true } = 
       limit: 200,
       offset,
       source: ctx.requestedSource,
+      repoId: ctx.repoId,
     });
     if (!sameCtx()) return null;
 
@@ -21068,12 +21894,14 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
   const seq = ++feState.treeSeq;
   const ctxWsId = feState.wsId;
   const ctxScope = feState.scope;
+  const ctxRepoId = feEffectiveRepoId(ctxScope);
   const ctxSource = feState.requestedSource;
   const isStale = () =>
     seq !== feState.treeSeq ||
     !feState.open ||
     feState.wsId !== ctxWsId ||
     feState.scope !== ctxScope ||
+    feEffectiveRepoId(ctxScope) !== ctxRepoId ||
     feState.requestedSource !== ctxSource;
 
   if (!isAutoRefresh) {
@@ -21223,6 +22051,7 @@ async function feRunSearch({ renderAfter = true } = {}) {
   const sSeq = ++feState.searchSeq;
   const ctxWsId = feState.wsId;
   const ctxScope = feState.scope;
+  const ctxRepoId = feEffectiveRepoId(ctxScope);
   if (!q) {
     feState.searchResults = null;
     feState.searchTruncated = false;
@@ -21247,8 +22076,17 @@ async function feRunSearch({ renderAfter = true } = {}) {
       hideIgnored: feState.hideIgnored,
       limit: 100,
       source: feState.requestedSource,
+      repoId: ctxRepoId,
     });
-    if (sSeq !== feState.searchSeq || feState.wsId !== ctxWsId || feState.scope !== ctxScope || !feState.open) return;
+    if (
+      sSeq !== feState.searchSeq ||
+      feState.wsId !== ctxWsId ||
+      feState.scope !== ctxScope ||
+      feEffectiveRepoId(ctxScope) !== ctxRepoId ||
+      !feState.open
+    ) {
+      return;
+    }
     feState.searchResults = res.entries || [];
     feState.searchTruncated = Boolean(res.truncated);
     (feState.searchResults || []).forEach(e => {
@@ -21297,6 +22135,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
     }
     const fetched = await fetchRichPreviewData(ctxWsId, filePath, {
       scope: ctxScope,
+      repoId: feEffectiveRepoId(ctxScope),
       source: ctxSource,
       largeMode: feState.largeMode,
       prevData: feState.contentData,
@@ -22321,7 +23160,11 @@ document.getElementById('cw-pds-enabled')?.addEventListener('change', e => {
 });
 document.getElementById('pm-pds-enabled')?.addEventListener('change', e => {
   document.getElementById('pm-pds-fields')?.classList.toggle('hidden', !e.target.checked);
-  if (e.target.checked) renderPdsLayoutUI('pm');
+  if (e.target.checked) {
+    renderPdsLayoutUI('pm');
+  } else {
+    syncPatchSubmitButtonState();
+  }
 });
 wirePdsFieldsEvents('cw');
 wirePdsFieldsEvents('pm');
@@ -22333,12 +23176,14 @@ document.getElementById('pm-pds-normalize-branch-btn')?.addEventListener('click'
   try {
     const updatedWs = await api.normalizeWorkspaceDataRepoBranch(wsId);
     await refreshData();
+    if (state.patchWsId !== wsId) return;
     populateProcessDataStoreForm('pm', updatedWs.process_data_store, updatedWs.data_repo_branch, {
       branchLocked: state.patchPdsBranchLocked,
       layoutLocked: state.patchPdsLayoutLocked,
       topologyLocked: state.patchPdsBranchLocked,
       migratingLocked: state.patchPdsMigratingLocked,
       hostedLocked: state.patchPdsHostedLocked,
+      runtimeRepos: state.wsGitStatusById[wsId]?.data_repos || updatedWs.data_repos_state || [],
     });
     state.patchHasLegacyPdsBranch = Boolean(
       updatedWs.process_data_store?.enabled &&
@@ -22593,10 +23438,20 @@ document.addEventListener('click', async e => {
         targetRepoId ? { repo_id: targetRepoId } : null
       );
       const results = Array.isArray(res.results) ? res.results : [];
-      feState.lastDataOpReceipt = results.length ? { wsId, op: 'refresh', results } : null;
+      feState.lastDataOpReceipt = results.length
+        ? { wsId, op: 'refresh', repoId: targetRepoId || null, isBatch: !targetRepoId, results }
+        : null;
       if (results.length > 0 && !targetRepoId) {
         const updatedCnt = results.filter(r => r.updated).length;
-        toast(`已完成 ${results.length} 个子仓拉取刷新（更新 ${updatedCnt} 仓）`);
+        const skippedCnt = results.filter(r => String(r.status || '').toUpperCase().includes('SKIP')).length;
+        const failedCnt = results.filter(r => ['FAILED', 'ERROR'].includes(String(r.status || '').toUpperCase())).length;
+        const warnBatch = failedCnt > 0 || skippedCnt > 0;
+        toast(
+          warnBatch
+            ? `多仓拉取完成：更新 ${updatedCnt} 仓，跳过 ${skippedCnt} 仓${failedCnt > 0 ? `，失败 ${failedCnt} 仓` : ''}`
+            : `已完成 ${results.length} 个子仓拉取刷新（更新 ${updatedCnt} 仓）`,
+          warnBatch
+        );
       } else {
         const shaShort = (res.head_commit_sha || '').slice(0, 8);
         if (res.status === 'FAST_FORWARDED') {
@@ -22704,7 +23559,9 @@ document.addEventListener('click', async e => {
       btn.disabled = true;
       const res = await api.pushWorkspaceDataRepo(wsId, targetRepoId ? { repo_id: targetRepoId } : {});
       const results = Array.isArray(res.results) ? res.results : [];
-      feState.lastDataOpReceipt = results.length ? { wsId, op: 'push', results } : null;
+      feState.lastDataOpReceipt = results.length
+        ? { wsId, op: 'push', repoId: targetRepoId || null, isBatch: !targetRepoId, results }
+        : null;
       if (results.length > 0 && !targetRepoId) {
         const pushedCnt = Number.isFinite(res.succeeded_count)
           ? res.succeeded_count
@@ -23081,11 +23938,75 @@ document.addEventListener('click', async e => {
 });
 
 document.addEventListener('click', async e => {
+  const gitPopEl = document.getElementById('wc-git-popover');
+  if (
+    gitPopEl &&
+    !gitPopEl.classList.contains('hidden') &&
+    !e.target?.closest?.('#wc-git-popover') &&
+    !e.target?.closest?.('#wc-git-pill')
+  ) {
+    gitPopEl.classList.add('hidden');
+  }
+  const toggleGitPopoverBtn = e.target.closest?.('[data-wc-git-popover-toggle]');
+  if (toggleGitPopoverBtn) {
+    const wsId = toggleGitPopoverBtn.getAttribute('data-wc-git-popover-toggle') || state.liveConsole?.wsId;
+    if (gitPopEl && wsId) {
+      const willOpen = gitPopEl.classList.contains('hidden');
+      if (willOpen) {
+        renderWorkspaceConsoleGitPopover(wsId);
+        gitPopEl.classList.remove('hidden');
+      } else {
+        gitPopEl.classList.add('hidden');
+      }
+    }
+    return;
+  }
+  const pullAllGitBtn = e.target.closest?.('[data-wc-git-pull-all]');
+  if (pullAllGitBtn) {
+    const wsId = pullAllGitBtn.getAttribute('data-wc-git-pull-all');
+    if (wsId && !pullAllGitBtn.disabled) {
+      pullAllGitBtn.disabled = true;
+      try {
+        const res = await api.refreshWorkspaceDataRepo(wsId, null);
+        const results = Array.isArray(res.results) ? res.results : [];
+        if (results.length) {
+          const updatedCnt = results.filter(r => r.updated).length;
+          const skippedCnt = results.filter(r => String(r.status || '').toUpperCase().includes('SKIP')).length;
+          const failedCnt = results.filter(r => ['FAILED', 'ERROR'].includes(String(r.status || '').toUpperCase())).length;
+          const warnBatch = failedCnt > 0 || skippedCnt > 0;
+          toast(
+            warnBatch
+              ? `多仓拉取完成：更新 ${updatedCnt} 仓，跳过 ${skippedCnt} 仓${failedCnt > 0 ? `，失败 ${failedCnt} 仓` : ''}`
+              : `已完成 ${results.length} 个子仓拉取（更新 ${updatedCnt} 仓）`,
+            warnBatch
+          );
+        } else {
+          toast(res.message || `拉取状态：${res.status || 'DONE'}`, res.status && !['FAST_FORWARDED', 'ALREADY_UP_TO_DATE'].includes(res.status));
+        }
+        await loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        pullAllGitBtn.disabled = false;
+        if (state.liveConsole?.wsId === wsId) renderWorkspaceConsoleGitPopover(wsId);
+      }
+    }
+    return;
+  }
   const selectRepoBtn = e.target.closest?.('[data-fe-select-repo]');
   if (selectRepoBtn) {
-    feState.selectedRepoId = selectRepoBtn.getAttribute('data-fe-select-repo') || 'ALL';
+    const nextRepoId = selectRepoBtn.getAttribute('data-fe-select-repo') || 'ALL';
+    const changed = feState.selectedRepoId !== nextRepoId;
+    feState.selectedRepoId = nextRepoId;
     if (feState.open && feState.wsId) {
       feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
+      if (changed && feState.scope === 'data') {
+        feState.expanded = new Set(['']);
+        await loadWorkspaceFilesTree({ preservePath: false });
+        if (String(feState.search || '').trim()) {
+          await feRunSearch();
+        }
+      }
     }
     return;
   }
@@ -23191,24 +24112,35 @@ document.addEventListener('click', async e => {
       const commitSha = String(document.getElementById('ha-sync-commit-inp')?.value || '').trim();
       const releaseTag = String(document.getElementById('ha-sync-tag-inp')?.value || '').trim();
       const repoShaInputs = Array.from(bodyEl?.querySelectorAll?.('[data-ha-repo-sha]') || []);
+      const repoCheckInputs = Array.from(bodyEl?.querySelectorAll?.('[data-ha-commit-repo-check]') || []);
+      const allDraftRepoShas = {};
+      const commitChecks = {};
+      for (const chk of repoCheckInputs) {
+        const rid = chk.getAttribute('data-ha-commit-repo-check') || chk.dataset?.haCommitRepoCheck;
+        if (rid) commitChecks[rid] = Boolean(chk.checked);
+      }
       const commitShas = {};
       for (const inp of repoShaInputs) {
         const rid = inp.getAttribute('data-ha-repo-sha') || inp.dataset?.haRepoSha;
         const val = String(inp.value || '').trim();
-        if (rid && val) commitShas[rid] = val;
+        if (rid) allDraftRepoShas[rid] = String(inp.value ?? '');
+        const chkEl = rid ? document.getElementById(`ha-sync-repo-chk-${rid}`) : null;
+        const included = chkEl ? Boolean(chkEl.checked) : true;
+        if (rid && val && included) commitShas[rid] = val;
       }
       const hasMultiShas = Object.keys(commitShas).length > 0;
       if (!commitSha && !hasMultiShas && !releaseTag) {
-        state.wsHarvestAuditErrorToast[wsId] = '请至少填写 Commit SHA 或 Release Tag';
+        state.wsHarvestAuditErrorToast[wsId] = '请至少勾选/填写 Commit SHA 或 Release Tag';
         renderHarvestAuditModal(wsId);
-        toast('请至少填写 Commit SHA 或 Release Tag', true);
+        toast('请至少勾选/填写 Commit SHA 或 Release Tag', true);
         return;
       }
       delete state.wsHarvestAuditErrorToast[wsId];
       state.wsHarvestAuditDraftInputs[wsId] = {
         commit: commitSha,
         tag: releaseTag,
-        ...(repoShaInputs.length ? { commitShas: { ...commitShas } } : {}),
+        ...(repoShaInputs.length ? { commitShas: allDraftRepoShas } : {}),
+        ...(repoCheckInputs.length ? { commitChecks } : {}),
       };
       state.wsHarvestAuditSyncingByWs[wsId] = true;
       renderHarvestAuditModal(wsId);
@@ -23267,6 +24199,7 @@ document.addEventListener('click', async e => {
   }
   const openFilesBtn = e.target.closest('[data-git-open-files]');
   if (openFilesBtn) {
+    document.getElementById('wc-git-popover')?.classList.add('hidden');
     const wsId = openFilesBtn.getAttribute('data-git-open-files');
     const scope = openFilesBtn.getAttribute('data-git-scope') || 'workspace';
     const repoId = openFilesBtn.getAttribute('data-git-repo-id') || null;
@@ -23281,6 +24214,22 @@ document.addEventListener('click', async e => {
   }
 });
 
+document.addEventListener('change', e => {
+  const haCheckAttr =
+    e.target.getAttribute?.('data-ha-commit-repo-check') || e.target.dataset?.haCommitRepoCheck;
+  if (haCheckAttr) {
+    const wsId = state.wsHarvestAuditModalWsId;
+    if (wsId) {
+      const prev = state.wsHarvestAuditDraftInputs[wsId] || {};
+      const nextChecks = { ...(prev.commitChecks || {}), [haCheckAttr]: Boolean(e.target.checked) };
+      state.wsHarvestAuditDraftInputs[wsId] = {
+        ...prev,
+        commitChecks: nextChecks,
+      };
+    }
+  }
+});
+
 document.addEventListener('input', e => {
   const haRepoAttr = e.target.getAttribute?.('data-ha-repo-sha') || e.target.dataset?.haRepoSha;
   if (e.target.id === 'ha-sync-commit-inp' || e.target.id === 'ha-sync-tag-inp' || haRepoAttr) {
@@ -23291,11 +24240,21 @@ document.addEventListener('input', e => {
       if (haRepoAttr) {
         nextCommitShas[haRepoAttr] = e.target.value;
       }
-      state.wsHarvestAuditDraftInputs[wsId] = {
-        commit: e.target.id === 'ha-sync-commit-inp' ? e.target.value : prev.commit,
-        tag: e.target.id === 'ha-sync-tag-inp' ? e.target.value : prev.tag,
+      const nextDraft = {
+        ...(e.target.id === 'ha-sync-commit-inp'
+          ? { commit: e.target.value }
+          : Object.prototype.hasOwnProperty.call(prev, 'commit')
+            ? { commit: prev.commit }
+            : {}),
+        ...(e.target.id === 'ha-sync-tag-inp'
+          ? { tag: e.target.value }
+          : Object.prototype.hasOwnProperty.call(prev, 'tag')
+            ? { tag: prev.tag }
+            : {}),
         ...(Object.keys(nextCommitShas).length ? { commitShas: nextCommitShas } : {}),
+        ...(prev.commitChecks ? { commitChecks: prev.commitChecks } : {}),
       };
+      state.wsHarvestAuditDraftInputs[wsId] = nextDraft;
     }
     return;
   }
@@ -23558,6 +24517,14 @@ document.addEventListener('keydown', e => {
     { id: 'host-drawer-backdrop', fn: closeHostDrawer },
     { id: 'context-drawer-backdrop', fn: closeContextDrawer },
     { id: 'ws-detail-backdrop', fn: closeWsDetail },
+    {
+      isOpen: () =>
+        Boolean(
+          state.liveConsole?.open &&
+            !document.getElementById('wc-git-popover')?.classList.contains('hidden')
+        ),
+      fn: () => document.getElementById('wc-git-popover')?.classList.add('hidden'),
+    },
     {
       isOpen: () =>
         Boolean(
@@ -26213,6 +27180,7 @@ async function loadQuickFilePreview({ silent = false } = {}) {
       : null;
     const fetched = await fetchRichPreviewData(targetWsId, targetPath, {
       scope: qfpState.scope,
+      repoId: qfpState.repoId || '',
       source: qfpEffectiveSource(),
       largeMode: qfpState.largeMode,
       prevData: qfpState.contentData,
@@ -26257,13 +27225,14 @@ async function loadQuickFilePreview({ silent = false } = {}) {
   }
 }
 
-async function openQuickFilePreview(wsId, { path, scope = 'workspace', source = 'auto' } = {}) {
+async function openQuickFilePreview(wsId, { path, scope = 'workspace', source = 'auto', repoId = '' } = {}) {
   const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
   if (!wsId || !cleanPath) return;
   qfpRevokeUrls();
   qfpState.open = true;
   qfpState.wsId = wsId;
   qfpState.scope = scope === 'data' ? 'data' : scope === 'tmp' ? 'tmp' : 'workspace';
+  qfpState.repoId = qfpState.scope === 'data' && repoId && repoId !== 'ALL' ? String(repoId) : '';
   qfpState.path = cleanPath;
   qfpState.requestedSource = source || 'auto';
   qfpState.largeMode = 'head';
@@ -26317,13 +27286,14 @@ document.getElementById('qfp-open-explorer-btn')?.addEventListener('click', asyn
   const wsId = qfpState.wsId;
   const scope = qfpState.scope;
   const path = qfpState.path;
+  const repoId = qfpState.repoId || '';
   closeModal('ws-file-preview-modal');
   if (state.liveConsole?.fullscreen) {
     state.liveConsole.fullscreen = false;
     syncWorkspaceConsoleHeaderMeta();
   }
   if (wsId && path) {
-    await openWorkspaceFilesView(wsId, { scope, path });
+    await openWorkspaceFilesView(wsId, { scope, path, ...(repoId ? { repoId } : {}) });
   }
 });
 document.getElementById('qfp-download-btn')?.addEventListener('click', async () => {
@@ -26996,10 +27966,31 @@ function validateContextRefreshDraft(draft) {
         return { ok: false, error: `特性 ${key} 测试命令格式非法或过长`, jumpStep: 3 };
       }
     }
+    if (repoIds.length > 16) {
+      return {
+        ok: false,
+        error: `特性 ${key} 关联子仓数量不能超过 16 项`,
+        jumpStep: 3,
+      };
+    }
+    const seenFeatureRepoIds = new Set();
     for (const rid of repoIds) {
-      if (!isSafeManifestString(rid)) {
-        return { ok: false, error: `特性 ${key} 关联子仓标识格式非法或过长`, jumpStep: 3 };
+      if (!PDS_REPO_ID_RE.test(rid)) {
+        return {
+          ok: false,
+          error: `特性 ${key} 关联子仓标识格式非法：${rid}`,
+          jumpStep: 3,
+        };
       }
+      const ridLow = rid.toLowerCase();
+      if (seenFeatureRepoIds.has(ridLow)) {
+        return {
+          ok: false,
+          error: `特性 ${key} 关联子仓存在重复项：${rid}`,
+          jumpStep: 3,
+        };
+      }
+      seenFeatureRepoIds.add(ridLow);
     }
     features.push({
       feature_key: key,
@@ -27147,6 +28138,30 @@ function updateWizardWeightFeedbackInPlace() {
   }
 }
 
+function resolveMultiRepoOwnerForPath(relPath, pds) {
+  if (!pds?.enabled || pds?.layout_mode !== 'MULTI_SUBDIR' || !Array.isArray(pds.repos)) {
+    return null;
+  }
+  const clean = normalizePdsMountPath(relPath);
+  if (!clean) return null;
+  const cleanLow = clean.toLowerCase();
+  let best = null;
+  let bestLen = -1;
+  for (const r of pds.repos) {
+    if (!r || r.enabled === false) continue;
+    const mount = normalizePdsMountPath(r.mount_path || r.repo_id);
+    if (!mount) continue;
+    const mountLow = mount.toLowerCase();
+    if (cleanLow === mountLow || cleanLow.startsWith(`${mountLow}/`)) {
+      if (mountLow.length > bestLen) {
+        bestLen = mountLow.length;
+        best = r;
+      }
+    }
+  }
+  return best;
+}
+
 function renderContextRefreshWizard() {
   const wiz = state.ctxRefreshWizard;
   const titleEl = document.getElementById('crw-modal-title');
@@ -27255,6 +28270,17 @@ function renderContextRefreshWizard() {
 
   const p = wiz.preview || {};
   const draft = wiz.draft;
+  const wsPds = ws?.process_data_store || null;
+  const isMultiPds = Boolean(wsPds?.enabled && wsPds?.layout_mode === 'MULTI_SUBDIR');
+  const enabledMultiRepos = isMultiPds
+    ? (wsPds.repos || []).filter(r => r && r.enabled !== false)
+    : [];
+  const renderWizardRepoOwnerBadge = (relPath, prefixLabel = '子仓') => {
+    if (!isMultiPds) return '';
+    const owner = resolveMultiRepoOwnerForPath(relPath, wsPds);
+    if (!owner) return '';
+    return `<span class="px-1.5 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800 font-mono text-[10px] shrink-0">${esc(prefixLabel)}: ${esc(owner.repo_id)}</span>`;
+  };
   const sigByPath = new Map();
   for (const list of [p.tier0_signals, p.tier2_signals, p.tier3_signals, p.unassigned_docs]) {
     for (const sig of Array.isArray(list) ? list : []) {
@@ -27282,6 +28308,7 @@ function renderContextRefreshWizard() {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">扫描引擎与盘面诊断</div>
           <div class="flex items-center gap-1.5 text-[11px]">
+            ${isMultiPds ? `<span class="px-2 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 font-mono">多子仓: ${esc(String(enabledMultiRepos.length))} 仓</span>` : ''}
             <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-white font-mono">来源: ${esc(p.scan_source || '--')}</span>
             <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 font-mono">实际模式: ${esc(p.effective_mode || 'RULE')}</span>
           </div>
@@ -27324,7 +28351,20 @@ function renderContextRefreshWizard() {
           </div>
         </div>
       </div>
-      ${hotspots.length ? `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 近期活跃热点${p.data_repo_branch ? ` · <span class="font-mono font-normal text-slate-500">${esc(p.data_repo_branch)}</span>` : ''}</div><div class="flex flex-wrap gap-1.5">${hotspots.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>` : ''}
+      ${hotspots.length ? (() => {
+        if (!isMultiPds) {
+          return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 近期活跃热点${p.data_repo_branch ? ` · <span class="font-mono font-normal text-slate-500">${esc(p.data_repo_branch)}</span>` : ''}</div><div class="flex flex-wrap gap-1.5">${hotspots.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>`;
+        }
+        const grouped = new Map();
+        for (const h of hotspots) {
+          const owner = resolveMultiRepoOwnerForPath(h, wsPds);
+          const groupKey = owner ? owner.repo_id : '容器/其他';
+          if (!grouped.has(groupKey)) grouped.set(groupKey, []);
+          grouped.get(groupKey).push(h);
+        }
+        const groupsHtml = Array.from(grouped.entries()).map(([repoKey, paths]) => `<div class="p-2 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1"><div class="text-[11px] font-semibold text-cyan-900 font-mono">${esc(repoKey)} (${paths.length})</div><div class="flex flex-wrap gap-1.5">${paths.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-white font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>`).join('');
+        return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 按子仓近期活跃热点</div><div class="space-y-1.5">${groupsHtml}</div></div>`;
+      })() : ''}
       ${warnings.length ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 space-y-1">${warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
     `;
   } else if (wiz.step === 2) {
@@ -27400,6 +28440,7 @@ function renderContextRefreshWizard() {
                 <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70">
                   <div class="flex items-center gap-2 min-w-0">
                     <span class="font-mono text-[11px] text-slate-800 truncate">${esc(path)}</span>
+                    ${renderWizardRepoOwnerBadge(path)}
                     ${statusBadge}
                     ${locked ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">已锁定</span>' : ''}
                   </div>
@@ -27555,6 +28596,7 @@ function renderContextRefreshWizard() {
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="font-mono text-[11px] text-slate-800 truncate">${esc(doc.path)}</span>
+                        ${renderWizardRepoOwnerBadge(doc.path, '归属子仓')}
                         ${recBadge}
                       </div>
                       <div class="text-[10px] text-slate-500">${esc(doc.reason || '盘面新发现文档')}</div>
@@ -27609,6 +28651,7 @@ function renderContextRefreshWizard() {
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="font-mono text-[11px] text-slate-800 truncate">${esc(path)}</span>
+                    ${renderWizardRepoOwnerBadge(path)}
                     ${isDemote ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-800 text-[10px] font-medium">建议降级 T3</span>' : ''}
                     ${locked ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">已锁定</span>' : ''}
                   </div>

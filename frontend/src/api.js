@@ -395,6 +395,7 @@ export class TaskFlowApiClient {
       hideIgnored = null,
       limit = 100,
       source = 'auto',
+      repoId = '',
     } = {}
   ) {
     const qs = new URLSearchParams();
@@ -406,13 +407,14 @@ export class TaskFlowApiClient {
     }
     if (limit != null) qs.set('limit', String(limit));
     if (source) qs.set('source', source);
+    if (repoId) qs.set('repo_id', String(repoId));
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/search?${qs.toString()}`);
   }
 
   getWorkspaceFileContent(
     wsId,
     path,
-    { scope = 'workspace', mode = 'head', maxBytes = null, source = 'auto' } = {}
+    { scope = 'workspace', mode = 'head', maxBytes = null, source = 'auto', repoId = '' } = {}
   ) {
     const qs = new URLSearchParams();
     qs.set('path', path);
@@ -420,6 +422,7 @@ export class TaskFlowApiClient {
     if (mode) qs.set('mode', mode);
     if (maxBytes != null) qs.set('max_bytes', String(maxBytes));
     if (source) qs.set('source', source);
+    if (repoId) qs.set('repo_id', String(repoId));
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/content?${qs.toString()}`);
   }
 
@@ -510,11 +513,12 @@ export class TaskFlowApiClient {
     });
   }
 
-  async fetchWorkspaceFileBlob(wsId, path, { scope = 'workspace', source = 'auto' } = {}) {
+  async fetchWorkspaceFileBlob(wsId, path, { scope = 'workspace', source = 'auto', repoId = '' } = {}) {
     const qs = new URLSearchParams();
     qs.set('path', path);
     if (scope) qs.set('scope', scope);
     if (source) qs.set('source', source);
+    if (repoId) qs.set('repo_id', String(repoId));
     const headers = {};
     if (this.adminToken) {
       headers.Authorization = `Bearer ${this.adminToken}`;

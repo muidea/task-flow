@@ -1711,6 +1711,7 @@ impl TaskFlowRepo {
                 req.required_slots as i32,
                 req.disk_quota_mb as i64,
             )?;
+            node_satisfies_process_data_store(&node_view, req.process_data_store.as_ref())?;
         }
 
         let workspace_id = req.workspace_id.unwrap_or_else(|| {
@@ -5603,18 +5604,18 @@ impl TaskFlowRepo {
             .map(ToString::to_string)
             .or(data_repo_head_sha);
 
+        let cur_data_states: Vec<DataRepoRuntimeState> = data_repos_state_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         let eff_snapshot_vec: Vec<DataRepoAnchor> = if !req.data_repos_snapshot.is_empty() {
             req.data_repos_snapshot.clone()
         } else {
             let pds_cfg: Option<ProcessDataStoreConfig> = process_data_store_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
-            let cur_states: Vec<DataRepoRuntimeState> = data_repos_state_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            cur_states
-                .into_iter()
+            cur_data_states
+                .iter()
                 .map(|st| {
                     let url = pds_cfg
                         .as_ref()
@@ -5626,14 +5627,48 @@ impl TaskFlowRepo {
                         })
                         .unwrap_or_default();
                     DataRepoAnchor {
-                        repo_id: st.repo_id,
-                        mount_path: st.mount_path,
+                        repo_id: st.repo_id.clone(),
+                        mount_path: st.mount_path.clone(),
                         git_repo_url: url,
-                        branch: st.branch.unwrap_or_else(|| "main".to_string()),
-                        head_sha: st.head_sha,
+                        branch: st.branch.clone().unwrap_or_else(|| "main".to_string()),
+                        head_sha: st.head_sha.clone(),
                     }
                 })
                 .collect()
+        };
+        let next_data_repos_state_json: Option<String> = if !req.data_repos_snapshot.is_empty() {
+            let merged: Vec<DataRepoRuntimeState> = req
+                .data_repos_snapshot
+                .iter()
+                .map(|anchor| {
+                    let prev = cur_data_states
+                        .iter()
+                        .find(|st| st.repo_id.eq_ignore_ascii_case(&anchor.repo_id));
+                    let clean_branch = anchor.branch.trim();
+                    let clean_sha = anchor
+                        .head_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    DataRepoRuntimeState {
+                        repo_id: anchor.repo_id.clone(),
+                        mount_path: anchor.mount_path.clone(),
+                        branch: if clean_branch.is_empty() {
+                            prev.and_then(|s| s.branch.clone())
+                        } else {
+                            Some(clean_branch.to_string())
+                        },
+                        head_sha: clean_sha.or_else(|| prev.and_then(|s| s.head_sha.clone())),
+                        dirty_count: prev.map(|s| s.dirty_count).unwrap_or(0),
+                        disk_used_mb: prev.map(|s| s.disk_used_mb).unwrap_or(0),
+                        archive_warning: prev.and_then(|s| s.archive_warning.clone()),
+                    }
+                })
+                .collect();
+            serde_json::to_string(&merged).ok()
+        } else {
+            None
         };
         let eff_snapshot_json = (!eff_snapshot_vec.is_empty())
             .then(|| serde_json::to_string(&eff_snapshot_vec).ok())
@@ -5831,6 +5866,7 @@ impl TaskFlowRepo {
                 context_revision = ?,
                 data_repo_branch = COALESCE(?, data_repo_branch),
                 data_repo_head_sha = COALESCE(?, data_repo_head_sha),
+                data_repos_state_json = COALESCE(?, data_repos_state_json),
                 active_task_id = COALESCE(?, active_task_id),
                 active_item_id = COALESCE(?, active_item_id),
                 runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
@@ -5848,6 +5884,7 @@ impl TaskFlowRepo {
         .bind(req.context_revision)
         .bind(&req.data_repo_branch)
         .bind(&req.data_repo_commit_sha)
+        .bind(&next_data_repos_state_json)
         .bind(active_task_bind)
         .bind(active_item_bind)
         .bind(commit_seq_bind)

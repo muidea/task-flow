@@ -2196,7 +2196,13 @@ async fn handle_sync_data_repo_config(
     };
     let live_out = if let Some(ref pds_cfg) = pds_for_sync {
         if let Some(ref ddir) = active_data_dir {
-            let out = git_lease.sync_data_repos_config(req, ddir, pds_cfg).await?;
+            let mut sync_req_owned = req.clone();
+            if sync_req_owned.work_dir.is_none() {
+                sync_req_owned.work_dir = work_dir_opt.clone();
+            }
+            let out = git_lease
+                .sync_data_repos_config(&sync_req_owned, ddir, pds_cfg)
+                .await?;
             if pds_cfg.is_multi_repo() {
                 let _ = GitWorkspaceService::write_data_repos_manifest_at(
                     &ws_dir,
@@ -16606,6 +16612,7 @@ while True:
             &cfg,
             &SyncDataRepoConfigRequest {
                 workspace_id: "WS-CFG-SYNC".into(),
+                work_dir: None,
                 epoch: 1,
                 instance_token: tok,
                 process_data_store: Some(next_pds.clone()),

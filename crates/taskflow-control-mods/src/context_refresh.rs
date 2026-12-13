@@ -161,11 +161,13 @@ fn detect_existing_t2_demotion_reason(
     None
 }
 
-fn detect_t3_archive_dir(path: &str) -> Option<(&'static str, &'static str)> {
-    let lower = path.to_ascii_lowercase();
+fn detect_t3_archive_dir(path: &str) -> Option<(String, &'static str)> {
+    let clean = path.trim().replace('\\', "/");
+    let clean = clean.trim_start_matches("./");
+    let lower = clean.to_ascii_lowercase();
     if lower.starts_with("docs/releases/") {
         return Some((
-            "docs/releases/",
+            "docs/releases/".to_string(),
             "历史版本发布说明目录，建议按目录整体归档至 T3（零自动注入）",
         ));
     }
@@ -173,9 +175,51 @@ fn detect_t3_archive_dir(path: &str) -> Option<(&'static str, &'static str)> {
         && (lower.ends_with(".html") || lower.ends_with(".htm"))
     {
         return Some((
-            "docs/prototypes/",
+            "docs/prototypes/".to_string(),
             "历史静态交互原型目录，建议按目录整体归档至 T3（零自动注入）",
         ));
+    }
+    if let Some(pos) = lower.find("/docs/releases/") {
+        let prefix = &clean[..pos];
+        let segs: Vec<&str> = prefix.split('/').collect();
+        if (1..=4).contains(&segs.len())
+            && !segs.iter().any(|s| {
+                s.is_empty()
+                    || *s == "."
+                    || *s == ".."
+                    || s.eq_ignore_ascii_case(".git")
+                    || s.eq_ignore_ascii_case(".taskflow")
+                    || s.eq_ignore_ascii_case("artifacts")
+                    || s.eq_ignore_ascii_case("docs")
+            })
+        {
+            return Some((
+                format!("{prefix}/docs/releases/"),
+                "子仓历史版本发布说明目录，建议按目录整体归档至 T3（零自动注入）",
+            ));
+        }
+    }
+    if let Some(pos) = lower.find("/docs/prototypes/")
+        && (lower.ends_with(".html") || lower.ends_with(".htm"))
+    {
+        let prefix = &clean[..pos];
+        let segs: Vec<&str> = prefix.split('/').collect();
+        if (1..=4).contains(&segs.len())
+            && !segs.iter().any(|s| {
+                s.is_empty()
+                    || *s == "."
+                    || *s == ".."
+                    || s.eq_ignore_ascii_case(".git")
+                    || s.eq_ignore_ascii_case(".taskflow")
+                    || s.eq_ignore_ascii_case("artifacts")
+                    || s.eq_ignore_ascii_case("docs")
+            })
+        {
+            return Some((
+                format!("{prefix}/docs/prototypes/"),
+                "子仓历史静态交互原型目录，建议按目录整体归档至 T3（零自动注入）",
+            ));
+        }
     }
     None
 }
@@ -192,7 +236,7 @@ fn is_t3_archive_candidate(path: &str, completed_draft_ids: &HashSet<String>) ->
             }
         }
     }
-    if lower.starts_with("docs/releases/") {
+    if lower.starts_with("docs/releases/") || lower.contains("/docs/releases/") {
         return Some("历史版本发布说明，建议归档至 T3".into());
     }
     if (lower.starts_with("artifacts/report_")
@@ -360,15 +404,15 @@ fn collect_existing_t3_archive_signals(
         if effective_exists
             && !locked
             && let Some((dir_rel, dir_reason)) = detect_t3_archive_dir(p)
-            && !dir_has_locked_or_higher_tier_entry(dir_rel, locked_set, higher_tier_norms)
+            && !dir_has_locked_or_higher_tier_entry(&dir_rel, locked_set, higher_tier_norms)
         {
-            let norm_dir = normalize_manifest_rel_key(dir_rel);
+            let norm_dir = normalize_manifest_rel_key(&dir_rel);
             archive_dirs_added.insert(norm_dir.clone());
             if seen_t3.insert(norm_dir) {
-                track_manifest_entry(dir_rel, tracked_paths, tracked_dir_prefixes);
-                next_tier3.push(dir_rel.to_string());
+                track_manifest_entry(&dir_rel, tracked_paths, tracked_dir_prefixes);
+                next_tier3.push(dir_rel.clone());
                 tier3_signals.push(ContextRefreshFileSignal {
-                    path: dir_rel.to_string(),
+                    path: dir_rel,
                     exists: true,
                     size_bytes,
                     suggested_tier: "T3".into(),
@@ -1259,17 +1303,17 @@ pub(crate) async fn preview_workspace_context_refresh(
         }
 
         if let Some((dir_rel, dir_reason)) = detect_t3_archive_dir(path) {
-            let norm_dir = normalize_manifest_rel_key(dir_rel);
-            if !dir_has_locked_or_higher_tier_entry(dir_rel, &locked_set, &higher_tier_norms) {
-                if !is_path_tracked(dir_rel, &tracked_paths, &tracked_dir_prefixes)
+            let norm_dir = normalize_manifest_rel_key(&dir_rel);
+            if !dir_has_locked_or_higher_tier_entry(&dir_rel, &locked_set, &higher_tier_norms) {
+                if !is_path_tracked(&dir_rel, &tracked_paths, &tracked_dir_prefixes)
                     && archive_dirs_added.insert(norm_dir.clone())
                     && seen_t3.insert(norm_dir)
                     && next_tier3.len() < 64
                 {
-                    track_manifest_entry(dir_rel, &mut tracked_paths, &mut tracked_dir_prefixes);
-                    next_tier3.push(dir_rel.to_string());
+                    track_manifest_entry(&dir_rel, &mut tracked_paths, &mut tracked_dir_prefixes);
+                    next_tier3.push(dir_rel.clone());
                     tier3_signals.push(ContextRefreshFileSignal {
-                        path: dir_rel.to_string(),
+                        path: dir_rel,
                         exists: true,
                         size_bytes: sz,
                         suggested_tier: "T3".into(),
@@ -2295,16 +2339,35 @@ mod tests {
 
         let completed = HashSet::new();
         assert_eq!(
-            detect_t3_archive_dir("docs/releases/v0.2.0-rc.56.md").map(|(d, _)| d),
+            detect_t3_archive_dir("docs/releases/v0.2.0-rc.56.md")
+                .map(|(d, _)| d)
+                .as_deref(),
             Some("docs/releases/")
         );
         assert_eq!(
-            detect_t3_archive_dir("docs/prototypes/ui.html").map(|(d, _)| d),
+            detect_t3_archive_dir("docs/prototypes/ui.html")
+                .map(|(d, _)| d)
+                .as_deref(),
             Some("docs/prototypes/")
+        );
+        assert_eq!(
+            detect_t3_archive_dir("services/backend/docs/releases/v1.0.md")
+                .map(|(d, _)| d)
+                .as_deref(),
+            Some("services/backend/docs/releases/")
+        );
+        assert_eq!(
+            detect_t3_archive_dir("services/frontend/docs/prototypes/mock.html")
+                .map(|(d, _)| d)
+                .as_deref(),
+            Some("services/frontend/docs/prototypes/")
         );
         assert!(detect_t3_archive_dir("docs/prototypes/readme.md").is_none());
         assert!(detect_t3_archive_dir("docs/taskflow_system_design.md").is_none());
         assert!(is_t3_archive_candidate("docs/releases/v0.2.0-rc.56.md", &completed).is_some());
+        assert!(
+            is_t3_archive_candidate("services/backend/docs/releases/v1.0.md", &completed).is_some()
+        );
         assert!(is_t3_archive_candidate("docs/taskflow_system_design.md", &completed).is_none());
         let eval_reason = is_t3_archive_candidate(
             "artifacts/acp_workspace_model_effort_evaluation.md",

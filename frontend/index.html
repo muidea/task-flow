@@ -295,7 +295,7 @@
                       <th class="py-2.5 px-3">迁移路径</th>
                       <th class="py-2.5 px-3">状态</th>
                       <th class="py-2.5 px-3">耗时与提交</th>
-                      <th class="py-2.5 px-4">原因</th>
+                      <th class="py-2.5 px-4">原因与操作</th>
                     </tr>
                   </thead>
                   <tbody id="migrations-tbody"></tbody>
@@ -587,7 +587,10 @@
                 <span id="wc-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
                 <button id="wc-hosting-badge" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700" title="节点托管与实时流连接状态">--</button>
                 <span id="wc-sse-badge" class="hidden" aria-hidden="true">未连接</span>
-                <span id="wc-git-pill" class="hidden inline-flex items-center gap-1"></span>
+                <div class="relative inline-flex items-center">
+                  <span id="wc-git-pill" class="hidden inline-flex items-center gap-1"></span>
+                  <div id="wc-git-popover" class="hidden absolute left-0 top-full mt-1.5 w-80 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-2xl p-3 space-y-2 z-50 text-xs"></div>
+                </div>
                 <span id="wc-harvest-audit-pill" class="hidden inline-flex items-center gap-1"></span>
               </div>
 
@@ -849,6 +852,10 @@
       <div class="p-5 space-y-3">
         <p id="confirm-modal-msg" class="text-slate-700 leading-relaxed"></p>
         <div id="confirm-modal-target" class="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 font-mono text-[11px] text-slate-800 break-all"></div>
+        <label id="confirm-modal-check-wrap" class="hidden flex items-center gap-2 pt-1 text-xs text-slate-700 cursor-pointer">
+          <input id="confirm-modal-check" type="checkbox" class="rounded border-slate-300 text-rose-600 focus:ring-rose-500" />
+          <span id="confirm-modal-check-label"></span>
+        </label>
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
         <button type="button" data-close-modal="confirm-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white">取消</button>
@@ -1007,7 +1014,7 @@
                 </div>
 
                 <details id="cw-pds-storage-details" class="rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5">
-                  <summary id="cw-pds-storage-summary" class="cursor-pointer text-[11px] font-semibold text-slate-600 select-none">▸ 存储与节点调度高级选项（默认留空：最低磁盘 0 MB · storage_tags 无限制）</summary>
+                  <summary id="cw-pds-storage-summary" class="list-none cursor-pointer text-[11px] font-semibold text-slate-600 select-none">▸ 存储与节点调度高级选项（默认留空：最低磁盘 0 MB · storage_tags 无限制）</summary>
                   <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
                     <div>
                       <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
@@ -1276,7 +1283,7 @@
 
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
         <button type="button" data-close-modal="create-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
-        <button type="submit" id="cw-submit-btn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">创建工作区</button>
+        <button type="submit" id="cw-submit-btn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed">创建工作区</button>
       </div>
     </form>
   </div>
@@ -1493,6 +1500,24 @@
     </div>
   </div>
 
+  <!-- Migration Detail Modal -->
+  <div id="migration-detail-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+        <div>
+          <h3 id="mig-detail-title" class="text-sm font-bold text-slate-900">迁移工单执行明细</h3>
+          <p id="mig-detail-sub" class="text-[11px] text-slate-500 mt-0.5">--</p>
+        </div>
+        <button type="button" data-close-modal="migration-detail-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
+      </div>
+      <div id="mig-detail-body" class="flex-1 overflow-y-auto p-5 space-y-4"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+        <span id="mig-detail-footer-meta" class="text-[11px] text-slate-500 font-mono"></span>
+        <button type="button" data-close-modal="migration-detail-modal" class="px-4 py-1.5 rounded-lg border border-slate-200 bg-white font-medium">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Checkpoint History Modal -->
   <div id="states-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
     <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col p-5 space-y-3 text-xs">
@@ -1625,12 +1650,19 @@
                 </div>
                 <span id="pm-pds-layout-lock-badge" class="hidden px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">布局已锁定</span>
               </div>
-              <div class="flex items-center gap-1.5 min-w-[230px] flex-1 sm:flex-initial justify-end">
-                <span class="text-[11px] font-medium text-slate-600 whitespace-nowrap">默认访问凭证 / Token(可选)：</span>
-                <input id="pm-pds-cred" type="password" autocomplete="new-password" placeholder="留空保留原有凭证，或 cred:..." class="w-40 sm:w-44 px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]" />
-                <select id="pm-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-24 px-1.5 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
-                  <option value="">凭据库...</option>
-                </select>
+              <div class="flex flex-col items-end gap-1 flex-1 sm:flex-initial">
+                <div class="flex items-center gap-1.5 min-w-[230px] justify-end">
+                  <span class="text-[11px] font-medium text-slate-600 whitespace-nowrap">默认访问凭证 / Token(可选)：</span>
+                  <input id="pm-pds-cred" type="password" autocomplete="new-password" placeholder="留空保留原有凭证，或 cred:..." class="w-36 sm:w-44 px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono text-[11px]" />
+                  <select id="pm-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-24 px-1.5 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
+                    <option value="">凭据库...</option>
+                  </select>
+                  <button type="button" id="pm-pds-cred-clear" class="hidden px-2 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-[11px] text-rose-700 font-medium whitespace-nowrap">清除凭证</button>
+                </div>
+                <label id="pm-pds-cred-apply-inherited-wrap" class="hidden flex items-center gap-1.5 text-[10px] text-slate-600 cursor-pointer">
+                  <input id="pm-pds-cred-apply-inherited" type="checkbox" checked class="rounded border-slate-300" />
+                  <span>同步更新未单独覆写凭证的子仓</span>
+                </label>
               </div>
             </div>
             <p id="pm-pds-topology-lock-note" class="hidden text-[11px] text-amber-700"></p>
@@ -1657,7 +1689,7 @@
             </div>
             <div id="pm-pds-multi-panel" class="hidden space-y-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-[11px] text-slate-600">最多 16 个子仓，仅 Git URL 强必填，目录名自动推导</span>
+                <span id="pm-pds-repos-heading" class="text-[11px] font-semibold text-slate-700">子仓库清单（0 / 16 仓 · 仅 Git URL 强必填，目录名自动推导）</span>
                 <div class="flex items-center gap-1.5">
                   <button type="button" data-pds-toggle-bulk="pm" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700">批量粘贴 URL</button>
                   <button type="button" data-pds-add-repo="pm" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">+ 添加仓库</button>
@@ -1750,7 +1782,7 @@
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
         <button type="button" data-close-modal="patch-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white">取消</button>
-        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存</button>
+        <button type="submit" id="pm-submit-btn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed">保存</button>
       </div>
     </form>
   </div>

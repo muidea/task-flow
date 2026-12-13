@@ -360,6 +360,8 @@ pub struct RefreshDataRepoRequest {
 pub struct SyncDataRepoConfigRequest {
     pub workspace_id: String,
     #[serde(default)]
+    pub work_dir: Option<String>,
+    #[serde(default)]
     pub epoch: i64,
     #[serde(default)]
     pub instance_token: String,

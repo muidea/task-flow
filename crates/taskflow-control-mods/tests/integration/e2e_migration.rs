@@ -8537,6 +8537,157 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
     assert!(!data_dir_b.join("libs/dep-ro/dep_upstream_v2.txt").exists());
     assert!(!data_dir_b.join("libs/dep-ro/ro_dirty.txt").exists());
 
+    // Case C (B-P1-4): PAUSED multi-repo migration with a ManualPushOnly repo that has an unpushed local commit
+    // must NOT seal/enforce that unpushed local SHA against the target node!
+    let url_manual = init_bare("manual-repo", "manual.txt", "v1\n");
+    let ws_manual_pds = ProcessDataStoreConfig {
+        enabled: true,
+        layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+        repos: vec![
+            taskflow_proto::DataRepoConfig {
+                repo_id: "manual-repo".into(),
+                mount_path: "services/manual".into(),
+                git_repo_url: url_manual.clone(),
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                ..Default::default()
+            },
+            taskflow_proto::DataRepoConfig {
+                repo_id: "dep-ro".into(),
+                mount_path: "libs/dep-ro".into(),
+                git_repo_url: url_dep.clone(),
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (ws_m, _t_m, _i_m) = create_ws_with_single_item(
+        &client,
+        &ctrl_url,
+        None,
+        CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ManualPushOnly Paused MultiRepo".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify ManualPushOnly PAUSED migration fallback".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("multi-manual-proj".into()),
+            seed_files: vec![],
+            process_data_store: Some(ws_manual_pds),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Hold".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sleep 25".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        },
+    )
+    .await;
+    let mig_m1: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_m.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind a".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, None, &mig_m1.order_id).await;
+    let det_m_a: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_m.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let m_dir_a = std::path::PathBuf::from(det_m_a.workspace.active_data_dir.unwrap())
+        .join("services/manual");
+    run_git(&m_dir_a, &["config", "user.name", "Worker A"]);
+    run_git(&m_dir_a, &["config", "user.email", "worker-a@local"]);
+    std::fs::write(m_dir_a.join("unpushed.txt"), b"local only\n").unwrap();
+    run_git(&m_dir_a, &["add", "-A"]);
+    run_git(&m_dir_a, &["commit", "-m", "unpushed manual commit"]);
+    // Heartbeat / git-status will see unpushed local SHA; workspace stays PAUSED when we pause it (without unpushed migration push).
+    let _ = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/git-status",
+            ws_m.workspace_id
+        ))
+        .query(&[("scope", "data"), ("refresh_remote", "true")])
+        .send()
+        .await;
+    let mig_m2: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_m.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "paused manualpushonly move to node-b".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord_m2 = wait_migration_succeeded(&client, &ctrl_url, None, &mig_m2.order_id).await;
+    let sealed_m = ord_m2
+        .sealed_data_repos
+        .iter()
+        .find(|r| r.repo_id == "manual-repo");
+    assert!(
+        sealed_m.is_none_or(|sr| !sr.auto_committed),
+        "ManualPushOnly repo must not be treated as auto-committed or block migration: {ord_m2:?}"
+    );
+
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
     let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle

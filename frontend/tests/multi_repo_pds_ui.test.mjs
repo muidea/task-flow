@@ -267,6 +267,8 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'confirm-modal-sub',
     'confirm-modal-msg',
     'confirm-modal-target',
+    'confirm-modal-check-wrap',
+    'confirm-modal-check-label',
     'confirm-modal-ok',
     'patch-workspace-modal',
     'patch-workspace-form',
@@ -307,6 +309,11 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'pm-max-mb-wrap',
     'pm-pds-layout-lock-badge',
     'pm-pds-topology-lock-note',
+    'pm-pds-cred-clear',
+    'pm-pds-cred-apply-inherited-wrap',
+    'pm-pds-repos-heading',
+    'pm-pds-storage-details',
+    'pm-submit-btn',
     'new-workspace-form',
     'cw-defaults-strip',
     'cw-node-compat',
@@ -318,20 +325,35 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'cw-pds-preview-mode-pill',
     'cw-pds-repos-heading',
     'cw-pds-storage-summary',
+    'cw-pds-storage-details',
     'cw-pds-tree-preview',
     'cw-pds-derived-preview',
     'cw-pds-validation-summary',
     'new-ws-node-select',
+    'wc-git-popover',
     'mig-ws-id',
     'mig-ws-badge',
     'mig-target-node',
     'mig-pds-summary',
+    'migration-detail-modal',
+    'mig-detail-title',
+    'mig-detail-sub',
+    'mig-detail-body',
+    'mig-detail-footer-meta',
+    'states-modal',
+    'states-modal-sub',
+    'states-list',
     'migrations-tbody',
     'audit-stats-strip',
     'audit-pagination',
   ]) {
     createEl('div', id);
   }
+  const confirmChkEl = createEl('input', 'confirm-modal-check');
+  confirmChkEl.type = 'checkbox';
+  const applyInheritedEl = createEl('input', 'pm-pds-cred-apply-inherited');
+  applyInheritedEl.type = 'checkbox';
+  applyInheritedEl.checked = true;
 
   for (const prefix of ['cw', 'pm']) {
     const chk = createEl('input', `${prefix}-pds-enabled`);
@@ -474,6 +496,9 @@ function createMultiRepoHarness(apiOverrides = {}) {
             patchWorkspace: async () => ({}),
             getWorkspaceGitStatus: async () => ({ workspace_repo: {}, data_repo: {} }),
             getWorkspaceFilesTree: async () => ({ entries: [] }),
+            searchWorkspaceFiles: async () => ({ entries: [], truncated: false }),
+            getWorkspaceFileContent: async () => ({ content: '', is_binary: false }),
+            getWorkspaceStates: async () => [],
             pushWorkspaceDataRepo: async () => ({}),
             refreshWorkspaceDataRepo: async () => ({}),
             normalizeWorkspaceDataRepoBranch: async wsId => ({
@@ -508,7 +533,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, feRenderStatusBanners, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1322,6 +1347,11 @@ test('openMigrateDialog includes PDS required disk and renders multi-repo dirty 
       max_slots: 4,
       disk_free_mb: 300,
       capability_tags: ['ssd'],
+      host_info: {
+        data_roots: [
+          { path: '/data/nvme', writable: true, total_mb: 1024, available_mb: 200, tags: ['nvme'] },
+        ],
+      },
     },
     {
       node_id: 'node-big',
@@ -1332,6 +1362,11 @@ test('openMigrateDialog includes PDS required disk and renders multi-repo dirty 
       max_slots: 4,
       disk_free_mb: 600,
       capability_tags: ['ssd'],
+      host_info: {
+        data_roots: [
+          { path: '/data/nvme', writable: true, total_mb: 2048, available_mb: 600, tags: ['nvme'] },
+        ],
+      },
     },
   ];
 
@@ -1462,4 +1497,400 @@ test('create-workspace wizard promotes PDS onto main canvas, widens modal, rende
   assert.equal(form.classList.contains('max-w-3xl'), true);
   assert.equal(form.classList.contains('max-w-6xl'), false);
   assert.equal(domById.get('cw-pds-status-pill').textContent, '未启用');
+});
+
+test('P0-1: evalNodeCompat matches backend node_satisfies_process_data_store across data_roots, writable, and tags; SINGLE_ROOT #mig-pds-summary renders', () => {
+  const { hooks, domById } = createMultiRepoHarness();
+  const baseReq = {
+    required_slots: 1,
+    disk_quota_mb: 128,
+    affinity_tags: ['linux'],
+    process_data_store: {
+      enabled: true,
+      layout_mode: 'SINGLE_ROOT',
+      sync_policy: 'REQUIRE_CLEAN_AND_PUSH',
+      base_ref: 'main',
+      required_disk_mb: 256,
+      storage_tags: ['nvme'],
+    },
+  };
+  const noRootsWithTags = {
+    node_id: 'n-noroot',
+    admin_status: 'ONLINE',
+    health_status: 'HEALTHY',
+    available_slots: 2,
+    disk_free_mb: 2048,
+    capability_tags: ['linux'],
+    host_info: { data_roots: [] },
+  };
+  assert.ok(hooks.evalNodeCompat(noRootsWithTags, baseReq).some(m => m.includes('存储标签') || m.includes('storage_tags')));
+
+  const roRootNode = {
+    ...noRootsWithTags,
+    host_info: {
+      data_roots: [{ path: '/ro', writable: false, total_mb: 4096, available_mb: 2048, tags: ['nvme'] }],
+    },
+  };
+  assert.ok(hooks.evalNodeCompat(roRootNode, baseReq).some(m => m.includes('数据盘根目录')));
+
+  const validRootNode = {
+    ...noRootsWithTags,
+    host_info: {
+      data_roots: [{ path: '/rw', writable: true, total_mb: 4096, available_mb: 512, tags: ['NVME'] }],
+    },
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(hooks.evalNodeCompat(validRootNode, baseReq))), []);
+
+  hooks.state.allWorkspaces = [
+    {
+      workspace_id: 'WS-SINGLE-MIG',
+      required_slots: 1,
+      disk_quota_mb: 128,
+      affinity_tags: ['linux'],
+      data_repo_dirty_count: 3,
+      process_data_store: baseReq.process_data_store,
+    },
+  ];
+  hooks.state.nodes = [{ ...validRootNode, name: 'Valid Root Node', max_slots: 4 }];
+  hooks.openMigrateDialog('WS-SINGLE-MIG');
+  const sumHtml = domById.get('mig-pds-summary').innerHTML;
+  assert.equal(domById.get('mig-pds-summary').classList.contains('hidden'), false);
+  assert.ok(sumHtml.includes('SINGLE_ROOT'));
+  assert.ok(sumHtml.includes('REQUIRE_CLEAN_AND_PUSH'));
+});
+
+test('Scene 1-2 remediation: Windows/path/ref parity, empty row stays collapsed, duplicate banner suppressed, cred rotation, and checkbox-gated cancel recovery', async () => {
+  const { hooks, domById, dispatchDocEvent } = createMultiRepoHarness({
+    patchWorkspace: async () => {
+      const err = new Error('[DIRTY_REPO_REMOVAL_GUARD] repo api has dirty changes');
+      err.status = 409;
+      err.body = { code: 'DIRTY_REPO_REMOVAL_GUARD' };
+      throw err;
+    },
+  });
+
+  // Backend path/ref validation parity
+  const badRows = [
+    { repo_id: 'a', mount_path: 'C:\\repo', git_repo_url: 'https://g/a.git', base_ref: 'taskflow/x', enabled: true },
+    { repo_id: 'b', mount_path: 'svc/con.txt', git_repo_url: 'https://g/b.git', base_ref: 'main', enabled: true },
+    { repo_id: 'c', mount_path: '.taskflow/sub', git_repo_url: 'https://g/c.git', base_ref: 'main', enabled: true },
+  ];
+  const valBad = hooks.validateMultiRepoDraftRows(badRows);
+  assert.equal(valBad.ok, false);
+  assert.ok(valBad.rowErrors[0].some(m => m.includes('盘符')));
+  assert.ok(valBad.rowErrors[0].some(m => m.includes('taskflow/')));
+  assert.ok(valBad.rowErrors[1].some(m => m.includes('Windows 保留设备名')));
+  assert.ok(valBad.rowErrors[2].some(m => m.includes('.taskflow')));
+
+  // F-P1-1 & F-P2-1: empty initial row does not auto-expand advOpen & duplicate #cw-pds-multi-err hidden when summary present
+  domById.get('cw-pds-enabled').checked = true;
+  hooks.setPdsLayoutMode('cw', 'MULTI_SUBDIR');
+  assert.equal(hooks.pdsFormState.cw.rows[0].advOpen, false);
+  assert.equal(domById.get('cw-pds-multi-err').classList.contains('hidden'), true);
+
+  // F-P1-5 + F-P1-3 + F-P1-4: cred clear, checkbox gating, and cancel row recovery
+  const ws = {
+    workspace_id: 'WS-PATCH-REM',
+    name: 'poly',
+    status: 'PAUSED',
+    priority: 'P1',
+    common_goal: 'goal',
+    current_epoch: 1,
+    assigned_node_id: 'node-1',
+    process_data_store: {
+      enabled: true,
+      layout_mode: 'MULTI_SUBDIR',
+      credential_ref: 'cred:old-def',
+      repos: [
+        { repo_id: 'api', mount_path: 'api', git_repo_url: 'https://g/api.git', base_ref: 'main', sync_policy: 'AUTO_COMMIT_PUSH', enabled: true },
+        { repo_id: 'web', mount_path: 'web', git_repo_url: 'https://g/web.git', base_ref: 'main', sync_policy: 'AUTO_COMMIT_PUSH', credential_ref: 'cred:web-own', enabled: true },
+      ],
+    },
+    data_repos_state: [{ repo_id: 'api', branch: 'main', dirty_count: 2, ahead_count: 1 }],
+  };
+  hooks.state.allWorkspaces = [ws];
+  hooks.openPatchWorkspaceModal('WS-PATCH-REM');
+  assert.equal(domById.get('pm-pds-cred').value, 'cred:old-def');
+  assert.equal(domById.get('pm-pds-cred-clear').classList.contains('hidden'), false);
+  await domById.get('pm-pds-cred-clear').dispatchEvent({ type: 'click', target: domById.get('pm-pds-cred-clear') });
+  assert.equal(domById.get('pm-pds-cred-apply-inherited-wrap').classList.contains('hidden'), false);
+  domById.get('pm-pds-cred-apply-inherited').checked = false;
+  const rotOut = hooks.readProcessDataStoreForm('pm', ws.process_data_store);
+  assert.equal(rotOut.credential_ref, undefined);
+  assert.equal(rotOut.repos[0].credential_ref, 'cred:old-def');
+  assert.equal(rotOut.repos[1].credential_ref, 'cred:web-own');
+
+  // Remove row 0 (api) -> trigger dirty guard -> check checkbox gate -> cancel restores row 0
+  assert.equal(hooks.removePdsRepoRow('pm', 0), true);
+  assert.equal(hooks.pdsFormState.pm.rows.length, 1);
+  const form = domById.get('patch-workspace-form');
+  await form.dispatchEvent({ type: 'submit', target: form });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(domById.get('confirm-modal-check-wrap').classList.contains('hidden'), false);
+  assert.equal(domById.get('confirm-modal-ok').disabled, true);
+  domById.get('confirm-modal-check').checked = true;
+  domById.get('confirm-modal-check').onchange();
+  assert.equal(domById.get('confirm-modal-ok').disabled, false);
+
+  hooks.closeModal('confirm-modal');
+  assert.equal(hooks.pdsFormState.pm.rows.length, 2);
+  assert.equal(hooks.pdsFormState.pm.rows[0].repo_id, 'api');
+  await dispatchDocEvent({ type: 'click', target: domById.get('patch-workspace-modal') });
+});
+
+test('Scene 3-4 remediation: NO_CHANGES emerald, ?repo_id= forwarding, DETACHED_HEAD + git popover, partial status race, and migration/state details', async () => {
+  const calls = { tree: [], search: [], content: [] };
+  const statesResp = [
+    {
+      epoch: 2,
+      context_revision: 5,
+      commit_reason: 'MIGRATION',
+      purged_ephemeral_count: 1,
+      committed_at: '2026-12-12T10:00:00Z',
+      git_branch: 'master',
+      git_commit_sha: '111122223333',
+      committed_by_node: 'node-2',
+      context_digest_sha256: 'digest123',
+      active_item_cursor: null,
+      data_repos_snapshot: [
+        { repo_id: 'api', branch: 'main', commit_sha: 'abcdef123456', skipped_read_only: false },
+        { repo_id: 'dep', branch: 'main', commit_sha: '999900001111', skipped_read_only: true },
+      ],
+    },
+  ];
+  let partialResolve;
+  let gitReqNum = 0;
+  const { hooks, domById, createEl, dispatchDocEvent } = createMultiRepoHarness({
+    getWorkspaceFileTree: async (wsId, opts) => {
+      calls.tree.push({ wsId, opts });
+      return { source: 'AGENT_LIVE', can_live: true, data_layout_mode: 'MULTI_SUBDIR', entries: [] };
+    },
+    searchWorkspaceFiles: async (wsId, opts) => {
+      calls.search.push({ wsId, opts });
+      return { entries: [] };
+    },
+    getWorkspaceFileContent: async (wsId, path, opts) => {
+      calls.content.push({ wsId, path, opts });
+      return { content: 'ok', is_binary: false };
+    },
+    getWorkspaceStates: async () => statesResp,
+    getWorkspaceGitStatus: async (wsId, opts) => {
+      gitReqNum++;
+      if (opts.repoId === 'api') {
+        return new Promise(res => {
+          partialResolve = () =>
+            res({
+              workspace_id: wsId,
+              layout_mode: 'MULTI_SUBDIR',
+              data_repos: [{ repo_id: 'api', enabled: true, status: { branch: 'main', head_sha: 'oldpartial' } }],
+            });
+        });
+      }
+      return {
+        workspace_id: wsId,
+        layout_mode: 'MULTI_SUBDIR',
+        data_repos: [
+          { repo_id: 'api', enabled: true, status: { branch: 'main', head_sha: 'freshfull' } },
+          { repo_id: 'dep', enabled: true, status: { branch: 'main', head_sha: 'depfull' } },
+        ],
+      };
+    },
+  });
+
+  const ws = {
+    workspace_id: 'WS-S34',
+    name: 's34',
+    status: 'PAUSED',
+    assigned_node_id: 'node-1',
+    process_data_store: {
+      enabled: true,
+      layout_mode: 'MULTI_SUBDIR',
+      repos: [
+        { repo_id: 'api', sync_policy: 'AUTO_COMMIT_PUSH', enabled: true },
+        { repo_id: 'dep', sync_policy: 'READ_ONLY_PULL', enabled: true },
+      ],
+    },
+  };
+  hooks.state.allWorkspaces = [ws];
+  hooks.state.liveConsole.wsId = 'WS-S34';
+  hooks.state.liveConsole.open = true;
+  hooks.state.wsGitStatusById['WS-S34'] = {
+    layout_mode: 'MULTI_SUBDIR',
+    workspace_repo: { enabled: false },
+    data_repos: [
+      {
+        repo_id: 'api',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        enabled: true,
+        status: { scope: 'DATA', enabled: true, source: 'AGENT_LIVE', is_git_repo: true, branch: 'HEAD', sync_state: 'DETACHED_HEAD' },
+      },
+      {
+        repo_id: 'dep',
+        sync_policy: 'READ_ONLY_PULL',
+        enabled: true,
+        status: { scope: 'DATA', enabled: true, source: 'AGENT_LIVE', is_git_repo: true, branch: 'main', sync_state: 'IN_SYNC' },
+      },
+    ],
+  };
+
+  // F-P1-10 & F-P1-11: DETACHED_HEAD pill text + popover toggle
+  hooks.renderWorkspaceConsoleGitPill();
+  const pillHtml = domById.get('wc-git-pill').innerHTML;
+  assert.ok(pillHtml.includes('游离HEAD'));
+  assert.ok(pillHtml.includes('data-wc-git-popover-toggle="WS-S34"'));
+  const toggleBtn = domById.get('wc-git-pill').querySelector('[data-wc-git-popover-toggle="WS-S34"]');
+  await dispatchDocEvent({ type: 'click', target: toggleBtn });
+  assert.equal(domById.get('wc-git-popover').classList.contains('hidden'), false);
+  assert.ok(domById.get('wc-git-popover').innerHTML.includes('一键全部拉取'));
+
+  // F-P1-12: out-of-order stale partial refresh does not clobber newer full refresh
+  const pPartial = hooks.loadWorkspaceGitStatus('WS-S34', { scope: 'data', repoId: 'api', silent: true });
+  await hooks.loadWorkspaceGitStatus('WS-S34', { scope: 'all', silent: true });
+  partialResolve();
+  await pPartial;
+  assert.equal(hooks.state.wsGitStatusById['WS-S34'].data_repos[0].status.head_sha, 'freshfull');
+
+  // F-P1-8 & F-P1-9 & F-P2-3: NO_CHANGES emerald, ALL cards, batch push text, ?repo_id= forwarding
+  hooks.feState.open = true;
+  hooks.feState.wsId = 'WS-S34';
+  hooks.feState.scope = 'data';
+  hooks.feState.selectedRepoId = 'ALL';
+  hooks.feState.search = 'handler';
+  hooks.feState.treeData = { can_live: true, data_layout_mode: 'MULTI_SUBDIR', entries: [] };
+  hooks.feState.lastDataOpReceipt = {
+    wsId: 'WS-S34',
+    op: 'refresh',
+    isBatch: true,
+    results: [{ repo_id: 'api', status: 'NO_CHANGES', branch: 'main', head_commit_sha: 'abc12345' }],
+  };
+  hooks.feRenderStatusBanners(ws, hooks.feState.treeData);
+  const barHtml = domById.get('fe-data-git-bar').innerHTML;
+  assert.ok(barHtml.includes('border-emerald-200'));
+  assert.ok(barHtml.includes('全部推送（跳过只读仓）'));
+
+  const chipBtn = createEl('button');
+  chipBtn.setAttribute('data-fe-select-repo', 'api');
+  chipBtn.dataset.feSelectRepo = 'api';
+  await dispatchDocEvent({ type: 'click', target: chipBtn });
+  await hooks.loadWorkspaceFilePreview('src/main.rs');
+  assert.ok(calls.tree.some(c => c.opts.repoId === 'api'));
+  assert.ok(calls.search.some(c => c.opts.repoId === 'api'));
+  assert.ok(calls.content.some(c => c.opts.repoId === 'api'));
+
+  // F-P1-13: READ_ONLY_PULL SHA, migration detail modal, and states snapshot
+  hooks.state.migrations = [
+    {
+      order_id: 'MIG-S4',
+      workspace_id: 'WS-S34',
+      action_type: 'MIGRATE',
+      migration_mode: 'LIVE_CHECKPOINT',
+      phase: 'ROLLED_BACK',
+      from_epoch: 1,
+      to_epoch: 2,
+      base_context_revision: 4,
+      sealed_data_repos: [
+        { repo_id: 'api', commit_sha: '1234567890', branch: 'main', skipped_read_only: false },
+        { repo_id: 'dep', commit_sha: 'feedface11', branch: 'main', skipped_read_only: true },
+      ],
+      error_detail: 'REQUIRE_CLEAN_AND_PUSH blocked api',
+    },
+  ];
+  hooks.renderMigrations();
+  const migHtml = domById.get('migrations-tbody').innerHTML;
+  assert.ok(migHtml.includes('dep@feedface (只读跳过)'));
+  assert.ok(migHtml.includes('data-repo-id="api"'));
+  hooks.openMigrationDetailModal('MIG-S4');
+  assert.equal(domById.get('migration-detail-modal').classList.contains('hidden'), false);
+  assert.ok(domById.get('mig-detail-body').innerHTML.includes('mig-stepper'));
+  assert.ok(domById.get('mig-detail-body').innerHTML.includes('feedface11'));
+
+  await hooks.openStatesModal('WS-S34');
+  assert.ok(domById.get('states-list').innerHTML.includes('dep@99990000'));
+});
+
+test('Scene 5 remediation: harvest audit per-repo checkbox & empty preservation, plus wizard repo_ids strict rules & path owner', async () => {
+  const syncPayloads = [];
+  const ws = {
+    workspace_id: 'WS-S5',
+    name: 's5',
+    process_data_store: {
+      enabled: true,
+      layout_mode: 'MULTI_SUBDIR',
+      repos: [
+        { repo_id: 'api', mount_path: 'services/api', base_ref: 'master', sync_policy: 'AUTO_COMMIT_PUSH', enabled: true },
+        { repo_id: 'web', mount_path: 'web', base_ref: 'main', sync_policy: 'AUTO_COMMIT_PUSH', enabled: true },
+      ],
+    },
+    data_repos_state: [
+      { repo_id: 'api', head_sha: 'aaa1111' },
+      { repo_id: 'web', head_sha: 'bbb2222' },
+    ],
+  };
+  const { hooks, domById, createEl, dispatchDocEvent } = createMultiRepoHarness({
+    syncWorkspaceDeliveryState: async (_wsId, payload) => {
+      syncPayloads.push(payload);
+      return { updated_draft_ids: [], flushed_draft_md_ids: [] };
+    },
+  });
+  hooks.state.allWorkspaces = [ws];
+  hooks.state.wsHarvestAuditModalWsId = 'WS-S5';
+  hooks.state.wsHarvestAuditById['WS-S5'] = {
+    workspace_id: 'WS-S5',
+    level: 'HEALTHY',
+    checks: [],
+  };
+
+  hooks.renderHarvestAuditModal('WS-S5');
+  assert.ok(domById.get('harvest-audit-modal-body').innerHTML.includes('不自动结单 DISPATCHED 草案'));
+  // Simulate user clearing api SHA input to "" and unchecking web repo, then verify re-render preserves ""
+  const apiShaInp = domById.get('ha-sync-repo-sha-api');
+  apiShaInp.value = '';
+  await dispatchDocEvent({ type: 'input', target: apiShaInp });
+  const webChk = domById.get('ha-sync-repo-chk-web');
+  webChk.checked = false;
+  await dispatchDocEvent({ type: 'change', target: webChk });
+  hooks.renderHarvestAuditModal('WS-S5');
+  assert.equal(domById.get('ha-sync-repo-sha-api').value, '');
+  assert.equal(domById.get('ha-sync-repo-chk-web').checked, false);
+
+  domById.get('ha-sync-repo-sha-api').value = 'cafebabe1';
+  const syncBtn = createEl('button');
+  syncBtn.setAttribute('data-harvest-action', 'sync-delivery');
+  await dispatchDocEvent({ type: 'click', target: syncBtn });
+  assert.equal(syncPayloads.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(syncPayloads[0].commit_shas)), { api: 'cafebabe1' });
+
+  // Wizard repo_ids strict validation + path owner matching
+  assert.equal(hooks.resolveMultiRepoOwnerForPath('services/api/src/lib.rs', ws.process_data_store)?.repo_id, 'api');
+  assert.equal(hooks.resolveMultiRepoOwnerForPath('artifacts/design.md', ws.process_data_store), null);
+
+  const badCase = hooks.validateContextRefreshDraft({
+    commonGoal: 'goal',
+    tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+    tier0Files: [],
+    charterNotes: [],
+    features: [{ feature_key: 'f1', weight: 80, repo_ids: ['INVALID_ID'] }],
+    tier2Files: [],
+    pinnedT2Notes: [],
+    lockedPaths: [],
+    reanchorTurnInterval: 10,
+    reanchorDeltaBytes: 131072,
+  });
+  assert.equal(badCase.ok, false);
+  assert.equal(badCase.jumpStep, 3);
+
+  const dupCase = hooks.validateContextRefreshDraft({
+    commonGoal: 'goal',
+    tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+    tier0Files: [],
+    charterNotes: [],
+    features: [{ feature_key: 'f1', weight: 80, repo_ids: ['api', 'api'] }],
+    tier2Files: [],
+    pinnedT2Notes: [],
+    lockedPaths: [],
+    reanchorTurnInterval: 10,
+    reanchorDeltaBytes: 131072,
+  });
+  assert.equal(dupCase.ok, false);
+  assert.ok(dupCase.error.includes('重复'));
 });

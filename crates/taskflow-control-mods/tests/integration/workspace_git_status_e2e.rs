@@ -1285,6 +1285,122 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .unwrap();
     assert_eq!(bogus_tree_res.status(), reqwest::StatusCode::NOT_FOUND);
 
+    // B-P1-1 + B-P2-4: deep subdirs (>4 segments) under ?repo_id=, plus /files/search & /files/content repo_id isolation
+    std::fs::create_dir_all(data_root.join("services/api/l1/l2/l3/l4/l5")).unwrap();
+    std::fs::write(
+        data_root.join("services/api/l1/l2/l3/l4/l5/deep_probe.rs"),
+        b"// deep subdir file\n",
+    )
+    .unwrap();
+    let deep_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("dir", "l1/l2/l3/l4/l5"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        deep_tree.entries.iter().any(|e| e.name == "deep_probe.rs"),
+        "expected deep_probe.rs at depth > 4, got: {:?}",
+        deep_tree.entries
+    );
+    let scoped_search: taskflow_proto::WorkspaceFileSearchResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/search",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "shared-lib"),
+            ("q", "deep_probe"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        scoped_search.entries.is_empty(),
+        "repo_id=shared-lib search must exclude services/api files: {:?}",
+        scoped_search.entries
+    );
+    let cross_content = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "shared-lib"),
+            ("path", "services/api/api.rs"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_content.status(), reqwest::StatusCode::BAD_REQUEST);
+    let same_content: taskflow_proto::WorkspaceFileContentResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("path", "l1/l2/l3/l4/l5/deep_probe.rs"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        same_content
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("deep subdir")
+    );
+    std::fs::remove_dir_all(data_root.join("services/api/l1")).unwrap();
+
+    // B-P2-6: READ_ONLY_PULL repo in focus_repos must be rejected with 400
+    let ro_sub_res = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .json(&json!({
+            "title": "RO Focus Rejected",
+            "goal": "Validate READ_ONLY_PULL focus_repos rejection",
+            "prompt": "Should fail validation",
+            "focus_repos": ["shared-lib"],
+            "trigger_immediately": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_sub_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
     let bad_sub_res = client
         .post(format!(
             "{control_url}/api/v1/workspaces/{}/subsessions",
@@ -1482,6 +1598,23 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         "unassigned node must NOT receive decrypted secrets: {:?}",
         rc_unassigned_pds.repos
     );
+    // B-P1-3: omitted ?node_id= must treat caller as unassigned (no scoped_git_token or orchestrator_token)
+    let rc_omitted: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{control_url}/internal/v1/workspaces/{}/recovery-context",
+            ws.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", "cls-v26-e2e")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rc_omitted.scoped_git_token.is_none());
+    assert!(rc_omitted.orchestrator_token.is_none());
 
     let rc_assigned: taskflow_proto::WorkspaceRecoveryContextResponse = client
         .get(format!(
@@ -1637,6 +1770,73 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         taskflow_proto::WorkspaceStatus::Paused,
     )
     .await;
+
+    // B-P2-8b: offline/cached /git-status?repo_id=api must return only the filtered repo
+    let cached_filtered: taskflow_proto::WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-status",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("repo_id", "api")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cached_filtered.data_repos.len(), 1);
+    assert_eq!(cached_filtered.data_repos[0].repo_id, "api");
+
+    // B-P1-5: PATCH flipping former PRIMARY (`api`) to READ_ONLY_PULL while another writable repo (`extra`) exists
+    // must normalize & auto-promote `extra` to PRIMARY instead of failing raw 400.
+    let flip_primary_res = client
+        .patch(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .json(&json!({
+            "force_remove_dirty": true,
+            "process_data_store": {
+                "enabled": true,
+                "layout_mode": "MULTI_SUBDIR",
+                "repos": [
+                    { "repo_id": "api", "mount_path": "services/api", "git_repo_url": url_api, "base_ref": "main", "sync_policy": "READ_ONLY_PULL", "role": "PRIMARY" },
+                    { "repo_id": "extra", "mount_path": "services/extra", "git_repo_url": url_ext, "base_ref": "", "sync_policy": "AUTO_COMMIT_PUSH" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        flip_primary_res.status().is_success(),
+        "flip PRIMARY->READ_ONLY_PULL with remaining writable repo should normalize & succeed: {:?}",
+        flip_primary_res.text().await
+    );
+    let ws_flipped: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pds_flipped = ws_flipped.workspace.process_data_store.unwrap();
+    let api_flipped = pds_flipped
+        .repos
+        .iter()
+        .find(|r| r.repo_id == "api")
+        .unwrap();
+    let extra_flipped = pds_flipped
+        .repos
+        .iter()
+        .find(|r| r.repo_id == "extra")
+        .unwrap();
+    assert_eq!(api_flipped.role, taskflow_proto::DataRepoRole::Dependency);
+    assert_eq!(extra_flipped.role, taskflow_proto::DataRepoRole::Primary);
+    assert_eq!(extra_flipped.base_ref, "main");
 
     let _ = agent_handle
         .shutdown_checked(ShutdownOptions::default())

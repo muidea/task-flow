@@ -7494,6 +7494,7 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
             "{ctrl_url}/internal/v1/workspaces/{}/recovery-context",
             ws.workspace_id
         ))
+        .query(&[("node_id", "node-ctrl-sub")])
         .header("X-TaskFlow-Cluster-Token", cls)
         .send()
         .await

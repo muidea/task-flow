@@ -1398,10 +1398,10 @@ async fn get_workspace(
 async fn create_workspace(
     State(s): State<HttpState>,
     headers: HeaderMap,
-    Json(req): Json<CreateWorkspaceRequest>,
+    Json(mut req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<Workspace>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    validate_process_data_store(req.process_data_store.as_ref())?;
+    validate_process_data_store(req.process_data_store.as_mut())?;
     let idem = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -1440,10 +1440,10 @@ async fn patch_workspace(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(ws_id): Path<String>,
-    Json(req): Json<PatchWorkspaceRequest>,
+    Json(mut req): Json<PatchWorkspaceRequest>,
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    validate_process_data_store(req.process_data_store.as_ref())?;
+    validate_process_data_store(req.process_data_store.as_mut())?;
     let pds_patched = req.process_data_store.is_some();
     let force_remove_dirty = req.force_remove_dirty;
     let metadata_patched = req.name.is_some()
@@ -1720,6 +1720,7 @@ async fn patch_workspace(
         .await;
         let sync_req = SyncDataRepoConfigRequest {
             workspace_id: updated.workspace_id.clone(),
+            work_dir: Some(updated.work_dir.clone()),
             epoch: updated.current_epoch,
             instance_token: updated.instance_token.clone().unwrap_or_default(),
             process_data_store: resolved_pds,
@@ -2299,8 +2300,11 @@ fn format_git_snapshot_notice(
     "当前工作区无在线健康绑定节点，已自动展示 Control Builtin-Git 检查点快照；tmp/ 仅节点在线时可见。".to_string()
 }
 
-fn validate_process_data_store(pds: Option<&ProcessDataStoreConfig>) -> Result<(), AppHttpError> {
+fn validate_process_data_store(
+    pds: Option<&mut ProcessDataStoreConfig>,
+) -> Result<(), AppHttpError> {
     if let Some(cfg) = pds {
+        cfg.normalize_and_derive_roles();
         validate_process_data_store_config(cfg)?;
     }
     Ok(())
@@ -3016,7 +3020,10 @@ async fn get_workspace_git_status(
             workspace_repo: build_control_cache_workspace_git_status(&ws, Some(notice.clone())),
             data_repo: build_control_cache_data_git_status(&ws, Some(notice.clone())),
             layout_mode,
-            data_repos: build_control_cache_data_repos_git_status(&ws, Some(notice)),
+            data_repos: filter_data_repos_by_query_repo(
+                build_control_cache_data_repos_git_status(&ws, Some(notice)),
+                q.repo_id.as_deref(),
+            ),
         }));
     }
 
@@ -3043,9 +3050,14 @@ async fn get_workspace_git_status(
             if !q.scope.includes_data() {
                 live.layout_mode = layout_mode;
                 live.data_repo = build_control_cache_data_git_status(&ws, None);
-                live.data_repos = build_control_cache_data_repos_git_status(&ws, None);
+                live.data_repos = filter_data_repos_by_query_repo(
+                    build_control_cache_data_repos_git_status(&ws, None),
+                    q.repo_id.as_deref(),
+                );
             } else {
                 live.layout_mode = layout_mode;
+                live.data_repos =
+                    filter_data_repos_by_query_repo(live.data_repos, q.repo_id.as_deref());
             }
             Ok(Json(live))
         }
@@ -3056,9 +3068,28 @@ async fn get_workspace_git_status(
             workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
             data_repo: build_control_cache_data_git_status(&ws, Some(msg.clone())),
             layout_mode,
-            data_repos: build_control_cache_data_repos_git_status(&ws, Some(msg)),
+            data_repos: filter_data_repos_by_query_repo(
+                build_control_cache_data_repos_git_status(&ws, Some(msg)),
+                q.repo_id.as_deref(),
+            ),
         })),
     }
+}
+
+fn filter_data_repos_by_query_repo(
+    repos: Vec<NamedRepoGitStatus>,
+    repo_id: Option<&str>,
+) -> Vec<NamedRepoGitStatus> {
+    let Some(rid) = repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    else {
+        return repos;
+    };
+    repos
+        .into_iter()
+        .filter(|r| r.repo_id.eq_ignore_ascii_case(rid))
+        .collect()
 }
 
 fn scope_query_str(scope: WorkspaceFileScope) -> &'static str {
@@ -3801,6 +3832,15 @@ async fn get_workspace_files_search(
         if let Some(hi) = q.hide_ignored {
             query.push(("hide_ignored", hi.to_string()));
         }
+        if q.scope == WorkspaceFileScope::Data
+            && let Some(rid) = q
+                .repo_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            query.push(("repo_id", rid.to_string()));
+        }
         match fetch_agent_json_with_fallback::<WorkspaceFileSearchResponse>(
             &s,
             &n.node.endpoint,
@@ -3952,6 +3992,15 @@ async fn get_workspace_file_content(
             }
             if let Some(mb) = q.max_bytes {
                 query.push(("max_bytes", mb.to_string()));
+            }
+            if q.scope == WorkspaceFileScope::Data
+                && let Some(rid) = q
+                    .repo_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            {
+                query.push(("repo_id", rid.to_string()));
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
                 &s,
@@ -5265,7 +5314,11 @@ async fn post_sync_workspace_delivery_state(
                     writable_dirty = false;
                 }
             }
-            let eff_head = pds_enabled
+            let single_root_writable = pds_enabled
+                && ws.process_data_store.as_ref().is_some_and(|p| {
+                    p.is_multi_repo() || p.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                });
+            let eff_head = single_root_writable
                 .then_some(ws.data_repo_head_sha.as_deref())
                 .flatten();
             let ro_repo_ids = readonly_data_repo_ids(&ws);
@@ -7212,6 +7265,13 @@ async fn create_managed_subsession(
                 ))
                 .into());
             };
+            if found.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "READ_ONLY_PULL repository '{}' cannot be targeted in subsession focus_repos",
+                    found.repo_id
+                ))
+                .into());
+            }
             normalized_focus.push(found.repo_id.clone());
         }
         focus_repos = normalized_focus;
@@ -7234,6 +7294,31 @@ async fn create_managed_subsession(
             Vec::new()
         };
         (non_target, ro)
+    } else if !focus_repos.is_empty() {
+        let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
+            return Err(TaskFlowError::InvalidRequest(
+                "focus_repos requires an enabled process_data_store".to_string(),
+            )
+            .into());
+        };
+        if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+            return Err(TaskFlowError::InvalidRequest(
+                "SINGLE_ROOT READ_ONLY_PULL workspace does not allow focus_repos write targets"
+                    .to_string(),
+            )
+            .into());
+        }
+        if !focus_repos
+            .iter()
+            .all(|rid| rid.eq_ignore_ascii_case("default"))
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "SINGLE_ROOT workspace only allows 'default' in focus_repos".to_string(),
+            )
+            .into());
+        }
+        focus_repos = vec!["default".to_string()];
+        (Vec::new(), Vec::new())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -7809,6 +7894,7 @@ async fn post_normalize_workspace_data_repo_branch(
         .await;
         let sync_req = SyncDataRepoConfigRequest {
             workspace_id: updated.workspace_id.clone(),
+            work_dir: Some(updated.work_dir.clone()),
             epoch: updated.current_epoch,
             instance_token: updated.instance_token.clone().unwrap_or_default(),
             process_data_store: resolved_pds,
@@ -9252,8 +9338,7 @@ async fn get_recovery_context(
 
     let is_assigned_requester = match (q.node_id.as_deref(), ws.assigned_node_id.as_deref()) {
         (Some(req_node), Some(assigned)) => req_node == assigned,
-        (None, Some(_)) => true,
-        (_, None) => false,
+        _ => false,
     };
     let (git_repo_url, git_base_ref, scoped_git_token) = match &ws.git_source {
         GitRepoSource::BuiltinManaged { base_ref } => {
@@ -9336,9 +9421,21 @@ async fn get_recovery_context(
             )
             .await
         } else {
-            ws.process_data_store.clone()
+            ws.process_data_store.clone().map(|mut p| {
+                let keep_opaque_cred = |v: Option<String>| {
+                    v.and_then(|s| {
+                        let t = s.trim();
+                        t.starts_with("cred:").then(|| t.to_string())
+                    })
+                };
+                p.credential_ref = keep_opaque_cred(p.credential_ref);
+                for r in &mut p.repos {
+                    r.credential_ref = keep_opaque_cred(r.credential_ref.take());
+                }
+                p
+            })
         };
-        let resolved_res = if ws.resource_bundle_digest.is_some() {
+        let resolved_res = if is_assigned_requester && ws.resource_bundle_digest.is_some() {
             lease
                 .build_workspace_resources_payload(&ws.workspace_id)
                 .await

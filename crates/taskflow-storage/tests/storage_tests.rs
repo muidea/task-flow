@@ -15004,3 +15004,228 @@ async fn paused_workspace_heartbeat_grace_protects_in_flight_quiesce_then_fences
         vec![ws.workspace_id]
     );
 }
+
+#[tokio::test]
+async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repos_state() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-hdd".into()),
+        name: "HDD Node".into(),
+        endpoint: "http://127.0.0.1:9027".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            data_roots: vec![DataRootInfo {
+                path: "/data/hdd".into(),
+                priority: 1,
+                tags: vec!["hdd".into()],
+                total_mb: 50000,
+                available_mb: 40000,
+                writable: true,
+                mount_point: "/data".into(),
+                active_workspace_count: 0,
+            }],
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    // Missing required storage_tag ("nvme") on explicit assigned_node_id must fail upfront.
+    let mut pds = ProcessDataStoreConfig {
+        enabled: true,
+        layout_mode: DataStoreLayoutMode::MultiSubdir,
+        storage_tags: vec!["nvme".into()],
+        required_disk_mb: 1024,
+        repos: vec![DataRepoConfig {
+            repo_id: "backend".into(),
+            git_repo_url: "https://example.com/backend.git".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    pds.normalize_and_derive_roles();
+
+    let reject_err = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Tag Mismatch WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Verify explicit node PDS check".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-hdd".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: Some(pds.clone()),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            reject_err,
+            TaskFlowError::InsufficientDisk(_) | TaskFlowError::NodeNotSchedulable(_)
+        ),
+        "unexpected error: {reject_err:?}"
+    );
+
+    // Matching tag ("hdd") succeeds and commit_authoritative_state syncs data_repos_snapshot -> workspaces.data_repos_state.
+    pds.storage_tags = vec!["hdd".into()];
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Tag Match WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Verify commit_authoritative_state syncs data_repos_state".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("n-hdd".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: Some(pds),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-hdd".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-hdd"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    // Seed initial runtime dirty/disk metrics via heartbeat so we also confirm preservation.
+    repo.record_heartbeat(
+        "n-hdd",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Active,
+                active_item_id: None,
+                local_context_revision: 1,
+                local_head_sha: None,
+                has_active_execution: false,
+                data_repos_state: vec![DataRepoRuntimeState {
+                    repo_id: "backend".into(),
+                    mount_path: "backend".into(),
+                    branch: Some("master".into()),
+                    head_sha: Some(sha1_hex('1')),
+                    dirty_count: 2,
+                    disk_used_mb: 64,
+                    archive_warning: None,
+                }],
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let new_sha = sha1_hex('9');
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: 1,
+            instance_token: tok,
+            git_branch: format!("ws/{}/epoch-1", ws.workspace_id),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-hdd".into()),
+            commit_reason: CommitReason::PeriodicSafepoint,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            item_error: None,
+            data_repo_branch: Some("main".into()),
+            data_repo_commit_sha: Some(new_sha.clone()),
+            data_repos_snapshot: vec![taskflow_proto::DataRepoAnchor {
+                repo_id: "backend".into(),
+                mount_path: "backend".into(),
+                git_repo_url: "https://example.com/backend.git".into(),
+                branch: "main".into(),
+                head_sha: Some(new_sha.clone()),
+            }],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let ws_after = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after.data_repos_state.len(), 1);
+    assert_eq!(ws_after.data_repos_state[0].repo_id, "backend");
+    assert_eq!(ws_after.data_repos_state[0].branch.as_deref(), Some("main"));
+    assert_eq!(
+        ws_after.data_repos_state[0].head_sha.as_deref(),
+        Some(new_sha.as_str())
+    );
+    assert_eq!(ws_after.data_repos_state[0].dirty_count, 2);
+    assert_eq!(ws_after.data_repos_state[0].disk_used_mb, 64);
+}

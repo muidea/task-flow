@@ -404,12 +404,45 @@ pub fn normalize_and_validate_repo_mount_path(
     }
     for seg in &segs {
         let lower = seg.to_ascii_lowercase();
+        let device_stem = lower.split('.').next().unwrap_or(lower.as_str());
+        let is_win_reserved = matches!(
+            device_stem,
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        );
         if seg.is_empty()
             || *seg == "."
             || *seg == ".."
             || lower == ".git"
             || lower == ".taskflow"
-            || seg.chars().any(|c| (c as u32) < 0x20 || c == '\x7f')
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_win_reserved
+            || seg.chars().any(|c| {
+                (c as u32) < 0x20
+                    || c == '\x7f'
+                    || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
         {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "{field_prefix}.mount_path contains invalid or reserved segment '{seg}'"
@@ -432,7 +465,12 @@ pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskF
             ));
         }
         validate_git_repo_url_str(&cfg.git_repo_url, "process_data_store")?;
-        validate_git_ref_name(&cfg.base_ref, "process_data_store.base_ref")?;
+        let clean_base = validate_git_ref_name(&cfg.base_ref, "process_data_store.base_ref")?;
+        if clean_base.to_ascii_lowercase().starts_with("taskflow/") {
+            return Err(TaskFlowError::InvalidRequest(
+                "process_data_store.base_ref cannot use reserved 'taskflow/' prefix (configure a mainline branch)".to_string(),
+            ));
+        }
         if let Some(wb) = cfg
             .work_branch
             .as_deref()
@@ -491,7 +529,12 @@ pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskF
         if repo.enabled || !repo.git_repo_url.trim().is_empty() {
             validate_git_repo_url_str(&repo.git_repo_url, &prefix)?;
         }
-        validate_git_ref_name(&repo.base_ref, &format!("{prefix}.base_ref"))?;
+        let clean_base = validate_git_ref_name(&repo.base_ref, &format!("{prefix}.base_ref"))?;
+        if clean_base.to_ascii_lowercase().starts_with("taskflow/") {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{prefix}.base_ref cannot use reserved 'taskflow/' prefix (configure a mainline branch)"
+            )));
+        }
         if let Some(wb) = repo
             .work_branch
             .as_deref()
@@ -2569,5 +2612,62 @@ mod tests {
         assert!(portfolio.credential_ref.is_none());
         assert_eq!(portfolio.configured_branch(), Some("master"));
         assert!(validate_process_data_store_config(&portfolio).is_ok());
+
+        // B-P2-1: Windows illegal characters / trailing dot or space / reserved device names in mount_path
+        for bad_win in [
+            "svc:api",
+            "svc*api",
+            "svc?api",
+            "svc\"api",
+            "svc<api",
+            "svc>api",
+            "svc|api",
+            "svc.",
+            "svc /api",
+            "CON",
+            "prn",
+            "aux",
+            "nul.txt",
+            "services/COM1",
+            "lpt9.yaml",
+        ] {
+            let mut bad = mixed.clone();
+            bad.repos.push(DataRepoConfig {
+                repo_id: "winbad".into(),
+                mount_path: bad_win.into(),
+                git_repo_url: "https://github.com/acme/winbad.git".into(),
+                ..Default::default()
+            });
+            assert!(
+                validate_process_data_store_config(&bad).is_err(),
+                "expected error for cross-platform bad mount_path={bad_win}"
+            );
+        }
+        // Valid similar names (e.g. console, my.service) remain allowed
+        let mut good_win = mixed.clone();
+        good_win.repos.push(DataRepoConfig {
+            repo_id: "console-ui".into(),
+            mount_path: "services/console.app".into(),
+            git_repo_url: "https://github.com/acme/console.git".into(),
+            ..Default::default()
+        });
+        assert!(validate_process_data_store_config(&good_win).is_ok());
+
+        // B-P2-1: Both SINGLE_ROOT and MULTI_SUBDIR forbid reserved taskflow/ base_ref while preserving legacy work_branch compatibility
+        let mut bad_base = mixed.clone();
+        bad_base.repos[0].base_ref = "taskflow/feat-1".into();
+        assert!(validate_process_data_store_config(&bad_base).is_err());
+
+        let mut legacy_wb = mixed.clone();
+        legacy_wb.repos[0].work_branch = Some("taskflow/legacy-1".into());
+        assert!(validate_process_data_store_config(&legacy_wb).is_ok());
+
+        let single_bad_base = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "https://github.com/org/repo.git".into(),
+            base_ref: "taskflow/feat-1".into(),
+            ..Default::default()
+        };
+        assert!(validate_process_data_store_config(&single_bad_base).is_err());
     }
 }
