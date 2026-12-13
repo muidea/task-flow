@@ -276,6 +276,8 @@ impl AcpProcessClient {
         } else {
             for key in [
                 "TASKFLOW_DATA_DIR",
+                "TASKFLOW_DATA_LAYOUT",
+                "TASKFLOW_DATA_REPOS_FILE",
                 "TASKFLOW_DATA_REPO_URL",
                 "TASKFLOW_DATA_BRANCH",
                 "TASKFLOW_RESOURCES_FILE",
@@ -1378,7 +1380,7 @@ async fn handle_server_request(
                     "writing to '.taskflow' control metadata is not permitted".to_string(),
                 ));
             }
-            if clean_lower == ".git" || clean_lower.starts_with(".git/") {
+            if clean_lower.split('/').any(|s| s == ".git") {
                 return Err((
                     -32001,
                     "writing to '.git' directory is not permitted".to_string(),
@@ -1499,6 +1501,8 @@ async fn handle_server_request(
                 .kill_on_drop(true);
             for key in [
                 "TASKFLOW_DATA_DIR",
+                "TASKFLOW_DATA_LAYOUT",
+                "TASKFLOW_DATA_REPOS_FILE",
                 "TASKFLOW_DATA_REPO_URL",
                 "TASKFLOW_DATA_BRANCH",
                 "TASKFLOW_RESOURCES_FILE",
@@ -2334,5 +2338,43 @@ mod tests {
             meta.thought_level_config_id.as_deref(),
             Some("reasoning_effort")
         );
+    }
+
+    #[tokio::test]
+    async fn acp_write_blocks_nested_subrepo_git_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let data_dir = tmp.path().join("workdata");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("services/api/.git")).unwrap();
+
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert(
+            "TASKFLOW_DATA_DIR".to_string(),
+            data_dir.to_string_lossy().to_string(),
+        );
+        let bridge_slot: super::BridgeSlot = Arc::new(tokio::sync::RwLock::new(None));
+        let terminals: super::TerminalMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let redactor: super::SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::default(),
+        )));
+
+        let nested_git = data_dir
+            .join("services/api/.git/config")
+            .to_string_lossy()
+            .to_string();
+        let err = super::handle_server_request(
+            "fs/write_text_file",
+            &json!({ "path": nested_git, "content": "[core]\n" }),
+            &ws_dir,
+            &ws_env,
+            &bridge_slot,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, -32001);
+        assert!(err.1.contains(".git"), "unexpected error: {}", err.1);
     }
 }

@@ -231,6 +231,27 @@ pub enum WorkspaceRetentionPolicy {
     },
 }
 
+/// Storage layout mode for Process Data Store (`$TASKFLOW_DATA_DIR`), immutable once enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DataStoreLayoutMode {
+    /// Legacy-compatible single external Git repo directly at `$TASKFLOW_DATA_DIR`.
+    #[default]
+    SingleRoot,
+    /// Polyrepo portfolio container with each repo mounted under `$TASKFLOW_DATA_DIR/<mount_path>/`.
+    MultiSubdir,
+}
+
+/// Logical role of a repository within a multi-repo Process Data Store container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DataRepoRole {
+    Primary,
+    #[default]
+    Component,
+    Dependency,
+}
+
 /// Authoritative Git repository source (Control builtin pure-Rust Git by default, optional external repo).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -242,12 +263,22 @@ pub enum DataRepoSyncPolicy {
     RequireCleanAndPush,
     /// Never auto-commit/push; target node recovers from latest remote branch HEAD.
     ManualPushOnly,
+    /// Read-only reference repository: pull/refresh allowed; commit, push, and migration quiesce-blocking disabled.
+    ReadOnlyPull,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ProcessDataStoreConfig {
+fn default_true_flag_model() -> bool {
+    true
+}
+
+/// Single repository configuration inside a `MULTI_SUBDIR` Process Data Store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataRepoConfig {
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     #[serde(default)]
-    pub enabled: bool,
+    pub mount_path: String,
     #[serde(default)]
     pub git_repo_url: String,
     #[serde(default = "default_base_ref")]
@@ -261,14 +292,31 @@ pub struct ProcessDataStoreConfig {
     #[serde(default)]
     pub clone_depth: Option<u32>,
     #[serde(default)]
-    pub required_disk_mb: u64,
-    #[serde(default)]
-    pub storage_tags: Vec<String>,
+    pub role: DataRepoRole,
+    #[serde(default = "default_true_flag_model")]
+    pub enabled: bool,
 }
 
-impl ProcessDataStoreConfig {
-    /// Configured Git branch ignoring enabled flag: explicit `work_branch` if non-empty,
-    /// else `base_ref` if non-empty.
+impl Default for DataRepoConfig {
+    fn default() -> Self {
+        Self {
+            repo_id: String::new(),
+            display_name: None,
+            mount_path: String::new(),
+            git_repo_url: String::new(),
+            base_ref: default_base_ref(),
+            work_branch: None,
+            credential_ref: None,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            clone_depth: None,
+            role: DataRepoRole::Component,
+            enabled: true,
+        }
+    }
+}
+
+impl DataRepoConfig {
+    /// Configured Git branch ignoring enabled flag: explicit `work_branch` if non-empty, else `base_ref`.
     pub fn configured_branch(&self) -> Option<&str> {
         self.work_branch
             .as_deref()
@@ -287,6 +335,241 @@ impl ProcessDataStoreConfig {
         }
         Some(self.configured_branch().unwrap_or("main").to_string())
     }
+
+    /// Normalized relative mount directory (`mount_path` if non-empty, else `repo_id`).
+    pub fn effective_mount_path(&self) -> String {
+        let raw = self.mount_path.trim();
+        let chosen = if raw.is_empty() {
+            self.repo_id.trim()
+        } else {
+            raw
+        };
+        chosen
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string()
+    }
+
+    /// Materializes a scoped single-repo `ProcessDataStoreConfig` carrying ONLY this repo's credential & remote config.
+    pub fn to_single_root_view(
+        &self,
+        required_disk_mb: u64,
+        storage_tags: &[String],
+    ) -> ProcessDataStoreConfig {
+        ProcessDataStoreConfig {
+            enabled: self.enabled,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            git_repo_url: self.git_repo_url.clone(),
+            base_ref: if self.base_ref.trim().is_empty() {
+                default_base_ref()
+            } else {
+                self.base_ref.clone()
+            },
+            work_branch: self.work_branch.clone(),
+            credential_ref: self.credential_ref.clone(),
+            sync_policy: self.sync_policy,
+            clone_depth: self.clone_depth,
+            repos: Vec::new(),
+            required_disk_mb,
+            storage_tags: storage_tags.to_vec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcessDataStoreConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub layout_mode: DataStoreLayoutMode,
+    #[serde(default)]
+    pub git_repo_url: String,
+    #[serde(default = "default_base_ref")]
+    pub base_ref: String,
+    #[serde(default)]
+    pub work_branch: Option<String>,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub sync_policy: DataRepoSyncPolicy,
+    #[serde(default)]
+    pub clone_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<DataRepoConfig>,
+    #[serde(default)]
+    pub required_disk_mb: u64,
+    #[serde(default)]
+    pub storage_tags: Vec<String>,
+}
+
+impl ProcessDataStoreConfig {
+    pub fn is_multi_repo(&self) -> bool {
+        self.layout_mode == DataStoreLayoutMode::MultiSubdir
+    }
+
+    /// Configured Git branch ignoring enabled flag: for `SingleRoot` reads top-level fields;
+    /// for `MultiSubdir` returns primary or first enabled repo's branch for legacy summary compatibility.
+    pub fn configured_branch(&self) -> Option<&str> {
+        if self.is_multi_repo() {
+            return self
+                .repos
+                .iter()
+                .filter(|r| r.enabled)
+                .find(|r| r.role == DataRepoRole::Primary)
+                .or_else(|| self.repos.iter().find(|r| r.enabled))
+                .or_else(|| self.repos.first())
+                .and_then(|r| r.configured_branch());
+        }
+        self.work_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let b = self.base_ref.trim();
+                (!b.is_empty()).then_some(b)
+            })
+    }
+
+    /// Effective Git branch when enabled (`configured_branch()` or `"main"`).
+    pub fn effective_branch(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        Some(self.configured_branch().unwrap_or("main").to_string())
+    }
+
+    /// Unified read-only repository list across both `SingleRoot` and `MultiSubdir`.
+    pub fn effective_repos(&self) -> Vec<DataRepoConfig> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        if !self.is_multi_repo() {
+            return vec![DataRepoConfig {
+                repo_id: "default".to_string(),
+                display_name: None,
+                mount_path: ".".to_string(),
+                git_repo_url: self.git_repo_url.clone(),
+                base_ref: if self.base_ref.trim().is_empty() {
+                    default_base_ref()
+                } else {
+                    self.base_ref.clone()
+                },
+                work_branch: self.work_branch.clone(),
+                credential_ref: self.credential_ref.clone(),
+                sync_policy: self.sync_policy,
+                clone_depth: self.clone_depth,
+                role: if self.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    DataRepoRole::Dependency
+                } else {
+                    DataRepoRole::Primary
+                },
+                enabled: true,
+            }];
+        }
+        let mut out: Vec<DataRepoConfig> = self
+            .repos
+            .iter()
+            .filter(|r| r.enabled)
+            .cloned()
+            .map(|mut r| {
+                r.mount_path = r.effective_mount_path();
+                if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    r.role = DataRepoRole::Dependency;
+                }
+                r
+            })
+            .collect();
+        if !out.iter().any(|r| r.role == DataRepoRole::Primary)
+            && let Some(first_writable) = out
+                .iter_mut()
+                .find(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+        {
+            first_writable.role = DataRepoRole::Primary;
+        }
+        out
+    }
+
+    /// Clears top-level and all per-repo `credential_ref` fields before writing runtime state files.
+    pub fn strip_credentials_for_storage(&mut self) {
+        self.credential_ref = None;
+        for r in &mut self.repos {
+            r.credential_ref = None;
+        }
+    }
+
+    /// Trims strings, defaults blank `mount_path`/`base_ref`, and derives automatic `role` assignments.
+    pub fn normalize_and_derive_roles(&mut self) {
+        if !self.is_multi_repo() {
+            self.git_repo_url = self.git_repo_url.trim().to_string();
+            let b = self.base_ref.trim();
+            self.base_ref = if b.is_empty() {
+                default_base_ref()
+            } else {
+                b.to_string()
+            };
+            self.work_branch = self
+                .work_branch
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            self.credential_ref = self
+                .credential_ref
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return;
+        }
+        self.git_repo_url = self.git_repo_url.trim().to_string();
+        self.work_branch = None;
+        let inherited_cred = self
+            .credential_ref
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let has_explicit_primary = self
+            .repos
+            .iter()
+            .any(|r| r.enabled && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull && r.role == DataRepoRole::Primary);
+        let mut promoted_primary = false;
+        for r in &mut self.repos {
+            r.repo_id = r.repo_id.trim().to_string();
+            r.display_name = r
+                .display_name
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            r.mount_path = if r.mount_path.trim().is_empty() {
+                r.repo_id.clone()
+            } else {
+                r.mount_path.trim().to_string()
+            };
+            r.git_repo_url = r.git_repo_url.trim().to_string();
+            let b = r.base_ref.trim();
+            r.base_ref = if b.is_empty() {
+                default_base_ref()
+            } else {
+                b.to_string()
+            };
+            r.work_branch = r
+                .work_branch
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            r.credential_ref = r
+                .credential_ref
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| inherited_cred.clone());
+            if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                r.role = DataRepoRole::Dependency;
+            } else if r.enabled && !has_explicit_primary && !promoted_primary {
+                r.role = DataRepoRole::Primary;
+                promoted_primary = true;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -295,6 +578,51 @@ pub struct ProcessDataAnchor {
     pub data_repo_branch: String,
     #[serde(default)]
     pub data_repo_head_sha: Option<String>,
+}
+
+/// Multi-repo anchor entry persisted in `.taskflow/context.json` and checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DataRepoAnchor {
+    pub repo_id: String,
+    pub mount_path: String,
+    pub git_repo_url: String,
+    pub branch: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+}
+
+/// Per-repo runtime state persisted on Workspaces and reported by Agent heartbeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DataRepoRuntimeState {
+    pub repo_id: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub dirty_count: u32,
+    #[serde(default)]
+    pub disk_used_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_warning: Option<String>,
+}
+
+/// Per-repo sealed commit reference stored on `MigrationOrder` during node migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SealedDataRepoRef {
+    pub repo_id: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub sync_policy: DataRepoSyncPolicy,
+    #[serde(default)]
+    pub auto_committed: bool,
+    #[serde(default)]
+    pub skipped_read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,6 +884,8 @@ pub struct FeatureContextEntry {
     pub weight: u8,
     #[serde(default)]
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_ids: Vec<String>,
 }
 
 impl Default for FeatureContextEntry {
@@ -567,6 +897,7 @@ impl Default for FeatureContextEntry {
             test_commands: Vec::new(),
             weight: default_feature_weight(),
             locked: false,
+            repo_ids: Vec::new(),
         }
     }
 }
@@ -636,6 +967,8 @@ pub struct TurnHarvestDeliverables {
     pub workspace_docs: Vec<String>,
     #[serde(default)]
     pub data_repo_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_repo_commits: BTreeMap<String, String>,
     #[serde(default)]
     pub release_tag: Option<String>,
 }
@@ -997,6 +1330,8 @@ pub struct Workspace {
     pub data_repo_dirty_count: u32,
     #[serde(default)]
     pub data_disk_used_mb: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos_state: Vec<DataRepoRuntimeState>,
     #[serde(default)]
     pub node_synced_commit_sha: Option<String>,
     #[serde(default)]
@@ -1489,6 +1824,8 @@ pub struct WorkspaceContextFile {
     pub retained_files_hashes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_data_anchor: Option<ProcessDataAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_data_anchors: Vec<DataRepoAnchor>,
     pub updated_at: String,
 }
 
@@ -1630,6 +1967,8 @@ pub struct AuthoritativeWorkspaceState {
     pub data_repo_branch: Option<String>,
     #[serde(default)]
     pub data_repo_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos_snapshot: Vec<DataRepoAnchor>,
     pub committed_at: String,
 }
 
@@ -1651,6 +1990,8 @@ pub struct MigrationOrder {
     pub sealed_data_branch: Option<String>,
     #[serde(default)]
     pub sealed_data_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed_data_repos: Vec<SealedDataRepoRef>,
     pub phase: MigrationPhase,
     pub operator: String,
     pub reason: String,
@@ -1680,6 +2021,8 @@ pub struct HostedWorkspaceReport {
     pub data_repo_dirty_count: u32,
     #[serde(default)]
     pub data_disk_used_mb: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos_state: Vec<DataRepoRuntimeState>,
     #[serde(default)]
     pub synced_commit_sha: Option<String>,
     #[serde(default)]

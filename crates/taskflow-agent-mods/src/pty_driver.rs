@@ -917,6 +917,8 @@ fn build_pty_command(
     cmd.cwd(cwd);
     for key in [
         "TASKFLOW_DATA_DIR",
+        "TASKFLOW_DATA_LAYOUT",
+        "TASKFLOW_DATA_REPOS_FILE",
         "TASKFLOW_DATA_REPO_URL",
         "TASKFLOW_DATA_BRANCH",
         "TASKFLOW_RESOURCES_FILE",
@@ -952,6 +954,8 @@ pub fn build_tokio_shell_command(
     cmd.current_dir(cwd);
     for key in [
         "TASKFLOW_DATA_DIR",
+        "TASKFLOW_DATA_LAYOUT",
+        "TASKFLOW_DATA_REPOS_FILE",
         "TASKFLOW_DATA_REPO_URL",
         "TASKFLOW_DATA_BRANCH",
         "TASKFLOW_RESOURCES_FILE",

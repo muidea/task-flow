@@ -49,14 +49,15 @@ use taskflow_proto::{
     CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, CreateNodeRequest,
     CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
     CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
-    DataRepoStatusSummary, DeleteSharedResourceResponse, DeleteWorkspaceFileQuery,
-    DispatchWorkspaceFilesRequest, ExecuteWorkspaceItemRequest, GcWorkspaceRequest,
-    GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource, HarvestAuditCheckItem,
-    HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot, HostingMode,
-    ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
-    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
-    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
+    DataRepoRuntimeState, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
+    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
+    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
+    GitRepoSource, GitStatusSource, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
+    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
+    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NamedDataRepoStatusSummary,
+    NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
     PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
     PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
@@ -1443,6 +1444,7 @@ async fn patch_workspace(
     check_admin_auth(&s, &headers)?;
     validate_process_data_store(req.process_data_store.as_ref())?;
     let pds_patched = req.process_data_store.is_some();
+    let force_remove_dirty = req.force_remove_dirty;
     let metadata_patched = req.name.is_some()
         || req.common_goal.is_some()
         || req.retention_policy.is_some()
@@ -1455,6 +1457,128 @@ async fn patch_workspace(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let prev_ws = lease.get_workspace(&ws_id).await?;
+    let removed_repos: Vec<(String, String)> = if let (Some(prev_pds), Some(next_pds)) = (
+        prev_ws.process_data_store.as_ref(),
+        req.process_data_store.as_ref(),
+    ) && prev_pds.enabled
+        && next_pds.enabled
+        && prev_pds.layout_mode == DataStoreLayoutMode::MultiSubdir
+        && next_pds.layout_mode == DataStoreLayoutMode::MultiSubdir
+    {
+        prev_pds
+            .effective_repos()
+            .into_iter()
+            .filter(|pr| {
+                !next_pds
+                    .repos
+                    .iter()
+                    .any(|nr| nr.repo_id.eq_ignore_ascii_case(&pr.repo_id))
+            })
+            .map(|pr| (pr.repo_id.clone(), pr.effective_mount_path()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let topology_changed = !removed_repos.is_empty()
+        || req
+            .process_data_store
+            .as_ref()
+            .zip(prev_ws.process_data_store.as_ref())
+            .is_some_and(|(next, prev)| next.repos.len() != prev.repos.len());
+
+    let layout_immutable_violation = prev_ws
+        .process_data_store
+        .as_ref()
+        .is_some_and(|p| p.enabled)
+        && req
+            .process_data_store
+            .as_ref()
+            .is_some_and(|n| !n.enabled || n.layout_mode != prev_ws.process_data_store.as_ref().map(|p| p.layout_mode).unwrap_or_default());
+    let topology_active_locked = matches!(
+        prev_ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
+    );
+
+    // Enforce C3 dirty/unpushed removal guard before persisting topology removal on hosted workspaces.
+    if !removed_repos.is_empty()
+        && !force_remove_dirty
+        && !layout_immutable_violation
+        && !topology_active_locked
+        && prev_ws.status != WorkspaceStatus::Unbound
+        && prev_ws.current_epoch > 0
+        && let Some(ref node_id) = prev_ws.assigned_node_id
+    {
+        let node = lease.get_node(node_id).await.ok().filter(|n| {
+            n.node.admin_status == NodeAdminStatus::Online
+                && n.node.health_status == NodeHealthStatus::Healthy
+                && !n.node.endpoint.trim().is_empty()
+                && !n.node.endpoint.starts_with("sim://")
+        });
+        let Some(n) = node else {
+            let ids: Vec<&str> = removed_repos.iter().map(|(id, _)| id.as_str()).collect();
+            return Err(TaskFlowError::Conflict(format!(
+                "DIRTY_REPO_REMOVAL_GUARD: 承载节点离线或不可达，无法核对待移除子仓库 [{}] 的未提交或未推送变更；请节点在线后再试或传入 force_remove_dirty=true 强制移除",
+                ids.join(", ")
+            ))
+            .into());
+        };
+        let live = fetch_live_workspace_git_status(
+            &s.repo_handle,
+            &s.git_handle,
+            &s.stream_http,
+            &s.cluster_token,
+            s.control_advertise_url.as_deref(),
+            &prev_ws,
+            &n,
+            &WorkspaceGitStatusQuery {
+                refresh_remote: false,
+                scope: taskflow_proto::GitStatusScopeFilter::Data,
+                force: true,
+                include_diff_stat: false,
+                ..Default::default()
+            },
+            Duration::from_secs(8),
+        )
+        .await
+        .map_err(|err| {
+            TaskFlowError::Conflict(format!(
+                "DIRTY_REPO_REMOVAL_GUARD: 核对节点数据目录状态失败 ({err})，请重试或传入 force_remove_dirty=true 强制移除"
+            ))
+        })?;
+        let dirty_ids: Vec<String> = removed_repos
+            .iter()
+            .filter_map(|(rid, _)| {
+                let nr = live
+                    .data_repos
+                    .iter()
+                    .find(|x| x.repo_id.eq_ignore_ascii_case(rid));
+                match nr {
+                    Some(x)
+                        if x.status.dirty_count > 0
+                            || x.status.has_uncommitted_changes
+                            || x.status.ahead_count.unwrap_or(0) > 0 =>
+                    {
+                        Some(format!(
+                            "{}(dirty={}, ahead={})",
+                            x.repo_id,
+                            x.status.dirty_count,
+                            x.status.ahead_count.unwrap_or(0)
+                        ))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if !dirty_ids.is_empty() {
+            return Err(TaskFlowError::Conflict(format!(
+                "DIRTY_REPO_REMOVAL_GUARD: 以下待移除子仓库存在未提交或未推送变更：{}；请先提交推送或确认传入 force_remove_dirty=true 强制移除",
+                dirty_ids.join(", ")
+            ))
+            .into());
+        }
+    }
+
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
     let online_node_ep = if (pds_patched || metadata_patched)
         && updated.status != WorkspaceStatus::Unbound
@@ -1483,26 +1607,30 @@ async fn patch_workspace(
             epoch: updated.current_epoch,
             instance_token: updated.instance_token.clone().unwrap_or_default(),
             process_data_store: resolved_pds,
+            force_remove_dirty,
+            removed_repo_mounts: removed_repos,
         };
         let url_path = format!(
             "/agent/v1/workspaces/{}/data-repo/config",
             updated.workspace_id
         );
         if let Ok(resp) = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(if topology_changed { 30 } else { 5 }))
             .json(&sync_req)
             .send()
             .await
             && resp.status().is_success()
             && let Ok(parsed) = resp.json::<SyncDataRepoConfigResponse>().await
             && lease
-                .update_workspace_data_repo_state(
+                .update_workspace_data_repos_state(
                     &updated.workspace_id,
                     None,
                     parsed.data_repo_branch.as_deref(),
                     parsed.data_repo_head_sha.as_deref(),
                     parsed.data_repo_dirty_count,
                     updated.data_disk_used_mb,
+                    (!parsed.data_repos_state.is_empty())
+                        .then_some(parsed.data_repos_state.as_slice()),
                 )
                 .await
                 .is_ok()
@@ -2038,10 +2166,52 @@ fn agent_files_post_with(
     b
 }
 
+fn primary_repo_of(pds: &ProcessDataStoreConfig) -> Option<taskflow_proto::DataRepoConfig> {
+    let repos = pds.effective_repos();
+    repos
+        .iter()
+        .find(|r| r.role == taskflow_proto::DataRepoRole::Primary)
+        .cloned()
+        .or_else(|| repos.into_iter().next())
+}
+
 fn build_db_data_repo_summary(ws: &Workspace) -> Option<DataRepoStatusSummary> {
     let pds = ws.process_data_store.as_ref()?;
     if !pds.enabled {
         return None;
+    }
+    if pds.is_multi_repo()
+        && let Some(primary) = primary_repo_of(pds)
+    {
+        let st = ws
+            .data_repos_state
+            .iter()
+            .find(|s| s.repo_id.eq_ignore_ascii_case(&primary.repo_id));
+        let branch = st
+            .and_then(|s| s.branch.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ws.data_repo_branch.clone().filter(|s| !s.trim().is_empty()))
+            .or_else(|| primary.effective_branch())
+            .unwrap_or_else(|| "main".to_string());
+        return Some(DataRepoStatusSummary {
+            enabled: true,
+            git_repo_url: primary.git_repo_url.clone(),
+            branch,
+            head_sha: st
+                .and_then(|s| s.head_sha.clone())
+                .or_else(|| ws.data_repo_head_sha.clone()),
+            dirty_count: ws.data_repo_dirty_count,
+            disk_used_mb: ws.data_disk_used_mb,
+            active_data_dir: ws.active_data_dir.clone(),
+            sync_policy: primary.sync_policy,
+            required_disk_mb: pds.required_disk_mb,
+            has_remote: Some(!primary.git_repo_url.trim().is_empty()),
+            remote_ref: None,
+            remote_sha: None,
+            sync_state: Some(GitRemoteSyncState::Unknown),
+            ahead_count: None,
+            behind_count: None,
+        });
     }
     let branch = ws
         .data_repo_branch
@@ -2068,21 +2238,98 @@ fn build_db_data_repo_summary(ws: &Workspace) -> Option<DataRepoStatusSummary> {
     })
 }
 
+fn build_db_data_repo_summaries(ws: &Workspace) -> Vec<NamedDataRepoStatusSummary> {
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled && p.is_multi_repo())
+    else {
+        return Vec::new();
+    };
+    pds.effective_repos()
+        .into_iter()
+        .map(|r| {
+            let st = ws
+                .data_repos_state
+                .iter()
+                .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
+            let branch = st
+                .and_then(|s| s.branch.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| r.effective_branch())
+                .unwrap_or_else(|| "main".to_string());
+            NamedDataRepoStatusSummary {
+                repo_id: r.repo_id.clone(),
+                display_name: r.display_name.clone(),
+                mount_path: r.effective_mount_path(),
+                role: r.role,
+                enabled: r.enabled,
+                summary: DataRepoStatusSummary {
+                    enabled: r.enabled,
+                    git_repo_url: sanitize_git_url_for_display(&r.git_repo_url),
+                    branch,
+                    head_sha: st.and_then(|s| s.head_sha.clone()),
+                    dirty_count: st.map(|s| s.dirty_count).unwrap_or(0),
+                    disk_used_mb: st.map(|s| s.disk_used_mb).unwrap_or(0),
+                    active_data_dir: ws.active_data_dir.clone(),
+                    sync_policy: r.sync_policy,
+                    required_disk_mb: pds.required_disk_mb,
+                    has_remote: Some(!r.git_repo_url.trim().is_empty()),
+                    remote_ref: None,
+                    remote_sha: None,
+                    sync_state: Some(GitRemoteSyncState::Unknown),
+                    ahead_count: None,
+                    behind_count: None,
+                },
+            }
+        })
+        .collect()
+}
+
 fn enrich_data_repo_summary(live: &mut Option<DataRepoStatusSummary>, ws: &Workspace) {
     let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
         return;
     };
     if let Some(summary) = live.as_mut() {
         if summary.git_repo_url.trim().is_empty() {
-            summary.git_repo_url = pds.git_repo_url.clone();
+            summary.git_repo_url = primary_repo_of(pds)
+                .map(|r| r.git_repo_url)
+                .unwrap_or_else(|| pds.git_repo_url.clone());
         }
         if summary.disk_used_mb == 0 && ws.data_disk_used_mb > 0 {
             summary.disk_used_mb = ws.data_disk_used_mb;
         }
-        summary.sync_policy = pds.sync_policy;
+        summary.sync_policy = primary_repo_of(pds)
+            .map(|r| r.sync_policy)
+            .unwrap_or(pds.sync_policy);
         summary.required_disk_mb = pds.required_disk_mb;
     } else {
         *live = build_db_data_repo_summary(ws);
+    }
+}
+
+fn enrich_data_repo_summaries(live: &mut Vec<NamedDataRepoStatusSummary>, ws: &Workspace) {
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled && p.is_multi_repo())
+    else {
+        return;
+    };
+    if live.is_empty() {
+        *live = build_db_data_repo_summaries(ws);
+        return;
+    }
+    let repos = pds.effective_repos();
+    for item in live.iter_mut() {
+        if let Some(cfg) = repos
+            .iter()
+            .find(|r| r.repo_id.eq_ignore_ascii_case(&item.repo_id))
+        {
+            if item.summary.git_repo_url.trim().is_empty() {
+                item.summary.git_repo_url = sanitize_git_url_for_display(&cfg.git_repo_url);
+            }
+            item.summary.sync_policy = cfg.sync_policy;
+            item.summary.required_disk_mb = pds.required_disk_mb;
+            item.role = cfg.role;
+            if item.display_name.is_none() {
+                item.display_name = cfg.display_name.clone();
+            }
+        }
     }
 }
 
@@ -2145,6 +2392,53 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
     let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
         return RepoGitStatus::disabled(GitRepoScope::Data);
     };
+    if pds.is_multi_repo()
+        && let Some(primary) = primary_repo_of(pds)
+    {
+        let st = ws
+            .data_repos_state
+            .iter()
+            .find(|s| s.repo_id.eq_ignore_ascii_case(&primary.repo_id));
+        let branch = st
+            .and_then(|s| s.branch.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ws.data_repo_branch.clone().filter(|s| !s.trim().is_empty()))
+            .or_else(|| primary.effective_branch());
+        let head_sha = st
+            .and_then(|s| s.head_sha.clone())
+            .or_else(|| ws.data_repo_head_sha.clone());
+        let has_remote = !primary.git_repo_url.trim().is_empty();
+        return RepoGitStatus {
+            scope: GitRepoScope::Data,
+            enabled: true,
+            is_git_repo: head_sha.is_some() || ws.active_data_dir.is_some(),
+            source: GitStatusSource::ControlCache,
+            local_path: ws.active_data_dir.clone(),
+            branch,
+            detached_head: false,
+            head_sha,
+            has_uncommitted_changes: ws.data_repo_dirty_count > 0,
+            dirty_count: ws.data_repo_dirty_count,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflicted_count: 0,
+            filtered_runtime_count: 0,
+            dirty_sample: Vec::new(),
+            has_remote,
+            remote_name: has_remote.then(|| "origin".to_string()),
+            remote_url: has_remote.then(|| sanitize_git_url_for_display(&primary.git_repo_url)),
+            remote_ref: None,
+            remote_sha: None,
+            sync_state: GitRemoteSyncState::Unknown,
+            ahead_count: None,
+            behind_count: None,
+            remote_checked_live: false,
+            remote_checked_at: None,
+            diff_stat_summary: None,
+            error,
+        };
+    }
     let branch = ws
         .data_repo_branch
         .clone()
@@ -2181,6 +2475,81 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
         diff_stat_summary: None,
         error,
     }
+}
+
+fn build_control_cache_data_repos_git_status(
+    ws: &Workspace,
+    error: Option<String>,
+) -> Vec<NamedRepoGitStatus> {
+    let Some(pds) = ws
+        .process_data_store
+        .as_ref()
+        .filter(|p| p.enabled && p.is_multi_repo())
+    else {
+        return Vec::new();
+    };
+    pds.effective_repos()
+        .into_iter()
+        .map(|r| {
+            let st = ws
+                .data_repos_state
+                .iter()
+                .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
+            let mount_path = r.effective_mount_path();
+            let branch = st
+                .and_then(|s| s.branch.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| r.effective_branch());
+            let head_sha = st.and_then(|s| s.head_sha.clone());
+            let dirty_count = st.map(|s| s.dirty_count).unwrap_or(0);
+            let has_remote = !r.git_repo_url.trim().is_empty();
+            let local_path = ws.active_data_dir.as_deref().map(|base| {
+                format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    mount_path.trim_start_matches('/')
+                )
+            });
+            NamedRepoGitStatus {
+                repo_id: r.repo_id.clone(),
+                display_name: r.display_name.clone(),
+                mount_path,
+                role: r.role,
+                sync_policy: r.sync_policy,
+                enabled: r.enabled,
+                status: RepoGitStatus {
+                    scope: GitRepoScope::Data,
+                    enabled: r.enabled,
+                    is_git_repo: head_sha.is_some() || ws.active_data_dir.is_some(),
+                    source: GitStatusSource::ControlCache,
+                    local_path,
+                    branch,
+                    detached_head: false,
+                    head_sha,
+                    has_uncommitted_changes: dirty_count > 0,
+                    dirty_count,
+                    staged_count: 0,
+                    unstaged_count: 0,
+                    untracked_count: 0,
+                    conflicted_count: 0,
+                    filtered_runtime_count: 0,
+                    dirty_sample: Vec::new(),
+                    has_remote,
+                    remote_name: has_remote.then(|| "origin".to_string()),
+                    remote_url: has_remote.then(|| sanitize_git_url_for_display(&r.git_repo_url)),
+                    remote_ref: None,
+                    remote_sha: None,
+                    sync_state: GitRemoteSyncState::Unknown,
+                    ahead_count: None,
+                    behind_count: None,
+                    remote_checked_live: false,
+                    remote_checked_at: None,
+                    diff_stat_summary: None,
+                    error: error.clone(),
+                },
+            }
+        })
+        .collect()
 }
 
 async fn cross_check_builtin_workspace_git_status(
@@ -2341,16 +2710,23 @@ pub(crate) async fn fetch_live_workspace_git_status(
         } else {
             ws.process_data_store.clone().map(|mut p| {
                 p.credential_ref = None;
+                for r in &mut p.repos {
+                    r.credential_ref = None;
+                }
                 p
             })
         }
     } else {
         ws.process_data_store.clone().map(|mut p| {
             p.credential_ref = None;
+            for r in &mut p.repos {
+                r.credential_ref = None;
+            }
             p
         })
     };
 
+    let parsed_data_base_shas = parse_data_base_shas_query(q.data_base_shas.as_deref());
     let agent_req = taskflow_proto::AgentWorkspaceGitStatusRequest {
         workspace_id: ws.workspace_id.clone(),
         work_dir: Some(ws.work_dir.clone()),
@@ -2367,6 +2743,8 @@ pub(crate) async fn fetch_live_workspace_git_status(
         base_sha: q.base_sha.clone(),
         workspace_base_sha: q.workspace_base_sha.clone(),
         data_base_sha: q.data_base_sha.clone(),
+        repo_id: q.repo_id.clone(),
+        data_base_shas: parsed_data_base_shas,
     };
 
     let url_path = format!("/agent/v1/workspaces/{}/git-status", ws.workspace_id);
@@ -2404,6 +2782,35 @@ pub(crate) async fn fetch_live_workspace_git_status(
     }
 }
 
+fn parse_data_base_shas_query(raw: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out;
+    };
+    if s.starts_with('{')
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(s)
+    {
+        for (k, v) in map {
+            let kt = k.trim().to_string();
+            let vt = v.trim().to_string();
+            if !kt.is_empty() && !vt.is_empty() {
+                out.insert(kt, vt);
+            }
+        }
+        return out;
+    }
+    for part in s.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            let kt = k.trim().to_string();
+            let vt = v.trim().to_string();
+            if !kt.is_empty() && !vt.is_empty() {
+                out.insert(kt, vt);
+            }
+        }
+    }
+    out
+}
+
 async fn get_workspace_git_status(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -2413,6 +2820,12 @@ async fn get_workspace_git_status(
     check_admin_auth(&s, &headers)?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
     let checked_at = chrono::Utc::now().to_rfc3339();
+    let layout_mode = ws
+        .process_data_store
+        .as_ref()
+        .filter(|p| p.enabled)
+        .map(|p| p.layout_mode)
+        .unwrap_or_default();
 
     if !can_live || node.is_none() {
         let notice = if ws.status == WorkspaceStatus::Migrating {
@@ -2427,7 +2840,9 @@ async fn get_workspace_git_status(
             node_id: ws.assigned_node_id.clone(),
             checked_at,
             workspace_repo: build_control_cache_workspace_git_status(&ws, Some(notice.clone())),
-            data_repo: build_control_cache_data_git_status(&ws, Some(notice)),
+            data_repo: build_control_cache_data_git_status(&ws, Some(notice.clone())),
+            layout_mode,
+            data_repos: build_control_cache_data_repos_git_status(&ws, Some(notice)),
         }));
     }
 
@@ -2452,7 +2867,11 @@ async fn get_workspace_git_status(
                 cross_check_builtin_workspace_git_status(&s, &ws, &mut live.workspace_repo).await;
             }
             if !q.scope.includes_data() {
+                live.layout_mode = layout_mode;
                 live.data_repo = build_control_cache_data_git_status(&ws, None);
+                live.data_repos = build_control_cache_data_repos_git_status(&ws, None);
+            } else {
+                live.layout_mode = layout_mode;
             }
             Ok(Json(live))
         }
@@ -2461,7 +2880,9 @@ async fn get_workspace_git_status(
             node_id: ws.assigned_node_id.clone(),
             checked_at,
             workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
-            data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
+            data_repo: build_control_cache_data_git_status(&ws, Some(msg.clone())),
+            layout_mode,
+            data_repos: build_control_cache_data_repos_git_status(&ws, Some(msg)),
         })),
     }
 }
@@ -2657,6 +3078,8 @@ async fn build_git_snapshot_tree(
         has_more: false,
         next_offset: None,
         data_repo_summary: None,
+        data_layout_mode: DataStoreLayoutMode::default(),
+        data_repo_summaries: Vec::new(),
     })
 }
 
@@ -2790,6 +3213,12 @@ async fn get_workspace_files_tree(
         normalize_and_validate_dir_path(q.dir.as_deref()).map_err(TaskFlowError::InvalidRequest)?;
 
     if q.scope == WorkspaceFileScope::Data {
+        let data_layout_mode = ws
+            .process_data_store
+            .as_ref()
+            .filter(|c| c.enabled)
+            .map(|c| c.layout_mode)
+            .unwrap_or_default();
         let pds_enabled = ws.process_data_store.as_ref().is_some_and(|c| c.enabled);
         if !pds_enabled {
             return Ok(Json(WorkspaceFileTreeResponse {
@@ -2810,6 +3239,8 @@ async fn get_workspace_files_tree(
                 has_more: false,
                 next_offset: None,
                 data_repo_summary: None,
+                data_layout_mode,
+                data_repo_summaries: Vec::new(),
             }));
         }
 
@@ -2831,6 +3262,8 @@ async fn get_workspace_files_tree(
             has_more: false,
             next_offset: None,
             data_repo_summary: build_db_data_repo_summary(&ws),
+            data_layout_mode,
+            data_repo_summaries: build_db_data_repo_summaries(&ws),
         };
 
         if !can_live || matches!(mode, FileProxyMode::GitOnly) {
@@ -2869,7 +3302,9 @@ async fn get_workspace_files_tree(
                     live.can_live = true;
                     live.node_id = ws.assigned_node_id.clone();
                     live.epoch = ws.current_epoch;
+                    live.data_layout_mode = data_layout_mode;
                     enrich_data_repo_summary(&mut live.data_repo_summary, &ws);
+                    enrich_data_repo_summaries(&mut live.data_repo_summaries, &ws);
                     live.commit_sha = live
                         .data_repo_summary
                         .as_ref()
@@ -2913,6 +3348,8 @@ async fn get_workspace_files_tree(
             has_more: false,
             next_offset: None,
             data_repo_summary: None,
+            data_layout_mode: DataStoreLayoutMode::default(),
+            data_repo_summaries: Vec::new(),
         };
         if !can_live || matches!(mode, FileProxyMode::GitOnly) {
             return Ok(Json(unavailable_tmp(
@@ -3100,6 +3537,8 @@ async fn get_workspace_files_tree(
         has_more,
         next_offset: has_more.then_some(offset + limit.clamp(1, 1000)),
         data_repo_summary: None,
+        data_layout_mode: DataStoreLayoutMode::default(),
+        data_repo_summaries: Vec::new(),
     }))
 }
 
@@ -3955,6 +4394,69 @@ async fn post_dispatch_workspace_files(
     Ok((StatusCode::OK, Json(resp)).into_response())
 }
 
+fn merge_data_repo_op_results_into_states(
+    ws: &Workspace,
+    pds: &ProcessDataStoreConfig,
+    results: &[taskflow_proto::DataRepoOpResult],
+) -> (Vec<DataRepoRuntimeState>, u32) {
+    let mut merged = ws.data_repos_state.clone();
+    for cfg in pds.effective_repos() {
+        if !merged
+            .iter()
+            .any(|s| s.repo_id.eq_ignore_ascii_case(&cfg.repo_id))
+        {
+            merged.push(DataRepoRuntimeState {
+                repo_id: cfg.repo_id.clone(),
+                mount_path: cfg.effective_mount_path(),
+                branch: cfg.effective_branch(),
+                head_sha: None,
+                dirty_count: 0,
+                disk_used_mb: 0,
+                archive_warning: None,
+            });
+        }
+    }
+    for res in results {
+        if let Some(st) = merged
+            .iter_mut()
+            .find(|s| s.repo_id.eq_ignore_ascii_case(&res.repo_id))
+        {
+            if !res.mount_path.trim().is_empty() {
+                st.mount_path = res.mount_path.clone();
+            }
+            if !res.branch.trim().is_empty() {
+                st.branch = Some(res.branch.clone());
+            }
+            if !res.head_commit_sha.trim().is_empty() {
+                st.head_sha = Some(res.head_commit_sha.clone());
+            }
+            st.dirty_count = res.dirty_count;
+            st.archive_warning = if res.message.as_deref().is_some_and(|_| res.status == "ERROR") {
+                res.message.clone()
+            } else if res.updated || res.pushed_changes {
+                None
+            } else {
+                st.archive_warning.clone()
+            };
+        } else {
+            merged.push(DataRepoRuntimeState {
+                repo_id: res.repo_id.clone(),
+                mount_path: res.mount_path.clone(),
+                branch: (!res.branch.trim().is_empty()).then(|| res.branch.clone()),
+                head_sha: (!res.head_commit_sha.trim().is_empty())
+                    .then(|| res.head_commit_sha.clone()),
+                dirty_count: res.dirty_count,
+                disk_used_mb: 0,
+                archive_warning: None,
+            });
+        }
+    }
+    let total_dirty = merged
+        .iter()
+        .fold(0u32, |acc, s| acc.saturating_add(s.dirty_count));
+    (merged, total_dirty)
+}
+
 async fn post_push_workspace_data_repo(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -3969,6 +4471,55 @@ async fn post_push_workspace_data_repo(
         )
         .into());
     };
+    let repo_id = body
+        .as_ref()
+        .and_then(|v| v.get("repo_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if pds.is_multi_repo() {
+        let repos = pds.effective_repos();
+        if let Some(ref rid) = repo_id {
+            let Some(target) = repos.iter().find(|r| r.repo_id.eq_ignore_ascii_case(rid)) else {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "unknown repo_id '{rid}' in process_data_store"
+                ))
+                .into());
+            };
+            if target.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "READ_ONLY_PULL_FORBIDS_PUSH: sub-repo '{}' is configured READ_ONLY_PULL",
+                    target.repo_id
+                ))
+                .into());
+            }
+        } else if repos
+            .iter()
+            .all(|r| r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull)
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "READ_ONLY_PULL_FORBIDS_PUSH: all configured sub-repos are READ_ONLY_PULL".into(),
+            )
+            .into());
+        }
+    } else {
+        if let Some(ref rid) = repo_id
+            && !rid.eq_ignore_ascii_case("default")
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "unknown repo_id '{rid}' for SINGLE_ROOT process_data_store"
+            ))
+            .into());
+        }
+        if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+            return Err(TaskFlowError::InvalidRequest(
+                "READ_ONLY_PULL_FORBIDS_PUSH: workspace process_data_store is configured READ_ONLY_PULL"
+                    .into(),
+            )
+            .into());
+        }
+    }
     if !can_live {
         return Err(TaskFlowError::Conflict(
             "workspace is not bound to an online healthy non-migrating node".into(),
@@ -3990,7 +4541,7 @@ async fn post_push_workspace_data_repo(
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         crate::resource_sync::resolve_workspace_pds_for_agent(&lease, Some(&pds))
             .await
-            .unwrap_or(pds)
+            .unwrap_or_else(|| pds.clone())
     };
     let agent_req = PushDataRepoRequest {
         workspace_id: ws.workspace_id.clone(),
@@ -3999,6 +4550,7 @@ async fn post_push_workspace_data_repo(
         instance_token: ws.instance_token.clone().unwrap_or_default(),
         process_data_store: resolved_pds,
         message: msg,
+        repo_id: repo_id.clone(),
     };
     let url_path = format!("/agent/v1/workspaces/{}/data-repo/push", ws.workspace_id);
     let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
@@ -4021,16 +4573,47 @@ async fn post_push_workspace_data_repo(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let _ = lease
-        .update_workspace_data_repo_state(
-            &ws.workspace_id,
-            None,
-            Some(&parsed.data_repo_branch),
-            (!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()),
-            parsed.dirty_count,
-            ws.data_disk_used_mb,
-        )
-        .await;
+    if pds.is_multi_repo() && !parsed.results.is_empty() {
+        let (merged_states, total_dirty) =
+            merge_data_repo_op_results_into_states(&ws, &pds, &parsed.results);
+        let primary_id = primary_repo_of(&pds).map(|r| r.repo_id);
+        let primary_st = primary_id
+            .as_deref()
+            .and_then(|pid| {
+                merged_states
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(pid))
+            })
+            .or_else(|| merged_states.first());
+        let primary_br = primary_st
+            .and_then(|s| s.branch.as_deref())
+            .or((!parsed.data_repo_branch.is_empty()).then_some(parsed.data_repo_branch.as_str()));
+        let primary_sha = primary_st
+            .and_then(|s| s.head_sha.as_deref())
+            .or((!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()));
+        let _ = lease
+            .update_workspace_data_repos_state(
+                &ws.workspace_id,
+                None,
+                primary_br,
+                primary_sha,
+                total_dirty,
+                ws.data_disk_used_mb,
+                Some(&merged_states),
+            )
+            .await;
+    } else {
+        let _ = lease
+            .update_workspace_data_repo_state(
+                &ws.workspace_id,
+                None,
+                Some(&parsed.data_repo_branch),
+                (!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()),
+                parsed.dirty_count,
+                ws.data_disk_used_mb,
+            )
+            .await;
+    }
     let _ = lease
         .update_workspace_harvest_audit(&ws.workspace_id, None)
         .await;
@@ -4042,6 +4625,7 @@ async fn post_refresh_workspace_data_repo(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(ws_id): Path<String>,
+    body: Option<Json<Value>>,
 ) -> Result<Json<RefreshDataRepoResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
@@ -4051,6 +4635,32 @@ async fn post_refresh_workspace_data_repo(
         )
         .into());
     };
+    let repo_id = body
+        .as_ref()
+        .and_then(|v| v.get("repo_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref rid) = repo_id {
+        if pds.is_multi_repo() {
+            if !pds
+                .effective_repos()
+                .iter()
+                .any(|r| r.repo_id.eq_ignore_ascii_case(rid))
+            {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "unknown repo_id '{rid}' in process_data_store"
+                ))
+                .into());
+            }
+        } else if !rid.eq_ignore_ascii_case("default") {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "unknown repo_id '{rid}' for SINGLE_ROOT process_data_store"
+            ))
+            .into());
+        }
+    }
     if !can_live {
         return Err(TaskFlowError::Conflict(
             "workspace is not bound to an online healthy non-migrating node".into(),
@@ -4067,7 +4677,7 @@ async fn post_refresh_workspace_data_repo(
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         crate::resource_sync::resolve_workspace_pds_for_agent(&lease, Some(&pds))
             .await
-            .unwrap_or(pds)
+            .unwrap_or_else(|| pds.clone())
     };
     let agent_req = RefreshDataRepoRequest {
         workspace_id: ws.workspace_id.clone(),
@@ -4075,8 +4685,12 @@ async fn post_refresh_workspace_data_repo(
         epoch: ws.current_epoch,
         instance_token: ws.instance_token.clone().unwrap_or_default(),
         process_data_store: resolved_pds,
+        repo_id: repo_id.clone(),
     };
-    let url_path = format!("/agent/v1/workspaces/{}/data-repo/refresh", ws.workspace_id);
+    let url_path = format!(
+        "/agent/v1/workspaces/{}/data-repo/refresh",
+        ws.workspace_id
+    );
     let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
         .json(&agent_req)
         .send()
@@ -4097,16 +4711,47 @@ async fn post_refresh_workspace_data_repo(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let _ = lease
-        .update_workspace_data_repo_state(
-            &ws.workspace_id,
-            None,
-            Some(&parsed.data_repo_branch),
-            (!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()),
-            parsed.dirty_count,
-            ws.data_disk_used_mb,
-        )
-        .await;
+    if pds.is_multi_repo() && !parsed.results.is_empty() {
+        let (merged_states, total_dirty) =
+            merge_data_repo_op_results_into_states(&ws, &pds, &parsed.results);
+        let primary_id = primary_repo_of(&pds).map(|r| r.repo_id);
+        let primary_st = primary_id
+            .as_deref()
+            .and_then(|pid| {
+                merged_states
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(pid))
+            })
+            .or_else(|| merged_states.first());
+        let primary_br = primary_st
+            .and_then(|s| s.branch.as_deref())
+            .or((!parsed.data_repo_branch.is_empty()).then_some(parsed.data_repo_branch.as_str()));
+        let primary_sha = primary_st
+            .and_then(|s| s.head_sha.as_deref())
+            .or((!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()));
+        let _ = lease
+            .update_workspace_data_repos_state(
+                &ws.workspace_id,
+                None,
+                primary_br,
+                primary_sha,
+                total_dirty,
+                ws.data_disk_used_mb,
+                Some(&merged_states),
+            )
+            .await;
+    } else {
+        let _ = lease
+            .update_workspace_data_repo_state(
+                &ws.workspace_id,
+                None,
+                Some(&parsed.data_repo_branch),
+                (!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()),
+                parsed.dirty_count,
+                ws.data_disk_used_mb,
+            )
+            .await;
+    }
     let _ = lease
         .update_workspace_harvest_audit(&ws.workspace_id, None)
         .await;
@@ -4230,11 +4875,24 @@ async fn post_sync_workspace_delivery_state(
     Json(req): Json<SyncDeliveryStateRequest>,
 ) -> Result<Json<SyncDeliveryStateResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let commit_sha = normalize_validated_commit_sha(req.commit_sha.as_deref())?;
+    let mut commit_sha = normalize_validated_commit_sha(req.commit_sha.as_deref())?;
+    let mut commit_shas: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_k, raw_v) in req.commit_shas {
+        let k = raw_k.trim().to_string();
+        if k.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "commit_shas contains empty repo_id key".into(),
+            )
+            .into());
+        }
+        if let Some(clean_sha) = normalize_validated_commit_sha(Some(raw_v.as_str()))? {
+            commit_shas.insert(k, clean_sha);
+        }
+    }
     let release_tag = normalize_validated_release_tag(req.release_tag.as_deref())?;
-    if commit_sha.is_none() && release_tag.is_none() {
+    if commit_sha.is_none() && commit_shas.is_empty() && release_tag.is_none() {
         return Err(TaskFlowError::InvalidRequest(
-            "at least one of commit_sha or release_tag must be provided".into(),
+            "at least one of commit_sha, commit_shas, or release_tag must be provided".into(),
         )
         .into());
     }
@@ -4259,6 +4917,19 @@ async fn post_sync_workspace_delivery_state(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(&ws_id).await?;
+    if commit_sha.is_none() && !commit_shas.is_empty() {
+        commit_sha = ws
+            .process_data_store
+            .as_ref()
+            .and_then(primary_repo_of)
+            .and_then(|pr| {
+                commit_shas
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&pr.repo_id))
+                    .map(|(_, v)| v.clone())
+            })
+            .or_else(|| commit_shas.values().next().cloned());
+    }
 
     let target_ids: Vec<String> = match req.draft_ids {
         Some(ids) => {
@@ -4296,13 +4967,38 @@ async fn post_sync_workspace_delivery_state(
         None => {
             let items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
             let tasks = lease.list_work_tasks(&ws_id).await.unwrap_or_default();
-            let eff_head = ws
-                .process_data_store
-                .as_ref()
-                .is_some_and(|p| p.enabled)
+            let pds_enabled = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
+            let mut eff_heads_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut writable_dirty = ws.data_repo_dirty_count > 0;
+            if let Some(ref pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) {
+                if pds.is_multi_repo() {
+                    writable_dirty = false;
+                    for r in pds.effective_repos() {
+                        if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                            continue;
+                        }
+                        if let Some(st) = ws
+                            .data_repos_state
+                            .iter()
+                            .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id))
+                        {
+                            if st.dirty_count > 0 {
+                                writable_dirty = true;
+                            }
+                            if let Some(ref sha) = st.head_sha
+                                && !sha.trim().is_empty()
+                            {
+                                eff_heads_map.insert(r.repo_id, sha.clone());
+                            }
+                        }
+                    }
+                } else if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    writable_dirty = false;
+                }
+            }
+            let eff_head = pds_enabled
                 .then_some(ws.data_repo_head_sha.as_deref())
                 .flatten();
-            let dirty = ws.data_repo_dirty_count > 0;
             lease
                 .list_workspace_drafts_for_delivery_sync(&ws_id, None)
                 .await?
@@ -4310,9 +5006,14 @@ async fn post_sync_workspace_delivery_state(
                 .filter(|d| {
                     (d.status == taskflow_proto::DraftStatus::Dispatched
                         && is_dispatched_draft_awaiting_review(d, &items, &tasks)
-                        && draft_has_unsynced_data_delivery(d, eff_head, dirty))
+                        && draft_has_unsynced_data_delivery(
+                            d,
+                            eff_head,
+                            &eff_heads_map,
+                            writable_dirty,
+                        ))
                         || (req.include_completed
-                            && eff_head.is_some()
+                            && (eff_head.is_some() || !eff_heads_map.is_empty())
                             && completed_draft_has_unsynced_own_data_delivery(d, &items))
                 })
                 .map(|d| d.draft_id)
@@ -4327,6 +5028,7 @@ async fn post_sync_workspace_delivery_state(
             flushed_draft_md_ids: Vec::new(),
             deferred_draft_md_flush: false,
             commit_sha,
+            commit_shas,
             release_tag,
             synced_at: chrono::Utc::now().to_rfc3339(),
         }));
@@ -4345,6 +5047,7 @@ async fn post_sync_workspace_delivery_state(
                 draft_ids: Some(target_ids),
                 mutation: Some(DeliveryStateMutation {
                     commit_sha: commit_sha.clone(),
+                    commit_shas: commit_shas.clone(),
                     release_tag: release_tag.clone(),
                     note: note_checked,
                 }),
@@ -4365,6 +5068,7 @@ async fn post_sync_workspace_delivery_state(
         flushed_draft_md_ids: res.flushed_ids,
         deferred_draft_md_flush: res.deferred,
         commit_sha,
+        commit_shas,
         release_tag,
         synced_at: chrono::Utc::now().to_rfc3339(),
     }))
@@ -4460,6 +5164,7 @@ fn is_dispatched_draft_attention(
 fn draft_has_unsynced_data_delivery(
     d: &taskflow_proto::DraftEntry,
     effective_data_head: Option<&str>,
+    effective_data_heads: &BTreeMap<String, String>,
     live_data_dirty: bool,
 ) -> bool {
     let has_commit = d
@@ -4467,13 +5172,31 @@ fn draft_has_unsynced_data_delivery(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
+    let has_commits_map = !d.delivered_commits.is_empty();
     let has_tag = d
         .delivered_release_tag
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if has_commit || has_tag {
+    if has_commit || has_commits_map || has_tag {
         return false;
+    }
+    if !effective_data_heads.is_empty() {
+        if live_data_dirty {
+            return true;
+        }
+        return effective_data_heads.iter().any(|(rid, cur_sha)| {
+            match d
+                .dispatched_data_repo_heads
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(rid))
+                .map(|(_, v)| v.trim())
+                .filter(|s| !s.is_empty())
+            {
+                Some(base_sha) => !base_sha.eq_ignore_ascii_case(cur_sha.trim()),
+                None => true,
+            }
+        });
     }
     let Some(cur_head) = effective_data_head.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -4511,20 +5234,21 @@ fn completed_draft_has_unsynced_own_data_delivery(
     if d.delivered_commit_sha
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
+        || !d.delivered_commits.is_empty()
         || d.delivered_release_tag
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
     {
         return false;
     }
-    let Some(base_sha) = d
+    let base_sha_opt = d
         .dispatched_data_repo_head_sha
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+        .filter(|s| !s.is_empty());
+    if base_sha_opt.is_none() && d.dispatched_data_repo_heads.is_empty() {
         return false;
-    };
+    }
     let matches_draft = |it: &taskflow_proto::TaskItem| -> bool {
         d.dispatched_item_id
             .as_deref()
@@ -4534,29 +5258,58 @@ fn completed_draft_has_unsynced_own_data_delivery(
                 .is_some_and(|tid| !tid.is_empty() && tid == it.task_id)
     };
     items.iter().filter(|it| matches_draft(it)).any(|it| {
-        let outcome_advanced = it
+        let outcome_advanced = base_sha_opt.is_some_and(|base_sha| {
+            it.structured_outcome
+                .as_ref()
+                .and_then(|v| v.get("data_repo_head_sha"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
+        });
+        let multi_outcome_advanced = it
             .structured_outcome
             .as_ref()
-            .and_then(|v| v.get("data_repo_head_sha"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha));
+            .and_then(|v| v.get("data_repo_heads"))
+            .and_then(|v| v.as_object())
+            .is_some_and(|obj| {
+                obj.iter().any(|(rid, val)| {
+                    val.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|sha| {
+                            d.dispatched_data_repo_heads
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(rid))
+                                .map(|(_, b)| !b.trim().eq_ignore_ascii_case(sha))
+                                .unwrap_or(true)
+                        })
+                })
+            });
         let harvest_delivery = it.turn_harvest.as_ref().is_some_and(|th| {
-            th.deliverables
-                .data_repo_commit
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| is_non_placeholder_delivery_token(s))
-                .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
-                || th
-                    .deliverables
-                    .release_tag
+            base_sha_opt.is_some_and(|base_sha| {
+                th.deliverables
+                    .data_repo_commit
                     .as_deref()
                     .map(str::trim)
-                    .is_some_and(is_non_placeholder_delivery_token)
+                    .filter(|s| is_non_placeholder_delivery_token(s))
+                    .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
+            }) || th.deliverables.data_repo_commits.iter().any(|(rid, sha)| {
+                let s = sha.trim();
+                is_non_placeholder_delivery_token(s)
+                    && d.dispatched_data_repo_heads
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(rid))
+                        .map(|(_, b)| !b.trim().eq_ignore_ascii_case(s))
+                        .unwrap_or(true)
+            }) || th
+                .deliverables
+                .release_tag
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(is_non_placeholder_delivery_token)
         });
-        outcome_advanced || harvest_delivery
+        outcome_advanced || multi_outcome_advanced || harvest_delivery
     })
 }
 
@@ -4736,6 +5489,7 @@ fn evaluate_draft_action_sync_check(
     items: &[taskflow_proto::TaskItem],
     tasks: &[taskflow_proto::WorkTask],
     effective_data_head: Option<&str>,
+    effective_data_heads: &BTreeMap<String, String>,
     live_data_dirty: bool,
     level: &mut HarvestAuditLevel,
 ) -> (HarvestAuditCheckItem, u32, u32, Vec<String>) {
@@ -4759,7 +5513,7 @@ fn evaluate_draft_action_sync_check(
     for d in ws_drafts {
         if d.delivery_md_pending {
             pending_md_flush.push(d.draft_id.clone());
-        } else if effective_data_head.is_some()
+        } else if (effective_data_head.is_some() || !effective_data_heads.is_empty())
             && completed_draft_has_unsynced_own_data_delivery(d, items)
         {
             completed_unsynced_delivery.push(d.draft_id.clone());
@@ -4785,7 +5539,12 @@ fn evaluate_draft_action_sync_check(
         if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
             gaps_found.push(d.draft_id.clone());
         } else if is_dispatched_draft_awaiting_review(d, items, tasks)
-            && draft_has_unsynced_data_delivery(d, effective_data_head, live_data_dirty)
+            && draft_has_unsynced_data_delivery(
+                d,
+                effective_data_head,
+                effective_data_heads,
+                live_data_dirty,
+            )
         {
             awaiting_delivery_sync.push(d.draft_id.clone());
         }
@@ -5011,7 +5770,33 @@ async fn get_workspace_harvest_audit(
 
     // 3. data_repo_anchor_parity (live probed first so draft_action_sync knows live HEAD & dirty state)
     let mut live_data_head_sha: Option<String> = None;
-    let mut live_data_dirty = ws.data_repo_dirty_count > 0;
+    let mut live_writable_heads: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_data_dirty = false;
+    if let Some(ref pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) {
+        if pds.is_multi_repo() {
+            for r in pds.effective_repos() {
+                if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    continue;
+                }
+                if let Some(st) = ws
+                    .data_repos_state
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id))
+                {
+                    if st.dirty_count > 0 {
+                        live_data_dirty = true;
+                    }
+                    if let Some(ref sha) = st.head_sha
+                        && !sha.trim().is_empty()
+                    {
+                        live_writable_heads.insert(r.repo_id, sha.clone());
+                    }
+                }
+            }
+        } else if pds.sync_policy != DataRepoSyncPolicy::ReadOnlyPull {
+            live_data_dirty = ws.data_repo_dirty_count > 0;
+        }
+    }
     let data_repo_check = if ws.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
         HarvestAuditCheckItem {
             key: "data_repo_anchor_parity".into(),
@@ -5042,103 +5827,230 @@ async fn get_workspace_harvest_audit(
         .await
         {
             Ok(live) => {
-                let db_sha = ws.data_repo_head_sha.as_deref();
-                let live_sha = live.data_repo.head_sha.clone();
-                let cfg_branch = ws
-                    .process_data_store
-                    .as_ref()
-                    .and_then(|p| p.effective_branch());
-                let live_branch = live.data_repo.branch.as_deref();
-                let dirty_flag =
-                    live.data_repo.has_uncommitted_changes || live.data_repo.dirty_count > 0;
-                if live.data_repo.error.is_none() && live.data_repo.is_git_repo {
-                    live_data_head_sha = live_sha.clone();
-                    live_data_dirty = dirty_flag;
-                }
-                if let Some(ref err_msg) = live.data_repo.error {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: "节点数据仓库状态探测返回异常".into(),
-                        details: vec![err_msg.clone()],
-                    }
-                } else if !live.data_repo.is_git_repo {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: "已启用独立数据目录但节点路径尚非有效 Git 仓库".into(),
-                        details: live.data_repo.local_path.into_iter().collect(),
-                    }
-                } else if let (Some(cfg_br), Some(live_br)) = (cfg_branch.as_deref(), live_branch)
-                    && cfg_br != live_br
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!(
-                            "节点数据仓库分支 ({live_br}) 与配置分支 ({cfg_br}) 不一致"
-                        ),
-                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
-                    }
-                } else if let (Some(a), Some(b)) = (db_sha, live_sha.as_deref())
-                    && a != b
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!("节点数据仓库 HEAD ({b}) 与控制面记录 ({a}) 不一致"),
-                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
-                    }
-                } else if let Some(a) = db_sha
-                    && live_sha.is_none()
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!(
-                            "控制面记录数据仓库基线 ({a})，但节点端未读取到 HEAD 提交"
-                        ),
-                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
-                    }
-                } else if live.data_repo.has_uncommitted_changes
-                    || live.data_repo.ahead_count.unwrap_or(0) > 0
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                let pds = ws.process_data_store.as_ref().expect("checked enabled");
+                if pds.is_multi_repo() || !live.data_repos.is_empty() {
+                    live_writable_heads.clear();
+                    live_data_dirty = false;
+                    let mut drift_issues = Vec::new();
+                    let mut attention_issues = Vec::new();
                     let mut details = Vec::new();
-                    if let Some(ds) = live.data_repo.diff_stat_summary {
-                        details.push(ds);
+                    let mut writable_checked = 0u32;
+                    let mut readonly_skipped = 0u32;
+                    let repos_cfg = pds.effective_repos();
+                    for nr in &live.data_repos {
+                        let policy = repos_cfg
+                            .iter()
+                            .find(|r| r.repo_id.eq_ignore_ascii_case(&nr.repo_id))
+                            .map(|r| r.sync_policy)
+                            .unwrap_or(nr.sync_policy);
+                        if policy == DataRepoSyncPolicy::ReadOnlyPull {
+                            readonly_skipped = readonly_skipped.saturating_add(1);
+                            continue;
+                        }
+                        writable_checked = writable_checked.saturating_add(1);
+                        let st = &nr.status;
+                        if let Some(ref ds) = st.diff_stat_summary {
+                            details.push(format!("[{}] {ds}", nr.repo_id));
+                        }
+                        if let Some(ref err_msg) = st.error {
+                            attention_issues.push(format!("{}: 探测异常 ({err_msg})", nr.repo_id));
+                            continue;
+                        }
+                        if !st.is_git_repo {
+                            drift_issues.push(format!("{}: 尚非有效 Git 仓库", nr.repo_id));
+                            continue;
+                        }
+                        if let Some(ref sha) = st.head_sha
+                            && !sha.trim().is_empty()
+                        {
+                            live_writable_heads.insert(nr.repo_id.clone(), sha.clone());
+                        }
+                        let db_st = ws
+                            .data_repos_state
+                            .iter()
+                            .find(|s| s.repo_id.eq_ignore_ascii_case(&nr.repo_id));
+                        let cfg_br = repos_cfg
+                            .iter()
+                            .find(|r| r.repo_id.eq_ignore_ascii_case(&nr.repo_id))
+                            .and_then(|r| r.effective_branch());
+                        if let (Some(cbr), Some(lbr)) = (cfg_br.as_deref(), st.branch.as_deref())
+                            && cbr != lbr
+                        {
+                            drift_issues.push(format!(
+                                "{}: 分支 ({lbr}) 与配置 ({cbr}) 不一致",
+                                nr.repo_id
+                            ));
+                        } else if let (Some(a), Some(b)) =
+                            (db_st.and_then(|s| s.head_sha.as_deref()), st.head_sha.as_deref())
+                            && a != b
+                        {
+                            drift_issues.push(format!(
+                                "{}: 节点 HEAD ({b}) 与控制面 ({a}) 不一致",
+                                nr.repo_id
+                            ));
+                        } else if db_st.and_then(|s| s.head_sha.as_deref()).is_some()
+                            && st.head_sha.is_none()
+                        {
+                            drift_issues.push(format!("{}: 未读取到 HEAD 提交", nr.repo_id));
+                        }
+                        let r_dirty = st.has_uncommitted_changes || st.dirty_count > 0;
+                        let r_ahead = st.ahead_count.unwrap_or(0);
+                        if r_dirty || r_ahead > 0 {
+                            live_data_dirty |= r_dirty;
+                            attention_issues.push(format!(
+                                "{}: dirty={}, ahead={}",
+                                nr.repo_id, st.dirty_count, r_ahead
+                            ));
+                        }
                     }
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!(
-                            "数据仓库存在 {} 项未提交变更或 {} 个待推送提交",
-                            live.data_repo.dirty_count,
-                            live.data_repo.ahead_count.unwrap_or(0)
-                        ),
-                        details,
+                    if let Some(primary) = primary_repo_of(pds) {
+                        live_data_head_sha = live_writable_heads.get(&primary.repo_id).cloned();
+                    }
+                    if !drift_issues.is_empty() {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                        details.extend(drift_issues.clone());
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: format!("{} 个可写子仓库存在基线漂移", drift_issues.len()),
+                            details,
+                        }
+                    } else if !attention_issues.is_empty() {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                        details.extend(attention_issues.clone());
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: format!(
+                                "{} 个可写子仓库存在未提交或待推送变更（已忽略 {} 个 READ_ONLY_PULL 依赖仓）",
+                                attention_issues.len(),
+                                readonly_skipped
+                            ),
+                            details,
+                        }
+                    } else {
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "OK".into(),
+                            summary: format!(
+                                "{writable_checked} 个可写子仓库与控制面基线一致（已忽略 {readonly_skipped} 个 READ_ONLY_PULL 依赖仓）"
+                            ),
+                            details,
+                        }
                     }
                 } else {
-                    HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "OK".into(),
-                        summary: format!(
-                            "数据目录与控制面基线一致（dirty=0, sha={}）",
-                            live_sha.as_deref().unwrap_or("-")
-                        ),
-                        details: Vec::new(),
+                    let db_sha = ws.data_repo_head_sha.as_deref();
+                    let live_sha = live.data_repo.head_sha.clone();
+                    let cfg_branch = pds.effective_branch();
+                    let live_branch = live.data_repo.branch.as_deref();
+                    let dirty_flag =
+                        live.data_repo.has_uncommitted_changes || live.data_repo.dirty_count > 0;
+                    if live.data_repo.error.is_none() && live.data_repo.is_git_repo {
+                        live_data_head_sha = live_sha.clone();
+                        live_data_dirty = if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                            false
+                        } else {
+                            dirty_flag
+                        };
+                    }
+                    if let Some(ref err_msg) = live.data_repo.error {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: "节点数据仓库状态探测返回异常".into(),
+                            details: vec![err_msg.clone()],
+                        }
+                    } else if !live.data_repo.is_git_repo {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: "已启用独立数据目录但节点路径尚非有效 Git 仓库".into(),
+                            details: live.data_repo.local_path.into_iter().collect(),
+                        }
+                    } else if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "OK".into(),
+                            summary: "数据目录为 READ_ONLY_PULL 只读依赖仓，跳过脏树/漂移阻塞"
+                                .into(),
+                            details: Vec::new(),
+                        }
+                    } else if let (Some(cfg_br), Some(live_br)) =
+                        (cfg_branch.as_deref(), live_branch)
+                        && cfg_br != live_br
+                    {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: format!(
+                                "节点数据仓库分支 ({live_br}) 与配置分支 ({cfg_br}) 不一致"
+                            ),
+                            details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                        }
+                    } else if let (Some(a), Some(b)) = (db_sha, live_sha.as_deref())
+                        && a != b
+                    {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: format!("节点数据仓库 HEAD ({b}) 与控制面记录 ({a}) 不一致"),
+                            details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                        }
+                    } else if let Some(a) = db_sha
+                        && live_sha.is_none()
+                    {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: format!(
+                                "控制面记录数据仓库基线 ({a})，但节点端未读取到 HEAD 提交"
+                            ),
+                            details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                        }
+                    } else if live.data_repo.has_uncommitted_changes
+                        || live.data_repo.ahead_count.unwrap_or(0) > 0
+                    {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                        let mut details = Vec::new();
+                        if let Some(ds) = live.data_repo.diff_stat_summary {
+                            details.push(ds);
+                        }
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "WARN".into(),
+                            summary: format!(
+                                "数据仓库存在 {} 项未提交变更或 {} 个待推送提交",
+                                live.data_repo.dirty_count,
+                                live.data_repo.ahead_count.unwrap_or(0)
+                            ),
+                            details,
+                        }
+                    } else {
+                        HarvestAuditCheckItem {
+                            key: "data_repo_anchor_parity".into(),
+                            title: "数据仓库基线与脏工作区核对".into(),
+                            status: "OK".into(),
+                            summary: format!(
+                                "数据目录与控制面基线一致（dirty=0, sha={}）",
+                                live_sha.as_deref().unwrap_or("-")
+                            ),
+                            details: Vec::new(),
+                        }
                     }
                 }
             }
@@ -5166,7 +6078,10 @@ async fn get_workspace_harvest_audit(
 
     // 2. draft_action_sync
     let data_store_enabled = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
-    let effective_data_head = if data_store_enabled {
+    let is_ro_single = ws.process_data_store.as_ref().is_some_and(|p| {
+        p.enabled && !p.is_multi_repo() && p.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+    });
+    let effective_data_head = if data_store_enabled && !is_ro_single {
         live_data_head_sha
             .as_deref()
             .or(ws.data_repo_head_sha.as_deref())
@@ -5179,6 +6094,7 @@ async fn get_workspace_harvest_audit(
             &items,
             &tasks,
             effective_data_head,
+            &live_writable_heads,
             live_data_dirty,
             &mut level,
         );
@@ -6393,6 +7309,8 @@ async fn post_normalize_workspace_data_repo_branch(
             epoch: updated.current_epoch,
             instance_token: updated.instance_token.clone().unwrap_or_default(),
             process_data_store: resolved_pds,
+            force_remove_dirty: false,
+            removed_repo_mounts: Vec::new(),
         };
         let url_path = format!(
             "/agent/v1/workspaces/{}/data-repo/config",
@@ -6411,13 +7329,15 @@ async fn post_normalize_workspace_data_repo_branch(
             && resp.status().is_success()
             && let Ok(parsed) = resp.json::<SyncDataRepoConfigResponse>().await
             && lease
-                .update_workspace_data_repo_state(
+                .update_workspace_data_repos_state(
                     &updated.workspace_id,
                     None,
                     parsed.data_repo_branch.as_deref(),
                     parsed.data_repo_head_sha.as_deref(),
                     parsed.data_repo_dirty_count,
                     updated.data_disk_used_mb,
+                    (!parsed.data_repos_state.is_empty())
+                        .then_some(parsed.data_repos_state.as_slice()),
                 )
                 .await
                 .is_ok()
@@ -8459,6 +9379,7 @@ mod tests {
             data_repo_head_sha: None,
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
@@ -8606,6 +9527,7 @@ mod tests {
             dispatched_session_key: Some("main".into()),
             dispatched_commit_sha: None,
             dispatched_data_repo_head_sha: base_sha.map(str::to_string),
+            dispatched_data_repo_heads: Default::default(),
             dispatched_at: None,
             dispatch_history: vec![],
             completed_at: None,
@@ -8623,6 +9545,7 @@ mod tests {
             main_review_turn_id: None,
             main_review_summary: None,
             delivered_commit_sha: deliv_sha.map(str::to_string),
+            delivered_commits: Default::default(),
             delivered_release_tag: deliv_tag.map(str::to_string),
             delivery_md_pending: false,
             delivery_sync_note: None,
@@ -8782,10 +9705,12 @@ mod tests {
             &tasks
         ));
 
+        let empty_heads = BTreeMap::new();
         // Same base SHA (including uppercase vs lowercase) & clean data repo -> false
         assert!(!super::draft_has_unsynced_data_delivery(
             &mk_draft("R1", Some("ITM-DONE"), None, Some("abc1234"), None, None),
             Some("ABC1234"),
+            &empty_heads,
             false
         ));
         // Blank delivered_commit_sha does NOT suppress unsynced check
@@ -8799,30 +9724,35 @@ mod tests {
                 None
             ),
             Some("def5678"),
+            &empty_heads,
             false
         ));
         // Same base SHA but dirty working tree -> needs Commit/Tag attention
         assert!(super::draft_has_unsynced_data_delivery(
             &mk_draft("R2", Some("ITM-DONE"), None, Some("abc1234"), None, None),
             Some("abc1234"),
+            &empty_heads,
             true
         ));
         // Data repo advanced since dispatch -> needs Commit/Tag sync unless already synced
         assert!(super::draft_has_unsynced_data_delivery(
             &mk_draft("R3", Some("ITM-DONE"), None, Some("abc1234"), None, None),
             Some("def5678"),
+            &empty_heads,
             false
         ));
         // Legacy None base SHA -> requires sync until synced
         assert!(super::draft_has_unsynced_data_delivery(
             &mk_draft("R4", Some("ITM-DONE"), None, None, None, None),
             Some("abc1234"),
+            &empty_heads,
             false
         ));
         // Already synced commit or tag, or no data repo enabled -> false
         assert!(!super::draft_has_unsynced_data_delivery(
             &mk_draft("R5", Some("ITM-DONE"), None, None, Some("def5678"), None),
             Some("def5678"),
+            &empty_heads,
             true
         ));
         assert!(!super::draft_has_unsynced_data_delivery(
@@ -8835,11 +9765,13 @@ mod tests {
                 Some("v0.2.0-rc.53")
             ),
             Some("def5678"),
+            &empty_heads,
             true
         ));
         assert!(!super::draft_has_unsynced_data_delivery(
             &mk_draft("R7", Some("ITM-DONE"), None, Some("abc1234"), None, None),
             None,
+            &empty_heads,
             true
         ));
 
@@ -8935,6 +9867,7 @@ mod tests {
             &items_with_data,
             &tasks,
             Some("fff9999"),
+            &empty_heads,
             false,
             &mut lvl_d,
         );
@@ -8955,6 +9888,7 @@ mod tests {
             &items_with_data,
             &tasks,
             Some("fff9999"),
+            &empty_heads,
             false,
             &mut lvl_co,
         );
@@ -8974,6 +9908,7 @@ mod tests {
             &items_with_data,
             &tasks,
             Some("fff9999"),
+            &empty_heads,
             false,
             &mut lvl_e,
         );

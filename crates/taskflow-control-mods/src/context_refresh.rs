@@ -220,6 +220,8 @@ fn is_generic_doc_basename(lower_name: &str) -> bool {
             | "claude.md"
             | "draft.md"
             | "brief.md"
+            | "contributing.md"
+            | "license.md"
     )
 }
 
@@ -567,93 +569,181 @@ pub(crate) async fn preview_workspace_context_refresh(
     }
 
     // Best-effort data repo scan when live
-    let pds_enabled = ws.process_data_store.as_ref().is_some_and(|c| c.enabled);
+    let pds_ref = ws.process_data_store.as_ref().filter(|c| c.enabled);
+    let pds_enabled = pds_ref.is_some();
     let mut data_files: BTreeMap<String, u64> = BTreeMap::new();
     let mut data_hotspots = Vec::new();
     let mut data_probed = false;
     let mut data_docs_probed = false;
     let mut data_docs_truncated = false;
     if req.include_data_repo_signals
-        && pds_enabled
+        && let Some(pds) = pds_ref
         && can_live
         && let Some(ref n) = node
     {
         let url_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
-        let root_query = vec![
-            ("scope", "data".to_string()),
-            ("dir", String::new()),
-            ("recursive", "false".to_string()),
-            ("include_hidden", "false".to_string()),
-            ("work_dir", ws.work_dir.clone()),
-            ("limit", "100".to_string()),
-        ];
-        if let AgentFetchOutcome::Ok(root_tree) =
-            fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
-                s,
-                &n.node.endpoint,
-                &url_path,
-                &root_query,
-                true,
-            )
-            .await
-        {
-            data_probed = true;
-            for ent in root_tree.entries {
-                let norm_ent = normalize_scan_rel_path(&ent.path);
-                if !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent) {
-                    if ent.is_dir
-                        && matches!(
-                            ent.name.as_str(),
-                            "crates" | "frontend" | "docs" | "scripts" | "src" | "apps"
+        if pds.is_multi_repo() {
+            let repos = pds.effective_repos();
+            let per_repo_docs_limit = (500usize / repos.len().max(1)).clamp(50, 250);
+            for repo in repos.into_iter().take(16) {
+                let mount = repo.effective_mount_path();
+                if mount.is_empty() {
+                    continue;
+                }
+                let r_query = vec![
+                    ("scope", "data".to_string()),
+                    ("dir", mount.clone()),
+                    ("recursive", "false".to_string()),
+                    ("include_hidden", "false".to_string()),
+                    ("work_dir", ws.work_dir.clone()),
+                    ("limit", "100".to_string()),
+                ];
+                if let AgentFetchOutcome::Ok(r_tree) =
+                    fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+                        s,
+                        &n.node.endpoint,
+                        &url_path,
+                        &r_query,
+                        true,
+                    )
+                    .await
+                {
+                    data_probed = true;
+                    for ent in r_tree.entries {
+                        let norm_ent = normalize_scan_rel_path(&ent.path);
+                        if !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent) {
+                            if ent.is_dir
+                                && matches!(
+                                    ent.name.as_str(),
+                                    "crates" | "frontend" | "docs" | "scripts" | "src" | "apps"
+                                )
+                            {
+                                data_hotspots.push(format!("{}/", norm_ent.trim_end_matches('/')));
+                            } else if !ent.is_dir {
+                                data_files.insert(norm_ent.clone(), ent.size_bytes);
+                                if matches!(ent.name.as_str(), "Cargo.toml" | "package.json") {
+                                    data_hotspots.push(norm_ent);
+                                }
+                            }
+                        }
+                    }
+                    let docs_dir = format!("{mount}/docs");
+                    let docs_query = vec![
+                        ("scope", "data".to_string()),
+                        ("dir", docs_dir),
+                        ("recursive", "true".to_string()),
+                        ("include_hidden", "false".to_string()),
+                        ("hide_ignored", "true".to_string()),
+                        ("work_dir", ws.work_dir.clone()),
+                        ("limit", per_repo_docs_limit.to_string()),
+                    ];
+                    if let AgentFetchOutcome::Ok(docs_tree) =
+                        fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+                            s,
+                            &n.node.endpoint,
+                            &url_path,
+                            &docs_query,
+                            true,
                         )
+                        .await
                     {
-                        data_hotspots.push(format!("{}/", norm_ent.trim_end_matches('/')));
-                    } else if !ent.is_dir {
-                        data_files.insert(norm_ent, ent.size_bytes);
-                        if matches!(ent.name.as_str(), "Cargo.toml" | "package.json") {
-                            data_hotspots.push(ent.name);
+                        data_docs_probed = true;
+                        if docs_tree.truncated {
+                            data_docs_truncated = true;
+                        }
+                        for ent in docs_tree.entries {
+                            let norm_ent = normalize_scan_rel_path(&ent.path);
+                            if !ent.is_dir && !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent)
+                            {
+                                data_files.insert(norm_ent, ent.size_bytes);
+                            }
                         }
                     }
                 }
             }
-            let docs_query = vec![
+            if data_docs_truncated {
+                warnings.push(
+                    "部分子仓库 docs/ 文件数达到扫描上限（truncated），已保守保留既有 docs/ 引用。"
+                        .into(),
+                );
+            }
+        } else {
+            let root_query = vec![
                 ("scope", "data".to_string()),
-                ("dir", "docs".to_string()),
-                ("recursive", "true".to_string()),
+                ("dir", String::new()),
+                ("recursive", "false".to_string()),
                 ("include_hidden", "false".to_string()),
-                ("hide_ignored", "true".to_string()),
                 ("work_dir", ws.work_dir.clone()),
-                ("limit", "500".to_string()),
+                ("limit", "100".to_string()),
             ];
-            if let AgentFetchOutcome::Ok(docs_tree) =
+            if let AgentFetchOutcome::Ok(root_tree) =
                 fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                     s,
                     &n.node.endpoint,
                     &url_path,
-                    &docs_query,
+                    &root_query,
                     true,
                 )
                 .await
             {
-                data_docs_probed = true;
-                data_docs_truncated = docs_tree.truncated;
-                if data_docs_truncated {
+                data_probed = true;
+                for ent in root_tree.entries {
+                    let norm_ent = normalize_scan_rel_path(&ent.path);
+                    if !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent) {
+                        if ent.is_dir
+                            && matches!(
+                                ent.name.as_str(),
+                                "crates" | "frontend" | "docs" | "scripts" | "src" | "apps"
+                            )
+                        {
+                            data_hotspots.push(format!("{}/", norm_ent.trim_end_matches('/')));
+                        } else if !ent.is_dir {
+                            data_files.insert(norm_ent, ent.size_bytes);
+                            if matches!(ent.name.as_str(), "Cargo.toml" | "package.json") {
+                                data_hotspots.push(ent.name);
+                            }
+                        }
+                    }
+                }
+                let docs_query = vec![
+                    ("scope", "data".to_string()),
+                    ("dir", "docs".to_string()),
+                    ("recursive", "true".to_string()),
+                    ("include_hidden", "false".to_string()),
+                    ("hide_ignored", "true".to_string()),
+                    ("work_dir", ws.work_dir.clone()),
+                    ("limit", "500".to_string()),
+                ];
+                if let AgentFetchOutcome::Ok(docs_tree) =
+                    fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+                        s,
+                        &n.node.endpoint,
+                        &url_path,
+                        &docs_query,
+                        true,
+                    )
+                    .await
+                {
+                    data_docs_probed = true;
+                    data_docs_truncated = docs_tree.truncated;
+                    if data_docs_truncated {
+                        warnings.push(
+                            "过程数据目录 docs/ 文件数达到扫描上限（truncated），已保守保留既有 docs/ 引用。"
+                                .into(),
+                        );
+                    }
+                    for ent in docs_tree.entries {
+                        let norm_ent = normalize_scan_rel_path(&ent.path);
+                        if !ent.is_dir && !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent) {
+                            data_files.insert(norm_ent, ent.size_bytes);
+                        }
+                    }
+                } else {
                     warnings.push(
-                        "过程数据目录 docs/ 文件数达到扫描上限（truncated），已保守保留既有 docs/ 引用。"
+                        "读取过程数据目录 docs/ 失败，已保守保留既有 data_repo docs 引用不误判死链。"
                             .into(),
                     );
                 }
-                for ent in docs_tree.entries {
-                    let norm_ent = normalize_scan_rel_path(&ent.path);
-                    if !ent.is_dir && !norm_ent.is_empty() && !is_ignored_scan_path(&norm_ent) {
-                        data_files.insert(norm_ent, ent.size_bytes);
-                    }
-                }
-            } else {
-                warnings.push(
-                    "读取过程数据目录 docs/ 失败，已保守保留既有 data_repo docs 引用不误判死链。"
-                        .into(),
-                );
             }
         }
         if !data_probed {
@@ -2266,6 +2356,7 @@ mod tests {
             data_repo_head_sha: None,
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,

@@ -123,6 +123,7 @@ pub struct WorkspaceReclaimSubsessionsMsg {
 #[derive(Debug, Clone)]
 pub struct DeliveryStateMutation {
     pub commit_sha: Option<String>,
+    pub commit_shas: std::collections::BTreeMap<String, String>,
     pub release_tag: Option<String>,
     pub note: Option<String>,
 }

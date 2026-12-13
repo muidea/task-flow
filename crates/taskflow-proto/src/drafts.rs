@@ -1,6 +1,7 @@
 use crate::model::{TaskItemStatus, TaskPriority, TaskStatus, WorkspaceStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -448,6 +449,8 @@ pub struct DraftEntry {
     pub dispatched_commit_sha: Option<String>,
     #[serde(default)]
     pub dispatched_data_repo_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dispatched_data_repo_heads: BTreeMap<String, String>,
     #[serde(default)]
     pub dispatched_at: Option<String>,
     #[serde(default)]
@@ -483,6 +486,8 @@ pub struct DraftEntry {
     pub main_review_summary: Option<String>,
     #[serde(default)]
     pub delivered_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delivered_commits: BTreeMap<String, String>,
     #[serde(default)]
     pub delivered_release_tag: Option<String>,
     #[serde(default)]

@@ -1773,18 +1773,53 @@ fn build_draft_execution_status_block(
     let session_key = draft.dispatched_session_key.as_deref().unwrap_or("main");
     let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
     let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
+    let format_commits_map = |m: &std::collections::BTreeMap<String, String>| -> String {
+        m.iter()
+            .map(|(k, v)| format!("{}={}", sanitize_single_line(k), sanitize_single_line(v)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let delivery_line = if draft.delivered_commit_sha.is_some()
+        || !draft.delivered_commits.is_empty()
         || draft.delivered_release_tag.is_some()
     {
+        let commit_disp = if !draft.delivered_commits.is_empty() {
+            format_commits_map(&draft.delivered_commits)
+        } else {
+            sanitize_single_line(draft.delivered_commit_sha.as_deref().unwrap_or("-"))
+        };
         format!(
             "- 交付版本：commit={} | release={}\n",
-            sanitize_single_line(draft.delivered_commit_sha.as_deref().unwrap_or("-")),
+            commit_disp,
             sanitize_single_line(draft.delivered_release_tag.as_deref().unwrap_or("-")),
         )
     } else if data_sha != "-" {
         format!(
             "- 交付状态：待 sync-delivery-state 绑定交付版本（当前数据仓库 HEAD `{data_sha}`）\n"
         )
+    } else {
+        String::new()
+    };
+    let multi_repo_branch_line = if ws
+        .process_data_store
+        .as_ref()
+        .is_some_and(|p| p.is_multi_repo())
+        && !ws.data_repos_state.is_empty()
+    {
+        let parts: Vec<String> = ws
+            .data_repos_state
+            .iter()
+            .map(|s| {
+                let b = s.branch.as_deref().unwrap_or("-");
+                let h = s
+                    .head_sha
+                    .as_deref()
+                    .map(|sha| &sha[..sha.len().min(10)])
+                    .unwrap_or("-");
+                format!("{}=`{b}`@`{h}`", sanitize_single_line(&s.repo_id))
+            })
+            .collect();
+        format!("- 多仓过程数据快照：{}\n", parts.join(" · "))
     } else {
         String::new()
     };
@@ -1819,10 +1854,18 @@ fn build_draft_execution_status_block(
                 .collect();
             buf.push_str(&format!("- 更新文档：{}\n", docs.join(", ")));
         }
-        if th.deliverables.data_repo_commit.is_some() || th.deliverables.release_tag.is_some() {
+        if th.deliverables.data_repo_commit.is_some()
+            || !th.deliverables.data_repo_commits.is_empty()
+            || th.deliverables.release_tag.is_some()
+        {
+            let c_disp = if !th.deliverables.data_repo_commits.is_empty() {
+                format_commits_map(&th.deliverables.data_repo_commits)
+            } else {
+                sanitize_single_line(th.deliverables.data_repo_commit.as_deref().unwrap_or("-"))
+            };
             buf.push_str(&format!(
                 "- Harvest 声明交付：commit={} | release={}\n",
-                sanitize_single_line(th.deliverables.data_repo_commit.as_deref().unwrap_or("-")),
+                c_disp,
                 sanitize_single_line(th.deliverables.release_tag.as_deref().unwrap_or("-")),
             ));
         }
@@ -1882,7 +1925,7 @@ fn build_draft_execution_status_block(
          - 会话通道：{session_key}\n\
          - Outcome 记录：`.taskflow/outcomes/{task_id}.json`\n\
          - 数据仓库分支 / Commit：`{data_branch}` @ `{data_sha}`\n\
-         {delivery_line}{delivery_note_line}{harvest_lines}{err_line}{preview_line}- 更新时间：{now}"
+         {multi_repo_branch_line}{delivery_line}{delivery_note_line}{harvest_lines}{err_line}{preview_line}- 更新时间：{now}"
     )
 }
 
@@ -1898,9 +1941,19 @@ fn patch_delivery_lines_in_existing_status_block(
     let end_idx = inner_start + end_rel;
     let inner = existing[inner_start..end_idx].trim_matches(|c| c == '\r' || c == '\n');
 
+    let commit_disp = if !draft.delivered_commits.is_empty() {
+        draft
+            .delivered_commits
+            .iter()
+            .map(|(k, v)| format!("{}={}", sanitize_single_line(k), sanitize_single_line(v)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        sanitize_single_line(draft.delivered_commit_sha.as_deref().unwrap_or("-"))
+    };
     let delivery_line = format!(
         "- 交付版本：commit={} | release={}",
-        sanitize_single_line(draft.delivered_commit_sha.as_deref().unwrap_or("-")),
+        commit_disp,
         sanitize_single_line(draft.delivered_release_tag.as_deref().unwrap_or("-")),
     );
     let note_line = draft
@@ -2093,10 +2146,11 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
         crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
     if let Some(mut_req) = mutation {
         let updated_drafts = lease
-            .record_drafts_delivery_state(
+            .record_drafts_delivery_state_ex(
                 workspace_id,
                 draft_ids.unwrap_or(&[]),
                 mut_req.commit_sha.as_deref(),
+                (!mut_req.commit_shas.is_empty()).then_some(&mut_req.commit_shas),
                 mut_req.release_tag.as_deref(),
                 mut_req.note.as_deref(),
             )
@@ -2180,18 +2234,22 @@ async fn flush_pending_delivery_markdown_locked(
         return Ok((Vec::new(), false));
     }
 
+    let make_clear_target_ex = |d: &DraftEntry| taskflow_storage::DeliveryMdClearTargetEx {
+        base: taskflow_storage::DeliveryMdClearTarget {
+            draft_id: d.draft_id.clone(),
+            delivered_commit_sha: d.delivered_commit_sha.clone(),
+            delivered_release_tag: d.delivered_release_tag.clone(),
+            delivery_sync_note: d.delivery_sync_note.clone(),
+        },
+        delivered_commits_json: (!d.delivered_commits.is_empty())
+            .then(|| serde_json::to_string(&d.delivered_commits).ok())
+            .flatten(),
+    };
     let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
-        let clear_targets: Vec<taskflow_storage::DeliveryMdClearTarget> = candidates
-            .into_iter()
-            .map(|d| taskflow_storage::DeliveryMdClearTarget {
-                draft_id: d.draft_id,
-                delivered_commit_sha: d.delivered_commit_sha,
-                delivered_release_tag: d.delivered_release_tag,
-                delivery_sync_note: d.delivery_sync_note,
-            })
-            .collect();
+        let clear_targets: Vec<taskflow_storage::DeliveryMdClearTargetEx> =
+            candidates.iter().map(make_clear_target_ex).collect();
         let _ = lease
-            .clear_drafts_delivery_md_pending_cas(workspace_id, &clear_targets)
+            .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &clear_targets)
             .await;
         return Ok((Vec::new(), false));
     };
@@ -2207,16 +2265,14 @@ async fn flush_pending_delivery_markdown_locked(
 
     let mut ops = Vec::new();
     let mut flushed_ids = Vec::new();
-    let mut processed_targets: Vec<taskflow_storage::DeliveryMdClearTarget> = Vec::new();
+    let mut processed_targets: Vec<taskflow_storage::DeliveryMdClearTargetEx> = Vec::new();
 
     for mut draft in candidates {
-        let clear_target = taskflow_storage::DeliveryMdClearTarget {
-            draft_id: draft.draft_id.clone(),
-            delivered_commit_sha: draft.delivered_commit_sha.clone(),
-            delivered_release_tag: draft.delivered_release_tag.clone(),
-            delivery_sync_note: draft.delivery_sync_note.clone(),
-        };
-        if draft.delivered_commit_sha.is_none() && draft.delivered_release_tag.is_none() {
+        let clear_target = make_clear_target_ex(&draft);
+        if draft.delivered_commit_sha.is_none()
+            && draft.delivered_commits.is_empty()
+            && draft.delivered_release_tag.is_none()
+        {
             processed_targets.push(clear_target);
             continue;
         }
@@ -2288,7 +2344,7 @@ async fn flush_pending_delivery_markdown_locked(
 
     if ops.is_empty() {
         let _ = lease
-            .clear_drafts_delivery_md_pending_cas(workspace_id, &processed_targets)
+            .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &processed_targets)
             .await;
         return Ok((Vec::new(), false));
     }
@@ -2312,13 +2368,13 @@ async fn flush_pending_delivery_markdown_locked(
         BestEffortCommitOutcome::Deferred => Ok((Vec::new(), true)),
         BestEffortCommitOutcome::NoChanges => {
             let _ = lease
-                .clear_drafts_delivery_md_pending_cas(workspace_id, &processed_targets)
+                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &processed_targets)
                 .await;
             Ok((Vec::new(), false))
         }
         BestEffortCommitOutcome::Committed => {
             let _ = lease
-                .clear_drafts_delivery_md_pending_cas(workspace_id, &processed_targets)
+                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &processed_targets)
                 .await;
             Ok((flushed_ids, false))
         }

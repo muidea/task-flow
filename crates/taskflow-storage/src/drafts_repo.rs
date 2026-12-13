@@ -5,19 +5,20 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use taskflow_proto::{
     AcpDriverConfig, AcpPermissionMode, AttachmentHandoverStatus, CreateDraftIngestTokenRequest,
-    CreateDraftIngestTokenResponse, CreateTaskItemRequest, CreateWorkTaskRequest, DraftAttachment,
-    DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse, DraftCleanupSample,
-    DraftCleanupSettings, DraftCleanupStatusBreakdown, DraftDispatchAudit,
-    DraftDispatchConsistencyReport, DraftDispatchMode, DraftDomain, DraftEntry,
-    DraftExecutionSnapshot, DraftIngestTokenSummary, DraftKind, DraftListCounts, DraftListQuery,
-    DraftListResponse, DraftMatchCandidate, DraftSource, DraftStatus, DraftTriageMode,
-    DraftTriageSettings, DraftTriageStatus, MergeDraftsRequest, OrphanedDraftDispatchAnomaly,
-    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, SessionMode,
-    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
-    TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, UpdateDraftCleanupSettingsRequest,
+    CreateDraftIngestTokenResponse, CreateTaskItemRequest, CreateWorkTaskRequest,
+    DataRepoRuntimeState, DataRepoSyncPolicy, DraftAttachment, DraftCleanupPreviewResponse,
+    DraftCleanupRequest, DraftCleanupResponse, DraftCleanupSample, DraftCleanupSettings,
+    DraftCleanupStatusBreakdown, DraftDispatchAudit, DraftDispatchConsistencyReport,
+    DraftDispatchMode, DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary,
+    DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate, DraftSource,
+    DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus, MergeDraftsRequest,
+    OrphanedDraftDispatchAnomaly, PatchDraftIngestTokenRequest, PatchDraftRequest,
+    PatchTaskItemRequest, ProcessDataStoreConfig, SessionMode, SubsessionReclaimStatus,
+    TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus, TaskPriority,
+    TaskStatus, TurnAttachmentRef, UpdateDraftCleanupSettingsRequest,
     UpdateDraftTriageSettingsRequest, WorkTask, Workspace, WorkspaceStatus,
     is_ephemeral_draft_session_key,
 };
@@ -199,6 +200,12 @@ pub struct DeliveryMdClearTarget {
     pub delivery_sync_note: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryMdClearTargetEx {
+    pub base: DeliveryMdClearTarget,
+    pub delivered_commits_json: Option<String>,
+}
+
 #[derive(FromRow)]
 struct DraftEntryRow {
     draft_id: String,
@@ -235,6 +242,7 @@ struct DraftEntryRow {
     dispatched_session_key: Option<String>,
     dispatched_commit_sha: Option<String>,
     dispatched_data_repo_head_sha: Option<String>,
+    dispatched_data_repo_heads_json: Option<String>,
     dispatched_at: Option<String>,
     dispatch_history_json: String,
     completed_at: Option<String>,
@@ -252,6 +260,7 @@ struct DraftEntryRow {
     main_review_turn_id: Option<String>,
     main_review_summary: Option<String>,
     delivered_commit_sha: Option<String>,
+    delivered_commits_json: Option<String>,
     delivered_release_tag: Option<String>,
     delivery_md_pending: i64,
     delivery_sync_note: Option<String>,
@@ -324,6 +333,32 @@ impl DraftEntryRow {
         let merged_from_ids = parse_json_vec(&self.merged_from_ids_json, "merged_from_ids_json")?;
         let dispatch_history: Vec<DraftDispatchAudit> =
             parse_json_vec(&self.dispatch_history_json, "dispatch_history_json")?;
+        let dispatched_data_repo_heads: BTreeMap<String, String> = self
+            .dispatched_data_repo_heads_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "corrupted draft JSON column 'dispatched_data_repo_heads_json': {e}"
+                ))
+            })?
+            .unwrap_or_default();
+        let delivered_commits: BTreeMap<String, String> = self
+            .delivered_commits_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "corrupted draft JSON column 'delivered_commits_json': {e}"
+                ))
+            })?
+            .unwrap_or_default();
 
         Ok(DraftEntry {
             draft_id: self.draft_id,
@@ -370,6 +405,7 @@ impl DraftEntryRow {
             dispatched_session_key: self.dispatched_session_key,
             dispatched_commit_sha: self.dispatched_commit_sha,
             dispatched_data_repo_head_sha: self.dispatched_data_repo_head_sha,
+            dispatched_data_repo_heads,
             dispatched_at: self.dispatched_at,
             dispatch_history,
             completed_at: self.completed_at,
@@ -390,6 +426,7 @@ impl DraftEntryRow {
             main_review_turn_id: self.main_review_turn_id,
             main_review_summary: self.main_review_summary,
             delivered_commit_sha: self.delivered_commit_sha,
+            delivered_commits,
             delivered_release_tag: self.delivered_release_tag,
             delivery_md_pending: self.delivery_md_pending != 0,
             delivery_sync_note: self.delivery_sync_note,
@@ -569,12 +606,12 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            matched_workspace_id, match_confidence, match_reason, match_candidates_json,
            suggested_dispatch_mode, matched_catalog_rev, merged_from_ids_json, merged_into_draft_id,
            dispatched_mode, dispatched_workspace_id, dispatched_task_id, dispatched_item_id,
-           dispatched_session_key, dispatched_commit_sha, dispatched_data_repo_head_sha, dispatched_at, dispatch_history_json,
+           dispatched_session_key, dispatched_commit_sha, dispatched_data_repo_head_sha, dispatched_data_repo_heads_json, dispatched_at, dispatch_history_json,
            completed_at, completed_by, resolution_summary, reopen_count,
            followup_count, last_review_status, last_review_note, last_reviewed_at,
            subsession_reclaim_status, subsession_reclaimed_at, subsession_destroyed_at,
            main_review_item_id, main_review_turn_id, main_review_summary,
-           delivered_commit_sha, delivered_release_tag, delivery_md_pending, delivery_sync_note,
+           delivered_commit_sha, delivered_commits_json, delivered_release_tag, delivery_md_pending, delivery_sync_note,
            created_at, updated_at
     FROM draft_entries
 "#;
@@ -2518,6 +2555,7 @@ impl TaskFlowRepo {
                 dispatched_session_key = NULL,
                 dispatched_commit_sha = NULL,
                 dispatched_data_repo_head_sha = NULL,
+                dispatched_data_repo_heads_json = NULL,
                 dispatched_at = NULL,
                 dispatch_history_json = ?,
                 subsession_reclaim_status = NULL,
@@ -2527,6 +2565,7 @@ impl TaskFlowRepo {
                 main_review_turn_id = NULL,
                 main_review_summary = NULL,
                 delivered_commit_sha = NULL,
+                delivered_commits_json = NULL,
                 delivered_release_tag = NULL,
                 delivery_md_pending = 0,
                 delivery_sync_note = NULL,
@@ -4233,10 +4272,12 @@ impl TaskFlowRepo {
                 main_review_item_id = NULL,
                 main_review_turn_id = NULL,
                 delivered_commit_sha = NULL,
+                delivered_commits_json = NULL,
                 delivered_release_tag = NULL,
                 delivery_md_pending = 0,
                 delivery_sync_note = NULL,
                 dispatched_data_repo_head_sha = NULL,
+                dispatched_data_repo_heads_json = NULL,
                 reopen_count = reopen_count + ?,
                 updated_at = ?
             WHERE draft_id = ?
@@ -5139,14 +5180,50 @@ impl TaskFlowRepo {
         release_tag: Option<&str>,
         note: Option<&str>,
     ) -> TaskFlowResult<Vec<DraftEntry>> {
+        self.record_drafts_delivery_state_ex(
+            workspace_id,
+            draft_ids,
+            commit_sha,
+            None,
+            release_tag,
+            note,
+        )
+        .await
+    }
+
+    pub async fn record_drafts_delivery_state_ex(
+        &self,
+        workspace_id: &str,
+        draft_ids: &[String],
+        commit_sha: Option<&str>,
+        commit_shas: Option<&BTreeMap<String, String>>,
+        release_tag: Option<&str>,
+        note: Option<&str>,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
         let clean_sha = commit_sha.map(str::trim).filter(|s| !s.is_empty());
+        let clean_shas_map: BTreeMap<String, String> = commit_shas
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let k = k.trim();
+                        let v = v.trim();
+                        (!k.is_empty() && !v.is_empty()).then(|| (k.to_string(), v.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let clean_shas_json = (!clean_shas_map.is_empty())
+            .then(|| serde_json::to_string(&clean_shas_map).ok())
+            .flatten();
         let clean_tag = release_tag.map(str::trim).filter(|s| !s.is_empty());
         let clean_note = note
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| truncate_chars(s, 500));
         let clean_ids = normalize_string_list(draft_ids.to_vec());
-        if clean_ids.is_empty() || (clean_sha.is_none() && clean_tag.is_none()) {
+        if clean_ids.is_empty()
+            || (clean_sha.is_none() && clean_shas_json.is_none() && clean_tag.is_none())
+        {
             return Ok(Vec::new());
         }
         let mut tx = self.begin_write().await?;
@@ -5157,6 +5234,7 @@ impl TaskFlowRepo {
                 r#"
                 UPDATE draft_entries
                 SET delivered_commit_sha = COALESCE(?, delivered_commit_sha),
+                    delivered_commits_json = COALESCE(?, delivered_commits_json),
                     delivered_release_tag = COALESCE(?, delivered_release_tag),
                     delivery_sync_note = COALESCE(?, delivery_sync_note),
                     delivery_md_pending = 1,
@@ -5167,6 +5245,7 @@ impl TaskFlowRepo {
                 "#,
             )
             .bind(clean_sha)
+            .bind(&clean_shas_json)
             .bind(clean_tag)
             .bind(&clean_note)
             .bind(&now)
@@ -5252,6 +5331,52 @@ impl TaskFlowRepo {
             .bind(&target.delivered_commit_sha)
             .bind(&target.delivered_release_tag)
             .bind(&target.delivery_sync_note)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            affected = affected.saturating_add(res.rows_affected());
+        }
+        if affected > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(affected)
+    }
+
+    pub async fn clear_drafts_delivery_md_pending_cas_ex(
+        &self,
+        workspace_id: &str,
+        targets: &[DeliveryMdClearTargetEx],
+    ) -> TaskFlowResult<u64> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let mut affected = 0u64;
+        for target in targets {
+            let id = target.base.draft_id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET delivery_md_pending = 0
+                WHERE dispatched_workspace_id = ?
+                  AND draft_id = ?
+                  AND delivery_md_pending = 1
+                  AND delivered_commit_sha IS ?
+                  AND delivered_commits_json IS ?
+                  AND delivered_release_tag IS ?
+                  AND delivery_sync_note IS ?
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(id)
+            .bind(&target.base.delivered_commit_sha)
+            .bind(&target.delivered_commits_json)
+            .bind(&target.base.delivered_release_tag)
+            .bind(&target.base.delivery_sync_note)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -5666,6 +5791,105 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
+
+    pub async fn backfill_draft_dispatched_data_heads_if_missing(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        primary_sha: Option<&str>,
+        data_heads: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<u64> {
+        let clean_map = normalize_data_repo_heads_map(data_heads);
+        let clean_scalar = normalize_git_commit_sha_opt(primary_sha)
+            .or_else(|| clean_map.values().next().cloned());
+        let heads_json = (!clean_map.is_empty())
+            .then(|| serde_json::to_string(&clean_map).ok())
+            .flatten();
+        if clean_scalar.is_none() && heads_json.is_none() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_data_repo_head_sha = COALESCE(NULLIF(TRIM(dispatched_data_repo_head_sha), ''), ?),
+                dispatched_data_repo_heads_json = COALESCE(NULLIF(TRIM(dispatched_data_repo_heads_json), ''), ?)
+            WHERE dispatched_workspace_id = ?
+              AND dispatched_item_id = ?
+              AND status = 'DISPATCHED'
+              AND (
+                (dispatched_data_repo_head_sha IS NULL OR TRIM(dispatched_data_repo_head_sha) = '')
+                OR (dispatched_data_repo_heads_json IS NULL OR TRIM(dispatched_data_repo_heads_json) = '')
+              )
+            "#,
+        )
+        .bind(&clean_scalar)
+        .bind(&heads_json)
+        .bind(workspace_id)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn sync_draft_dispatched_data_heads_on_first_start(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        primary_sha: Option<&str>,
+        data_heads: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<u64> {
+        let clean_map = normalize_data_repo_heads_map(data_heads);
+        let clean_scalar = normalize_git_commit_sha_opt(primary_sha)
+            .or_else(|| clean_map.values().next().cloned());
+        let heads_json = (!clean_map.is_empty())
+            .then(|| serde_json::to_string(&clean_map).ok())
+            .flatten();
+        if clean_scalar.is_none() && heads_json.is_none() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_data_repo_head_sha = COALESCE(?, dispatched_data_repo_head_sha),
+                dispatched_data_repo_heads_json = COALESCE(?, dispatched_data_repo_heads_json)
+            WHERE dispatched_workspace_id = ?
+              AND dispatched_item_id = ?
+              AND status = 'DISPATCHED'
+              AND (
+                (dispatched_data_repo_head_sha IS NULL OR TRIM(dispatched_data_repo_head_sha) = '')
+                OR (dispatched_data_repo_heads_json IS NULL OR TRIM(dispatched_data_repo_heads_json) = '')
+                OR (
+                  followup_count = 0
+                  AND EXISTS (
+                    SELECT 1 FROM task_items ti
+                    WHERE ti.item_id = draft_entries.dispatched_item_id
+                      AND ti.workspace_id = draft_entries.dispatched_workspace_id
+                      AND ti.started_at IS NULL
+                  )
+                )
+              )
+            "#,
+        )
+        .bind(&clean_scalar)
+        .bind(&heads_json)
+        .bind(workspace_id)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
 }
 
 fn normalize_git_commit_sha_opt(raw: Option<&str>) -> Option<String> {
@@ -5674,20 +5898,62 @@ fn normalize_git_commit_sha_opt(raw: Option<&str>) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
+fn normalize_data_repo_heads_map(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    raw.iter()
+        .filter_map(|(repo_id, sha)| {
+            let rid = repo_id.trim();
+            let clean = normalize_git_commit_sha_opt(Some(sha))?;
+            (!rid.is_empty()).then(|| (rid.to_string(), clean))
+        })
+        .collect()
+}
+
 async fn apply_mark_draft_dispatched_tx(
     conn: &mut SqliteConnection,
     input: DraftDispatchRecord,
 ) -> TaskFlowResult<(DraftEntry, Vec<String>)> {
     ensure_draft_dispatchable_tx(conn, &input.draft_id).await?;
 
-    let ws_data_sha: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT data_repo_head_sha FROM workspaces WHERE workspace_id = ?")
-            .bind(&input.workspace_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
-    let dispatched_data_sha =
-        normalize_git_commit_sha_opt(ws_data_sha.and_then(|r| r.0).as_deref());
+    let ws_row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT data_repo_head_sha, process_data_store_json, data_repos_state_json FROM workspaces WHERE workspace_id = ?",
+    )
+    .bind(&input.workspace_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let (mut dispatched_data_sha, dispatched_data_heads_json) = if let Some((scalar, pds_json, states_json)) = ws_row {
+        let pds = pds_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ProcessDataStoreConfig>(s).ok());
+        let states: Vec<DataRepoRuntimeState> = states_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let mut heads_map = BTreeMap::new();
+        if let Some(cfg) = pds.as_ref().filter(|c| c.enabled && c.is_multi_repo()) {
+            for r in cfg.effective_repos() {
+                if r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    continue;
+                }
+                if let Some(st) = states
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id))
+                    && let Some(clean) = normalize_git_commit_sha_opt(st.head_sha.as_deref())
+                {
+                    heads_map.insert(r.repo_id.clone(), clean);
+                }
+            }
+        }
+        let scalar_clean = normalize_git_commit_sha_opt(scalar.as_deref())
+            .or_else(|| heads_map.values().next().cloned());
+        let json = (!heads_map.is_empty())
+            .then(|| serde_json::to_string(&heads_map).ok())
+            .flatten();
+        (scalar_clean, json)
+    } else {
+        (None, None)
+    };
+    let _ = &mut dispatched_data_sha;
 
     let now = now_utc_str();
     let initial_reclaim_status = input
@@ -5706,6 +5972,7 @@ async fn apply_mark_draft_dispatched_tx(
             dispatched_session_key = ?,
             dispatched_commit_sha = ?,
             dispatched_data_repo_head_sha = ?,
+            dispatched_data_repo_heads_json = ?,
             dispatched_at = ?,
             completed_at = NULL,
             completed_by = NULL,
@@ -5721,6 +5988,7 @@ async fn apply_mark_draft_dispatched_tx(
             main_review_turn_id = NULL,
             main_review_summary = NULL,
             delivered_commit_sha = NULL,
+            delivered_commits_json = NULL,
             delivered_release_tag = NULL,
             delivery_md_pending = 0,
             delivery_sync_note = NULL,
@@ -5735,6 +6003,7 @@ async fn apply_mark_draft_dispatched_tx(
     .bind(&input.session_key)
     .bind(&input.commit_sha)
     .bind(&dispatched_data_sha)
+    .bind(&dispatched_data_heads_json)
     .bind(&now)
     .bind(&initial_reclaim_status)
     .bind(&now)
@@ -5842,6 +6111,7 @@ async fn record_draft_followup_tx(
                 main_review_turn_id = NULL,
                 main_review_summary = NULL,
                 delivered_commit_sha = NULL,
+                delivered_commits_json = NULL,
                 delivered_release_tag = NULL,
                 delivery_md_pending = 0,
                 delivery_sync_note = NULL,
@@ -5880,6 +6150,7 @@ async fn record_draft_followup_tx(
                 main_review_turn_id = NULL,
                 main_review_summary = NULL,
                 delivered_commit_sha = NULL,
+                delivered_commits_json = NULL,
                 delivered_release_tag = NULL,
                 delivery_md_pending = 0,
                 delivery_sync_note = NULL,

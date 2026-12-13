@@ -18,6 +18,8 @@ pub struct PrefetchWorkspaceRequest {
     pub target_data_branch: Option<String>,
     #[serde(default)]
     pub target_data_sha: Option<String>,
+    #[serde(default)]
+    pub target_data_repos: BTreeMap<String, (String, Option<String>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ pub struct PrefetchWorkspaceResponse {
     pub selected_data_root: Option<String>,
     #[serde(default)]
     pub fetched_data_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fetched_data_shas: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +74,8 @@ pub struct QuiesceWorkspaceResponse {
     pub final_data_commit_sha: Option<String>,
     #[serde(default)]
     pub data_repo_auto_committed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed_data_repos: Vec<SealedDataRepoRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +102,8 @@ pub struct WorkspaceRuntimeSpec {
     pub expected_data_branch: Option<String>,
     #[serde(default)]
     pub expected_data_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_data_repos: Vec<SealedDataRepoRef>,
     #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
@@ -149,6 +157,8 @@ pub struct ActivateWorkspaceResponse {
     pub data_repo_dirty_count: u32,
     #[serde(default)]
     pub data_disk_used_mb: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos_state: Vec<DataRepoRuntimeState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +318,8 @@ pub struct PushDataRepoRequest {
     pub process_data_store: ProcessDataStoreConfig,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +329,8 @@ pub struct PushDataRepoResponse {
     pub head_commit_sha: String,
     pub pushed_changes: bool,
     pub dirty_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<crate::api::DataRepoOpResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +344,8 @@ pub struct RefreshDataRepoRequest {
     pub instance_token: String,
     #[serde(default)]
     pub process_data_store: ProcessDataStoreConfig,
+    #[serde(default)]
+    pub repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +357,10 @@ pub struct SyncDataRepoConfigRequest {
     pub instance_token: String,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub force_remove_dirty: bool,
+    #[serde(default)]
+    pub removed_repo_mounts: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +372,8 @@ pub struct SyncDataRepoConfigResponse {
     pub data_repo_head_sha: Option<String>,
     #[serde(default)]
     pub data_repo_dirty_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos_state: Vec<DataRepoRuntimeState>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -407,6 +429,8 @@ pub struct RefreshDataRepoResponse {
     pub ahead_count: u32,
     #[serde(default)]
     pub behind_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<crate::api::DataRepoOpResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +496,10 @@ pub struct AgentWorkspaceGitStatusRequest {
     pub workspace_base_sha: Option<String>,
     #[serde(default)]
     pub data_base_sha: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub data_base_shas: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
@@ -502,11 +530,17 @@ impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
                 "process_data_store_enabled",
                 &self.process_data_store.as_ref().map(|p| p.enabled),
             )
+            .field(
+                "process_data_store_repo_count",
+                &self.process_data_store.as_ref().map(|p| p.repos.len()),
+            )
             .field("data_expected_branch", &self.data_expected_branch)
             .field("include_diff_stat", &self.include_diff_stat)
             .field("base_sha", &self.base_sha)
             .field("workspace_base_sha", &self.workspace_base_sha)
             .field("data_base_sha", &self.data_base_sha)
+            .field("repo_id", &self.repo_id)
+            .field("data_base_shas_len", &self.data_base_shas.len())
             .finish()
     }
 }

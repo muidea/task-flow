@@ -174,6 +174,26 @@ pub async fn resolve_workspace_pds_for_agent(
             }
         }
     }
+    for r in &mut cloned.repos {
+        if let Some(ref raw) = r.credential_ref {
+            if parse_credential_ref_id(raw).is_some() {
+                match repo.resolve_credential_ref_for_git(Some(raw)).await {
+                    Ok(Some(resolved)) => r.credential_ref = Some(resolved),
+                    Ok(None) => r.credential_ref = None,
+                    Err(err) => {
+                        tracing::warn!(
+                            repo_id = %r.repo_id,
+                            error = %err,
+                            "failed resolving per-repo cred:<id> reference"
+                        );
+                        r.credential_ref = None;
+                    }
+                }
+            }
+        } else if cloned.credential_ref.is_some() {
+            r.credential_ref = cloned.credential_ref.clone();
+        }
+    }
     Some(cloned)
 }
 

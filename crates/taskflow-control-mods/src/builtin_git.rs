@@ -2049,6 +2049,10 @@ impl BuiltinGitService {
             process_data_anchor: existing_ctx
                 .as_ref()
                 .and_then(|c| c.process_data_anchor.clone()),
+            process_data_anchors: existing_ctx
+                .as_ref()
+                .map(|c| c.process_data_anchors.clone())
+                .unwrap_or_default(),
             updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
         let ctx_bytes = serde_json::to_vec_pretty(&updated_ctx).map_err(|e| {
@@ -5193,6 +5197,7 @@ mod tests {
             active_execution: None,
             retained_files_hashes: BTreeMap::new(),
             process_data_anchor: None,
+            process_data_anchors: Vec::new(),
             updated_at: "2026-12-11T00:00:00Z".to_string(),
         };
         fs::write(

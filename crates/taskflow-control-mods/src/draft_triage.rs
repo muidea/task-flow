@@ -3639,6 +3639,7 @@ mod tests {
             data_repo_head_sha: None,
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
@@ -3696,6 +3697,7 @@ mod tests {
             dispatched_session_key: None,
             dispatched_commit_sha: None,
             dispatched_data_repo_head_sha: None,
+            dispatched_data_repo_heads: Default::default(),
             dispatched_at: None,
             dispatch_history: vec![],
             completed_at: None,
@@ -3713,6 +3715,7 @@ mod tests {
             main_review_turn_id: None,
             main_review_summary: None,
             delivered_commit_sha: None,
+            delivered_commits: Default::default(),
             delivered_release_tag: None,
             delivery_md_pending: false,
             delivery_sync_note: None,
@@ -3883,6 +3886,7 @@ mod tests {
             dispatched_session_key: None,
             dispatched_commit_sha: None,
             dispatched_data_repo_head_sha: None,
+            dispatched_data_repo_heads: Default::default(),
             dispatched_at: None,
             dispatch_history: vec![],
             completed_at: None,
@@ -3900,6 +3904,7 @@ mod tests {
             main_review_turn_id: None,
             main_review_summary: None,
             delivered_commit_sha: None,
+            delivered_commits: Default::default(),
             delivered_release_tag: None,
             delivery_md_pending: false,
             delivery_sync_note: None,
@@ -4720,6 +4725,7 @@ mod tests {
                 deliverables: taskflow_proto::TurnHarvestDeliverables {
                     workspace_docs: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
                     data_repo_commit: Some("abc1234".into()),
+                    data_repo_commits: Default::default(),
                     release_tag: None,
                 },
                 verification: vec!["cargo check".into()],
@@ -5036,6 +5042,7 @@ mod tests {
             deliverables: taskflow_proto::TurnHarvestDeliverables {
                 workspace_docs: vec!["artifacts/spec.md".into()],
                 data_repo_commit: Some("deadbeef".into()),
+                data_repo_commits: Default::default(),
                 release_tag: None,
             },
             verification: vec!["cargo check".into()],
@@ -5155,6 +5162,7 @@ mod tests {
                     .map(|i| format!("docs/中文文档路径_{i}_{}.md", "长段".repeat(80)))
                     .collect(),
                 data_repo_commit: Some("提交哈希说明".repeat(50)),
+                data_repo_commits: Default::default(),
                 release_tag: Some("版本标签说明".repeat(50)),
             },
             verification: (0..12)

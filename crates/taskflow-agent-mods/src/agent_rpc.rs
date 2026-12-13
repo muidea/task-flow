@@ -44,9 +44,10 @@ use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
     AgentUpgradeRequest, AgentUpgradeResponse, AgentUploadChatAttachmentsRequest,
     AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest,
-    ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoStatusSummary,
-    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
-    GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
+    ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole,
+    DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
+    ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
+    HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
     QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
     RefreshDataRepoResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
@@ -1043,6 +1044,8 @@ async fn get_workspace_files_tree(
             has_more: false,
             next_offset: None,
             data_repo_summary: None,
+            data_layout_mode: DataStoreLayoutMode::default(),
+            data_repo_summaries: Vec::new(),
         }));
     }
 
@@ -1086,6 +1089,8 @@ async fn get_workspace_files_tree(
             has_more: false,
             next_offset: None,
             data_repo_summary: None,
+            data_layout_mode: DataStoreLayoutMode::default(),
+            data_repo_summaries: Vec::new(),
         }));
     }
 
@@ -1112,52 +1117,151 @@ async fn get_workspace_files_tree(
     .await
     .map_err(|e| TaskFlowError::Internal(format!("list scoped dir join error: {e}")))??;
 
-    let data_repo_summary =
+    let (data_repo_summary, data_layout_mode, data_repo_summaries) =
         if scope == WorkspaceFileScope::Data && listing.dir.is_empty() && offset == 0 {
             if let Ok(git) = s.git_handle.acquire() {
                 let root = listing.root_display_path.clone();
-                let opts = InspectRepoGitStatusOpts {
-                    workspace_id: ws_id.clone(),
-                    scope: GitRepoScope::Data,
-                    refresh_remote: false,
-                    force_refresh: false,
-                    expected_branch: None,
-                    fallback_base_ref: None,
-                    git_repo_url_for_auth: None,
-                    scoped_git_token: None,
-                    include_diff_stat: false,
-                    base_sha: None,
-                };
-                let st = git.inspect_repo_git_status(&root, &opts).await;
-                let disk_used_mb = git
-                    .compute_dir_size_mb_bounded(
-                        &root,
-                        Duration::from_secs(60),
-                        Duration::from_millis(1200),
+                let manifest_path = root.join(".taskflow-data-repos.json");
+                #[derive(Deserialize)]
+                struct ContainerRepoManifest {
+                    #[serde(default)]
+                    repos: Vec<ContainerRepoEntry>,
+                }
+                #[derive(Deserialize)]
+                struct ContainerRepoEntry {
+                    repo_id: String,
+                    #[serde(default)]
+                    display_name: Option<String>,
+                    mount_path: String,
+                    #[serde(default)]
+                    git_repo_url: String,
+                    #[serde(default)]
+                    sync_policy: DataRepoSyncPolicy,
+                    #[serde(default)]
+                    role: DataRepoRole,
+                }
+                if let Ok(bytes) = tokio::fs::read(&manifest_path).await
+                    && let Ok(manifest) = serde_json::from_slice::<ContainerRepoManifest>(&bytes)
+                {
+                    let mut summaries = Vec::with_capacity(manifest.repos.len());
+                    for (idx, entry) in manifest.repos.into_iter().enumerate() {
+                        let Ok((clean_mount, sub_dir)) =
+                            GitWorkspaceService::resolve_safe_subrepo_dir(
+                                &root,
+                                &entry.mount_path,
+                                &format!("manifest.repos[{idx}]"),
+                            )
+                        else {
+                            continue;
+                        };
+                        let opts = InspectRepoGitStatusOpts {
+                            workspace_id: ws_id.clone(),
+                            scope: GitRepoScope::Data,
+                            refresh_remote: false,
+                            force_refresh: false,
+                            expected_branch: None,
+                            fallback_base_ref: None,
+                            git_repo_url_for_auth: None,
+                            scoped_git_token: None,
+                            include_diff_stat: false,
+                            base_sha: None,
+                        };
+                        let st = git
+                            .inspect_repo_git_status_for_repo(&sub_dir, &opts, Some(&entry.repo_id))
+                            .await;
+                        let disk_used_mb = git
+                            .compute_dir_size_mb_bounded(
+                                &sub_dir,
+                                Duration::from_secs(60),
+                                Duration::from_millis(800),
+                            )
+                            .await;
+                        let url = if !entry.git_repo_url.trim().is_empty() {
+                            entry.git_repo_url
+                        } else {
+                            st.remote_url.unwrap_or_default()
+                        };
+                        summaries.push(NamedDataRepoStatusSummary {
+                            repo_id: entry.repo_id,
+                            display_name: entry.display_name,
+                            mount_path: clean_mount,
+                            role: entry.role,
+                            enabled: true,
+                            summary: DataRepoStatusSummary {
+                                enabled: true,
+                                git_repo_url: url,
+                                branch: st.branch.unwrap_or_else(|| "HEAD".to_string()),
+                                head_sha: st.head_sha,
+                                dirty_count: st.dirty_count,
+                                disk_used_mb,
+                                active_data_dir: Some(sub_dir.to_string_lossy().to_string()),
+                                sync_policy: entry.sync_policy,
+                                required_disk_mb: 0,
+                                has_remote: Some(st.has_remote),
+                                remote_ref: st.remote_ref,
+                                remote_sha: st.remote_sha,
+                                sync_state: Some(st.sync_state),
+                                ahead_count: st.ahead_count,
+                                behind_count: st.behind_count,
+                            },
+                        });
+                    }
+                    let primary = summaries
+                        .iter()
+                        .find(|r| r.role == DataRepoRole::Primary)
+                        .or_else(|| summaries.first())
+                        .map(|r| r.summary.clone());
+                    (primary, DataStoreLayoutMode::MultiSubdir, summaries)
+                } else if !root.join(".git").exists() {
+                    (None, DataStoreLayoutMode::MultiSubdir, Vec::new())
+                } else {
+                    let opts = InspectRepoGitStatusOpts {
+                        workspace_id: ws_id.clone(),
+                        scope: GitRepoScope::Data,
+                        refresh_remote: false,
+                        force_refresh: false,
+                        expected_branch: None,
+                        fallback_base_ref: None,
+                        git_repo_url_for_auth: None,
+                        scoped_git_token: None,
+                        include_diff_stat: false,
+                        base_sha: None,
+                    };
+                    let st = git.inspect_repo_git_status(&root, &opts).await;
+                    let disk_used_mb = git
+                        .compute_dir_size_mb_bounded(
+                            &root,
+                            Duration::from_secs(60),
+                            Duration::from_millis(1200),
+                        )
+                        .await;
+                    (
+                        Some(DataRepoStatusSummary {
+                            enabled: true,
+                            git_repo_url: st.remote_url.unwrap_or_default(),
+                            branch: st.branch.unwrap_or_else(|| "HEAD".to_string()),
+                            head_sha: st.head_sha,
+                            dirty_count: st.dirty_count,
+                            disk_used_mb,
+                            active_data_dir: Some(root.to_string_lossy().to_string()),
+                            sync_policy: Default::default(),
+                            required_disk_mb: 0,
+                            has_remote: Some(st.has_remote),
+                            remote_ref: st.remote_ref,
+                            remote_sha: st.remote_sha,
+                            sync_state: Some(st.sync_state),
+                            ahead_count: st.ahead_count,
+                            behind_count: st.behind_count,
+                        }),
+                        DataStoreLayoutMode::SingleRoot,
+                        Vec::new(),
                     )
-                    .await;
-                Some(DataRepoStatusSummary {
-                    enabled: true,
-                    git_repo_url: st.remote_url.unwrap_or_default(),
-                    branch: st.branch.unwrap_or_else(|| "HEAD".to_string()),
-                    head_sha: st.head_sha,
-                    dirty_count: st.dirty_count,
-                    disk_used_mb,
-                    active_data_dir: Some(root.to_string_lossy().to_string()),
-                    sync_policy: Default::default(),
-                    required_disk_mb: 0,
-                    has_remote: Some(st.has_remote),
-                    remote_ref: st.remote_ref,
-                    remote_sha: st.remote_sha,
-                    sync_state: Some(st.sync_state),
-                    ahead_count: st.ahead_count,
-                    behind_count: st.behind_count,
-                })
+                }
             } else {
-                None
+                (None, DataStoreLayoutMode::SingleRoot, Vec::new())
             }
         } else {
-            None
+            (None, DataStoreLayoutMode::SingleRoot, Vec::new())
         };
 
     Ok(Json(WorkspaceFileTreeResponse {
@@ -1178,6 +1282,8 @@ async fn get_workspace_files_tree(
         has_more: listing.has_more,
         next_offset: listing.next_offset,
         data_repo_summary,
+        data_layout_mode,
+        data_repo_summaries,
     }))
 }
 
@@ -1280,6 +1386,10 @@ async fn post_push_data_repo(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
+    let lane_key = match req.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => format!("data-repo:{ws_id}:{}", rid.to_ascii_lowercase()),
+        None => format!("data-repo:{ws_id}"),
+    };
     let handle = s
         .external
         .request::<_, Value>(
@@ -1287,7 +1397,7 @@ async fn post_push_data_repo(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspacePushDataRepoMsg(req),
             MessageOptions {
-                lane_key: Some(format!("data-repo:{ws_id}")),
+                lane_key: Some(lane_key),
                 ..Default::default()
             },
         )
@@ -1309,6 +1419,10 @@ async fn post_refresh_data_repo(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
+    let lane_key = match req.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => format!("data-repo:{ws_id}:{}", rid.to_ascii_lowercase()),
+        None => format!("data-repo:{ws_id}"),
+    };
     let handle = s
         .external
         .request::<_, Value>(
@@ -1316,7 +1430,7 @@ async fn post_refresh_data_repo(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceRefreshDataRepoMsg(req),
             MessageOptions {
-                lane_key: Some(format!("data-repo:{ws_id}")),
+                lane_key: Some(lane_key),
                 ..Default::default()
             },
         )

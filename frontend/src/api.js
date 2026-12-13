@@ -374,11 +374,12 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/tree?${qs.toString()}`);
   }
 
-  getWorkspaceGitStatus(wsId, { refreshRemote = false, scope = 'all', force = false } = {}) {
+  getWorkspaceGitStatus(wsId, { refreshRemote = false, scope = 'all', force = false, repoId = null } = {}) {
     const qs = new URLSearchParams();
     if (refreshRemote) qs.set('refresh_remote', 'true');
     if (scope) qs.set('scope', scope);
     if (force) qs.set('force', 'true');
+    if (repoId) qs.set('repo_id', String(repoId));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/git-status${suffix}`);
   }
@@ -477,10 +478,12 @@ export class TaskFlowApiClient {
     });
   }
 
-  refreshWorkspaceDataRepo(wsId) {
-    return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/refresh`, {
-      method: 'POST',
-    });
+  refreshWorkspaceDataRepo(wsId, payload = null) {
+    const opts = { method: 'POST' };
+    if (payload && typeof payload === 'object' && Object.keys(payload).length > 0) {
+      opts.body = JSON.stringify(payload);
+    }
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/refresh`, opts);
   }
 
   normalizeWorkspaceDataRepoBranch(wsId) {

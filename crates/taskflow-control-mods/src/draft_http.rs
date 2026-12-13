@@ -4749,6 +4749,7 @@ mod tests {
             data_repo_head_sha: None,
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,

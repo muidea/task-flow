@@ -1887,9 +1887,32 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     if ep.starts_with("sim://") {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
-    if let Some(ref data_sha) = fresh_ws.data_repo_head_sha {
+    let mut heads_map = std::collections::BTreeMap::new();
+    for st in &fresh_ws.data_repos_state {
+        let is_ro = fresh_ws
+            .process_data_store
+            .as_ref()
+            .and_then(|p| {
+                p.effective_repos()
+                    .into_iter()
+                    .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+            })
+            .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
+        if !is_ro
+            && let Some(ref sha) = st.head_sha
+            && !sha.trim().is_empty()
+        {
+            heads_map.insert(st.repo_id.clone(), sha.clone());
+        }
+    }
+    if fresh_ws.data_repo_head_sha.is_some() || !heads_map.is_empty() {
         let _ = lease
-            .sync_draft_dispatched_data_sha_on_first_start(workspace_id, &item.item_id, data_sha)
+            .sync_draft_dispatched_data_heads_on_first_start(
+                workspace_id,
+                &item.item_id,
+                fresh_ws.data_repo_head_sha.as_deref(),
+                &heads_map,
+            )
             .await;
     }
     let req = ExecuteWorkspaceItemRequest {
@@ -2118,6 +2141,7 @@ pub(crate) async fn reactivate_fenced_workspace(
                 .and_then(|p| p.effective_branch())
                 .or_else(|| ws.data_repo_branch.clone()),
             expected_data_sha: None,
+            expected_data_repos: Vec::new(),
             default_acp_model: ws.default_acp_model.clone(),
             default_acp_thought_level: ws.default_acp_thought_level.clone(),
             orchestrator_api_url: control_advertise_url
@@ -2180,32 +2204,61 @@ pub(crate) async fn reactivate_fenced_workspace(
                         );
                     }
                 }
-                if act_resp.active_data_dir.is_some() || act_resp.checked_out_data_sha.is_some() {
+                if act_resp.active_data_dir.is_some()
+                    || act_resp.checked_out_data_sha.is_some()
+                    || !act_resp.data_repos_state.is_empty()
+                {
                     let _ = lease
-                        .update_workspace_data_repo_state(
+                        .update_workspace_data_repos_state(
                             &ws.workspace_id,
                             act_resp.active_data_dir.as_deref(),
                             act_resp.data_repo_branch.as_deref(),
                             act_resp.checked_out_data_sha.as_deref(),
                             act_resp.data_repo_dirty_count,
                             act_resp.data_disk_used_mb,
+                            (!act_resp.data_repos_state.is_empty())
+                                .then_some(act_resp.data_repos_state.as_slice()),
                         )
                         .await;
                 }
-                if let (Some(iid), Some(data_sha)) = (
-                    active_item_id.as_deref(),
-                    act_resp
+                if let Some(iid) = active_item_id.as_deref() {
+                    let primary_sha = act_resp
                         .checked_out_data_sha
                         .as_deref()
-                        .or(ws.data_repo_head_sha.as_deref()),
-                ) {
-                    let _ = lease
-                        .backfill_draft_dispatched_data_sha_if_missing(
-                            &ws.workspace_id,
-                            iid,
-                            data_sha,
-                        )
-                        .await;
+                        .or(ws.data_repo_head_sha.as_deref());
+                    let mut heads_map = std::collections::BTreeMap::new();
+                    let source_states = if !act_resp.data_repos_state.is_empty() {
+                        &act_resp.data_repos_state
+                    } else {
+                        &ws.data_repos_state
+                    };
+                    for st in source_states {
+                        let is_ro = ws
+                            .process_data_store
+                            .as_ref()
+                            .and_then(|p| {
+                                p.effective_repos()
+                                    .into_iter()
+                                    .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                            })
+                            .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
+                        if !is_ro
+                            && let Some(ref sha) = st.head_sha
+                            && !sha.trim().is_empty()
+                        {
+                            heads_map.insert(st.repo_id.clone(), sha.clone());
+                        }
+                    }
+                    if primary_sha.is_some() || !heads_map.is_empty() {
+                        let _ = lease
+                            .backfill_draft_dispatched_data_heads_if_missing(
+                                &ws.workspace_id,
+                                iid,
+                                primary_sha,
+                                &heads_map,
+                            )
+                            .await;
+                    }
                 }
                 tracing::info!(
                     workspace_id = %workspace_id,
@@ -2388,6 +2441,18 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             } else {
                 None
             };
+            let data_base_shas_json = if pds_enabled && !draft.dispatched_data_repo_heads.is_empty()
+            {
+                let mut map = std::collections::BTreeMap::new();
+                for (k, v) in &draft.dispatched_data_repo_heads {
+                    if let Some(clean_v) = sanitize_sha(Some(v.as_str())) {
+                        map.insert(k.clone(), clean_v);
+                    }
+                }
+                (!map.is_empty()).then(|| serde_json::to_string(&map).ok()).flatten()
+            } else {
+                None
+            };
             crate::control_http::fetch_live_workspace_git_status(
                 repo_handle,
                 gh,
@@ -2408,16 +2473,37 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                     base_sha: None,
                     workspace_base_sha: ws_review_base_sha,
                     data_base_sha: data_review_base_sha,
+                    repo_id: None,
+                    data_base_shas: data_base_shas_json,
                 },
                 std::time::Duration::from_secs(6),
             )
             .await
             .ok()
             .and_then(|res| {
-                match (
-                    res.data_repo.diff_stat_summary,
-                    res.workspace_repo.diff_stat_summary,
-                ) {
+                let data_summary = if !res.data_repos.is_empty() {
+                    let parts: Vec<String> = res
+                        .data_repos
+                        .iter()
+                        .filter(|nr| {
+                            nr.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull
+                        })
+                        .filter_map(|nr| {
+                            nr.status
+                                .diff_stat_summary
+                                .as_deref()
+                                .map(|s| format!("-- {} ({}) --\n{s}", nr.repo_id, nr.mount_path))
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        Some(parts.join("\n"))
+                    } else {
+                        res.data_repo.diff_stat_summary
+                    }
+                } else {
+                    res.data_repo.diff_stat_summary
+                };
+                match (data_summary, res.workspace_repo.diff_stat_summary) {
                     (Some(d), Some(w)) => {
                         Some(format!("[Data Repo]\n{d}\n\n[Workspace Repo]\n{w}"))
                     }

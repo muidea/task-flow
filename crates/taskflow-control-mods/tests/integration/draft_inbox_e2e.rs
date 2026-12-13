@@ -6248,6 +6248,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                         duration_ms: 1,
                         selected_data_root: None,
                         fetched_data_sha: None,
+                        fetched_data_shas: Default::default(),
                     })
                 }
             }),
@@ -6291,6 +6292,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                         checked_out_data_sha: None,
                         data_repo_dirty_count: 0,
                         data_disk_used_mb: 0,
+                        data_repos_state: Vec::new(),
                     })
                 }
             }),
@@ -10110,6 +10112,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 storage_tags: Vec::new(),
                 clone_depth: None,
                 credential_ref: None,
+                ..Default::default()
             }),
             resource_bindings: vec![],
             default_acp_model: None,
@@ -11308,6 +11311,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 storage_tags: Vec::new(),
                 clone_depth: None,
                 credential_ref: None,
+                ..Default::default()
             }),
             resource_bindings: vec![],
             default_acp_model: None,
@@ -11769,6 +11773,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
                     duration_ms: 1,
                     selected_data_root: None,
                     fetched_data_sha: None,
+                    fetched_data_shas: Default::default(),
                 })
             }),
         )
@@ -11809,6 +11814,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
                         checked_out_data_sha: None,
                         data_repo_dirty_count: 0,
                         data_disk_used_mb: 0,
+                        data_repos_state: Vec::new(),
                     })
                 }
             }),
@@ -12320,6 +12326,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 storage_tags: Vec::new(),
                 clone_depth: None,
                 credential_ref: None,
+                ..Default::default()
             }),
             resource_bindings: vec![],
             default_acp_model: None,
@@ -12560,6 +12567,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                     test_commands: vec![],
                     weight: 80,
                     locked: false,
+                    repo_ids: Vec::new(),
                 }],
                 ..Default::default()
             }),
@@ -12865,6 +12873,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                     duration_ms: 1,
                     selected_data_root: None,
                     fetched_data_sha: None,
+                    fetched_data_shas: Default::default(),
                 })
             }),
         )
@@ -12909,6 +12918,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                         checked_out_data_sha: None,
                         data_repo_dirty_count: 0,
                         data_disk_used_mb: 0,
+                        data_repos_state: Vec::new(),
                     })
                 }
             }),
@@ -12948,6 +12958,8 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                         has_more: false,
                         next_offset: None,
                         data_repo_summary: None,
+                        data_layout_mode: Default::default(),
+                        data_repo_summaries: Vec::new(),
                     }))
                 },
             ),
@@ -13291,6 +13303,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
                 storage_tags: Vec::new(),
                 clone_depth: None,
                 credential_ref: None,
+                ..Default::default()
             }),
             resource_bindings: vec![],
             default_acp_model: None,
@@ -13309,6 +13322,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
                     test_commands: vec![],
                     weight: 80,
                     locked: false,
+                    repo_ids: Vec::new(),
                 }],
                 ..Default::default()
             }),

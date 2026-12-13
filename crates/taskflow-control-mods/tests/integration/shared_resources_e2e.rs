@@ -1841,6 +1841,7 @@ async fn t8_kv_secret_endpoint_kv_config_preview_and_clear_bindings_e2e() {
                 clone_depth: None,
                 required_disk_mb: 256,
                 storage_tags: vec![],
+                ..Default::default()
             }),
             resource_bindings: draft_bindings,
             default_acp_model: None,

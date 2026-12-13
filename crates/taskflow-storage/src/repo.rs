@@ -12,19 +12,20 @@ use std::{
 use taskflow_proto::{
     AcpDriverConfig, AcpPermissionMode, AuthoritativeWorkspaceState, CommitReason,
     CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
-    CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode,
-    InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationActionType, MigrationMode,
-    MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse,
-    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PendingInteraction, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
-    ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskFlowResult, TaskItem,
-    TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnHarvestRecord, UpdateJob,
-    UpdateJobStatus, UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
+    CreateWorkspaceRequest, DataRepoAnchor, DataRepoRole, DataRepoRuntimeState,
+    ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode, InteractionTimeoutPolicy,
+    MigrateWorkspaceRequest, MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase,
+    ModorchRuntimeSummary, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse, PatchNodeRequest,
+    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PendingInteraction,
+    ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
+    SealedDataRepoRef, SessionMode, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
+    TaskItemStatus, TaskPriority, TaskStatus, TurnHarvestRecord, UpdateJob, UpdateJobStatus,
+    UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
     WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery,
-    WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_work_dir,
-    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
-    validate_seed_files_batch,
+    WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_repo_mount_path,
+    normalize_and_validate_work_dir, sanitize_git_url_for_display, sanitize_session_key,
+    validate_process_data_store_config, validate_repo_id, validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -110,6 +111,7 @@ struct WorkspaceRow {
     data_repo_head_sha: Option<String>,
     data_repo_dirty_count: i64,
     data_disk_used_mb: i64,
+    data_repos_state_json: Option<String>,
     node_synced_commit_sha: Option<String>,
     resource_bundle_digest: Option<String>,
     node_synced_resource_digest: Option<String>,
@@ -189,6 +191,7 @@ struct StateRow {
     commit_reason: String,
     data_repo_branch: Option<String>,
     data_repo_commit_sha: Option<String>,
+    data_repos_snapshot_json: Option<String>,
     committed_at: String,
 }
 
@@ -208,6 +211,7 @@ struct MigrationRow {
     sealed_context_digest: Option<String>,
     sealed_data_branch: Option<String>,
     sealed_data_commit_sha: Option<String>,
+    sealed_data_repos_json: Option<String>,
     phase: String,
     operator: String,
     reason: String,
@@ -288,24 +292,31 @@ fn normalize_process_data_store(
     if !ds.enabled {
         return Ok(Some(ds));
     }
-    ds.git_repo_url = ds.git_repo_url.trim().to_string();
-    if ds.git_repo_url.is_empty() {
+    ds.normalize_and_derive_roles();
+    if !ds.is_multi_repo() && ds.git_repo_url.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
             "process_data_store.git_repo_url is required when enabled".into(),
         ));
     }
-    ds.base_ref = ds.base_ref.trim().to_string();
-    if ds.base_ref.is_empty() {
-        ds.base_ref = "main".to_string();
-    }
-    ds.work_branch = ds
-        .work_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
     validate_process_data_store_config(&ds)?;
-    ds.git_repo_url = sanitize_git_url_for_display(&ds.git_repo_url);
+    if ds.is_multi_repo() {
+        for (idx, r) in ds.repos.iter_mut().enumerate() {
+            let raw_mount = if r.mount_path.trim().is_empty() {
+                r.repo_id.as_str()
+            } else {
+                r.mount_path.as_str()
+            };
+            r.mount_path = normalize_and_validate_repo_mount_path(
+                raw_mount,
+                &format!("process_data_store.repos[{idx}]"),
+            )?;
+            if !r.git_repo_url.is_empty() {
+                r.git_repo_url = sanitize_git_url_for_display(&r.git_repo_url);
+            }
+        }
+    } else {
+        ds.git_repo_url = sanitize_git_url_for_display(&ds.git_repo_url);
+    }
     Ok(Some(ds))
 }
 
@@ -422,6 +433,11 @@ impl WorkspaceRow {
             .process_data_store_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let data_repos_state: Vec<DataRepoRuntimeState> = self
+            .data_repos_state_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         let context_manifest: Option<WorkspaceContextManifest> = self
             .context_manifest_json
             .as_deref()
@@ -459,6 +475,7 @@ impl WorkspaceRow {
             data_repo_head_sha: self.data_repo_head_sha,
             data_repo_dirty_count: self.data_repo_dirty_count.max(0) as u32,
             data_disk_used_mb: self.data_disk_used_mb.max(0) as u64,
+            data_repos_state,
             node_synced_commit_sha: self.node_synced_commit_sha,
             resource_bundle_digest: self.resource_bundle_digest,
             node_synced_resource_digest: self.node_synced_resource_digest,
@@ -580,6 +597,11 @@ impl StateRow {
             commit_reason: self.commit_reason,
             data_repo_branch: self.data_repo_branch,
             data_repo_commit_sha: self.data_repo_commit_sha,
+            data_repos_snapshot: self
+                .data_repos_snapshot_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
             committed_at: self.committed_at,
         }
     }
@@ -610,6 +632,11 @@ impl MigrationRow {
             sealed_context_digest: self.sealed_context_digest,
             sealed_data_branch: self.sealed_data_branch,
             sealed_data_commit_sha: self.sealed_data_commit_sha,
+            sealed_data_repos: self
+                .sealed_data_repos_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
             phase,
             operator: self.operator,
             reason: self.reason,
@@ -627,7 +654,7 @@ const WORKSPACE_SELECT: &str = r#"
            assigned_node_id, current_epoch, instance_token, context_revision,
            head_state_id, head_commit_sha, context_digest_sha256,
            process_data_store_json, active_data_dir, data_repo_branch, data_repo_head_sha,
-           data_repo_dirty_count, data_disk_used_mb, node_synced_commit_sha,
+           data_repo_dirty_count, data_disk_used_mb, data_repos_state_json, node_synced_commit_sha,
            resource_bundle_digest, node_synced_resource_digest,
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
@@ -1332,11 +1359,15 @@ impl TaskFlowRepo {
             if report.active_data_dir.is_some()
                 || report.data_repo_head_sha.is_some()
                 || report.data_repo_branch.is_some()
+                || !report.data_repos_state.is_empty()
                 || report.synced_commit_sha.is_some()
                 || &effective_synced_digest != db_synced
                 || report.runtime_seq > db_runtime_seq
             {
                 let report_seq_i64 = report.runtime_seq.min(i64::MAX as u64) as i64;
+                let report_repos_json = (!report.data_repos_state.is_empty())
+                    .then(|| serde_json::to_string(&report.data_repos_state).ok())
+                    .flatten();
                 sqlx::query(
                     r#"
                     UPDATE workspaces
@@ -1344,17 +1375,20 @@ impl TaskFlowRepo {
                             WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
                               OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
                               OR ? IS NOT data_repo_dirty_count
+                              OR (? IS NOT NULL AND ? IS NOT data_repos_state_json)
                             THEN NULL ELSE last_harvest_audit_json END,
                         last_harvest_audited_at = CASE
                             WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
                               OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
                               OR ? IS NOT data_repo_dirty_count
+                              OR (? IS NOT NULL AND ? IS NOT data_repos_state_json)
                             THEN NULL ELSE last_harvest_audited_at END,
                         active_data_dir = COALESCE(?, active_data_dir),
                         data_repo_branch = COALESCE(?, data_repo_branch),
                         data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                         data_repo_dirty_count = ?,
                         data_disk_used_mb = ?,
+                        data_repos_state_json = COALESCE(?, data_repos_state_json),
                         node_synced_commit_sha = COALESCE(?, node_synced_commit_sha),
                         node_synced_resource_digest = ?,
                         runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END
@@ -1364,14 +1398,19 @@ impl TaskFlowRepo {
                 .bind(&report.data_repo_branch)
                 .bind(&report.data_repo_head_sha)
                 .bind(report.data_repo_dirty_count as i64)
+                .bind(&report_repos_json)
+                .bind(&report_repos_json)
                 .bind(&report.data_repo_branch)
                 .bind(&report.data_repo_head_sha)
                 .bind(report.data_repo_dirty_count as i64)
+                .bind(&report_repos_json)
+                .bind(&report_repos_json)
                 .bind(&report.active_data_dir)
                 .bind(&report.data_repo_branch)
                 .bind(&report.data_repo_head_sha)
                 .bind(report.data_repo_dirty_count as i64)
                 .bind(report.data_disk_used_mb as i64)
+                .bind(&report_repos_json)
                 .bind(&report.synced_commit_sha)
                 .bind(&effective_synced_digest)
                 .bind(report_seq_i64)
@@ -1873,45 +1912,147 @@ impl TaskFlowRepo {
             .map(crate::drafts_repo::normalize_string_list)
             .unwrap_or(ws.routing_keywords);
         let prev_pds = ws.process_data_store.clone();
+        let prev_repos_state = ws.data_repos_state.clone();
+        let is_hosted = ws.assigned_node_id.is_some() && ws.status != WorkspaceStatus::Unbound;
         let process_data_store = if req.process_data_store.is_some() {
             let next_pds = normalize_process_data_store(req.process_data_store)?;
-            let mut repo_structural_change = false;
-            let mut branch_changed = false;
-            if prev_pds != next_pds {
-                let prev_en = prev_pds.as_ref().is_some_and(|c| c.enabled);
-                let next_en = next_pds.as_ref().is_some_and(|c| c.enabled);
-                if prev_en != next_en {
-                    repo_structural_change = true;
-                } else if prev_en && next_en {
-                    let p = prev_pds.as_ref().unwrap();
-                    let n = next_pds.as_ref().unwrap();
-                    if p.git_repo_url != n.git_repo_url {
-                        repo_structural_change = true;
-                    }
-                    if p.effective_branch() != n.effective_branch() {
-                        branch_changed = true;
-                    }
+            if let Some(prev) = prev_pds.as_ref()
+                && let Some(next) = next_pds.as_ref()
+            {
+                let was_locked_mode = prev.enabled
+                    || prev.is_multi_repo()
+                    || ws.active_data_dir.is_some()
+                    || !prev_repos_state.is_empty()
+                    || ws.data_repo_head_sha.is_some();
+                if was_locked_mode
+                    && prev.layout_mode != next.layout_mode
+                    && (next.enabled || is_hosted)
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "LAYOUT_MODE_IMMUTABLE: cannot switch process_data_store layout_mode ({:?} -> {:?}) on workspace {workspace_id}",
+                        prev.layout_mode, next.layout_mode
+                    )));
                 }
             }
-            if repo_structural_change
-                && (ws.status == WorkspaceStatus::Migrating
-                    || (ws.assigned_node_id.is_some() && ws.status != WorkspaceStatus::Unbound))
-            {
+
+            let prev_en = prev_pds.as_ref().is_some_and(|c| c.enabled);
+            let next_en = next_pds.as_ref().is_some_and(|c| c.enabled);
+            let is_multi_mode = next_pds
+                .as_ref()
+                .is_some_and(ProcessDataStoreConfig::is_multi_repo)
+                || prev_pds
+                    .as_ref()
+                    .is_some_and(ProcessDataStoreConfig::is_multi_repo);
+
+            if !is_multi_mode {
+                let mut repo_structural_change = false;
+                let mut branch_changed = false;
+                if prev_pds != next_pds {
+                    if prev_en != next_en {
+                        repo_structural_change = true;
+                    } else if prev_en && next_en {
+                        let p = prev_pds.as_ref().unwrap();
+                        let n = next_pds.as_ref().unwrap();
+                        if p.git_repo_url != n.git_repo_url {
+                            repo_structural_change = true;
+                        }
+                        if p.effective_branch() != n.effective_branch() {
+                            branch_changed = true;
+                        }
+                    }
+                }
+                if repo_structural_change && (ws.status == WorkspaceStatus::Migrating || is_hosted)
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "cannot change process_data_store repo/enabled on hosted or migrating workspace {workspace_id}"
+                    )));
+                }
+                if branch_changed
+                    && matches!(
+                        ws.status,
+                        WorkspaceStatus::Active
+                            | WorkspaceStatus::AwaitingInput
+                            | WorkspaceStatus::Migrating
+                    )
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "cannot change process_data_store branch while workspace {workspace_id} is active or migrating"
+                    )));
+                }
+            } else if prev_en != next_en && (ws.status == WorkspaceStatus::Migrating || is_hosted) {
                 return Err(TaskFlowError::Conflict(format!(
-                    "cannot change process_data_store repo/enabled on hosted or migrating workspace {workspace_id}"
+                    "cannot toggle process_data_store enabled on hosted or migrating workspace {workspace_id}"
                 )));
-            }
-            if branch_changed
-                && matches!(
-                    ws.status,
-                    WorkspaceStatus::Active
-                        | WorkspaceStatus::AwaitingInput
-                        | WorkspaceStatus::Migrating
-                )
-            {
-                return Err(TaskFlowError::Conflict(format!(
-                    "cannot change process_data_store branch while workspace {workspace_id} is active or migrating"
-                )));
+            } else if prev_en && next_en {
+                let p = prev_pds.as_ref().unwrap();
+                let n = next_pds.as_ref().unwrap();
+                let p_map: HashMap<String, _> = p
+                    .repos
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| (r.repo_id.to_ascii_lowercase(), r))
+                    .collect();
+                let n_map: HashMap<String, _> = n
+                    .repos
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| (r.repo_id.to_ascii_lowercase(), r))
+                    .collect();
+
+                let mut added_count = 0usize;
+                let mut removed_ids: Vec<String> = Vec::new();
+                let mut branch_changed = false;
+                for (id_low, nr) in &n_map {
+                    if let Some(pr) = p_map.get(id_low) {
+                        if (pr.git_repo_url != nr.git_repo_url
+                            || pr.effective_mount_path() != nr.effective_mount_path())
+                            && (ws.status == WorkspaceStatus::Migrating || is_hosted)
+                        {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "TOPOLOGY_LOCKED: cannot modify git_repo_url or mount_path of existing sub-repo '{}' on hosted workspace {workspace_id}; remove and re-add instead",
+                                nr.repo_id
+                            )));
+                        }
+                        if pr.effective_branch() != nr.effective_branch() {
+                            branch_changed = true;
+                        }
+                    } else {
+                        added_count += 1;
+                    }
+                }
+                for (id_low, pr) in &p_map {
+                    if !n_map.contains_key(id_low) {
+                        removed_ids.push(pr.repo_id.clone());
+                    }
+                }
+
+                if (added_count > 0 || !removed_ids.is_empty() || branch_changed)
+                    && matches!(
+                        ws.status,
+                        WorkspaceStatus::Active
+                            | WorkspaceStatus::AwaitingInput
+                            | WorkspaceStatus::Migrating
+                    )
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "TOPOLOGY_LOCKED_WHILE_ACTIVE: cannot add/remove sub-repos or change branches while workspace {workspace_id} is {:?}",
+                        ws.status
+                    )));
+                }
+                if !removed_ids.is_empty() && is_hosted && !req.force_remove_dirty {
+                    for rm_id in &removed_ids {
+                        if let Some(st) = prev_repos_state
+                            .iter()
+                            .find(|s| s.repo_id.eq_ignore_ascii_case(rm_id))
+                            && st.dirty_count > 0
+                        {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "DIRTY_REPO_REMOVAL_GUARD: repository '{}' has {} uncommitted changes; pass force_remove_dirty=true to confirm removal",
+                                st.repo_id, st.dirty_count
+                            )));
+                        }
+                    }
+                }
             }
             next_pds
         } else {
@@ -1934,7 +2075,71 @@ impl TaskFlowRepo {
             data_repo_head_sha,
             data_repo_dirty_count,
             data_disk_used_mb,
+            next_repos_state_json,
         ) = match &process_data_store {
+            Some(ds) if ds.enabled && ds.is_multi_repo() => {
+                let mut next_states: Vec<DataRepoRuntimeState> = Vec::new();
+                for repo in ds.effective_repos() {
+                    let prev_repo_branch = prev_pds
+                        .as_ref()
+                        .and_then(|p| {
+                            p.repos
+                                .iter()
+                                .find(|r| r.repo_id.eq_ignore_ascii_case(&repo.repo_id))
+                        })
+                        .and_then(|r| r.effective_branch());
+                    let cur_branch = repo.effective_branch();
+                    let br_changed = prev_repo_branch != cur_branch;
+                    let existing = prev_repos_state
+                        .iter()
+                        .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id));
+                    if let Some(ex) = existing {
+                        let mut st = ex.clone();
+                        st.mount_path = repo.mount_path.clone();
+                        if br_changed || st.branch.is_none() {
+                            st.branch = cur_branch.clone();
+                        }
+                        if br_changed {
+                            st.head_sha = None;
+                        }
+                        next_states.push(st);
+                    } else {
+                        next_states.push(DataRepoRuntimeState {
+                            repo_id: repo.repo_id.clone(),
+                            mount_path: repo.mount_path.clone(),
+                            branch: cur_branch,
+                            head_sha: None,
+                            dirty_count: 0,
+                            disk_used_mb: 0,
+                            archive_warning: None,
+                        });
+                    }
+                }
+                let sum_dirty: u32 = next_states.iter().map(|s| s.dirty_count).sum();
+                let next_branch = ds.effective_branch().or_else(|| ws.data_repo_branch.clone());
+                let primary_id = ds
+                    .effective_repos()
+                    .into_iter()
+                    .find(|r| r.role == DataRepoRole::Primary)
+                    .map(|r| r.repo_id);
+                let next_head = primary_id
+                    .as_deref()
+                    .and_then(|pid| {
+                        next_states
+                            .iter()
+                            .find(|s| s.repo_id.eq_ignore_ascii_case(pid))
+                            .and_then(|s| s.head_sha.clone())
+                    })
+                    .or_else(|| next_states.first().and_then(|s| s.head_sha.clone()));
+                (
+                    ws.active_data_dir.clone(),
+                    next_branch,
+                    next_head,
+                    sum_dirty as i64,
+                    ws.data_disk_used_mb as i64,
+                    serde_json::to_string(&next_states).ok(),
+                )
+            }
             Some(ds) if ds.enabled => {
                 let next_branch =
                     if repo_changed || effective_branch_changed || ws.data_repo_branch.is_none() {
@@ -1953,9 +2158,10 @@ impl TaskFlowRepo {
                     next_head,
                     ws.data_repo_dirty_count as i64,
                     ws.data_disk_used_mb as i64,
+                    None,
                 )
             }
-            _ => (None, None, None, 0, 0),
+            _ => (None, None, None, 0, 0, None),
         };
         let patch_model_requested = req.default_acp_model.is_some();
         let patch_tl_requested = req.default_acp_thought_level.is_some();
@@ -2001,7 +2207,7 @@ impl TaskFlowRepo {
                 default_input_timeout_json = ?, allow_auto_plan_mutation = ?,
                 priority = ?, affinity_tags_json = ?, routing_keywords_json = ?, process_data_store_json = ?,
                 active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
-                data_repo_dirty_count = ?, data_disk_used_mb = ?,
+                data_repo_dirty_count = ?, data_disk_used_mb = ?, data_repos_state_json = ?,
                 default_acp_model = ?, default_acp_thought_level = ?,
                 metadata_version = ?, context_manifest_json = ?,
                 last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
@@ -2025,6 +2231,7 @@ impl TaskFlowRepo {
         .bind(&data_repo_head_sha)
         .bind(data_repo_dirty_count)
         .bind(data_disk_used_mb)
+        .bind(&next_repos_state_json)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
         .bind(next_metadata_version)
@@ -4174,11 +4381,20 @@ impl TaskFlowRepo {
         Ok(changed)
     }
 
-    /// Clears legacy per-workspace `work_branch = taskflow/<workspace_id>` so `process_data_store`
-    /// converges on the single configured mainline `base_ref`.
     pub async fn normalize_legacy_data_repo_branch(
         &self,
         workspace_id: &str,
+    ) -> TaskFlowResult<(Workspace, bool)> {
+        self.normalize_legacy_data_repo_branch_for_repo(workspace_id, None)
+            .await
+    }
+
+    /// Clears legacy per-workspace `work_branch = taskflow/<workspace_id>` for single-repo or
+    /// selected/all multi-repo entries so `process_data_store` converges on configured `base_ref`.
+    pub async fn normalize_legacy_data_repo_branch_for_repo(
+        &self,
+        workspace_id: &str,
+        repo_id: Option<&str>,
     ) -> TaskFlowResult<(Workspace, bool)> {
         let mut tx = self.begin_write().await?;
         let row: WorkspaceRow =
@@ -4194,8 +4410,41 @@ impl TaskFlowRepo {
         let Some(mut pds) = ws.process_data_store.clone() else {
             return Ok((ws, false));
         };
-        let work_br = pds.work_branch.as_deref().map(str::trim).unwrap_or("");
-        if !pds.enabled || !work_br.starts_with("taskflow/") {
+        if !pds.enabled {
+            return Ok((ws, false));
+        }
+
+        let mut changed = false;
+        let mut cleared_repo_ids = HashSet::new();
+        if pds.is_multi_repo() {
+            let target_id = repo_id.map(str::trim).filter(|s| !s.is_empty());
+            for r in &mut pds.repos {
+                if let Some(tid) = target_id
+                    && !r.repo_id.eq_ignore_ascii_case(tid)
+                {
+                    continue;
+                }
+                let wb = r.work_branch.as_deref().map(str::trim).unwrap_or("");
+                if wb.starts_with("taskflow/") {
+                    r.work_branch = None;
+                    if r.base_ref.trim().is_empty() {
+                        r.base_ref = "main".to_string();
+                    }
+                    cleared_repo_ids.insert(r.repo_id.to_ascii_lowercase());
+                    changed = true;
+                }
+            }
+        } else {
+            let work_br = pds.work_branch.as_deref().map(str::trim).unwrap_or("");
+            if work_br.starts_with("taskflow/") {
+                pds.work_branch = None;
+                if pds.base_ref.trim().is_empty() {
+                    pds.base_ref = "main".to_string();
+                }
+                changed = true;
+            }
+        }
+        if !changed {
             return Ok((ws, false));
         }
         if matches!(
@@ -4207,11 +4456,24 @@ impl TaskFlowRepo {
                 ws.status
             )));
         }
-        pds.work_branch = None;
-        if pds.base_ref.trim().is_empty() {
-            pds.base_ref = "main".to_string();
-        }
+
         let next_branch = pds.effective_branch();
+        let mut next_states = ws.data_repos_state.clone();
+        if pds.is_multi_repo() {
+            for st in &mut next_states {
+                if cleared_repo_ids.contains(&st.repo_id.to_ascii_lowercase()) {
+                    st.head_sha = None;
+                    st.branch = pds
+                        .repos
+                        .iter()
+                        .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                        .and_then(|r| r.effective_branch());
+                }
+            }
+        }
+        let next_states_json = (!next_states.is_empty())
+            .then(|| serde_json::to_string(&next_states).ok())
+            .flatten();
         let data_store_json = serde_json::to_string(&pds).ok();
         let now = now_utc_str();
         let res = sqlx::query(
@@ -4219,7 +4481,8 @@ impl TaskFlowRepo {
             UPDATE workspaces
             SET process_data_store_json = ?,
                 data_repo_branch = COALESCE(?, data_repo_branch),
-                data_repo_head_sha = NULL,
+                data_repo_head_sha = CASE WHEN ? THEN data_repo_head_sha ELSE NULL END,
+                data_repos_state_json = COALESCE(?, data_repos_state_json),
                 updated_at = ?,
                 version = version + 1
             WHERE workspace_id = ?
@@ -4227,6 +4490,8 @@ impl TaskFlowRepo {
         )
         .bind(&data_store_json)
         .bind(&next_branch)
+        .bind(pds.is_multi_repo() && next_states.len() > cleared_repo_ids.len())
+        .bind(&next_states_json)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
@@ -4928,7 +5193,8 @@ impl TaskFlowRepo {
             SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
+                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                   data_repos_snapshot_json, committed_at
             FROM authoritative_workspace_states
             WHERE workspace_id = ?
             ORDER BY epoch DESC, context_revision DESC, committed_at DESC
@@ -4947,7 +5213,8 @@ impl TaskFlowRepo {
             SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
+                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                   data_repos_snapshot_json, committed_at
             FROM authoritative_workspace_states
             WHERE state_id = ?
             "#,
@@ -4987,12 +5254,15 @@ impl TaskFlowRepo {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
             i64,
         );
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
             SELECT current_epoch, instance_token, head_state_id, assigned_node_id, context_revision,
-                   data_repo_branch, data_repo_head_sha, active_item_id, runtime_seq
+                   data_repo_branch, data_repo_head_sha, process_data_store_json, data_repos_state_json,
+                   active_item_id, runtime_seq
             FROM workspaces
             WHERE workspace_id = ?
             "#,
@@ -5010,6 +5280,8 @@ impl TaskFlowRepo {
             current_rev,
             data_repo_branch,
             data_repo_head_sha,
+            process_data_store_json,
+            data_repos_state_json,
             ws_active_item_id,
             raw_runtime_seq,
         ) = ws_row.ok_or_else(|| {
@@ -5057,14 +5329,51 @@ impl TaskFlowRepo {
             .map(ToString::to_string)
             .or(data_repo_head_sha);
 
+        let eff_snapshot_vec: Vec<DataRepoAnchor> = if !req.data_repos_snapshot.is_empty() {
+            req.data_repos_snapshot.clone()
+        } else {
+            let pds_cfg: Option<ProcessDataStoreConfig> = process_data_store_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let cur_states: Vec<DataRepoRuntimeState> = data_repos_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            cur_states
+                .into_iter()
+                .map(|st| {
+                    let url = pds_cfg
+                        .as_ref()
+                        .and_then(|p| {
+                            p.repos
+                                .iter()
+                                .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                                .map(|r| sanitize_git_url_for_display(&r.git_repo_url))
+                        })
+                        .unwrap_or_default();
+                    DataRepoAnchor {
+                        repo_id: st.repo_id,
+                        mount_path: st.mount_path,
+                        git_repo_url: url,
+                        branch: st.branch.unwrap_or_else(|| "main".to_string()),
+                        head_sha: st.head_sha,
+                    }
+                })
+                .collect()
+        };
+        let eff_snapshot_json = (!eff_snapshot_vec.is_empty())
+            .then(|| serde_json::to_string(&eff_snapshot_vec).ok())
+            .flatten();
+
         let insert_res = sqlx::query(
             r#"
             INSERT INTO authoritative_workspace_states (
                 state_id, workspace_id, parent_state_id, epoch, context_revision,
                 git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                 trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                data_repos_snapshot_json, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&state_id)
@@ -5083,6 +5392,7 @@ impl TaskFlowRepo {
         .bind(req.commit_reason.as_str())
         .bind(&eff_data_branch)
         .bind(&eff_data_sha)
+        .bind(&eff_snapshot_json)
         .bind(&now)
         .execute(&mut *tx)
         .await;
@@ -5420,11 +5730,13 @@ impl TaskFlowRepo {
             i64,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
         );
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
             SELECT status, current_epoch, head_state_id, head_commit_sha, context_revision,
-                   data_repo_branch, data_repo_head_sha
+                   data_repo_branch, data_repo_head_sha, process_data_store_json, data_repos_state_json
             FROM workspaces
             WHERE workspace_id = ?
             "#,
@@ -5442,6 +5754,8 @@ impl TaskFlowRepo {
             current_rev,
             data_repo_branch,
             data_repo_head_sha,
+            process_data_store_json,
+            data_repos_state_json,
         ) = ws_row.ok_or_else(|| {
             TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
         })?;
@@ -5473,6 +5787,39 @@ impl TaskFlowRepo {
 
         let state_id = Uuid::new_v4().to_string();
         let now = now_utc_str();
+        let snapshot_vec: Vec<DataRepoAnchor> = {
+            let pds_cfg: Option<ProcessDataStoreConfig> = process_data_store_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let cur_states: Vec<DataRepoRuntimeState> = data_repos_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            cur_states
+                .into_iter()
+                .map(|st| {
+                    let url = pds_cfg
+                        .as_ref()
+                        .and_then(|p| {
+                            p.repos
+                                .iter()
+                                .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                                .map(|r| sanitize_git_url_for_display(&r.git_repo_url))
+                        })
+                        .unwrap_or_default();
+                    DataRepoAnchor {
+                        repo_id: st.repo_id,
+                        mount_path: st.mount_path,
+                        git_repo_url: url,
+                        branch: st.branch.unwrap_or_else(|| "main".to_string()),
+                        head_sha: st.head_sha,
+                    }
+                })
+                .collect()
+        };
+        let snapshot_json = (!snapshot_vec.is_empty())
+            .then(|| serde_json::to_string(&snapshot_vec).ok())
+            .flatten();
 
         sqlx::query(
             r#"
@@ -5480,8 +5827,9 @@ impl TaskFlowRepo {
                 state_id, workspace_id, parent_state_id, epoch, context_revision,
                 git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                 trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', 0, 'control', ?, ?, ?, ?)
+                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                data_repos_snapshot_json, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', 0, 'control', ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&state_id)
@@ -5495,6 +5843,7 @@ impl TaskFlowRepo {
         .bind(commit_reason.as_str())
         .bind(&data_repo_branch)
         .bind(&data_repo_head_sha)
+        .bind(&snapshot_json)
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -5557,7 +5906,33 @@ impl TaskFlowRepo {
         data_repo_dirty_count: u32,
         data_disk_used_mb: u64,
     ) -> TaskFlowResult<Workspace> {
+        self.update_workspace_data_repos_state(
+            workspace_id,
+            active_data_dir,
+            data_repo_branch,
+            data_repo_head_sha,
+            data_repo_dirty_count,
+            data_disk_used_mb,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_workspace_data_repos_state(
+        &self,
+        workspace_id: &str,
+        active_data_dir: Option<&str>,
+        data_repo_branch: Option<&str>,
+        data_repo_head_sha: Option<&str>,
+        data_repo_dirty_count: u32,
+        data_disk_used_mb: u64,
+        data_repos_state: Option<&[DataRepoRuntimeState]>,
+    ) -> TaskFlowResult<Workspace> {
         let now = now_utc_str();
+        let repos_json = data_repos_state
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::to_string(s).ok());
         sqlx::query(
             r#"
             UPDATE workspaces
@@ -5565,17 +5940,20 @@ impl TaskFlowRepo {
                     WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
                       OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
                       OR ? != data_repo_dirty_count
+                      OR (? IS NOT NULL AND ? IS NOT data_repos_state_json)
                     THEN NULL ELSE last_harvest_audit_json END,
                 last_harvest_audited_at = CASE
                     WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
                       OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
                       OR ? != data_repo_dirty_count
+                      OR (? IS NOT NULL AND ? IS NOT data_repos_state_json)
                     THEN NULL ELSE last_harvest_audited_at END,
                 active_data_dir = COALESCE(?, active_data_dir),
                 data_repo_branch = COALESCE(?, data_repo_branch),
                 data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                 data_repo_dirty_count = ?,
                 data_disk_used_mb = ?,
+                data_repos_state_json = COALESCE(?, data_repos_state_json),
                 updated_at = ?
             WHERE workspace_id = ?
             "#,
@@ -5583,14 +5961,19 @@ impl TaskFlowRepo {
         .bind(data_repo_branch)
         .bind(data_repo_head_sha)
         .bind(data_repo_dirty_count as i64)
+        .bind(&repos_json)
+        .bind(&repos_json)
         .bind(data_repo_branch)
         .bind(data_repo_head_sha)
         .bind(data_repo_dirty_count as i64)
+        .bind(&repos_json)
+        .bind(&repos_json)
         .bind(active_data_dir)
         .bind(data_repo_branch)
         .bind(data_repo_head_sha)
         .bind(data_repo_dirty_count as i64)
         .bind(data_disk_used_mb as i64)
+        .bind(&repos_json)
         .bind(&now)
         .bind(workspace_id)
         .execute(&self.pool)
@@ -5606,12 +5989,34 @@ impl TaskFlowRepo {
         sealed_data_commit_sha: Option<&str>,
         reason_suffix: Option<&str>,
     ) -> TaskFlowResult<()> {
+        self.update_migration_data_repos_seal(
+            order_id,
+            None,
+            sealed_data_branch,
+            sealed_data_commit_sha,
+            reason_suffix,
+        )
+        .await
+    }
+
+    pub async fn update_migration_data_repos_seal(
+        &self,
+        order_id: &str,
+        sealed_data_repos: Option<&[SealedDataRepoRef]>,
+        sealed_data_branch: Option<&str>,
+        sealed_data_commit_sha: Option<&str>,
+        reason_suffix: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let repos_json = sealed_data_repos
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::to_string(s).ok());
         if let Some(suffix) = reason_suffix {
             sqlx::query(
                 r#"
                 UPDATE migration_orders
                 SET sealed_data_branch = COALESCE(?, sealed_data_branch),
                     sealed_data_commit_sha = COALESCE(?, sealed_data_commit_sha),
+                    sealed_data_repos_json = COALESCE(?, sealed_data_repos_json),
                     reason = CASE
                         WHEN INSTR(reason, ?) > 0 THEN reason
                         WHEN reason = '' THEN ?
@@ -5622,6 +6027,7 @@ impl TaskFlowRepo {
             )
             .bind(sealed_data_branch)
             .bind(sealed_data_commit_sha)
+            .bind(&repos_json)
             .bind(suffix)
             .bind(suffix)
             .bind(suffix)
@@ -5634,12 +6040,14 @@ impl TaskFlowRepo {
                 r#"
                 UPDATE migration_orders
                 SET sealed_data_branch = COALESCE(?, sealed_data_branch),
-                    sealed_data_commit_sha = COALESCE(?, sealed_data_commit_sha)
+                    sealed_data_commit_sha = COALESCE(?, sealed_data_commit_sha),
+                    sealed_data_repos_json = COALESCE(?, sealed_data_repos_json)
                 WHERE order_id = ?
                 "#,
             )
             .bind(sealed_data_branch)
             .bind(sealed_data_commit_sha)
+            .bind(&repos_json)
             .bind(order_id)
             .execute(&self.pool)
             .await
@@ -5997,7 +6405,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
-                   sealed_data_branch, sealed_data_commit_sha,
+                   sealed_data_branch, sealed_data_commit_sha, sealed_data_repos_json,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             WHERE order_id = ?
@@ -6017,7 +6425,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
-                   sealed_data_branch, sealed_data_commit_sha,
+                   sealed_data_branch, sealed_data_commit_sha, sealed_data_repos_json,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             ORDER BY started_at DESC, order_id DESC
@@ -6041,7 +6449,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
-                   sealed_data_branch, sealed_data_commit_sha,
+                   sealed_data_branch, sealed_data_commit_sha, sealed_data_repos_json,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             WHERE workspace_id = ?
@@ -6063,7 +6471,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
-                   sealed_data_branch, sealed_data_commit_sha,
+                   sealed_data_branch, sealed_data_commit_sha, sealed_data_repos_json,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             WHERE phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
@@ -6904,6 +7312,21 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
         }
         for cmd in &entry.test_commands {
             validate_manifest_string(cmd, "context_manifest.test_commands")?;
+        }
+        if entry.repo_ids.len() > MAX_FEATURE_ITEMS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest repo_ids exceeds {MAX_FEATURE_ITEMS} entries"
+            )));
+        }
+        let mut seen_repo_ids = HashSet::new();
+        for rid in &entry.repo_ids {
+            let clean = validate_repo_id(rid, "context_manifest.feature_context_map")?;
+            if !seen_repo_ids.insert(clean.to_ascii_lowercase()) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "context_manifest feature '{}' duplicate repo_id '{clean}'",
+                    entry.feature_key.trim()
+                )));
+            }
         }
     }
     Ok(())

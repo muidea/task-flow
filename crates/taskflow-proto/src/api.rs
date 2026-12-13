@@ -280,26 +280,22 @@ pub fn validate_git_ref_name(raw: &str, field: &str) -> TaskFlowResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Validates `ProcessDataStoreConfig` fields to block Git flag injection and embedded secret credentials.
-pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskFlowResult<()> {
-    if !cfg.enabled {
-        return Ok(());
-    }
-    let url = cfg.git_repo_url.trim();
+fn validate_git_repo_url_str(raw: &str, field_prefix: &str) -> TaskFlowResult<()> {
+    let url = raw.trim();
     if url.is_empty() {
-        return Err(TaskFlowError::InvalidRequest(
-            "process_data_store.git_repo_url cannot be empty when enabled".to_string(),
-        ));
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.git_repo_url cannot be empty when enabled"
+        )));
     }
     if url.starts_with('-') {
-        return Err(TaskFlowError::InvalidRequest(
-            "process_data_store.git_repo_url cannot start with '-'".to_string(),
-        ));
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.git_repo_url cannot start with '-'"
+        )));
     }
     if url.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
-        return Err(TaskFlowError::InvalidRequest(
-            "process_data_store.git_repo_url contains illegal control characters".to_string(),
-        ));
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.git_repo_url contains illegal control characters"
+        )));
     }
     let lower = url.to_ascii_lowercase();
     let is_network_url = lower.starts_with("https://")
@@ -314,22 +310,22 @@ pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskF
             && bytes[1] == b':'
             && (bytes[2] == b'/' || bytes[2] == b'\\'));
     if !is_network_url && !is_file_url && !is_abs_fs {
-        return Err(TaskFlowError::InvalidRequest(
-            "process_data_store.git_repo_url must use https://, http://, ssh://, git@, file://, or an absolute path".to_string(),
-        ));
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.git_repo_url must use https://, http://, ssh://, git@, file://, or an absolute path"
+        )));
     }
     if (is_network_url || is_file_url) && url.chars().any(|c| c.is_whitespace()) {
-        return Err(TaskFlowError::InvalidRequest(
-            "process_data_store.git_repo_url cannot contain whitespace".to_string(),
-        ));
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.git_repo_url cannot contain whitespace"
+        )));
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let rest = &url[url.find("://").unwrap() + 3..];
         let authority = rest.split('/').next().unwrap_or("");
         if authority.contains('@') {
-            return Err(TaskFlowError::InvalidRequest(
-                "process_data_store.git_repo_url must not contain embedded credentials; use credential_ref instead".to_string(),
-            ));
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{field_prefix}.git_repo_url must not contain embedded credentials; use credential_ref instead"
+            )));
         }
     } else if lower.starts_with("ssh://") {
         let rest = &url["ssh://".len()..];
@@ -337,21 +333,202 @@ pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskF
         if let Some((userinfo, _)) = authority.split_once('@')
             && userinfo.contains(':')
         {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{field_prefix}.git_repo_url must not contain embedded passwords"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a multi-repo identifier (`^[a-z0-9][a-z0-9_-]{0,47}$`, case-insensitive lowercase canonical).
+pub fn validate_repo_id(raw: &str, field_prefix: &str) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.repo_id must be 1..=48 characters matching ^[a-z0-9][a-z0-9_-]{{0,47}}$"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let rest_ok = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !first_ok || !rest_ok {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.repo_id '{trimmed}' must match ^[a-z0-9][a-z0-9_-]{{0,47}}$"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates & normalizes a relative sub-repo `mount_path` under `$TASKFLOW_DATA_DIR`.
+pub fn normalize_and_validate_repo_mount_path(
+    raw: &str,
+    field_prefix: &str,
+) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.mount_path cannot be empty"
+        )));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.mount_path cannot be an absolute path"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.mount_path cannot contain a drive prefix"
+        )));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    let cleaned = slash_norm.trim_start_matches("./").trim_end_matches('/');
+    if cleaned.is_empty() || cleaned == "." {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.mount_path cannot point to the container root"
+        )));
+    }
+    if cleaned.len() > 128 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.mount_path '{cleaned}' exceeds max length 128"
+        )));
+    }
+    let segs: Vec<&str> = cleaned.split('/').collect();
+    if segs.len() > 4 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix}.mount_path '{cleaned}' exceeds max nesting depth of 4 segments"
+        )));
+    }
+    for seg in &segs {
+        let lower = seg.to_ascii_lowercase();
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || lower == ".git"
+            || lower == ".taskflow"
+            || seg.chars().any(|c| (c as u32) < 0x20 || c == '\x7f')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{field_prefix}.mount_path contains invalid or reserved segment '{seg}'"
+            )));
+        }
+    }
+    Ok(cleaned.to_string())
+}
+
+/// Validates `ProcessDataStoreConfig` fields across both `SINGLE_ROOT` and `MULTI_SUBDIR` layouts.
+pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskFlowResult<()> {
+    if !cfg.enabled {
+        return Ok(());
+    }
+    if !cfg.is_multi_repo() {
+        if !cfg.repos.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
-                "process_data_store.git_repo_url must not contain embedded passwords".to_string(),
+                "SINGLE_ROOT layout cannot define multi-repo entries in process_data_store.repos"
+                    .to_string(),
             ));
+        }
+        validate_git_repo_url_str(&cfg.git_repo_url, "process_data_store")?;
+        validate_git_ref_name(&cfg.base_ref, "process_data_store.base_ref")?;
+        if let Some(wb) = cfg
+            .work_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_git_ref_name(wb, "process_data_store.work_branch")?;
+        }
+        return Ok(());
+    }
+
+    if !cfg.git_repo_url.trim().is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "MULTI_SUBDIR layout must configure repositories inside process_data_store.repos instead of top-level git_repo_url".to_string(),
+        ));
+    }
+    if cfg.repos.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "MULTI_SUBDIR layout requires at least 1 repository when enabled".to_string(),
+        ));
+    }
+    if cfg.repos.len() > 16 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "MULTI_SUBDIR layout supports at most 16 repositories per workspace (got {})",
+            cfg.repos.len()
+        )));
+    }
+    if !cfg.repos.iter().any(|r| r.enabled) {
+        return Err(TaskFlowError::InvalidRequest(
+            "MULTI_SUBDIR layout requires at least 1 enabled repository".to_string(),
+        ));
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut normalized_mounts: Vec<(String, String)> = Vec::with_capacity(cfg.repos.len());
+    let mut primary_count = 0usize;
+
+    for (idx, repo) in cfg.repos.iter().enumerate() {
+        let prefix = format!("process_data_store.repos[{idx}]");
+        let rid = validate_repo_id(&repo.repo_id, &prefix)?;
+        let rid_lower = rid.to_ascii_lowercase();
+        if !seen_ids.insert(rid_lower) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "duplicate repo_id '{rid}' in process_data_store.repos"
+            )));
+        }
+
+        let raw_mount = if repo.mount_path.trim().is_empty() {
+            rid.as_str()
+        } else {
+            repo.mount_path.as_str()
+        };
+        let norm_mount = normalize_and_validate_repo_mount_path(raw_mount, &prefix)?;
+        normalized_mounts.push((rid.clone(), norm_mount.to_ascii_lowercase()));
+
+        if repo.enabled {
+            validate_git_repo_url_str(&repo.git_repo_url, &prefix)?;
+        } else if !repo.git_repo_url.trim().is_empty() {
+            validate_git_repo_url_str(&repo.git_repo_url, &prefix)?;
+        }
+        validate_git_ref_name(&repo.base_ref, &format!("{prefix}.base_ref"))?;
+        if let Some(wb) = repo
+            .work_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_git_ref_name(wb, &format!("{prefix}.work_branch"))?;
+        }
+        if repo.enabled && repo.role == DataRepoRole::Primary {
+            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "{prefix}: READ_ONLY_PULL repository cannot hold role PRIMARY"
+                )));
+            }
+            primary_count += 1;
         }
     }
 
-    validate_git_ref_name(&cfg.base_ref, "process_data_store.base_ref")?;
-    if let Some(wb) = cfg
-        .work_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        validate_git_ref_name(wb, "process_data_store.work_branch")?;
+    if primary_count > 1 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "MULTI_SUBDIR layout allows at most 1 PRIMARY repository (got {primary_count})"
+        )));
     }
+
+    normalized_mounts.sort_by(|a, b| a.1.cmp(&b.1));
+    for pair in normalized_mounts.windows(2) {
+        let (id_a, path_a) = &pair[0];
+        let (id_b, path_b) = &pair[1];
+        if path_a == path_b || path_b.starts_with(&format!("{path_a}/")) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "mount_path conflict between '{id_a}' ('{path_a}') and '{id_b}' ('{path_b}'): paths must not overlap or nest"
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -523,6 +700,8 @@ pub struct PatchWorkspaceRequest {
     pub default_acp_thought_level: Option<String>,
     #[serde(default)]
     pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default)]
+    pub force_remove_dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -866,6 +1045,8 @@ pub struct CommitWorkspaceStateRequest {
     #[serde(default)]
     pub data_repo_commit_sha: Option<String>,
     #[serde(default)]
+    pub data_repos_snapshot: Vec<DataRepoAnchor>,
+    #[serde(default)]
     pub runtime_seq: u64,
 }
 
@@ -1122,6 +1303,10 @@ pub struct WorkspaceGitStatusQuery {
     pub workspace_base_sha: Option<String>,
     #[serde(default)]
     pub data_base_sha: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub data_base_shas: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1136,6 +1321,8 @@ pub struct SyncDeliveryStateRequest {
     pub draft_ids: Option<Vec<String>>,
     #[serde(default)]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_shas: BTreeMap<String, String>,
     #[serde(default)]
     pub release_tag: Option<String>,
     #[serde(default)]
@@ -1155,6 +1342,8 @@ pub struct SyncDeliveryStateResponse {
     pub deferred_draft_md_flush: bool,
     #[serde(default)]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_shas: BTreeMap<String, String>,
     #[serde(default)]
     pub release_tag: Option<String>,
     pub synced_at: String,
@@ -1338,6 +1527,58 @@ pub struct ContextRefreshApplyResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedRepoGitStatus {
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub mount_path: String,
+    #[serde(default)]
+    pub role: DataRepoRole,
+    #[serde(default)]
+    pub sync_policy: DataRepoSyncPolicy,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    pub status: RepoGitStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedDataRepoStatusSummary {
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub mount_path: String,
+    #[serde(default)]
+    pub role: DataRepoRole,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    pub summary: DataRepoStatusSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DataRepoOpResult {
+    pub repo_id: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub head_commit_sha: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated: bool,
+    #[serde(default)]
+    pub pushed_changes: bool,
+    #[serde(default)]
+    pub dirty_count: u32,
+    #[serde(default)]
+    pub ahead_count: u32,
+    #[serde(default)]
+    pub behind_count: u32,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceGitStatusResponse {
     pub workspace_id: String,
     #[serde(default)]
@@ -1345,6 +1586,10 @@ pub struct WorkspaceGitStatusResponse {
     pub checked_at: String,
     pub workspace_repo: RepoGitStatus,
     pub data_repo: RepoGitStatus,
+    #[serde(default)]
+    pub layout_mode: DataStoreLayoutMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repos: Vec<NamedRepoGitStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1445,6 +1690,10 @@ pub struct WorkspaceFileTreeResponse {
     pub next_offset: Option<usize>,
     #[serde(default)]
     pub data_repo_summary: Option<DataRepoStatusSummary>,
+    #[serde(default)]
+    pub data_layout_mode: DataStoreLayoutMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repo_summaries: Vec<NamedDataRepoStatusSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2112,5 +2361,130 @@ mod tests {
             sanitize_git_url_for_display("ssh://git:secret@github.com/org/repo.git"),
             "ssh://git@github.com/org/repo.git"
         );
+    }
+
+    #[test]
+    fn validate_multi_repo_pds_rejects_nesting_overlap_and_mixed_fields() {
+        let mut mixed = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            git_repo_url: "https://github.com/acme/umbrella.git".into(),
+            repos: vec![DataRepoConfig {
+                repo_id: "backend".into(),
+                git_repo_url: "https://github.com/acme/backend.git".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_process_data_store_config(&mixed).is_err());
+        mixed.git_repo_url.clear();
+        mixed.normalize_and_derive_roles();
+        assert_eq!(mixed.repos[0].mount_path, "backend");
+        assert_eq!(mixed.repos[0].role, DataRepoRole::Primary);
+        assert!(validate_process_data_store_config(&mixed).is_ok());
+
+        // SingleRoot with non-empty repos must be rejected
+        let bad_single = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            git_repo_url: "https://github.com/acme/backend.git".into(),
+            repos: mixed.repos.clone(),
+            ..Default::default()
+        };
+        assert!(validate_process_data_store_config(&bad_single).is_err());
+
+        // Nesting / overlap (backend vs backend/sub) must be rejected
+        let mut nested = mixed.clone();
+        nested.repos.push(DataRepoConfig {
+            repo_id: "backend-sub".into(),
+            mount_path: "./backend\\sub/".into(),
+            git_repo_url: "https://github.com/acme/sub.git".into(),
+            ..Default::default()
+        });
+        assert!(validate_process_data_store_config(&nested).is_err());
+
+        // Reserved segment .git / .taskflow / traversal .. / double slash rejected
+        for bad_mount in [".git", "svc/.git", ".TASKFLOW", "../escape", ".", ".//foo", "a//b"] {
+            let mut bad = mixed.clone();
+            bad.repos.push(DataRepoConfig {
+                repo_id: "other".into(),
+                mount_path: bad_mount.into(),
+                git_repo_url: "https://github.com/acme/other.git".into(),
+                ..Default::default()
+            });
+            assert!(
+                validate_process_data_store_config(&bad).is_err(),
+                "expected error for mount_path={bad_mount}"
+            );
+        }
+
+        // Mixed top-level git_repo_url must stay rejected even after normalize_and_derive_roles.
+        let mut mixed_after_norm = mixed.clone();
+        mixed_after_norm.git_repo_url = "https://github.com/acme/umbrella.git".into();
+        mixed_after_norm.normalize_and_derive_roles();
+        assert!(validate_process_data_store_config(&mixed_after_norm).is_err());
+
+        // Duplicate repo_id (case-insensitive) and > 16 repos rejected
+        let mut dup = mixed.clone();
+        dup.repos.push(DataRepoConfig {
+            repo_id: "backend".into(),
+            mount_path: "backend2".into(),
+            git_repo_url: "https://github.com/acme/backend2.git".into(),
+            ..Default::default()
+        });
+        assert!(validate_process_data_store_config(&dup).is_err());
+
+        let mut too_many = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            ..Default::default()
+        };
+        for i in 0..17 {
+            too_many.repos.push(DataRepoConfig {
+                repo_id: format!("svc-{i}"),
+                mount_path: format!("svc-{i}"),
+                git_repo_url: format!("https://github.com/acme/svc-{i}.git"),
+                ..Default::default()
+            });
+        }
+        assert!(validate_process_data_store_config(&too_many).is_err());
+
+        // ReadOnlyPull auto-derives Dependency and first writable becomes Primary
+        let mut portfolio = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            credential_ref: Some("cred:default-gh".into()),
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "shared-proto".into(),
+                    git_repo_url: "https://github.com/acme/proto.git".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "api".into(),
+                    git_repo_url: "https://github.com/acme/api.git".into(),
+                    base_ref: "master".into(),
+                    credential_ref: Some("cred:api-override".into()),
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "web".into(),
+                    git_repo_url: "https://github.com/acme/web.git".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        portfolio.normalize_and_derive_roles();
+        assert_eq!(portfolio.repos[0].role, DataRepoRole::Dependency);
+        assert_eq!(portfolio.repos[1].role, DataRepoRole::Primary);
+        assert_eq!(portfolio.repos[2].role, DataRepoRole::Component);
+        assert_eq!(portfolio.repos[0].credential_ref.as_deref(), Some("cred:default-gh"));
+        assert_eq!(portfolio.repos[1].credential_ref.as_deref(), Some("cred:api-override"));
+        assert_eq!(portfolio.repos[2].credential_ref.as_deref(), Some("cred:default-gh"));
+        assert!(portfolio.credential_ref.is_none());
+        assert_eq!(portfolio.configured_branch(), Some("master"));
+        assert!(validate_process_data_store_config(&portfolio).is_ok());
     }
 }

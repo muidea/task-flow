@@ -919,6 +919,7 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
         active_execution: None,
         retained_files_hashes: BTreeMap::new(),
         process_data_anchor: None,
+        process_data_anchors: Vec::new(),
         updated_at: "2026-12-05T12:40:36Z".into(),
     };
     fs::write(
@@ -996,6 +997,7 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
             process_data_store: None,
             expected_data_branch: None,
             expected_data_sha: None,
+            expected_data_repos: Vec::new(),
             default_acp_model: None,
             default_acp_thought_level: None,
             orchestrator_api_url: None,
@@ -1193,6 +1195,7 @@ async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() 
         active_execution: None,
         retained_files_hashes: BTreeMap::new(),
         process_data_anchor: None,
+        process_data_anchors: Vec::new(),
         updated_at: "2026-12-07T00:00:00Z".into(),
     };
     GitWorkspaceService::write_context_file_atomic(&seed, &ctx)
@@ -1261,6 +1264,7 @@ async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() 
             process_data_store: None,
             expected_data_branch: None,
             expected_data_sha: None,
+            expected_data_repos: Vec::new(),
             default_acp_model: None,
             default_acp_thought_level: None,
             orchestrator_api_url: None,
@@ -1431,6 +1435,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
         required_disk_mb: 1,
         clone_depth: None,
         storage_tags: vec![],
+        ..Default::default()
     };
     let data_out = svc
         .checkout_data_repo("WS-EMPTY-PDS", Some("empty-pds"), &pds_cfg, None, None, &[])
@@ -1480,6 +1485,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
         active_execution: None,
         retained_files_hashes: BTreeMap::new(),
         process_data_anchor: None,
+        process_data_anchors: Vec::new(),
         updated_at: "2026-12-07T00:00:00Z".into(),
     };
     GitWorkspaceService::write_context_file_atomic(&seed, &ctx)
@@ -1549,6 +1555,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
                 process_data_store: Some(pds_cfg),
                 expected_data_branch: None,
                 expected_data_sha: None,
+                expected_data_repos: Vec::new(),
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 orchestrator_api_url: None,

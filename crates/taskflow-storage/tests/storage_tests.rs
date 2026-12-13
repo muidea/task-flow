@@ -1,10 +1,12 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use taskflow_proto::{
-    AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoSyncPolicy,
-    DataRootInfo, DiskPartitionInfo, ExecutionDriverMode, GitRepoSource, HostInfo,
-    HostedWorkspaceReport, HostingMode, InteractionPromptKind, InteractionTimeoutPolicy,
+    AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest,
+    CreateCredentialRequest, CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+    CreateWorkspaceRequest, CredentialSecretPayload, DataRepoConfig, DataRepoRole,
+    DataRepoRuntimeState, DataRepoSyncPolicy, DataRootInfo, DataStoreLayoutMode, DiskPartitionInfo,
+    DraftDispatchMode, DraftDomain, DraftKind, DraftSource, ExecutionDriverMode, GitRepoSource,
+    HostInfo, HostedWorkspaceReport, HostingMode, InteractionPromptKind, InteractionTimeoutPolicy,
     MigrateWorkspaceRequest, MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
     NodeHeartbeatRequest, PatchNodeRequest, PatchWorkspaceRequest, PendingInteraction,
     PlatformArtifacts, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
@@ -12,7 +14,10 @@ use taskflow_proto::{
     TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
     WorkspaceRetentionPolicy, WorkspaceStatus,
 };
-use taskflow_storage::TaskFlowRepo;
+use taskflow_storage::{
+    CreateDraftRecord, DeliveryMdClearTarget, DeliveryMdClearTargetEx, DraftDispatchRecord,
+    TaskFlowRepo,
+};
 
 fn sha1_hex(ch: char) -> String {
     std::iter::repeat_n(ch, 40).collect()
@@ -324,6 +329,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 item_error: None,
                 data_repo_branch: None,
                 data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
                 runtime_seq: 0,
             },
         )
@@ -2051,6 +2057,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -2695,6 +2702,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
 
     let bad_cred_pds = ProcessDataStoreConfig {
         enabled: true,
+        layout_mode: Default::default(),
         git_repo_url: "https://token-secret@example.com/team/data.git".into(),
         base_ref: "main".into(),
         work_branch: Some("ws/data".into()),
@@ -2702,6 +2710,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
         sync_policy: DataRepoSyncPolicy::AutoCommitPush,
         required_disk_mb: 2048,
         clone_depth: Some(1),
+        repos: vec![],
         storage_tags: vec!["nvme".into()],
     };
     assert!(matches!(
@@ -2739,6 +2748,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
 
     let pds = ProcessDataStoreConfig {
         enabled: true,
+        layout_mode: Default::default(),
         git_repo_url: "https://example.com/team/data.git".into(),
         base_ref: "main".into(),
         work_branch: Some("ws/data".into()),
@@ -2746,6 +2756,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
         sync_policy: DataRepoSyncPolicy::AutoCommitPush,
         required_disk_mb: 2048,
         clone_depth: Some(1),
+        repos: vec![],
         storage_tags: vec!["nvme".into()],
     };
     let (ws, _) = repo
@@ -2904,6 +2915,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             item_error: None,
             data_repo_branch: Some("ws/data".into()),
             data_repo_commit_sha: Some(data_sha.clone()),
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -2999,12 +3011,14 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
                 seed_files: vec![],
                 process_data_store: Some(ProcessDataStoreConfig {
                     enabled: true,
+                    layout_mode: Default::default(),
                     git_repo_url: "https://example.com/team/mainline.git".into(),
                     base_ref: "master".into(),
                     work_branch: None,
                     credential_ref: None,
                     sync_policy: DataRepoSyncPolicy::AutoCommitPush,
                     clone_depth: None,
+                    repos: vec![],
                     required_disk_mb: 64,
                     storage_tags: vec![],
                 }),
@@ -3099,6 +3113,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             item_error: None,
             data_repo_branch: Some("feature/temp".into()),
             data_repo_commit_sha: Some(sha1_hex('f')),
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -4300,6 +4315,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -4447,6 +4463,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -4680,6 +4697,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -6309,6 +6327,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 1,
         },
     )
@@ -7079,6 +7098,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -7474,6 +7494,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -8674,6 +8695,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 1,
         },
     )
@@ -8963,6 +8985,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             item_error: None,
             data_repo_branch: Some("main".into()),
             data_repo_commit_sha: Some(sha1_hex('d')),
+            data_repos_snapshot: vec![],
             runtime_seq: 6,
         },
     )
@@ -9006,6 +9029,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 item_error: Some("stale error".into()),
                 data_repo_branch: None,
                 data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
                 runtime_seq: stale_seq,
             },
         )
@@ -9685,6 +9709,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 2,
         },
     )
@@ -9783,6 +9808,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 4,
         },
     )
@@ -9815,6 +9841,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 4,
         },
     )
@@ -10540,6 +10567,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -10575,6 +10603,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -12233,6 +12262,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
             runtime_seq: 0,
         },
     )
@@ -12947,4 +12977,740 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
     assert_eq!(legacy_manifest.tier_weights, ContextTierWeights::default());
     assert_eq!(legacy_manifest.feature_context_map[0].weight, 80);
     assert!(!legacy_manifest.feature_context_map[0].locked);
+}
+
+#[tokio::test]
+async fn patch_workspace_forbids_layout_mode_switch_and_guards_dirty_removal() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-multi".into()),
+        name: "Multi Node".into(),
+        endpoint: "http://127.0.0.1:9199".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    // Mixed top-level git_repo_url + MULTI_SUBDIR and invalid .//foo mount_path are both rejected.
+    let mixed_err = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-MULTI-BAD-MIX".into()),
+                name: "Bad Mixed".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "bad mixed".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    git_repo_url: "https://github.com/acme/mixed.git".into(),
+                    repos: vec![DataRepoConfig {
+                        repo_id: "api".into(),
+                        git_repo_url: "https://github.com/acme/api.git".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(mixed_err, TaskFlowError::InvalidRequest(_)));
+
+    let slash_err = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-MULTI-BAD-SLASH".into()),
+                name: "Bad Slash".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "bad slash".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    repos: vec![DataRepoConfig {
+                        repo_id: "api".into(),
+                        mount_path: ".//api".into(),
+                        git_repo_url: "https://github.com/acme/api.git".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(slash_err, TaskFlowError::InvalidRequest(_)));
+
+    // Single-root workspace cannot switch to MULTI_SUBDIR once enabled (C1).
+    let (single_ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-SINGLE-LOCK".into()),
+                name: "Single Lock".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "single lock".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    git_repo_url: "https://github.com/acme/single.git".into(),
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let single_to_multi_err = repo
+        .patch_workspace(
+            &single_ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    repos: vec![DataRepoConfig {
+                        repo_id: "api".into(),
+                        git_repo_url: "https://github.com/acme/api.git".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        single_to_multi_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("LAYOUT_MODE_IMMUTABLE")
+    ));
+
+    // Create valid MULTI_SUBDIR workspace with container-level default credential_ref inheritance.
+    let (multi_ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-MULTI-PATCH".into()),
+                name: "Multi Patch".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "multi repo portfolio".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    credential_ref: Some("cred:default-shared".into()),
+                    repos: vec![
+                        DataRepoConfig {
+                            repo_id: "shared-proto".into(),
+                            git_repo_url: "https://github.com/acme/proto.git".into(),
+                            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                            ..Default::default()
+                        },
+                        DataRepoConfig {
+                            repo_id: "api".into(),
+                            mount_path: "./services/api/".into(),
+                            git_repo_url: "https://github.com/acme/api.git".into(),
+                            base_ref: "master".into(),
+                            ..Default::default()
+                        },
+                        DataRepoConfig {
+                            repo_id: "web".into(),
+                            git_repo_url: "https://github.com/acme/web.git".into(),
+                            credential_ref: Some("cred:web-override".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let stored = multi_ws.process_data_store.as_ref().unwrap();
+    assert_eq!(stored.layout_mode, DataStoreLayoutMode::MultiSubdir);
+    assert!(stored.credential_ref.is_none());
+    assert_eq!(stored.repos[0].role, DataRepoRole::Dependency);
+    assert_eq!(
+        stored.repos[0].credential_ref.as_deref(),
+        Some("cred:default-shared")
+    );
+    assert_eq!(stored.repos[1].role, DataRepoRole::Primary);
+    assert_eq!(stored.repos[1].mount_path, "services/api");
+    assert_eq!(stored.repos[2].role, DataRepoRole::Component);
+    assert_eq!(
+        stored.repos[2].credential_ref.as_deref(),
+        Some("cred:web-override")
+    );
+
+    // Reverse direction MULTI_SUBDIR -> SINGLE_ROOT also forbidden (C1).
+    let multi_to_single_err = repo
+        .patch_workspace(
+            &multi_ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::SingleRoot,
+                    git_repo_url: "https://github.com/acme/single.git".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        multi_to_single_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("LAYOUT_MODE_IMMUTABLE")
+    ));
+
+    // Host on n-multi as Active via handover + status update.
+    let ord = repo
+        .create_migration_order(
+            &multi_ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-multi".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "op".into(),
+                reason: "host".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &multi_ws.workspace_id,
+        &ord.order_id,
+        Some("n-multi"),
+        WorkspaceStatus::Active,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // C3: Active workspace rejects adding/removing sub-repos or branch edits.
+    let mut add_while_active = stored.clone();
+    add_while_active.repos.push(DataRepoConfig {
+        repo_id: "worker".into(),
+        git_repo_url: "https://github.com/acme/worker.git".into(),
+        ..Default::default()
+    });
+    let active_err = repo
+        .patch_workspace(
+            &multi_ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(add_while_active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        active_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("TOPOLOGY_LOCKED_WHILE_ACTIVE")
+    ));
+
+    // Report api as dirty (dirty_count = 2) while Active via heartbeat, then pause workspace.
+    let hosted_ws = repo.get_workspace(&multi_ws.workspace_id).await.unwrap();
+    let tok = hosted_ws.instance_token.clone().unwrap();
+    repo.record_heartbeat(
+        "n-multi",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50_000,
+            disk_used_mb: 2000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: multi_ws.workspace_id.clone(),
+                epoch: hosted_ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Active,
+                active_item_id: None,
+                local_context_revision: 0,
+                local_head_sha: None,
+                has_active_execution: false,
+                active_data_dir: Some("/data/ws-multi".into()),
+                data_repo_branch: Some("master".into()),
+                data_repo_head_sha: Some(sha1_hex('1')),
+                data_repo_dirty_count: 2,
+                data_disk_used_mb: 12,
+                data_repos_state: vec![
+                    DataRepoRuntimeState {
+                        repo_id: "shared-proto".into(),
+                        mount_path: "shared-proto".into(),
+                        branch: Some("main".into()),
+                        head_sha: Some(sha1_hex('2')),
+                        dirty_count: 0,
+                        disk_used_mb: 4,
+                        archive_warning: None,
+                    },
+                    DataRepoRuntimeState {
+                        repo_id: "api".into(),
+                        mount_path: "services/api".into(),
+                        branch: Some("master".into()),
+                        head_sha: Some(sha1_hex('1')),
+                        dirty_count: 2,
+                        disk_used_mb: 5,
+                        archive_warning: None,
+                    },
+                    DataRepoRuntimeState {
+                        repo_id: "web".into(),
+                        mount_path: "web".into(),
+                        branch: Some("main".into()),
+                        head_sha: Some(sha1_hex('3')),
+                        dirty_count: 0,
+                        disk_used_mb: 3,
+                        archive_warning: None,
+                    },
+                ],
+                runtime_seq: 1,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &multi_ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: hosted_ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Paused),
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Removing dirty `api` without `force_remove_dirty` fails with DIRTY_REPO_REMOVAL_GUARD.
+    let mut remove_api = stored.clone();
+    remove_api.repos.retain(|r| r.repo_id != "api");
+    let dirty_err = repo
+        .patch_workspace(
+            &multi_ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(remove_api.clone()),
+                force_remove_dirty: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dirty_err,
+        TaskFlowError::Conflict(ref msg) if msg.contains("DIRTY_REPO_REMOVAL_GUARD")
+    ));
+
+    // Passing `force_remove_dirty: true` allows removal and promotes `web` as Primary.
+    let force_ok = repo
+        .patch_workspace(
+            &multi_ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(remove_api),
+                force_remove_dirty: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after_pds = force_ok.process_data_store.as_ref().unwrap();
+    assert_eq!(after_pds.repos.len(), 2);
+    assert_eq!(after_pds.repos[0].repo_id, "shared-proto");
+    assert_eq!(after_pds.repos[1].repo_id, "web");
+    assert_eq!(after_pds.repos[1].role, DataRepoRole::Primary);
+}
+
+#[tokio::test]
+async fn multi_repo_credential_ref_protection_blocks_delete() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.create_credential(CreateCredentialRequest {
+        credential_id: Some("cred-multi-shared".into()),
+        name: "Multi Shared".into(),
+        owner_group: "dev".into(),
+        tags: vec![],
+        description: String::new(),
+        payload: CredentialSecretPayload::ApiToken {
+            token: "tok-multi-shared".into(),
+            scheme: "Bearer".into(),
+            header_name: "Authorization".into(),
+            endpoint_hint: None,
+        },
+    })
+    .await
+    .unwrap();
+    repo.create_credential(CreateCredentialRequest {
+        credential_id: Some("cred-multi-api".into()),
+        name: "Multi API".into(),
+        owner_group: "dev".into(),
+        tags: vec![],
+        description: String::new(),
+        payload: CredentialSecretPayload::Password {
+            username: "git".into(),
+            password: "secret-password".into(),
+        },
+    })
+    .await
+    .unwrap();
+
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            workspace_id: Some("WS-MULTI-CRED".into()),
+            name: "Multi Cred".into(),
+            work_dir: None,
+            owner_group: "dev".into(),
+            priority: TaskPriority::P2,
+            git_source: GitRepoSource::default(),
+            common_goal: "cred guard".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            default_input_timeout: InteractionTimeoutPolicy::default(),
+            allow_auto_plan_mutation: false,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: DataStoreLayoutMode::MultiSubdir,
+                credential_ref: Some("cred:cred-multi-shared".into()),
+                repos: vec![
+                    DataRepoConfig {
+                        repo_id: "api".into(),
+                        git_repo_url: "https://github.com/acme/api.git".into(),
+                        credential_ref: Some("cred:cred-multi-api".into()),
+                        ..Default::default()
+                    },
+                    DataRepoConfig {
+                        repo_id: "docs".into(),
+                        git_repo_url: "https://github.com/acme/docs.git".into(),
+                        sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        repo.delete_credential("cred-multi-shared").await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+    assert!(matches!(
+        repo.delete_credential("cred-multi-api").await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn multi_repo_draft_dispatched_heads_and_delivery_sync() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-MULTI-DRF".into()),
+                name: "Multi Drafts".into(),
+                work_dir: None,
+                owner_group: "default".into(),
+                priority: TaskPriority::P2,
+                git_source: GitRepoSource::default(),
+                common_goal: "draft multi heads".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    layout_mode: DataStoreLayoutMode::MultiSubdir,
+                    repos: vec![
+                        DataRepoConfig {
+                            repo_id: "api".into(),
+                            git_repo_url: "https://github.com/acme/api.git".into(),
+                            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                            ..Default::default()
+                        },
+                        DataRepoConfig {
+                            repo_id: "shared-ref".into(),
+                            git_repo_url: "https://github.com/acme/shared.git".into(),
+                            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    repo.update_workspace_data_repos_state(
+        &ws.workspace_id,
+        Some("/data/multi"),
+        Some("main"),
+        Some(&sha1_hex('a')),
+        0,
+        10,
+        Some(&[
+            DataRepoRuntimeState {
+                repo_id: "api".into(),
+                mount_path: "api".into(),
+                branch: Some("main".into()),
+                head_sha: Some(sha1_hex('a')),
+                dirty_count: 0,
+                disk_used_mb: 5,
+                archive_warning: None,
+            },
+            DataRepoRuntimeState {
+                repo_id: "shared-ref".into(),
+                mount_path: "shared-ref".into(),
+                branch: Some("main".into()),
+                head_sha: Some(sha1_hex('b')),
+                dirty_count: 0,
+                disk_used_mb: 5,
+                archive_warning: None,
+            },
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let draft = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "ship api multi repo change".into(),
+            source: DraftSource::WebQuick,
+            title: Some("Ship API".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            priority: Some(TaskPriority::P2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let wt = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-MULTI-1".into()),
+                seq_order: None,
+                name: "Multi Task".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-MULTI-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::default(),
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (dispatched, _) = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: draft.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(wt.task_id.clone()),
+            item_id: Some(item.item_id.clone()),
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatched.dispatched_data_repo_head_sha.as_deref(),
+        Some(sha1_hex('a').as_str())
+    );
+    assert_eq!(dispatched.dispatched_data_repo_heads.len(), 1);
+    assert_eq!(
+        dispatched
+            .dispatched_data_repo_heads
+            .get("api")
+            .map(String::as_str),
+        Some(sha1_hex('a').as_str())
+    );
+    assert!(
+        !dispatched
+            .dispatched_data_repo_heads
+            .contains_key("shared-ref")
+    );
+
+    let mut commit_shas = BTreeMap::new();
+    commit_shas.insert("api".to_string(), sha1_hex('c'));
+    let synced = repo
+        .record_drafts_delivery_state_ex(
+            &ws.workspace_id,
+            std::slice::from_ref(&draft.draft_id),
+            Some(&sha1_hex('c')),
+            Some(&commit_shas),
+            Some("v0.3.0-rc.1"),
+            Some("multi sync"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(synced.len(), 1);
+    assert_eq!(synced[0].delivered_commits, commit_shas);
+    assert!(synced[0].delivery_md_pending);
+
+    let mismatch_cleared = repo
+        .clear_drafts_delivery_md_pending_cas_ex(
+            &ws.workspace_id,
+            &[DeliveryMdClearTargetEx {
+                base: DeliveryMdClearTarget {
+                    draft_id: draft.draft_id.clone(),
+                    delivered_commit_sha: Some(sha1_hex('c')),
+                    delivered_release_tag: Some("v0.3.0-rc.1".into()),
+                    delivery_sync_note: Some("multi sync".into()),
+                },
+                delivered_commits_json: Some("{}".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_cleared, 0);
+
+    let exact_json = serde_json::to_string(&commit_shas).unwrap();
+    let matched_cleared = repo
+        .clear_drafts_delivery_md_pending_cas_ex(
+            &ws.workspace_id,
+            &[DeliveryMdClearTargetEx {
+                base: DeliveryMdClearTarget {
+                    draft_id: draft.draft_id.clone(),
+                    delivered_commit_sha: Some(sha1_hex('c')),
+                    delivered_release_tag: Some("v0.3.0-rc.1".into()),
+                    delivery_sync_note: Some("multi sync".into()),
+                },
+                delivered_commits_json: Some(exact_json),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched_cleared, 1);
+    assert!(!repo.get_draft(&draft.draft_id).await.unwrap().delivery_md_pending);
 }

@@ -5451,6 +5451,7 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
                 clone_depth: None,
                 required_disk_mb: 1,
                 storage_tags: vec![],
+                ..Default::default()
             }),
             resource_bindings: vec![],
             default_acp_model: None,
@@ -6453,6 +6454,7 @@ async fn e2e_paused_migration_flushes_data_dir_before_handover() {
                 clone_depth: None,
                 required_disk_mb: 1,
                 storage_tags: vec![],
+                ..Default::default()
             }),
             resource_bindings: vec![],
             default_acp_model: None,

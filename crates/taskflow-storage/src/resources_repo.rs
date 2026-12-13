@@ -308,18 +308,38 @@ impl TaskFlowRepo {
             }
             if let Some(ref pds_json) = ws.process_data_store_json
                 && let Ok(pds) = serde_json::from_str::<ProcessDataStoreConfig>(pds_json)
-                && pds
+            {
+                if pds
                     .credential_ref
                     .as_deref()
                     .and_then(parse_credential_ref_id)
                     == Some(credential_id)
-            {
-                refs.push(CredentialReferenceItem {
-                    target_kind: "WORKSPACE_PDS".to_string(),
-                    target_id: ws.workspace_id.clone(),
-                    target_name: ws.name.clone(),
-                    detail: "process_data_store.credential_ref".to_string(),
-                });
+                {
+                    refs.push(CredentialReferenceItem {
+                        target_kind: "WORKSPACE_PDS".to_string(),
+                        target_id: ws.workspace_id.clone(),
+                        target_name: ws.name.clone(),
+                        detail: "process_data_store.credential_ref".to_string(),
+                    });
+                }
+                for repo in &pds.repos {
+                    if repo
+                        .credential_ref
+                        .as_deref()
+                        .and_then(parse_credential_ref_id)
+                        == Some(credential_id)
+                    {
+                        refs.push(CredentialReferenceItem {
+                            target_kind: "WORKSPACE_PDS".to_string(),
+                            target_id: ws.workspace_id.clone(),
+                            target_name: ws.name.clone(),
+                            detail: format!(
+                                "process_data_store.repos.{}.credential_ref",
+                                repo.repo_id
+                            ),
+                        });
+                    }
+                }
             }
         }
         refs
