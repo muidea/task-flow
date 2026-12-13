@@ -1985,7 +1985,7 @@ test('context force-refresh 5-step wizard, Manage menu entry, extended manifest 
   assert.equal(patchCalls.length, 1);
   assert.equal('context_manifest' in patchCalls[0].payload, false);
 
-  // 2) Context drawer overview renders weights & notes strictly read-only (ZERO <button elements in overview card)
+  // 2) Context drawer overview renders weights, collapsible T0-T3 details & notes strictly read-only (ZERO <button elements in overview card)
   app.state.openCtxWsId = 'WS-WIZ-1';
   app.state.ctxData = {
     workspace_id: 'WS-WIZ-1',
@@ -2006,7 +2006,13 @@ test('context force-refresh 5-step wizard, Manage menu entry, extended manifest 
   assert.ok(overviewHtml.includes('权重 100'));
   assert.ok(overviewHtml.includes('权重 85'));
   assert.ok(overviewHtml.includes('Must keep context drawer read-only'));
+  assert.ok(overviewHtml.includes('<details id="ctx-drawer-tiered-details"'));
+  assert.ok(overviewHtml.includes('artifacts/product_spec_and_ui_invariants.md'));
+  assert.ok(overviewHtml.includes('artifacts/report_old.md'));
+  assert.ok(overviewHtml.includes('每 10 轮 / 128 KiB'));
   assert.equal(overviewHtml.includes('<button'), false, 'context drawer overview must stay strictly read-only');
+  assert.equal(overviewHtml.includes('<input'), false, 'context drawer overview must stay strictly read-only');
+  assert.equal(/\bon[a-z]+\s*=/i.test(overviewHtml), false, 'context drawer overview must stay CSP-safe');
   assert.equal(overviewHtml.includes('强制刷新') && overviewHtml.includes('<button'), false);
 
   // 3) Trigger wizard from Manage menu button #wc-act-context-refresh
@@ -2111,7 +2117,7 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
         feature_context_map: [
           {
             feature_key: 'wizard',
-            match_keywords: Array.from({ length: 15 }, (_, i) => `kw-${i}`),
+            match_keywords: Array.from({ length: 23 }, (_, i) => `kw-${i}`),
             spec_files: ['artifacts/stale.md'],
             test_commands: ['node frontend/tests/run.mjs'],
             weight: 85,
@@ -2132,7 +2138,7 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
         feature_context_map: [
           {
             feature_key: 'wizard',
-            match_keywords: Array.from({ length: 15 }, (_, i) => `kw-${i}`),
+            match_keywords: Array.from({ length: 23 }, (_, i) => `kw-${i}`),
             spec_files: ['artifacts/stale.md'],
             test_commands: ['node frontend/tests/run.mjs'],
             weight: 85,
@@ -2154,7 +2160,7 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
           trend: '↑ 近期命中',
           stale_spec_files: ['artifacts/stale.md'],
           suggested_spec_files: ['docs/wiz.md'],
-          suggested_keywords: ['KW-0', 'new-kw-16', 'overflow-kw-17'],
+          suggested_keywords: ['KW-0', 'new-kw-24', 'overflow-kw-25'],
         },
       ],
       unassigned_docs: [
@@ -2171,10 +2177,58 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
       tier3_signals: [],
       recent_deliveries: [
         {
-          key: 'TSK-9|ITM-9|main|1|2026-12-12T00:00:00Z',
-          task_id: 'TSK-9',
+          key: 'TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z',
+          task_id: 'TSK-1',
           session_key: 'main',
           turn_count: 1,
+          summary: 'Valid milestone 1',
+          suggested_prune: false,
+        },
+        {
+          key: 'TSK-2|ITM-2|main|2|2026-12-12T00:10:00Z',
+          task_id: 'TSK-2',
+          session_key: 'main',
+          turn_count: 2,
+          summary: 'Valid milestone 2',
+          suggested_prune: false,
+        },
+        {
+          key: 'TSK-3|ITM-3|main|3|2026-12-12T00:20:00Z',
+          task_id: 'TSK-3',
+          session_key: 'main',
+          turn_count: 3,
+          summary: 'Valid milestone 3',
+          suggested_prune: false,
+        },
+        {
+          key: 'TSK-4|ITM-4|main|4|2026-12-12T00:30:00Z',
+          task_id: 'TSK-4',
+          session_key: 'main',
+          turn_count: 4,
+          summary: 'Valid milestone 4',
+          suggested_prune: false,
+        },
+        {
+          key: 'TSK-5|ITM-5|main|5|2026-12-12T00:40:00Z',
+          task_id: 'TSK-5',
+          session_key: 'main',
+          turn_count: 5,
+          summary: 'Valid milestone 5',
+          suggested_prune: false,
+        },
+        {
+          key: 'TSK-6|ITM-6|main|6|2026-12-12T00:50:00Z',
+          task_id: 'TSK-6',
+          session_key: 'main',
+          turn_count: 6,
+          summary: 'Valid milestone 6',
+          suggested_prune: false,
+        },
+        {
+          key: 'TSK-9|ITM-9|main|7|2026-12-12T01:00:00Z',
+          task_id: 'TSK-9',
+          session_key: 'main',
+          turn_count: 7,
           summary: 'Old dup',
           suggested_prune: true,
         },
@@ -2293,14 +2347,17 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('add-charter-note') });
   assert.ok(toasts.some(t => t.isError && t.msg.includes('重复')));
 
-  // Step 3 checks: P1-15 feature keyword suggestion cap=16 & dedup; P1-11 adopt-all & feature_key rename
+  // Step 3 checks: P1-15 feature keyword suggestion cap=24 & dedup + counter badge; P1-11 adopt-all & feature_key rename
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  assert.ok(domById.get('crw-body').innerHTML.includes('23/24'));
   assert.ok(domById.get('crw-body').innerHTML.includes('推荐关键词:'));
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-feature-suggestions', { 'data-crw-idx': '0' }) });
   const wizardKws = app.state.ctxRefreshWizard.draft.features[0].match_keywords;
-  assert.equal(wizardKws.length, 16, 'keywords capped at MAX_MANIFEST_FEATURE_ITEMS=16');
-  assert.ok(wizardKws.includes('new-kw-16'));
-  assert.equal(wizardKws.includes('overflow-kw-17'), false);
+  assert.equal(wizardKws.length, 24, 'keywords capped at MAX_MANIFEST_FEATURE_KEYWORDS=24');
+  assert.ok(wizardKws.includes('new-kw-24'));
+  assert.equal(wizardKws.includes('overflow-kw-25'), false);
+  assert.ok(domById.get('crw-body').innerHTML.includes('24/24'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('已达上限'));
 
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-all-unassigned') });
   assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_wiz.md'), 'T1:wizard');
@@ -2324,6 +2381,43 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
   modalEl.dispatchEvent({ type: 'input', target: fwInp });
 
   // P1-13: empty reanchor-turns & invalid reanchor-kb preserve raw text & fail validation
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  const step4Html = domById.get('crw-body').innerHTML;
+  assert.ok(step4Html.includes('同步清理空摘要与重复交付记忆（按任务+摘要去重）'));
+  assert.equal(step4Html.includes('按 task_id 重建'), false);
+  assert.ok(step4Html.includes('保留') && step4Html.includes('将裁剪删除'));
+
+  // Quick action: keep recent 5 valid entries (drops TSK-1 & suggested_prune TSK-9)
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-keep-recent', { 'data-crw-keep': '5' }) });
+  assert.deepEqual(
+    Array.from(app.state.ctxRefreshWizard.draft.prunedDeliveryKeys).sort(),
+    ['TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z', 'TSK-9|ITM-9|main|7|2026-12-12T01:00:00Z']
+  );
+
+  // Quick action: keep all (none pruned), then back to suggested
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-none') });
+  assert.equal(app.state.ctxRefreshWizard.draft.prunedDeliveryKeys.size, 0);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-suggested') });
+  assert.deepEqual(
+    Array.from(app.state.ctxRefreshWizard.draft.prunedDeliveryKeys),
+    ['TSK-9|ITM-9|main|7|2026-12-12T01:00:00Z']
+  );
+
+  // If ALL 7 deliveries are checked for pruning, Step 5 warns clearly about Recent: none; unchecking hides warning
+  for (let i = 1; i <= 6; i++) {
+    const chk = createEl('input');
+    chk.type = 'checkbox';
+    chk.checked = true;
+    chk.setAttribute('data-crw-delivery-prune', `TSK-${i}|ITM-${i}|main|${i}|2026-12-12T00:${String((i - 1) * 10).padStart(2, '0')}:00Z`);
+    modalEl.dispatchEvent({ type: 'change', target: chk });
+  }
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  assert.ok(domById.get('crw-body').innerHTML.includes('crw-empty-recent-warning'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('Recent: none'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('prune-deliveries-suggested') });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  assert.equal(domById.get('crw-body').innerHTML.includes('crw-empty-recent-warning'), false);
   await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
   const turnsInp = createEl('input');
   turnsInp.setAttribute('data-crw-bind', 'reanchor-turns');

@@ -6751,6 +6751,7 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
     const MAX_ARCHIVE_OR_LOCKED: usize = 64;
     const MAX_FEATURE_ENTRIES: usize = 64;
     const MAX_FEATURE_ITEMS: usize = 16;
+    const MAX_FEATURE_KEYWORDS: usize = 24;
 
     let tw = manifest.tier_weights;
     if !(80..=100).contains(&tw.t0) {
@@ -6880,9 +6881,9 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
                 entry.feature_key.trim()
             )));
         }
-        if entry.match_keywords.len() > MAX_FEATURE_ITEMS {
+        if entry.match_keywords.len() > MAX_FEATURE_KEYWORDS {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest match_keywords exceeds {MAX_FEATURE_ITEMS} entries"
+                "context_manifest match_keywords exceeds {MAX_FEATURE_KEYWORDS} entries"
             )));
         }
         if entry.spec_files.len() > MAX_FEATURE_ITEMS {

@@ -18,6 +18,8 @@ use crate::control_http::{
 };
 use crate::draft_triage::{inspect_llm_endpoint_availability, invoke_llm_api};
 
+const MAX_FEATURE_KEYWORDS: usize = 24;
+
 fn is_ignored_scan_path(path: &str) -> bool {
     let lower = path.trim().replace('\\', "/").to_ascii_lowercase();
     lower.is_empty()
@@ -139,6 +141,25 @@ fn is_t2_index_candidate(path: &str) -> bool {
         || file_name == "status.md"
 }
 
+fn detect_t3_archive_dir(path: &str) -> Option<(&'static str, &'static str)> {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("docs/releases/") {
+        return Some((
+            "docs/releases/",
+            "历史版本发布说明目录，建议按目录整体归档至 T3（零自动注入）",
+        ));
+    }
+    if lower.starts_with("docs/prototypes/")
+        && (lower.ends_with(".html") || lower.ends_with(".htm"))
+    {
+        return Some((
+            "docs/prototypes/",
+            "历史静态交互原型目录，建议按目录整体归档至 T3（零自动注入）",
+        ));
+    }
+    None
+}
+
 fn is_t3_archive_candidate(path: &str, completed_draft_ids: &HashSet<String>) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
@@ -151,6 +172,9 @@ fn is_t3_archive_candidate(path: &str, completed_draft_ids: &HashSet<String>) ->
             }
         }
     }
+    if lower.starts_with("docs/releases/") {
+        return Some("历史版本发布说明，建议归档至 T3".into());
+    }
     if (lower.starts_with("artifacts/report_") || file_name.starts_with("report_"))
         && lower.ends_with(".md")
     {
@@ -160,6 +184,62 @@ fn is_t3_archive_candidate(path: &str, completed_draft_ids: &HashSet<String>) ->
         return Some("静态交互原型文件，建议归档至 T3".into());
     }
     None
+}
+
+fn is_generic_doc_basename(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "readme.md"
+            | "index.md"
+            | "changelog.md"
+            | "status.md"
+            | "charter.md"
+            | "agents.md"
+            | "claude.md"
+            | "draft.md"
+            | "brief.md"
+    )
+}
+
+fn compute_idempotent_feature_weight(
+    base_weight: u8,
+    hits: usize,
+    has_recent_activity: bool,
+    locked: bool,
+) -> (u8, String) {
+    let base = base_weight.clamp(1, 100);
+    if locked {
+        return (base, "🔒 权重已锁定".to_string());
+    }
+    if hits >= 4 {
+        let next = base.max(92);
+        let trend = if next > base {
+            format!("↑ 近期高频命中 {hits} 项任务/草案关键词（{base} → {next}）")
+        } else {
+            format!("→ 近期高频命中 {hits} 项关键词（权重保持 {next}）")
+        };
+        (next, trend)
+    } else if hits >= 2 {
+        let next = base.max(88);
+        let trend = if next > base {
+            format!("↑ 近期命中 {hits} 项任务/草案关键词（{base} → {next}）")
+        } else {
+            format!("→ 近期活跃命中 {hits} 项关键词（权重保持 {next}）")
+        };
+        (next, trend)
+    } else if hits == 1 {
+        let next = base.max(80);
+        let trend = if next > base {
+            format!("↑ 近期恢复活跃（{base} → {next}）")
+        } else {
+            "→ 近期活跃".to_string()
+        };
+        (next, trend)
+    } else if has_recent_activity && base > 70 && base <= 95 {
+        (70, format!("↓ 近期任务未命中（{base} → 70）"))
+    } else {
+        (base, "→ 保持权重".to_string())
+    }
 }
 
 fn is_design_or_unassigned_doc(path: &str) -> bool {
@@ -695,21 +775,8 @@ pub(crate) async fn preview_workspace_context_refresh(
             })
             .count();
 
-        let (suggested_weight, trend) = if entry.locked {
-            (base_weight, "🔒 权重已锁定".to_string())
-        } else if hits >= 2 {
-            let boosted = base_weight.max(base_weight.max(85).saturating_add(5).min(95));
-            (boosted, format!("↑ 近期命中 {hits} 项任务/草案关键词"))
-        } else if hits == 1 {
-            (base_weight.max(75), "→ 近期活跃".to_string())
-        } else if !tasks.is_empty() && base_weight > 70 {
-            (
-                base_weight.saturating_sub(10).max(65),
-                "↓ 近期任务未命中".to_string(),
-            )
-        } else {
-            (base_weight, "→ 保持权重".to_string())
-        };
+        let (suggested_weight, trend) =
+            compute_idempotent_feature_weight(base_weight, hits, !tasks.is_empty(), entry.locked);
         entry.weight = suggested_weight;
 
         let mut kept_specs = Vec::new();
@@ -840,10 +907,44 @@ pub(crate) async fn preview_workspace_context_refresh(
         }
     }
 
-    // Group completed draft folders once rather than emitting every file under drafts/DRF-xxx/
+    // Build workspace-tracked design doc lookup by non-generic basename for cross-repo mirror dedup.
+    let mut ws_tracked_by_basename: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for p in proposed_manifest
+        .tier0_charter_files
+        .iter()
+        .chain(proposed_manifest.tier2_index_files.iter())
+        .chain(
+            proposed_manifest
+                .feature_context_map
+                .iter()
+                .flat_map(|f| f.spec_files.iter()),
+        )
+    {
+        let norm = normalize_scan_rel_path(p);
+        let fname = norm
+            .rsplit('/')
+            .next()
+            .unwrap_or(&norm)
+            .to_ascii_lowercase();
+        if !is_generic_doc_basename(&fname)
+            && let Some(&ws_sz) = ws_files.get(&norm)
+        {
+            let entry_list = ws_tracked_by_basename.entry(fname).or_default();
+            if !entry_list.iter().any(|(existing, _)| existing == &norm) {
+                entry_list.push((norm, ws_sz));
+            }
+        }
+    }
+
+    // Group completed draft folders & historical doc folders once rather than emitting every child file.
     let mut draft_dirs_added: HashSet<String> = HashSet::new();
+    let mut archive_dirs_added: HashSet<String> = HashSet::new();
     let mut unassigned_docs = Vec::new();
-    for (path, &sz) in ws_files.iter().chain(data_files.iter()) {
+    for (path, sz, is_from_data) in ws_files
+        .iter()
+        .map(|(p, &sz)| (p, sz, false))
+        .chain(data_files.iter().map(|(p, &sz)| (p, sz, true)))
+    {
         if is_path_tracked(path, &tracked_paths, &tracked_dir_prefixes) {
             continue;
         }
@@ -883,6 +984,36 @@ pub(crate) async fn preview_workspace_context_refresh(
             continue;
         }
 
+        if let Some((dir_rel, dir_reason)) = detect_t3_archive_dir(path) {
+            let norm_dir = normalize_manifest_rel_key(dir_rel);
+            let dir_child_prefix = format!("{norm_dir}/");
+            let has_locked_inside = is_locked_or_dir_locked(dir_rel, &locked_set)
+                || locked_set
+                    .iter()
+                    .any(|l| l == &norm_dir || l.starts_with(&dir_child_prefix));
+            if !has_locked_inside {
+                if !is_path_tracked(dir_rel, &tracked_paths, &tracked_dir_prefixes)
+                    && archive_dirs_added.insert(norm_dir.clone())
+                    && seen_t3.insert(norm_dir)
+                    && next_tier3.len() < 64
+                {
+                    track_manifest_entry(dir_rel, &mut tracked_paths, &mut tracked_dir_prefixes);
+                    next_tier3.push(dir_rel.to_string());
+                    tier3_signals.push(ContextRefreshFileSignal {
+                        path: dir_rel.to_string(),
+                        exists: true,
+                        size_bytes: sz,
+                        suggested_tier: "T3".into(),
+                        status: "SUGGESTED".into(),
+                        locked: false,
+                        reason: dir_reason.into(),
+                        suggested_feature_key: None,
+                    });
+                }
+                continue;
+            }
+        }
+
         if let Some(reason) = is_t3_archive_candidate(path, &completed_draft_ids) {
             let norm = normalize_manifest_rel_key(path);
             if !is_locked_or_dir_locked(path, &locked_set)
@@ -905,32 +1036,64 @@ pub(crate) async fn preview_workspace_context_refresh(
             continue;
         }
 
-        if is_design_or_unassigned_doc(path) && unassigned_docs.len() < 40 {
-            if !tracked_paths.insert(normalize_manifest_rel_key(path)) {
-                continue;
-            }
-            let matched_feat =
-                guess_best_feature_for_doc(path, &proposed_manifest.feature_context_map);
-            let reason = if let Some(f) = matched_feat {
-                format!("新增/未分级文档，建议归入 T1 特性 `{}`", f.feature_key)
-            } else {
-                "新增/未分级 Markdown 文档，请确认归属特性或归档 T3".into()
-            };
-            unassigned_docs.push(ContextRefreshFileSignal {
-                path: path.clone(),
-                exists: true,
-                size_bytes: sz,
-                suggested_tier: if matched_feat.is_some() {
-                    "T1"
-                } else {
-                    "UNASSIGNED"
+        if is_design_or_unassigned_doc(path) {
+            if is_from_data && !ws_files.contains_key(path) {
+                let norm_path = normalize_scan_rel_path(path);
+                let fname = norm_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&norm_path)
+                    .to_ascii_lowercase();
+                if let Some(ws_twins) = ws_tracked_by_basename.get(&fname) {
+                    if sz > 0 && ws_twins.iter().any(|(_, ws_sz)| *ws_sz == sz) {
+                        tracked_paths.insert(normalize_manifest_rel_key(path));
+                        continue;
+                    }
+                    if unassigned_docs.len() < 40
+                        && tracked_paths.insert(normalize_manifest_rel_key(path))
+                    {
+                        unassigned_docs.push(ContextRefreshFileSignal {
+                            path: path.clone(),
+                            exists: true,
+                            size_bytes: sz,
+                            suggested_tier: "UNASSIGNED".into(),
+                            status: "UNASSIGNED".into(),
+                            locked: false,
+                            reason: format!(
+                                "数据仓同名文档与工作区已纳管文档 `{}` 大小不一致，请核对同步或归档 T3",
+                                ws_twins[0].0
+                            ),
+                            suggested_feature_key: None,
+                        });
+                    }
+                    continue;
                 }
-                .into(),
-                status: "UNASSIGNED".into(),
-                locked: false,
-                reason,
-                suggested_feature_key: matched_feat.map(|f| f.feature_key.clone()),
-            });
+            }
+            if unassigned_docs.len() < 40 && tracked_paths.insert(normalize_manifest_rel_key(path))
+            {
+                let matched_feat =
+                    guess_best_feature_for_doc(path, &proposed_manifest.feature_context_map);
+                let reason = if let Some(f) = matched_feat {
+                    format!("新增/未分级文档，建议归入 T1 特性 `{}`", f.feature_key)
+                } else {
+                    "新增/未分级 Markdown 文档，请确认归属特性或归档 T3".into()
+                };
+                unassigned_docs.push(ContextRefreshFileSignal {
+                    path: path.clone(),
+                    exists: true,
+                    size_bytes: sz,
+                    suggested_tier: if matched_feat.is_some() {
+                        "T1"
+                    } else {
+                        "UNASSIGNED"
+                    }
+                    .into(),
+                    status: "UNASSIGNED".into(),
+                    locked: false,
+                    reason,
+                    suggested_feature_key: matched_feat.map(|f| f.feature_key.clone()),
+                });
+            }
         }
     }
     proposed_manifest.tier3_archive_files = next_tier3;
@@ -1045,6 +1208,7 @@ async fn run_llm_semantic_refinement(
             "weight": fs.entry.weight,
             "locked": fs.entry.locked,
             "keywords_count": fs.entry.match_keywords.len(),
+            "keywords_cap": MAX_FEATURE_KEYWORDS,
             "trend": fs.trend,
         })).collect::<Vec<_>>(),
         "unassigned_docs": unassigned_docs.iter().take(25).map(|d| &d.path).collect::<Vec<_>>(),
@@ -1103,7 +1267,9 @@ fn apply_validated_llm_refinement(
                 fs.entry.weight = feat.weight;
                 if let Some(kws) = upd.get("add_keywords").and_then(Value::as_array) {
                     for k in kws {
-                        if feat.match_keywords.len() + fs.suggested_keywords.len() >= 16 {
+                        if feat.match_keywords.len() + fs.suggested_keywords.len()
+                            >= MAX_FEATURE_KEYWORDS
+                        {
                             break;
                         }
                         if let Some(kw) = k.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -1636,7 +1802,7 @@ mod tests {
         let mut manifest = WorkspaceContextManifest {
             feature_context_map: vec![FeatureContextEntry {
                 feature_key: "wizard".into(),
-                match_keywords: (0..15).map(|i| format!("kw-{i}")).collect(),
+                match_keywords: (0..23).map(|i| format!("kw-{i}")).collect(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1667,7 +1833,7 @@ mod tests {
             json!({
                 "feature_updates": [{
                     "feature_key": "wizard",
-                    "add_keywords": ["cap-16", "overflow-17"]
+                    "add_keywords": ["cap-24", "overflow-25"]
                 }],
                 "doc_assignments": [
                     {
@@ -1691,8 +1857,8 @@ mod tests {
             &mut feat_sugs,
             &mut unassigned,
         );
-        // Keyword count capped at 15 existing + 1 new = 16
-        assert_eq!(feat_sugs[0].suggested_keywords, vec!["cap-16".to_string()]);
+        // Keyword count capped at 23 existing + 1 new = 24
+        assert_eq!(feat_sugs[0].suggested_keywords, vec!["cap-24".to_string()]);
         // Unknown feature_key cleared; control chars stripped
         assert_eq!(unassigned[0].suggested_tier, "T1");
         assert!(unassigned[0].suggested_feature_key.is_none());
@@ -1700,5 +1866,40 @@ mod tests {
         // Non-T1 tier clears suggested_feature_key
         assert_eq!(unassigned[1].suggested_tier, "T2");
         assert!(unassigned[1].suggested_feature_key.is_none());
+    }
+
+    #[test]
+    fn idempotent_feature_weight_and_directory_t3_archive_guards() {
+        for base in [1u8, 65, 70, 75, 80, 82, 88, 90, 92, 95, 96, 100] {
+            for hits in [0usize, 1, 2, 4, 6] {
+                let (w1, _) = compute_idempotent_feature_weight(base, hits, true, false);
+                let (w2, _) = compute_idempotent_feature_weight(w1, hits, true, false);
+                assert_eq!(
+                    w1, w2,
+                    "weight must converge in 1 step for base={base}, hits={hits}"
+                );
+                let (wl1, _) = compute_idempotent_feature_weight(base, hits, true, true);
+                assert_eq!(wl1, base.clamp(1, 100), "locked weight must stay exact");
+            }
+        }
+        // High manual weights 96..=100 are preserved even at hits == 0
+        assert_eq!(compute_idempotent_feature_weight(98, 0, true, false).0, 98);
+        assert_eq!(compute_idempotent_feature_weight(90, 2, true, false).0, 90);
+        assert_eq!(compute_idempotent_feature_weight(82, 2, true, false).0, 88);
+        assert_eq!(compute_idempotent_feature_weight(82, 5, true, false).0, 92);
+
+        let completed = HashSet::new();
+        assert_eq!(
+            detect_t3_archive_dir("docs/releases/v0.2.0-rc.56.md").map(|(d, _)| d),
+            Some("docs/releases/")
+        );
+        assert_eq!(
+            detect_t3_archive_dir("docs/prototypes/ui.html").map(|(d, _)| d),
+            Some("docs/prototypes/")
+        );
+        assert!(detect_t3_archive_dir("docs/prototypes/readme.md").is_none());
+        assert!(detect_t3_archive_dir("docs/taskflow_system_design.md").is_none());
+        assert!(is_t3_archive_candidate("docs/releases/v0.2.0-rc.56.md", &completed).is_some());
+        assert!(is_t3_archive_candidate("docs/taskflow_system_design.md", &completed).is_none());
     }
 }

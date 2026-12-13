@@ -13161,9 +13161,9 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
 #[tokio::test]
 async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
     use taskflow_proto::{
-        ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, DataRepoSyncPolicy,
-        FeatureContextEntry, ProcessDataStoreConfig, Workspace, WorkspaceContextManifest,
-        WorkspaceSeedFile,
+        ContextRefreshApplyRequest, ContextRefreshApplyResponse, ContextRefreshPreviewRequest,
+        ContextRefreshPreviewResponse, DataRepoSyncPolicy, FeatureContextEntry,
+        ProcessDataStoreConfig, Workspace, WorkspaceContextManifest, WorkspaceSeedFile,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -13174,6 +13174,8 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
     let data_seed = tmp.path().join("data-seed");
     std::fs::create_dir_all(&data_remote).unwrap();
     std::fs::create_dir_all(data_seed.join("docs/design")).unwrap();
+    std::fs::create_dir_all(data_seed.join("docs/releases")).unwrap();
+    std::fs::create_dir_all(data_seed.join("docs/prototypes")).unwrap();
     std::fs::create_dir_all(data_seed.join("crates/core")).unwrap();
     std::fs::create_dir_all(data_seed.join("node_modules/pkg")).unwrap();
 
@@ -13183,11 +13185,40 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
     v25_run_git(&data_seed, &["config", "user.email", "seed@localhost"]);
     let remote_url = format!("file://{}", data_remote.to_string_lossy());
     v25_run_git(&data_seed, &["remote", "add", "origin", &remote_url]);
+    let mirror_doc_body = "# Identical Mirror Spec\nSame byte payload across ws and data.\n";
     std::fs::write(data_seed.join("README.md"), "# Data Repo\n").unwrap();
     std::fs::write(data_seed.join("docs/arch.md"), "# Arch\n").unwrap();
+    std::fs::write(data_seed.join("docs/design_mirror.md"), mirror_doc_body).unwrap();
+    std::fs::write(
+        data_seed.join("docs/design_drift.md"),
+        "# Drifted Copy In Data Repo (Much Longer Content)\n",
+    )
+    .unwrap();
     std::fs::write(
         data_seed.join("docs/design/nested_wizard.md"),
         "# Nested Wizard Spec\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data_seed.join("docs/z_system_design.md"),
+        "# Z System Design\n",
+    )
+    .unwrap();
+    for i in 0..45 {
+        std::fs::write(
+            data_seed.join(format!("docs/releases/v0.1.{i}.md")),
+            format!("# Release v0.1.{i}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        data_seed.join("docs/prototypes/p1.html"),
+        "<html><body>p1</body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        data_seed.join("docs/prototypes/p2.html"),
+        "<html><body>p2</body></html>",
     )
     .unwrap();
     std::fs::write(data_seed.join("crates/core/lib.rs"), "pub fn core() {}\n").unwrap();
@@ -13241,6 +13272,14 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
                     path: "artifacts/charter.md".into(),
                     content: "# Charter\n".into(),
                 },
+                WorkspaceSeedFile {
+                    path: "artifacts/design_mirror.md".into(),
+                    content: mirror_doc_body.into(),
+                },
+                WorkspaceSeedFile {
+                    path: "artifacts/design_drift.md".into(),
+                    content: "# Short\n".into(),
+                },
             ],
             process_data_store: Some(ProcessDataStoreConfig {
                 enabled: true,
@@ -13262,7 +13301,11 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
                 feature_context_map: vec![FeatureContextEntry {
                     feature_key: "wizard".into(),
                     match_keywords: vec!["wizard".into()],
-                    spec_files: vec!["crates/core/lib.rs".into()],
+                    spec_files: vec![
+                        "crates/core/lib.rs".into(),
+                        "artifacts/design_mirror.md".into(),
+                        "artifacts/design_drift.md".into(),
+                    ],
                     test_commands: vec![],
                     weight: 80,
                     locked: false,
@@ -13362,6 +13405,127 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
         preview.feature_suggestions[0].stale_spec_files.is_empty(),
         "non-docs data path must not be flagged stale: {:?}",
         preview.feature_suggestions[0].stale_spec_files
+    );
+
+    // Directory-level T3 folding: 45 release notes + 2 prototypes collapse into directory entries cleanly.
+    assert_eq!(
+        preview
+            .tier3_signals
+            .iter()
+            .filter(|s| s.path == "docs/releases/")
+            .count(),
+        1
+    );
+    assert_eq!(
+        preview
+            .tier3_signals
+            .iter()
+            .filter(|s| s.path == "docs/prototypes/")
+            .count(),
+        1
+    );
+    assert!(
+        !preview
+            .tier3_signals
+            .iter()
+            .any(|s| s.path.starts_with("docs/releases/v") || s.path.ends_with(".html")),
+        "individual release/prototype files must collapse into directories: {:?}",
+        preview.tier3_signals
+    );
+    assert!(
+        !preview
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path.starts_with("docs/releases/")),
+        "release notes must never crowd unassigned_docs: {:?}",
+        preview.unassigned_docs
+    );
+    assert!(
+        preview
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path == "docs/z_system_design.md"),
+        "design docs sorted after releases/ must not be truncated: {:?}",
+        preview.unassigned_docs
+    );
+    // Exact-size mirror doc deduplicated; diverged copy surfaces cleanly without auto-binding.
+    assert!(
+        !preview
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path == "docs/design_mirror.md"),
+        "byte-size-identical workspace twin must be deduplicated: {:?}",
+        preview.unassigned_docs
+    );
+    let drift_sig = preview
+        .unassigned_docs
+        .iter()
+        .find(|d| d.path == "docs/design_drift.md")
+        .expect("diverged copy should appear in unassigned_docs");
+    assert_eq!(drift_sig.suggested_tier, "UNASSIGNED");
+    assert!(drift_sig.suggested_feature_key.is_none());
+
+    // Applying proposed manifest then repeating preview converges idempotently & preserves directory T3.
+    let applied: ContextRefreshApplyResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(preview.proposed_manifest.clone()),
+            expected_metadata_version: Some(preview.metadata_version),
+            refresh_mode: Some("RULE".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preview2: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest {
+            mode: "RULE".into(),
+            focus_hint: None,
+            include_data_repo_signals: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        preview2
+            .tier3_signals
+            .iter()
+            .any(|s| s.path == "docs/releases/" && s.status == "KEEP")
+    );
+    assert!(
+        preview2
+            .tier3_signals
+            .iter()
+            .any(|s| s.path == "docs/prototypes/" && s.status == "KEEP")
+    );
+    assert_eq!(
+        preview2.proposed_manifest.feature_context_map[0].weight,
+        applied
+            .workspace
+            .context_manifest
+            .unwrap()
+            .feature_context_map[0]
+            .weight,
+        "repeated preview weights must converge idempotently"
     );
 
     shutdown_app(agent_h).await;

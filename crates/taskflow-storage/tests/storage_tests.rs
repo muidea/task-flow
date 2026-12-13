@@ -11054,7 +11054,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
         WorkspaceContextManifest {
             feature_context_map: vec![FeatureContextEntry {
                 feature_key: "too-many-kw".into(),
-                match_keywords: (0..17).map(|i| format!("kw-{i}")).collect(),
+                match_keywords: (0..25).map(|i| format!("kw-{i}")).collect(),
                 spec_files: vec!["docs/spec.md".into()],
                 test_commands: vec![],
                 ..Default::default()
@@ -11078,6 +11078,17 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
             "got {err:?}"
         );
     }
+    let kw_24_manifest = WorkspaceContextManifest {
+        feature_context_map: vec![FeatureContextEntry {
+            feature_key: "kw-24-ok".into(),
+            match_keywords: (0..24).map(|i| format!("kw-{i}")).collect(),
+            spec_files: vec!["docs/spec.md".into()],
+            test_commands: vec![],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    taskflow_storage::validate_context_manifest(&kw_24_manifest).unwrap();
     let ok_manifest = WorkspaceContextManifest {
         tier0_charter_files: vec!["artifacts/charter.md".into()],
         tier2_index_files: vec!["README.md".into()],

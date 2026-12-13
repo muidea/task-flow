@@ -1295,6 +1295,7 @@ const DEFAULT_TIER_WEIGHTS = Object.freeze({ t0: 100, t1: 80, t2: 50, t3: 10 });
 const MAX_MANIFEST_FILES_PER_TIER = 32;
 const MAX_MANIFEST_FEATURE_ENTRIES = 64;
 const MAX_MANIFEST_FEATURE_ITEMS = 16;
+const MAX_MANIFEST_FEATURE_KEYWORDS = 24;
 const MAX_MANIFEST_NOTES_PER_TIER = 5;
 const MAX_MANIFEST_NOTE_CHARS = 120;
 const MAX_MANIFEST_EXTRA_PATHS = 64;
@@ -1743,14 +1744,16 @@ function readContextManifestForm() {
       return { ok: false, error: `特性映射存在重复 feature_key：${key}` };
     }
     seenKeys.add(normKey);
-    if (
-      kws.length > MAX_MANIFEST_FEATURE_ITEMS ||
-      specs.length > MAX_MANIFEST_FEATURE_ITEMS ||
-      cmds.length > MAX_MANIFEST_FEATURE_ITEMS
-    ) {
+    if (kws.length > MAX_MANIFEST_FEATURE_KEYWORDS) {
       return {
         ok: false,
-        error: `特性 ${key} 的关键词/文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+        error: `特性 ${key} 的关键词不能超过 ${MAX_MANIFEST_FEATURE_KEYWORDS} 项`,
+      };
+    }
+    if (specs.length > MAX_MANIFEST_FEATURE_ITEMS || cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return {
+        ok: false,
+        error: `特性 ${key} 的文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
       };
     }
     for (const kw of kws) {
@@ -12001,6 +12004,44 @@ function renderContextDrawer() {
           ${ctxNorm.pinned_t2_notes.length ? `<div><span class="font-semibold text-sky-700">T2 置顶备忘：</span>${ctxNorm.pinned_t2_notes.map(n => esc(n)).join('；')}</div>` : ''}
         </div>
       ` : ''}
+      <details id="ctx-drawer-tiered-details" class="rounded-lg border border-indigo-200/70 bg-white/80 px-3 py-2 text-[11px] space-y-2">
+        <summary class="cursor-pointer font-semibold text-indigo-800 select-none">展开查看 T0–T3 文件明细、特性权重与重锚参数</summary>
+        <div class="pt-2 border-t border-indigo-100 space-y-2 text-[11px]">
+          <div>
+            <div class="font-semibold text-rose-700 mb-0.5">T0 核心宪法文档 (${ctxNorm.tier0_charter_files.length})</div>
+            <div class="font-mono text-[10px] text-slate-700 break-all">${ctxNorm.tier0_charter_files.length ? ctxNorm.tier0_charter_files.map(p => `${isContextPathLocked(p, ctxNorm.locked_paths) ? '🔒 ' : ''}${esc(p)}`).join(' · ') : '<span class="text-slate-400">无</span>'}</div>
+          </div>
+          <div>
+            <div class="font-semibold text-indigo-700 mb-1">T1 特性映射与权重 (${ctxNorm.feature_context_map.length})</div>
+            ${ctxNorm.feature_context_map.length ? `
+              <div class="space-y-1.5">
+                ${ctxNorm.feature_context_map.map(f => `
+                  <div class="p-2 rounded border border-slate-200 bg-slate-50/70 space-y-0.5">
+                    <div class="flex flex-wrap items-center justify-between gap-1.5">
+                      <span class="font-mono font-semibold text-slate-800">${esc(f.feature_key)}</span>
+                      <span class="font-mono text-[10px] text-indigo-700 font-semibold">权重 ${esc(f.weight)}${f.locked ? ' · 🔒 已锁定' : ''}</span>
+                    </div>
+                    <div class="text-[10px] text-slate-600 break-all">关键词 (${f.match_keywords.length}/${MAX_MANIFEST_FEATURE_KEYWORDS}): <span class="font-mono">${esc(f.match_keywords.join(', ') || '-')}</span></div>
+                    <div class="text-[10px] text-slate-600 break-all">规范文档: <span class="font-mono">${esc((f.spec_files || []).join(', ') || '-')}</span></div>
+                    <div class="text-[10px] text-slate-500 break-all">测试守卫: <span class="font-mono">${esc((f.test_commands || []).join('; ') || '-')}</span></div>
+                  </div>
+                `).join('')}
+              </div>
+            ` : '<div class="text-slate-400 text-[10px]">无 T1 特性映射</div>'}
+          </div>
+          <div>
+            <div class="font-semibold text-sky-700 mb-0.5">T2 活跃记忆索引 (${ctxNorm.tier2_index_files.length})</div>
+            <div class="font-mono text-[10px] text-slate-700 break-all">${ctxNorm.tier2_index_files.length ? ctxNorm.tier2_index_files.map(p => esc(p)).join(' · ') : '<span class="text-slate-400">无</span>'}</div>
+          </div>
+          <div>
+            <div class="font-semibold text-slate-700 mb-0.5">T3 显式归档与保护参数 (${ctxNorm.tier3_archive_files.length} 归档 · ${ctxNorm.locked_paths.length} 锁定)</div>
+            <div class="text-[10px] text-slate-500 mb-1">重锚阈值：每 ${esc(ctxNorm.reanchor_turn_interval)} 轮 / ${esc(formatReanchorBytesAsKb(ctxNorm.reanchor_delta_bytes))} KiB${ctxNorm.locked_paths.length ? ` · 锁定路径：${ctxNorm.locked_paths.map(lp => esc(lp)).join(', ')}` : ''}</div>
+            <div class="max-h-28 overflow-y-auto flex flex-wrap gap-1">
+              ${ctxNorm.tier3_archive_files.length ? ctxNorm.tier3_archive_files.map(p => `<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 font-mono text-[10px] text-slate-600 break-all">${esc(p)}</span>`).join('') : '<span class="text-slate-400 text-[10px]">暂无 T3 显式归档条目</span>'}
+            </div>
+          </div>
+        </div>
+      </details>
       <div class="text-[10px] text-slate-500">此面板保持只读审计视图；如需盘面整理、调权或强制重锚，请从控制台右上角「管理 ▾ → 🔄 强制刷新上下文」启动向导。</div>
     </div>
 
@@ -24887,14 +24928,17 @@ function validateContextRefreshDraft(draft) {
     if (rawWeightMissing || !Number.isInteger(fw) || fw < 1 || fw > 100) {
       return { ok: false, error: `特性 ${key} 的权重必须为 1 至 100 的整数`, jumpStep: 3 };
     }
-    if (
-      kws.length > MAX_MANIFEST_FEATURE_ITEMS ||
-      specs.length > MAX_MANIFEST_FEATURE_ITEMS ||
-      cmds.length > MAX_MANIFEST_FEATURE_ITEMS
-    ) {
+    if (kws.length > MAX_MANIFEST_FEATURE_KEYWORDS) {
       return {
         ok: false,
-        error: `特性 ${key} 的关键词/文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
+        error: `特性 ${key} 的关键词不能超过 ${MAX_MANIFEST_FEATURE_KEYWORDS} 项`,
+        jumpStep: 3,
+      };
+    }
+    if (specs.length > MAX_MANIFEST_FEATURE_ITEMS || cmds.length > MAX_MANIFEST_FEATURE_ITEMS) {
+      return {
+        ok: false,
+        error: `特性 ${key} 的文档/测试命令均不能超过 ${MAX_MANIFEST_FEATURE_ITEMS} 项`,
         jumpStep: 3,
       };
     }
@@ -25370,6 +25414,7 @@ function renderContextRefreshWizard() {
               const newKws = Array.isArray(sug?.suggested_keywords) ? sug.suggested_keywords : [];
               const weightVal =
                 feat._weightText !== undefined ? feat._weightText : String(feat.weight ?? 80);
+              const kwCount = normalizeManifestStringList(feat.match_keywords).length;
               return `
                 <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
@@ -25388,7 +25433,7 @@ function renderContextRefreshWizard() {
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
-                      <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔）</label>
+                      <label class="block text-[10px] text-slate-500 mb-0.5">匹配关键词（逗号分隔 · ${kwCount}/${MAX_MANIFEST_FEATURE_KEYWORDS}）${kwCount >= MAX_MANIFEST_FEATURE_KEYWORDS ? '<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">已达上限</span>' : ''}</label>
                       <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="match_keywords" value="${esc((feat.match_keywords || []).join(', '))}" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
                     </div>
                     <div>
@@ -25457,6 +25502,8 @@ function renderContextRefreshWizard() {
   } else if (wiz.step === 4) {
     const deliveries = Array.isArray(p.recent_deliveries) ? p.recent_deliveries : [];
     const pruned = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
+    const prunedInList = deliveries.filter(d => pruned.has(d.key)).length;
+    const keptInList = Math.max(0, deliveries.length - prunedInList);
     const turnsVal =
       draft.reanchorTurnsText !== undefined
         ? draft.reanchorTurnsText
@@ -25534,26 +25581,35 @@ function renderContextRefreshWizard() {
 
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-slate-800">3. T2 近期交付队列清理 (${deliveries.length} 条 · 已勾选裁剪 ${pruned.size} 条)</div>
+          <div class="font-bold text-slate-800">3. T2 近期交付队列清理（共 ${deliveries.length} 条 · 保留 ${keptInList} 条 · 将裁剪 ${prunedInList} 条）</div>
           <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
-            <input id="crw-rebuild-t2-chk" type="checkbox" ${draft.rebuildT2Memory ? 'checked' : ''} /> 同步去重/按 task_id 重建 T2 记忆槽位
+            <input id="crw-rebuild-t2-chk" type="checkbox" ${draft.rebuildT2Memory ? 'checked' : ''} /> 同步清理空摘要与重复交付记忆（按任务+摘要去重）
           </label>
         </div>
         ${deliveries.length ? `
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span class="text-slate-500">提示：勾选条目表示「提交时裁剪删除」；未勾选条目将保留于 T2 短期记忆。</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" data-crw-action="prune-deliveries-suggested" class="px-2 py-0.5 rounded border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-medium">仅勾建议裁剪</button>
+              <button type="button" data-crw-action="prune-deliveries-keep-recent" data-crw-keep="5" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-medium">保留最新 5 条</button>
+              <button type="button" data-crw-action="prune-deliveries-none" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[10px] font-medium">全部保留</button>
+            </div>
+          </div>
           <div class="space-y-1.5 max-h-44 overflow-y-auto">
             ${deliveries
               .map(d => {
                 const isChecked = pruned.has(d.key);
                 return `
-                  <label class="flex items-start gap-2 p-2 rounded-lg border ${isChecked ? 'border-amber-200 bg-amber-50/50' : 'border-slate-200 bg-white'} cursor-pointer">
+                  <label class="flex items-start gap-2 p-2 rounded-lg border ${isChecked ? 'border-rose-200 bg-rose-50/60' : 'border-slate-200 bg-white'} cursor-pointer">
                     <input type="checkbox" data-crw-delivery-prune="${esc(d.key)}" ${isChecked ? 'checked' : ''} class="mt-0.5" />
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-1.5">
+                        ${isChecked ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">将裁剪删除</span>' : '<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">保留</span>'}
                         <span class="font-mono font-semibold text-slate-800">${esc(d.task_id)}</span>
                         <span class="font-mono text-[10px] text-slate-400">${esc(d.session_key)} #${esc(d.turn_count)}</span>
                         ${d.reason ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">${esc(d.reason)}</span>` : ''}
                       </div>
-                      <div class="text-[11px] text-slate-600 mt-0.5 break-all">${esc(d.summary)}</div>
+                      <div class="text-[11px] ${isChecked ? 'line-through text-slate-400' : 'text-slate-600'} mt-0.5 break-all">${esc(d.summary)}</div>
                     </div>
                   </label>`;
               })
@@ -25565,6 +25621,10 @@ function renderContextRefreshWizard() {
   } else if (wiz.step === 5) {
     const anchorPreview = simulateContextAnchorPreview(draft, p, ws);
     const curW = normalizeTierWeights(p.current_manifest?.tier_weights);
+    const deliveries = Array.isArray(p.recent_deliveries) ? p.recent_deliveries : [];
+    const prunedSet = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
+    const prunedCount = deliveries.filter(d => prunedSet.has(d.key)).length;
+    const keptDeliveries = Math.max(0, deliveries.length - prunedCount);
     bodyHtml += `
       <div class="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -25579,6 +25639,7 @@ function renderContextRefreshWizard() {
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T1 特性</div><div class="font-semibold text-slate-900 mt-0.5">${draft.features.length} 映射 · ${draft.lockedPaths.length} 锁定</div></div>
           <div class="p-2 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">T2/T3 收口</div><div class="font-semibold text-slate-900 mt-0.5">裁剪 ${(draft.prunedDeliveryKeys || new Set()).size} 交付 · T3 ${draft.tier3Files.length} 项 (零注入)</div></div>
         </div>
+        ${deliveries.length > 0 && keptDeliveries === 0 ? `<div id="crw-empty-recent-warning" class="p-2.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] font-medium">⚠ 注意：当前已勾选裁剪全部 ${deliveries.length} 条 T2 近期交付记忆，应用后 T2 短期记忆将变为 <code>Recent: none</code>；如需保留近期里程碑，请返回步骤 4 调整勾选。</div>` : ''}
         <div>
           <div class="flex items-center justify-between gap-2 mb-1">
             <span class="text-[11px] font-semibold text-slate-700">模拟 [TaskFlow Goal &amp; Contract Anchor] 注入文本：</span>
@@ -25968,7 +26029,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       const curKw = [...(feat.match_keywords || [])];
       const seenKws = new Set(curKw.map(k => String(k).trim().toLowerCase()));
       for (const kw of sug.suggested_keywords || []) {
-        if (curKw.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
+        if (curKw.length >= MAX_MANIFEST_FEATURE_KEYWORDS) break;
         const kNorm = String(kw || '').trim().toLowerCase();
         if (kNorm && !seenKws.has(kNorm)) {
           seenKws.add(kNorm);
@@ -26059,6 +26120,23 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       draft.dirty = true;
       renderContextRefreshWizard();
     }
+  } else if (act === 'prune-deliveries-suggested') {
+    const deliveries = Array.isArray(wiz.preview?.recent_deliveries) ? wiz.preview.recent_deliveries : [];
+    draft.prunedDeliveryKeys = new Set(deliveries.filter(d => d?.suggested_prune).map(d => d.key));
+    draft.dirty = true;
+    renderContextRefreshWizard();
+  } else if (act === 'prune-deliveries-none') {
+    draft.prunedDeliveryKeys = new Set();
+    draft.dirty = true;
+    renderContextRefreshWizard();
+  } else if (act === 'prune-deliveries-keep-recent') {
+    const deliveries = Array.isArray(wiz.preview?.recent_deliveries) ? wiz.preview.recent_deliveries : [];
+    const keepN = Math.max(1, parseInt(btn.getAttribute('data-crw-keep') || '5', 10) || 5);
+    const validEntries = deliveries.filter(d => d && !d.suggested_prune);
+    const keptKeys = new Set(validEntries.slice(-keepN).map(d => d.key));
+    draft.prunedDeliveryKeys = new Set(deliveries.filter(d => d && !keptKeys.has(d.key)).map(d => d.key));
+    draft.dirty = true;
+    renderContextRefreshWizard();
   }
 });
 
