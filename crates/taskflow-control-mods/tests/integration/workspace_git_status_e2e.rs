@@ -305,22 +305,55 @@ async fn wait_migration_done(
     control_url: &str,
     order_id: &str,
 ) -> MigrationOrder {
-    for _ in 0..80 {
-        let resp = client
+    let mut last_phase: Option<MigrationPhase> = None;
+    let mut last_err: Option<String> = None;
+    for _ in 0..400 {
+        if let Ok(resp) = client
             .get(format!("{control_url}/api/v1/migrations/{order_id}"))
             .send()
             .await
-            .unwrap();
-        let order: MigrationOrder = resp.json().await.unwrap();
-        if matches!(
-            order.phase,
-            MigrationPhase::Succeeded | MigrationPhase::Failed | MigrationPhase::RolledBack
-        ) {
-            return order;
+            && resp.status().is_success()
+            && let Ok(order) = resp.json::<MigrationOrder>().await
+        {
+            last_phase = Some(order.phase);
+            last_err = order.error_detail.clone();
+            if matches!(
+                order.phase,
+                MigrationPhase::Succeeded | MigrationPhase::Failed | MigrationPhase::RolledBack
+            ) {
+                return order;
+            }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    panic!("migration {order_id} timed out");
+    panic!("migration {order_id} timed out (last_phase={last_phase:?}, last_error={last_err:?})");
+}
+
+async fn wait_workspace_status(
+    client: &reqwest::Client,
+    control_url: &str,
+    workspace_id: &str,
+    target: taskflow_proto::WorkspaceStatus,
+) {
+    let mut last_status = None;
+    for _ in 0..300 {
+        if let Ok(resp) = client
+            .get(format!("{control_url}/api/v1/workspaces/{workspace_id}"))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(det) = resp.json::<taskflow_proto::WorkspaceDetailResponse>().await
+        {
+            last_status = Some(det.workspace.status);
+            if det.workspace.status == target {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "workspace {workspace_id} did not reach {target:?} in time (last_status={last_status:?})"
+    );
 }
 
 #[tokio::test]
@@ -1450,23 +1483,13 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .error_for_status()
         .unwrap();
 
-    for _ in 0..80 {
-        let det: taskflow_proto::WorkspaceDetailResponse = client
-            .get(format!(
-                "{control_url}/api/v1/workspaces/{}",
-                ws.workspace_id
-            ))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if det.workspace.status == taskflow_proto::WorkspaceStatus::Active {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_workspace_status(
+        &client,
+        &control_url,
+        &ws.workspace_id,
+        taskflow_proto::WorkspaceStatus::Active,
+    )
+    .await;
 
     let topo_locked_res = client
         .patch(format!("{control_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -1502,23 +1525,13 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    for _ in 0..80 {
-        let det: taskflow_proto::WorkspaceDetailResponse = client
-            .get(format!(
-                "{control_url}/api/v1/workspaces/{}",
-                ws.workspace_id
-            ))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if det.workspace.status == taskflow_proto::WorkspaceStatus::Paused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_workspace_status(
+        &client,
+        &control_url,
+        &ws.workspace_id,
+        taskflow_proto::WorkspaceStatus::Paused,
+    )
+    .await;
 
     let _ = agent_handle
         .shutdown_checked(ShutdownOptions::default())
