@@ -430,6 +430,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -723,6 +724,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -1110,6 +1112,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -1382,6 +1385,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -1564,6 +1568,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -2068,6 +2073,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -2699,6 +2705,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -3669,6 +3676,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -4079,6 +4087,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -4655,6 +4664,7 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -4741,6 +4751,7 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -5091,6 +5102,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -6419,6 +6431,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -6584,6 +6597,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -7157,6 +7171,7 @@ async fn e2e_draft_dispatch_routes_to_main_marks_workspace_active_and_refreshes_
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -7405,6 +7420,7 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -7882,6 +7898,7 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
                 ..Default::default()
             }),
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -8189,6 +8206,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,
+        governance_bindings: vec![],
     };
 
     let ws_a: Workspace = client
@@ -9072,6 +9090,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -9628,6 +9647,7 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -9694,6 +9714,7 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -10117,6 +10138,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 ..Default::default()
             }),
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -10849,6 +10871,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -11318,6 +11341,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 ..Default::default()
             }),
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -11916,6 +11940,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            governance_bindings: vec![],
         })
         .send()
         .await
@@ -12333,6 +12358,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 ..Default::default()
             }),
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
@@ -12556,6 +12582,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
             ],
             process_data_store: None,
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: Some(WorkspaceContextManifest {
@@ -13310,6 +13337,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
                 ..Default::default()
             }),
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: Some(WorkspaceContextManifest {
@@ -13735,6 +13763,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 ..Default::default()
             }),
             resource_bindings: vec![],
+            governance_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,

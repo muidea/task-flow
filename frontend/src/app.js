@@ -283,10 +283,13 @@ const state = {
   migrations: [],
   resources: [],
   credentials: [],
+  governanceProfiles: [],
   resourcesSubTab: 'assets',
   resFilters: { kind: 'all', group: 'all', tag: '', q: '' },
   credFilters: { kind: 'all', group: 'all', q: '' },
+  govFilters: { category: 'all', enabled: 'all', q: '' },
   wsResourcesById: {},
+  wsGovernanceById: {},
   wsGitStatusById: {},
   wsGitStatusLoading: {},
   wsGitStatusSeq: {},
@@ -300,8 +303,17 @@ const state = {
   wsHarvestAuditModalWsId: null,
   wsHarvestAuditSyncingByWs: {},
   wsHarvestAuditCleaningByWs: {},
+  wsHarvestAuditRunningGuardsByWs: {},
   wsHarvestAuditDraftInputs: {},
   wsHarvestAuditErrorToast: {},
+  cwGovBindings: [],
+  cwGovPreviewReqSeq: 0,
+  cwGovPreviewTimer: null,
+  cwGovPreviewData: null,
+  pwGovBindings: [],
+  pwGovInitialJson: '',
+  govEditorState: { mode: 'create', profileId: null, detail: null, guards: [], submitting: false },
+  govPromoteState: { wsId: null, preview: null, submitting: false },
   patchWsSubmitting: false,
   confirmCancelCallback: null,
   patchInitialManifestExtras: null,
@@ -3276,6 +3288,29 @@ function openPatchWorkspaceModal(wsId) {
     ws.default_acp_thought_level || ''
   );
   state.patchInitialContextManifestJson = populateContextManifestForm(ws);
+  state.pwGovBindings = [];
+  state.pwGovInitialJson = '[]';
+  const pwSyncEl = document.getElementById('pw-gov-sync-status');
+  if (pwSyncEl) {
+    pwSyncEl.classList.add('hidden');
+    pwSyncEl.textContent = '';
+  }
+  Promise.allSettled([
+    callGovApi('getWorkspaceGovernance', wsId).then(gov => {
+      if (gov && state.patchWsId === wsId) {
+        state.wsGovernanceById[wsId] = gov;
+        hydratePatchGovernanceState(gov);
+      }
+    }),
+    !state.governanceProfiles.length
+      ? callGovApi('listGovernanceProfiles').then(list => {
+          if (Array.isArray(list)) state.governanceProfiles = list;
+        })
+      : Promise.resolve(),
+  ]).then(() => {
+    if (state.patchWsId === wsId) renderPwGovernanceSection();
+  });
+  renderPwGovernanceSection();
   renderPatchDryRun();
   renderPatchResSummary(wsId);
   openModal('patch-workspace-modal');
@@ -3438,7 +3473,12 @@ function syncHash() {
   } else if (state.activeTab === 'topology') {
     nextHash = state.topoSubView === 'migrations' ? '#/topology/migrations' : '#/topology';
   } else if (state.activeTab === 'resources') {
-    nextHash = state.resourcesSubTab === 'credentials' ? '#/resources/credentials' : '#/resources';
+    nextHash =
+      state.resourcesSubTab === 'governance'
+        ? '#/resources/governance'
+        : state.resourcesSubTab === 'credentials'
+          ? '#/resources/credentials'
+          : '#/resources';
   }
   if (window.location.hash !== nextHash) {
     try {
@@ -3471,7 +3511,13 @@ async function applyHashRoute() {
     }
     if (segs[0] === 'resources') {
       switchTab('resources', { updateHash: false });
-      setResourcesSubTab(segs[1] === 'credentials' ? 'credentials' : 'assets', { updateHash: false });
+      const resSub =
+        segs[1] === 'governance'
+          ? 'governance'
+          : segs[1] === 'credentials'
+            ? 'credentials'
+            : 'assets';
+      setResourcesSubTab(resSub, { updateHash: false });
       return;
     }
     if (segs[0] === 'overview') {
@@ -4048,6 +4094,7 @@ async function refreshData(opts = {}) {
           profilesResp,
           resources,
           credentials,
+          govProfiles,
         ] = await Promise.all([
           api.getOverview(),
           api.getNodes(),
@@ -4070,6 +4117,9 @@ async function refreshData(opts = {}) {
           slowDue || state.activeTab === 'resources'
             ? api.getCredentials().catch(() => state.credentials)
             : Promise.resolve(state.credentials),
+          slowDue || state.activeTab === 'resources' || !state.governanceProfiles.length
+            ? callGovApi('listGovernanceProfiles').catch(() => state.governanceProfiles)
+            : Promise.resolve(state.governanceProfiles),
         ]);
         const workspaces = isDefaultWsFilter ? allWorkspaces : workspacesFiltered;
         if (slowDue) {
@@ -4084,6 +4134,9 @@ async function refreshData(opts = {}) {
         state.migrations = migrations;
         state.resources = Array.isArray(resources) ? resources : [];
         state.credentials = Array.isArray(credentials) ? credentials : [];
+        if (Array.isArray(govProfiles)) {
+          state.governanceProfiles = govProfiles;
+        }
         if (updateStatus) {
           state.updateStatus = updateStatus;
         }
@@ -4140,7 +4193,11 @@ function render() {
   if (nodesCount) nodesCount.textContent = String(state.nodes.length);
   if (migCount) migCount.textContent = String(state.migrations.length);
   const resCount = document.getElementById('nav-resources-count');
-  if (resCount) resCount.textContent = String(state.resources.length + state.credentials.length);
+  if (resCount) {
+    resCount.textContent = String(
+      state.resources.length + state.credentials.length + (state.governanceProfiles || []).length
+    );
+  }
 
   const blockedCount = state.allWorkspaces.filter(w => w.status === 'BLOCKED').length;
   const awaitingCount = state.allWorkspaces.filter(w => w.status === 'AWAITING_INPUT').length;
@@ -5722,7 +5779,8 @@ function renderHarvestAuditModal(wsId, opts = {}) {
   const loading = Boolean(targetWsId && state.wsHarvestAuditLoading[targetWsId]);
   const syncing = Boolean(targetWsId && state.wsHarvestAuditSyncingByWs[targetWsId]);
   const cleaning = Boolean(targetWsId && state.wsHarvestAuditCleaningByWs[targetWsId]);
-  const busy = loading || syncing || cleaning;
+  const runningGuards = Boolean(targetWsId && state.wsHarvestAuditRunningGuardsByWs[targetWsId]);
+  const busy = loading || syncing || cleaning || runningGuards;
   const refreshBtn = document
     .getElementById('harvest-audit-modal')
     ?.querySelector?.('[data-harvest-action="refresh"]');
@@ -5839,6 +5897,13 @@ function renderHarvestAuditModal(wsId, opts = {}) {
               .map(d => `<li class="break-words whitespace-pre-wrap">${esc(String(d))}</li>`)
               .join('')}</ul>`
           : '';
+      const govActionsHtml =
+        chk.key === 'governance_guards'
+          ? `<div class="mt-2 pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-end gap-1.5">
+              <button type="button" data-harvest-action="run-guards" ${busy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[11px] font-semibold disabled:opacity-50">${runningGuards ? '正在执行门禁…' : '重新运行门禁'}</button>
+              <button type="button" data-harvest-action="promote-lesson" ${busy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold disabled:opacity-50">提炼为共享规程…</button>
+            </div>`
+          : '';
       return `
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
           <div class="flex items-center justify-between gap-2">
@@ -5847,6 +5912,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
           </div>
           <div class="text-slate-700">${esc(chk.summary || '')}</div>
           ${detailsHtml}
+          ${govActionsHtml}
         </div>
       `;
     })
@@ -9106,6 +9172,16 @@ function ingestSessionUpdate(rec, opts = {}) {
     turn.completed = true;
     turn.hasCompletionEvent = true;
     turn.stopReason = payload.stop_reason || 'end_turn';
+    if (Array.isArray(payload.guard_runs)) {
+      turn.guardRuns = payload.guard_runs;
+    }
+    if (!fromHistory && lc.wsId) {
+      callGovApi('getWorkspaceGovernance', lc.wsId)
+        .then(gov => {
+          if (gov) state.wsGovernanceById[lc.wsId] = gov;
+        })
+        .catch(() => {});
+    }
     const recallRec = getTurnRecallInfo(lc, skey, turnIdx);
     const isCancelledStop =
       String(payload.stop_reason || '').toLowerCase() === 'cancelled' ||
@@ -11211,6 +11287,13 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     })
     .join(',');
   const ans = String(turn.assistantText || '');
+  const bucketForSig = lc.turnsBySession?.[lc.sessionKey];
+  const visibleOrderForSig = (bucketForSig?.turnOrder || []).filter(
+    idx => !isTurnHiddenAsEmptyRecall(bucketForSig.turns[idx], lc, lc.sessionKey)
+  );
+  const guardSig = resolveTurnGuardRuns(lc, turn, bucketForSig, visibleOrderForSig)
+    .map(g => `${g.rule_id}:${g.status}:${g.duration_ms}`)
+    .join(',');
   return [
     lc.wsId || '',
     lc.sessionKey || '',
@@ -11229,6 +11312,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     lc._openThoughts?.[turn.turnIndex] ? 1 : 0,
     lc._openSysCtx?.[turn.turnIndex] ? 1 : 0,
     lc._openHarvest?.[turn.turnIndex] ? 1 : 0,
+    lc._openTurnGuards?.[turn.turnIndex] ? 1 : 0,
     lc._expandedExecTurns?.[turn.turnIndex] ? 1 : 0,
     (turn.userText || '').length,
     (turn.systemContext || '').length,
@@ -11236,6 +11320,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     (turn.thoughtText || '').length,
     planSig,
     execSig,
+    guardSig,
     ans.length,
     ans.slice(-64),
   ].join('\x1f');
@@ -11463,6 +11548,8 @@ function renderAcpTurnCard(turn) {
   const isCancelledBadge =
     Boolean(turn.completed) &&
     (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
+  const guardRuns = resolveTurnGuardRuns(lc, turn, bucketForTurn, visibleOrder);
+  const guardEvidenceHtml = renderTurnGuardEvidenceHtml(guardRuns, turn.turnIndex, lc);
   const proseHtml = trimmedAssistantBody
     ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
     : lastHarvest
@@ -11518,6 +11605,7 @@ function renderAcpTurnCard(turn) {
           ${planHtml}
           ${execHtml}
           ${proseHtml ? `<div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>` : ''}
+          ${guardEvidenceHtml}
           ${recallSideFxNotice}
           ${activeFooterHtml}
         </div>
@@ -11741,6 +11829,10 @@ function renderConsoleOutput() {
       lc._openHarvest = lc._openHarvest || {};
       vp.querySelectorAll('details[data-turn-harvest]').forEach(d => {
         lc._openHarvest[d.getAttribute('data-turn-harvest')] = d.open;
+      });
+      lc._openTurnGuards = lc._openTurnGuards || {};
+      vp.querySelectorAll('details[data-turn-guards]').forEach(d => {
+        lc._openTurnGuards[d.getAttribute('data-turn-guards')] = d.open;
       });
     }
     const prevScrollHeight = vp.scrollHeight;
@@ -12159,6 +12251,7 @@ async function switchConsoleSession(sessionKey) {
   state.liveConsole._openThoughts = {};
   state.liveConsole._openSysCtx = {};
   state.liveConsole._openHarvest = {};
+  state.liveConsole._openTurnGuards = {};
   state.liveConsole._expandedExecTurns = {};
   state.liveConsole._urgentInterrupting = false;
   state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
@@ -13072,6 +13165,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _openThoughts: {},
     _openSysCtx: {},
     _openHarvest: {},
+    _openTurnGuards: {},
     _expandedExecTurns: {},
     turnStreaming: false,
     _sendingTurn: false,
@@ -13155,10 +13249,11 @@ async function openLiveConsole(wsId, opts = {}) {
 
   const prefetchSessionKey = opts.sessionKey || 'main';
   const needsNodes = !state.nodesLoaded;
-  const [detailRes, snapRes, wsResRes, prefetchedHistRes, nodesRes] = await Promise.allSettled([
+  const [detailRes, snapRes, wsResRes, wsGovRes, prefetchedHistRes, nodesRes] = await Promise.allSettled([
     api.getWorkspaceDetail(wsId),
     api.getWorkspaceRuntime(wsId, 200),
     api.getWorkspaceResources(wsId),
+    callGovApi('getWorkspaceGovernance', wsId),
     api.getWorkspaceSessionHistory(wsId, prefetchSessionKey),
     ...(needsNodes ? [api.getNodes()] : []),
   ]);
@@ -13173,6 +13268,9 @@ async function openLiveConsole(wsId, opts = {}) {
   const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
   if (wsResRes.status === 'fulfilled' && wsResRes.value) {
     state.wsResourcesById[wsId] = wsResRes.value;
+  }
+  if (wsGovRes.status === 'fulfilled' && wsGovRes.value) {
+    state.wsGovernanceById[wsId] = wsGovRes.value;
   }
   state.liveConsole.detail = detail;
   state.liveConsole.snapshot = snap;
@@ -13791,13 +13889,15 @@ async function openContextDrawer(wsId, selectedFile = null) {
   if (body) body.innerHTML = '<div class="text-slate-400 text-center py-8">加载中...</div>';
 
   try {
-    const [data, states] = await Promise.all([
+    const [data, states, wsGov] = await Promise.all([
       api.getWorkspaceContext(wsId, selectedFile),
       api.getWorkspaceStates(wsId).catch(() => []),
+      callGovApi('getWorkspaceGovernance', wsId).catch(() => null),
     ]);
     if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
     state.ctxData = data;
     state.ctxStates = Array.isArray(states) ? states : [];
+    if (wsGov) state.wsGovernanceById[wsId] = wsGov;
     const selPath = data?.selected_file || null;
     const selKind = selPath ? feDetectKind(selPath) : null;
     if (selPath && selKind === 'svg' && typeof data.selected_file_content === 'string') {
@@ -13961,6 +14061,8 @@ function renderContextDrawer() {
       </details>
       <div class="text-[10px] text-slate-500">此面板保持只读审计视图；如需盘面整理、调权或强制重锚，请从控制台右上角「管理 ▾ → 🔄 强制刷新上下文」启动向导。</div>
     </div>
+
+    ${renderContextDrawerGovernanceReadOnlyHtml(data.workspace_id)}
 
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -15568,9 +15670,15 @@ document.getElementById('audit-filter-node')?.addEventListener('change', e => {
 });
 
 document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => {
+  const cwBody = document.getElementById('cw-modal-body');
+  if (cwBody) cwBody.scrollTop = 0;
   state.cwSourceDraftId = null;
   renderCwSourceDraftBanner();
   state.cwResourceBindings = [];
+  state.cwGovBindings = [];
+  state.cwGovPreviewData = null;
+  const cwExtraEl = document.getElementById('cw-gov-extra-charter');
+  if (cwExtraEl) cwExtraEl.value = '';
   const kwEl = document.getElementById('cw-routing-keywords');
   if (kwEl) kwEl.value = '';
   ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
@@ -15581,6 +15689,18 @@ document.getElementById('open-create-workspace-btn')?.addEventListener('click', 
     }
   });
   renderCwResSummary();
+  renderCwGovernanceCard();
+  refreshCwGovernancePreview();
+  if (!state.governanceProfiles.length) {
+    callGovApi('listGovernanceProfiles')
+      .then(list => {
+        if (Array.isArray(list)) {
+          state.governanceProfiles = list;
+          renderCwGovernanceCard();
+        }
+      })
+      .catch(() => {});
+  }
   populateCredentialPickers();
   updateCreateDefaultsUI();
   resetCreatePdsModalUI();
@@ -15958,8 +16078,22 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       default_acp_model: pmAcpModel,
       default_acp_thought_level: pmAcpThought,
     });
+    const pwGovPayload = buildPwGovBindingsPayload();
+    let govSyncNote = '';
+    if (JSON.stringify(pwGovPayload) !== state.pwGovInitialJson) {
+      const putRes = await callGovApi('putWorkspaceGovernanceBindings', wsId, {
+        bindings: pwGovPayload,
+        sync_if_online: true,
+      });
+      if (putRes?.governance) {
+        state.wsGovernanceById[wsId] = putRes.governance;
+      }
+      if (putRes?.sync_result?.status) {
+        govSyncNote = ` · 规程同步：${putRes.sync_result.status}`;
+      }
+    }
     closeModal('patch-workspace-modal');
-    toast(`已更新 ${wsId} 配置`);
+    toast(`已更新 ${wsId} 配置${govSyncNote}`);
     if (state.openWsId === wsId) await openWsDetail(wsId);
     await refreshData();
     if (feState.open && feState.wsId === wsId) {
@@ -16072,6 +16206,10 @@ document.getElementById('wc-act-patch')?.addEventListener('click', () => {
 document.getElementById('wc-act-context-refresh')?.addEventListener('click', () => {
   setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   if (state.liveConsole.wsId) openContextRefreshWizard(state.liveConsole.wsId);
+});
+document.getElementById('wc-act-promote-lesson')?.addEventListener('click', () => {
+  setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+  if (state.liveConsole.wsId) openGovPromoteModal(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-migrate')?.addEventListener('click', () => {
   setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
@@ -16978,6 +17116,10 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         turnKey = det.getAttribute('data-turn-thought');
         lc._openThoughts = lc._openThoughts || {};
         lc._openThoughts[turnKey] = Boolean(det.open);
+      } else if (det.hasAttribute('data-turn-guards')) {
+        turnKey = det.getAttribute('data-turn-guards');
+        lc._openTurnGuards = lc._openTurnGuards || {};
+        lc._openTurnGuards[turnKey] = Boolean(det.open);
       }
       if (turnKey != null) {
         const cardNode = det.closest?.('[data-turn-card]');
@@ -17533,6 +17675,7 @@ document.addEventListener('click', async e => {
       state.liveConsole._openThoughts = {};
       state.liveConsole._openSysCtx = {};
       state.liveConsole._openHarvest = {};
+      state.liveConsole._openTurnGuards = {};
       state.liveConsole._expandedExecTurns = {};
       state.liveConsole._urgentInterrupting = false;
       state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
@@ -18021,6 +18164,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
       ? ''
       : (document.getElementById('cw-acp-thought-level')?.value.trim() || '');
 
+  const cwGovPayload = buildCwGovBindingsPayload();
   let createdWs = null;
   let followUpErr = null;
   try {
@@ -18045,6 +18189,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         ...(seedFiles.length ? { seed_files: seedFiles } : {}),
         ...(pdsCreate.enabled ? { process_data_store: pdsCreate } : {}),
         ...(state.cwResourceBindings.length ? { resource_bindings: state.cwResourceBindings } : {}),
+        ...(cwGovPayload.length ? { governance_bindings: cwGovPayload } : {}),
         assigned_node_id: null,
       },
       reqId
@@ -24112,6 +24257,38 @@ document.addEventListener('click', async e => {
       const execState = Number(rpt?.awaiting_review_drafts || 0) > 0 ? 'AWAITING_REVIEW' : 'ALL';
       draftsMod?.openDispatchedForWorkspace?.(wsId, { skipLoad: true, execState });
       switchTab('drafts');
+    } else if (act === 'run-guards') {
+      if (state.wsHarvestAuditRunningGuardsByWs[wsId]) return;
+      delete state.wsHarvestAuditErrorToast[wsId];
+      state.wsHarvestAuditRunningGuardsByWs[wsId] = true;
+      renderHarvestAuditModal(wsId);
+      try {
+        const guardRes = await callGovApi('runWorkspaceGuards', wsId, {});
+        const runs = Array.isArray(guardRes?.guard_runs) ? guardRes.guard_runs : [];
+        const failed = runs.filter(r => ['FAILED', 'TIMED_OUT', 'ERROR'].includes(r.status)).length;
+        toast(
+          failed > 0
+            ? `门禁复测完成：${failed}/${runs.length} 项失败`
+            : `门禁复测完成：${runs.length} 项通过/跳过`,
+          failed > 0
+        );
+        await Promise.allSettled([
+          loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false }),
+          callGovApi('getWorkspaceGovernance', wsId).then(gov => {
+            if (gov) state.wsGovernanceById[wsId] = gov;
+          }),
+        ]);
+      } catch (err) {
+        state.wsHarvestAuditErrorToast[wsId] = err.message || '执行托管门禁失败';
+        toast(`执行托管门禁失败: ${err.message}`, true);
+      } finally {
+        state.wsHarvestAuditRunningGuardsByWs[wsId] = false;
+        if (state.wsHarvestAuditModalWsId === wsId) {
+          renderHarvestAuditModal(wsId);
+        }
+      }
+    } else if (act === 'promote-lesson') {
+      openGovPromoteModal(wsId);
     } else if (act === 'sync-delivery') {
       if (state.wsHarvestAuditSyncingByWs[wsId] || state.wsHarvestAuditCleaningByWs[wsId]) {
         return;
@@ -24773,29 +24950,38 @@ function normalizeBindingForRequest(b) {
 
 function syncResourcesPrimaryCta(activeSubTab) {
   const isCreds = activeSubTab === 'credentials';
+  const isGov = activeSubTab === 'governance';
   const createResBtn = document.getElementById('open-create-resource-btn');
   const createCredBtn = document.getElementById('open-create-credential-btn');
+  const createGovBtn = document.getElementById('open-create-governance-btn');
   const primaryCls =
     'px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 font-semibold';
   const secondaryCls =
     'px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700';
-  if (createResBtn) createResBtn.className = isCreds ? secondaryCls : primaryCls;
+  if (createResBtn) createResBtn.className = !isCreds && !isGov ? primaryCls : secondaryCls;
   if (createCredBtn) createCredBtn.className = isCreds ? primaryCls : secondaryCls;
+  if (createGovBtn) createGovBtn.className = isGov ? primaryCls : secondaryCls;
 }
 
 function setResourcesSubTab(sub, { updateHash = true } = {}) {
-  const next = sub === 'credentials' ? 'credentials' : 'assets';
+  const next = sub === 'governance' ? 'governance' : sub === 'credentials' ? 'credentials' : 'assets';
   state.resourcesSubTab = next;
   document.getElementById('res-subview-assets')?.classList.toggle('hidden', next !== 'assets');
   document.getElementById('res-subview-credentials')?.classList.toggle('hidden', next !== 'credentials');
+  document.getElementById('res-subview-governance')?.classList.toggle('hidden', next !== 'governance');
   document.getElementById('res-toolbar-filter-assets')?.classList.toggle('hidden', next !== 'assets');
   document
     .getElementById('res-toolbar-filter-credentials')
     ?.classList.toggle('hidden', next !== 'credentials');
+  document
+    .getElementById('res-toolbar-filter-governance')
+    ?.classList.toggle('hidden', next !== 'governance');
   document.getElementById('res-subtab-assets')?.classList.toggle('active', next === 'assets');
   document.getElementById('res-subtab-assets')?.classList.toggle('text-slate-600', next !== 'assets');
   document.getElementById('res-subtab-credentials')?.classList.toggle('active', next === 'credentials');
   document.getElementById('res-subtab-credentials')?.classList.toggle('text-slate-600', next !== 'credentials');
+  document.getElementById('res-subtab-governance')?.classList.toggle('active', next === 'governance');
+  document.getElementById('res-subtab-governance')?.classList.toggle('text-slate-600', next !== 'governance');
   syncResourcesPrimaryCta(next);
   renderResourcesPage();
   if (updateHash && !state._applyingRoute) {
@@ -24881,10 +25067,12 @@ function wireCredPicker(pickId, inputId) {
 function renderResourcesPage() {
   const assetsEl = document.getElementById('res-stat-assets');
   const credsEl = document.getElementById('res-stat-creds');
+  const govEl = document.getElementById('res-stat-governance');
   const wsMountsEl = document.getElementById('res-stat-ws-mounts');
   const credRefsEl = document.getElementById('res-stat-cred-refs');
   if (assetsEl) assetsEl.textContent = String(state.resources.length);
   if (credsEl) credsEl.textContent = String(state.credentials.length);
+  if (govEl) govEl.textContent = String((state.governanceProfiles || []).length);
   if (wsMountsEl) {
     const wsMounts = state.resources.reduce(
       (acc, r) => acc + Number(r.bound_workspace_count || 0),
@@ -24912,7 +25100,9 @@ function renderResourcesPage() {
     state.credFilters.group
   );
 
-  if (state.resourcesSubTab === 'credentials') {
+  if (state.resourcesSubTab === 'governance') {
+    renderGovernanceProfilesGrid();
+  } else if (state.resourcesSubTab === 'credentials') {
     renderCredentialsTable();
   } else {
     renderResourceCards();
@@ -26178,6 +26368,8 @@ async function openWsResourceBindModal({ mode = 'workspace', wsId = null } = {})
 // Event Listeners for v2.2 Shared Resources & Credentials
 document.getElementById('res-subtab-assets')?.addEventListener('click', () => setResourcesSubTab('assets'));
 document.getElementById('res-subtab-credentials')?.addEventListener('click', () => setResourcesSubTab('credentials'));
+document.getElementById('res-subtab-governance')?.addEventListener('click', () => setResourcesSubTab('governance'));
+document.getElementById('open-create-governance-btn')?.addEventListener('click', () => openGovernanceProfileModal(null));
 document.getElementById('open-create-resource-btn')?.addEventListener('click', () => openResourceEditor());
 document.getElementById('open-create-credential-btn')?.addEventListener('click', () => openCredentialEditor());
 
@@ -29451,5 +29643,1020 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('chang
         if (wiz.step === 3) renderContextRefreshWizard();
       }
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// TaskFlow v2.7 Shared Engineering Governance Profiles & Guard Runner (UI Scenes 1-5)
+// ---------------------------------------------------------------------------
+
+function callGovApi(fnName, ...args) {
+  return typeof api?.[fnName] === 'function' ? api[fnName](...args) : Promise.resolve(null);
+}
+
+const GOV_CAT_META = {
+  CORE: { label: '通用底座', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  STACK: { label: '技术栈', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  DOMAIN: { label: '业务域', cls: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
+  CUSTOM: { label: '自定义', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+};
+
+function parseGovLines(raw) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+// Scene 1: Shared Governance Library Grid & Profile Editor Modal
+function renderGovernanceProfilesGrid() {
+  const grid = document.getElementById('gov-profiles-grid');
+  if (!grid) return;
+  const profiles = Array.isArray(state.governanceProfiles) ? state.governanceProfiles : [];
+  const f = state.govFilters || { category: 'all', enabled: 'all', q: '' };
+  const q = String(f.q || '').trim().toLowerCase();
+
+  const filtered = profiles.filter(p => {
+    if (f.category !== 'all' && p.category !== f.category) return false;
+    if (f.enabled === 'true' && !p.enabled) return false;
+    if (f.enabled === 'false' && p.enabled) return false;
+    if (q) {
+      const hay = `${p.name} ${p.slug} ${p.profile_id} ${p.description || ''} ${(p.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML = `<div class="col-span-full bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500">当前筛选条件下暂无工程规程。点击右上角「+ 新建工程规程」或重置筛选查看全部内置与自定义规程。</div>`;
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map(p => {
+      const cat = GOV_CAT_META[p.category] || GOV_CAT_META.CUSTOM;
+      const spec = p.spec || {};
+      const guards = Array.isArray(spec.guard_rules) ? spec.guard_rules : [];
+      const rp = spec.review_policy || {};
+      const charterCount = Array.isArray(spec.charter_rules) ? spec.charter_rules.length : 0;
+      const checkCount = Array.isArray(spec.preflight_checklist) ? spec.preflight_checklist.length : 0;
+      const stopSummary = [
+        rp.p2_as_info !== false ? 'P2=INFO' : 'P2=阻断参考',
+        rp.allow_lgtm !== false ? 'LGTM可收口' : '严格复核',
+        `maxFix=${Number(rp.max_fix_rounds ?? 1)}`,
+      ].join(' · ');
+      return `
+        <div class="gov-card ${p.enabled ? '' : 'gov-card-disabled'}" data-gov-card="${esc(p.profile_id)}">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${cat.cls}">${esc(cat.label)}</span>
+                ${p.is_builtin ? '<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">内置模板</span>' : ''}
+                <span class="px-1.5 py-0.5 rounded border ${p.enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-100 text-slate-500'} text-[10px] font-semibold">${p.enabled ? '已启用' : '已停用'}</span>
+                <span class="badge-mono text-[10px] text-slate-500">rev.${esc(p.revision)}</span>
+              </div>
+              <h4 class="font-bold text-sm text-slate-900 mt-1.5 truncate">${esc(p.name)}</h4>
+              <div class="badge-mono text-[11px] text-slate-500 truncate">${esc(p.slug)} · 组 ${esc(p.owner_group || 'default')}</div>
+            </div>
+            <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-mono font-semibold shrink-0" title="已挂载工作区数">${esc(p.bound_workspace_count || 0)} 挂载</span>
+          </div>
+          <p class="text-[11px] text-slate-600 line-clamp-2 min-h-[32px]">${esc(p.description || '无补充说明')}</p>
+          <div class="flex flex-wrap gap-1.5 text-[10px] text-slate-600">
+            <span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">Charter ${charterCount} 条</span>
+            <span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">自检 ${checkCount} 项</span>
+            <span class="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800">Guard ${guards.length} 条</span>
+          </div>
+          <div class="text-[10.5px] text-slate-500 badge-mono truncate">${esc(stopSummary)}</div>
+          <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 mt-auto">
+            <div class="flex flex-wrap gap-1 min-w-0">${(p.tags || []).slice(0, 3).map(t => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono">${esc(t)}</span>`).join('')}</div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" data-gov-toggle="${esc(p.profile_id)}" data-gov-next="${p.enabled ? 'false' : 'true'}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700">${p.enabled ? '停用' : '启用'}</button>
+              <button type="button" data-gov-edit="${esc(p.profile_id)}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold">详情 / 编辑</button>
+              <button type="button" data-gov-delete="${esc(p.profile_id)}" class="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium">删除</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderGovEditorGuardRows() {
+  const listEl = document.getElementById('gp-guards-list');
+  if (!listEl) return;
+  const guards = state.govEditorState.guards || [];
+  if (!guards.length) {
+    listEl.innerHTML = '<div class="text-[11px] text-slate-400">暂无客观门禁命令；点击右上角「+ 添加 Guard」配置按文件路径触发的自动校验。</div>';
+    return;
+  }
+  listEl.innerHTML = guards
+    .map((g, idx) => `
+      <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-2" data-gp-guard-row="${idx}">
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
+          <input data-gp-g-field="rule_id" data-gp-g-idx="${idx}" value="${esc(g.rule_id || '')}" placeholder="rule_id (如 cargo-test)" class="px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="name" data-gp-g-idx="${idx}" value="${esc(g.name || '')}" placeholder="显示名称" class="px-2 py-1 border border-slate-200 rounded text-[11px]" />
+          <select data-gp-g-field="cwd_scope" data-gp-g-idx="${idx}" class="px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
+            <option value="DATA_ROOT" ${g.cwd_scope === 'DATA_ROOT' ? 'selected' : ''}>DATA_ROOT</option>
+            <option value="DATA_REPO" ${g.cwd_scope === 'DATA_REPO' ? 'selected' : ''}>DATA_REPO</option>
+            <option value="WORKSPACE" ${g.cwd_scope === 'WORKSPACE' ? 'selected' : ''}>WORKSPACE</option>
+          </select>
+          <select data-gp-g-field="enforcement" data-gp-g-idx="${idx}" class="px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
+            <option value="REQUIRED" ${g.enforcement !== 'ADVISORY' ? 'selected' : ''}>REQUIRED (硬否决)</option>
+            <option value="ADVISORY" ${g.enforcement === 'ADVISORY' ? 'selected' : ''}>ADVISORY (仅告警)</option>
+          </select>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+          <input data-gp-g-field="file_globs" data-gp-g-idx="${idx}" value="${esc((g.file_globs || []).join(','))}" placeholder="Globs 逗号分隔，如 frontend/**/*.js" class="sm:col-span-4 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="command" data-gp-g-idx="${idx}" value="${esc(g.command || '')}" placeholder="执行命令，如 cargo test --lib" class="sm:col-span-5 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <label class="sm:col-span-2 inline-flex items-center gap-1 cursor-pointer text-[11px]">
+            <input type="checkbox" data-gp-g-field="auto_run" data-gp-g-idx="${idx}" ${g.auto_run !== false ? 'checked' : ''} class="rounded border-slate-300" />
+            <span>自动执行</span>
+          </label>
+          <button type="button" data-gp-g-remove="${idx}" class="sm:col-span-1 px-2 py-1 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px]">移除</button>
+        </div>
+      </div>
+    `)
+    .join('');
+}
+
+async function openGovernanceProfileModal(profileId = null) {
+  const isEdit = Boolean(profileId);
+  state.govEditorState = { mode: isEdit ? 'edit' : 'create', profileId, detail: null, guards: [], submitting: false };
+  const conflictBox = document.getElementById('gp-delete-conflict-box');
+  if (conflictBox) {
+    conflictBox.classList.add('hidden');
+    conflictBox.innerHTML = '';
+  }
+  const bodyEl = document.getElementById('gp-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+
+  let profile = null;
+  let detail = null;
+  if (isEdit) {
+    detail = await callGovApi('getGovernanceProfile', profileId).catch(() => null);
+    profile = detail?.profile || state.governanceProfiles.find(p => p.profile_id === profileId) || null;
+    state.govEditorState.detail = detail;
+  }
+
+  document.getElementById('gp-modal-title').textContent = isEdit
+    ? `编辑工程规程 · ${profile?.name || profileId}`
+    : '新建共享工程规程';
+  const revBadge = document.getElementById('gp-modal-rev-badge');
+  if (revBadge) {
+    revBadge.classList.toggle('hidden', !isEdit);
+    if (isEdit && profile) revBadge.textContent = `rev.${profile.revision}`;
+  }
+
+  const spec = profile?.spec || {};
+  const rp = spec.review_policy || {};
+  const slugEl = document.getElementById('gp-slug');
+  if (slugEl) {
+    slugEl.value = profile?.slug || '';
+    slugEl.disabled = isEdit;
+  }
+  document.getElementById('gp-name').value = profile?.name || '';
+  document.getElementById('gp-category').value = profile?.category || 'STACK';
+  document.getElementById('gp-owner-group').value = profile?.owner_group || 'default';
+  document.getElementById('gp-tags').value = (profile?.tags || []).join(', ');
+  document.getElementById('gp-enabled').checked = profile ? Boolean(profile.enabled) : true;
+  document.getElementById('gp-desc').value = profile?.description || '';
+  document.getElementById('gp-charter-rules').value = (spec.charter_rules || []).join('\n');
+  document.getElementById('gp-preflight').value = (spec.preflight_checklist || []).join('\n');
+  document.getElementById('gp-rp-p2info').checked = rp.p2_as_info !== false;
+  document.getElementById('gp-rp-lgtm').checked = rp.allow_lgtm !== false;
+  document.getElementById('gp-rp-freeze').checked = rp.recheck_scope_freeze !== false;
+  document.getElementById('gp-rp-maxfix').value = String(rp.max_fix_rounds ?? 1);
+  document.getElementById('gp-playbook').value = spec.playbook_markdown || '';
+  document.getElementById('gp-change-note').value = '';
+  document.getElementById('gp-auto-sync').checked = true;
+
+  state.govEditorState.guards = Array.isArray(spec.guard_rules)
+    ? spec.guard_rules.map(g => ({ ...g }))
+    : [];
+  renderGovEditorGuardRows();
+
+  document.getElementById('gp-edit-meta-row')?.classList.toggle('hidden', !isEdit);
+  document.getElementById('gp-detail-extra')?.classList.toggle('hidden', !isEdit);
+  const toggleBtn = document.getElementById('gp-toggle-enable-btn');
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('hidden', !isEdit);
+    toggleBtn.textContent = profile?.enabled ? '停用规程' : '启用规程';
+  }
+  const delBtn = document.getElementById('gp-delete-btn');
+  if (delBtn) {
+    delBtn.classList.toggle('hidden', !isEdit);
+  }
+
+  if (isEdit && detail) {
+    const bList = detail.bound_workspaces || [];
+    const revs = detail.revisions || [];
+    const cntEl = document.getElementById('gp-bound-ws-count');
+    if (cntEl) cntEl.textContent = String(bList.length);
+    const bListEl = document.getElementById('gp-bound-ws-list');
+    if (bListEl) {
+      bListEl.innerHTML = bList.length
+        ? bList
+            .map(
+              b =>
+                `<div class="p-1.5 rounded border border-slate-200 bg-slate-50 flex items-center justify-between gap-2"><span class="font-medium text-slate-800 truncate">${esc(b.workspace_name)} <span class="badge-mono text-slate-400">(${esc(b.workspace_id)})</span></span><span class="badge-mono text-[10px] text-indigo-700 shrink-0">${esc(b.version_mode)} · rev.${esc(b.effective_revision)}</span></div>`
+            )
+            .join('')
+        : '<div class="text-slate-400">暂无挂载工作区</div>';
+    }
+    const revsEl = document.getElementById('gp-revisions-list');
+    if (revsEl) {
+      revsEl.innerHTML = revs.length
+        ? revs
+            .map(
+              r =>
+                `<div class="p-1.5 rounded border border-slate-200 bg-slate-50"><div class="flex items-center justify-between"><strong class="badge-mono text-indigo-700">rev.${esc(r.revision)}</strong><span class="text-slate-400 font-mono text-[10px]">${esc(r.created_at || '')}</span></div><div class="text-slate-600 truncate">${esc(r.change_note || '无变更说明')}</div></div>`
+            )
+            .join('')
+        : '<div class="text-slate-400">暂无修订记录</div>';
+    }
+  }
+  openModal('gov-profile-modal');
+}
+
+function showGovDeleteConflict(err) {
+  const bound = err?.body?.bound_workspaces;
+  if (err?.status === 409 && Array.isArray(bound)) {
+    const box = document.getElementById('gp-delete-conflict-box');
+    const summary = bound.map(b => `${b.workspace_name || b.workspace_id} (${b.workspace_id})`).join('、');
+    if (box && !document.getElementById('gov-profile-modal')?.classList.contains('hidden')) {
+      box.innerHTML = `<div class="font-bold">删除被拒绝 (409 Conflict)：仍有 ${bound.length} 个工作区正在挂载该规程</div><div class="text-[11px]">请先在以下工作区的设置中解除挂载后重试：${esc(summary)}</div>`;
+      box.classList.remove('hidden');
+    }
+    toast(`无法删除：仍有 ${bound.length} 个工作区挂载此规程 (${summary})`, true);
+    return true;
+  }
+  return false;
+}
+
+// Scene 2: Create Workspace Governance Card & Live Preview
+function buildCwGovBindingsPayload() {
+  const extraRules = parseGovLines(document.getElementById('cw-gov-extra-charter')?.value);
+  return (state.cwGovBindings || []).map((b, idx) => ({
+    profile_id: b.profile_id,
+    version_mode: b.version_mode || 'FOLLOW_LATEST',
+    pinned_revision: b.version_mode === 'PINNED_REVISION' ? b.pinned_revision : null,
+    enabled: true,
+    disabled_guard_rule_ids: [],
+    extra_charter_rules: idx === 0 ? extraRules : [],
+    sort_order: idx,
+  }));
+}
+
+function renderCwGovernanceCard() {
+  const listEl = document.getElementById('cw-gov-profiles-list');
+  if (!listEl) return;
+  const enabledProfiles = (state.governanceProfiles || []).filter(p => p.enabled);
+  const byId = new Map((state.cwGovBindings || []).map(b => [b.profile_id, b]));
+  if (!enabledProfiles.length) {
+    listEl.innerHTML = '<div class="col-span-full text-[11px] text-slate-400">暂无可用的共享工程规程（可前往「资产与凭据 → 工程规程库」新建）。</div>';
+    return;
+  }
+  listEl.innerHTML = enabledProfiles
+    .map(p => {
+      const bound = byId.get(p.profile_id);
+      const checked = Boolean(bound);
+      const mode = bound?.version_mode || 'FOLLOW_LATEST';
+      const guardCount = Array.isArray(p.spec?.guard_rules) ? p.spec.guard_rules.length : 0;
+      return `
+        <div class="p-2 rounded-xl border ${checked ? 'border-indigo-300 bg-white shadow-sm' : 'border-slate-200 bg-white/80'} flex items-center justify-between gap-2 text-[11px]">
+          <label class="flex items-center gap-2 min-w-0 cursor-pointer flex-1">
+            <input type="checkbox" data-cw-gov-check="${esc(p.profile_id)}" data-cw-gov-rev="${esc(p.revision)}" ${checked ? 'checked' : ''} class="rounded border-slate-300 shrink-0" />
+            <div class="min-w-0">
+              <div class="font-semibold text-slate-800 truncate">${esc(p.name)} <span class="badge-mono text-[10px] text-slate-400">rev.${esc(p.revision)}</span></div>
+              <div class="text-[10px] text-slate-500 truncate">${esc(p.slug)} · ${guardCount} Guard</div>
+            </div>
+          </label>
+          <select data-cw-gov-mode="${esc(p.profile_id)}" ${checked ? '' : 'disabled'} class="px-1.5 py-0.5 border border-slate-200 rounded bg-white text-[10px] font-mono disabled:opacity-40 shrink-0">
+            <option value="FOLLOW_LATEST" ${mode !== 'PINNED_REVISION' ? 'selected' : ''}>FOLLOW_LATEST</option>
+            <option value="PINNED_REVISION" ${mode === 'PINNED_REVISION' ? 'selected' : ''}>PINNED rev.${esc(p.revision)}</option>
+          </select>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+async function refreshCwGovernancePreviewNow() {
+  const pill = document.getElementById('cw-gov-budget-pill');
+  const box = document.getElementById('cw-gov-preview-box');
+  const stats = document.getElementById('cw-gov-char-stats');
+  const bindings = buildCwGovBindingsPayload();
+  if (!bindings.length) {
+    if (pill) {
+      pill.textContent = '未挂载 · 1600 字基线';
+      pill.className = 'px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-600 text-[10px] font-mono font-semibold';
+    }
+    if (stats) stats.textContent = '0 / 320 字符';
+    if (box) box.textContent = '未挂载共享工程规程：保持 1600 字默认 T0/T1/T2 锚点预算。';
+    return;
+  }
+  const reqSeq = ++state.cwGovPreviewReqSeq;
+  try {
+    const resp = await callGovApi('previewEffectiveGovernance', { workspace_id: null, bindings });
+    if (reqSeq !== state.cwGovPreviewReqSeq) return;
+    if (!resp) return;
+    state.cwGovPreviewData = resp;
+    const anchor = resp.effective_policy?.t0_compiled_anchor || '';
+    if (pill) {
+      pill.textContent = `已挂载 ${bindings.length} 项 · 锚点扩展至 ${resp.total_anchor_budget || 1920} 字`;
+      pill.className = 'px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-mono font-semibold';
+    }
+    if (stats) stats.textContent = `${resp.t0_char_count ?? anchor.length} / ${resp.t0_budget_max ?? 320} 字符`;
+    if (box) box.textContent = anchor || '已生成规程策略';
+  } catch (err) {
+    if (box) box.textContent = `预览编译失败: ${err.message}`;
+  }
+}
+
+function refreshCwGovernancePreview() {
+  clearTimeout(state.cwGovPreviewTimer);
+  state.cwGovPreviewTimer = setTimeout(() => {
+    refreshCwGovernancePreviewNow();
+  }, 150);
+}
+
+// Scene 3: Edit Workspace Governance Section
+function hydratePatchGovernanceState(gov) {
+  state.pwGovBindings = Array.isArray(gov?.bindings)
+    ? gov.bindings.map((b, idx) => ({
+        profile_id: b.profile_id,
+        profile_slug: b.profile_slug,
+        profile_name: b.profile_name,
+        profile_enabled: Boolean(b.profile_enabled),
+        version_mode: b.version_mode || 'FOLLOW_LATEST',
+        pinned_revision: b.pinned_revision ?? null,
+        latest_revision: b.latest_revision,
+        effective_revision: b.effective_revision,
+        update_available: Boolean(b.update_available),
+        enabled: b.enabled !== false,
+        disabled_guard_rule_ids: Array.isArray(b.disabled_guard_rule_ids) ? [...b.disabled_guard_rule_ids] : [],
+        extra_charter_rules: Array.isArray(b.extra_charter_rules) ? [...b.extra_charter_rules] : [],
+        available_guard_rules: Array.isArray(b.available_guard_rules) ? b.available_guard_rules : [],
+        sort_order: b.sort_order ?? idx,
+      }))
+    : [];
+  state.pwGovInitialJson = JSON.stringify(buildPwGovBindingsPayload());
+  const revEl = document.getElementById('pw-gov-rev-badge');
+  if (revEl) revEl.textContent = `policy_rev=${gov?.governance_policy_revision ?? 0}`;
+}
+
+function buildPwGovBindingsPayload() {
+  return (state.pwGovBindings || []).map((b, idx) => ({
+    profile_id: b.profile_id,
+    version_mode: b.version_mode || 'FOLLOW_LATEST',
+    pinned_revision: b.version_mode === 'PINNED_REVISION' ? (b.pinned_revision ?? b.latest_revision ?? 1) : null,
+    enabled: b.enabled !== false,
+    disabled_guard_rule_ids: b.disabled_guard_rule_ids || [],
+    extra_charter_rules: (b.extra_charter_rules || []).map(s => String(s || '').trim()).filter(Boolean),
+    sort_order: idx,
+  }));
+}
+
+function renderPwGovernanceSection() {
+  const listEl = document.getElementById('pw-gov-bindings-list');
+  const addSel = document.getElementById('pw-gov-add-select');
+  if (addSel) {
+    const mountedIds = new Set((state.pwGovBindings || []).map(b => b.profile_id));
+    const available = (state.governanceProfiles || []).filter(p => p.enabled && !mountedIds.has(p.profile_id));
+    addSel.innerHTML = ['<option value="">选择工程规程挂载...</option>']
+      .concat(available.map(p => `<option value="${esc(p.profile_id)}">${esc(p.name)} (${esc(p.slug)} rev.${esc(p.revision)})</option>`))
+      .join('');
+  }
+  if (!listEl) return;
+  const rows = state.pwGovBindings || [];
+  if (!rows.length) {
+    listEl.innerHTML = '<div class="text-slate-400">当前工作区未挂载任何共享工程规程（按 1600 字基线运行）。从右上角选择规程并点击「+ 挂载」。</div>';
+    return;
+  }
+  listEl.innerHTML = rows
+    .map((b, idx) => {
+      const guards = Array.isArray(b.available_guard_rules) ? b.available_guard_rules : [];
+      const disabledSet = new Set((b.disabled_guard_rule_ids || []).map(x => String(x).toLowerCase()));
+      return `
+        <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-2" data-pw-gov-row="${idx}">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0 flex flex-wrap items-center gap-1.5">
+              <strong class="text-slate-900">${esc(b.profile_name)}</strong>
+              <span class="badge-mono text-[10px] text-slate-500">${esc(b.profile_slug)} · 生效 rev.${esc(b.effective_revision)}</span>
+              ${b.update_available ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">新版 rev.${esc(b.latest_revision)} 可用</span><button type="button" data-pw-gov-upgrade="${idx}" class="px-2 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-semibold">一键升级至 rev.${esc(b.latest_revision)}</button>` : ''}
+              ${!b.profile_enabled ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px]">全局已停用</span>' : ''}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <select data-pw-gov-mode="${idx}" class="px-2 py-0.5 border border-slate-200 rounded bg-white text-[10px] font-mono">
+                <option value="FOLLOW_LATEST" ${b.version_mode !== 'PINNED_REVISION' ? 'selected' : ''}>FOLLOW_LATEST</option>
+                <option value="PINNED_REVISION" ${b.version_mode === 'PINNED_REVISION' ? 'selected' : ''}>PINNED (rev.${esc(b.pinned_revision ?? b.effective_revision)})</option>
+              </select>
+              <button type="button" data-pw-gov-remove="${idx}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[10px]">解绑</button>
+            </div>
+          </div>
+          ${guards.length ? `<div class="flex flex-wrap items-center gap-2 text-[10.5px] text-slate-600"><span class="font-medium text-slate-500">Guard 豁免（勾选即跳过）：</span>${guards.map(g => `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" data-pw-gov-disable-rule="${idx}" value="${esc(g.rule_id)}" ${disabledSet.has(String(g.rule_id).toLowerCase()) ? 'checked' : ''} class="rounded border-slate-300" /><span class="badge-mono">${esc(g.rule_id)} (${esc(g.enforcement)})</span></label>`).join('')}</div>` : ''}
+          <div>
+            <label class="block text-[10.5px] text-slate-500 mb-0.5">本工作区附加 L2 宪法红线（每行一条）</label>
+            <textarea data-pw-gov-extra="${idx}" rows="2" class="w-full px-2 py-1 border border-slate-200 rounded bg-slate-50 text-[11px] font-mono">${esc((b.extra_charter_rules || []).join('\n'))}</textarea>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+// Scene 4: Console Turn Card Guard Evidence + Read-Only Context Drawer Governance Summary
+function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
+  if (Array.isArray(turn?.guardRuns) && turn.guardRuns.length) {
+    return turn.guardRuns;
+  }
+  const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
+  let matchedItem = null;
+  if (turn?.itemId) {
+    matchedItem = items.find(it => it.item_id === turn.itemId) || null;
+  }
+  if (!matchedItem) {
+    matchedItem =
+      items.find(
+        it =>
+          Number(it.structured_outcome?.turn_count) === Number(turn?.turnIndex) &&
+          String(it.structured_outcome?.session_key || 'main') === String(lc?.sessionKey || 'main')
+      ) || null;
+  }
+  const itemRuns = matchedItem?.guard_runs || matchedItem?.structured_outcome?.guard_runs;
+  if (Array.isArray(itemRuns) && itemRuns.length) {
+    return itemRuns;
+  }
+  const completedTurns = (visibleOrder || []).filter(idx => bucket?.turns?.[idx]?.completed);
+  if (turn?.completed && completedTurns.length && completedTurns.at(-1) === turn.turnIndex) {
+    const wsGovRuns = state.wsGovernanceById?.[lc?.wsId]?.latest_guard_runs;
+    if (Array.isArray(wsGovRuns) && wsGovRuns.length) return wsGovRuns;
+  }
+  return [];
+}
+
+function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
+  if (!Array.isArray(guardRuns) || !guardRuns.length) return '';
+  const reqFail = guardRuns.filter(g => g.enforcement === 'REQUIRED' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const advFail = guardRuns.filter(g => g.enforcement === 'ADVISORY' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const passed = guardRuns.filter(g => g.status === 'PASSED').length;
+  const skipped = guardRuns.filter(g => g.status === 'SKIPPED_NO_MATCH').length;
+  const total = guardRuns.length;
+
+  let badgeCls = 'border-emerald-200 bg-emerald-50 text-emerald-800';
+  let summaryTxt = `门禁 ${passed}/${total} 通过${skipped ? ` (${skipped} 跳过)` : ''}`;
+  if (reqFail > 0) {
+    badgeCls = 'border-rose-200 bg-rose-50 text-rose-800';
+    summaryTxt = `门禁拦截 ${reqFail} 项 REQUIRED 失败 (${passed}/${total} 通过)`;
+  } else if (advFail > 0) {
+    badgeCls = 'border-amber-200 bg-amber-50 text-amber-800';
+    summaryTxt = `门禁 ${passed}/${total} 通过 · ${advFail} 项 ADVISORY 告警`;
+  }
+
+  const isOpen = Boolean(lc?._openTurnGuards?.[turnIndex]);
+  return `
+    <details data-turn-guards="${turnIndex}" ${isOpen ? 'open' : ''} class="rounded-xl border ${badgeCls} px-3 py-1.5 text-[11px] space-y-1.5">
+      <summary class="cursor-pointer font-semibold select-none flex items-center justify-between gap-2">
+        <span>🛡 客观门禁证据：${esc(summaryTxt)}</span>
+        <span class="badge-mono text-[10px] opacity-80">${guardRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0)}ms</span>
+      </summary>
+      <div class="pt-1.5 border-t border-current/15 space-y-2">
+        ${guardRuns
+          .map(g => {
+            const fail = ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status);
+            const stCls = fail
+              ? g.enforcement === 'REQUIRED'
+                ? 'bg-rose-100 text-rose-800 border-rose-300'
+                : 'bg-amber-100 text-amber-800 border-amber-300'
+              : g.status === 'PASSED'
+                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                : 'bg-slate-100 text-slate-600 border-slate-200';
+            return `
+              <div class="p-2 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-1">
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <span class="badge-mono font-semibold">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>
+                  <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${g.exit_code})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span>
+                </div>
+                ${Array.isArray(g.matched_files) && g.matched_files.length ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(g.matched_files.join(', '))}</div>` : ''}
+                ${g.output_tail_redacted ? `<pre class="gov-guard-tail">${esc(g.output_tail_redacted)}</pre>` : ''}
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </details>
+  `;
+}
+
+function renderContextDrawerGovernanceReadOnlyHtml(wsId) {
+  const gov = state.wsGovernanceById?.[wsId];
+  if (!gov) {
+    return `
+      <div id="ctx-drawer-governance-section" class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-1 text-[11px] text-slate-500">
+        <div class="font-bold text-slate-800">已挂载工程规程与托管门禁（只读）</div>
+        <div>尚未加载或未挂载共享工程规程；如需挂载请前往工作区设置。</div>
+      </div>
+    `;
+  }
+  const bindings = Array.isArray(gov.bindings) ? gov.bindings : [];
+  const eff = gov.effective_policy || null;
+  const guards = Array.isArray(eff?.guard_rules) ? eff.guard_rules : [];
+  return `
+    <div id="ctx-drawer-governance-section" class="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/35 space-y-2 text-[11px]">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-bold text-slate-800">已挂载工程规程与托管门禁（严格只读）</span>
+        <span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-white text-[10px] font-mono text-emerald-800">policy_rev=${esc(gov.governance_policy_revision ?? 0)}${eff?.compiled_hash ? ` · ${esc(String(eff.compiled_hash).slice(0, 10))}` : ''}</span>
+      </div>
+      ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => `<span class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-mono text-[10px]">${esc(b.profile_name)} (${esc(b.profile_slug)} rev.${esc(b.effective_revision)} · ${esc(b.version_mode)}${b.update_available ? ` · 有新版 rev.${esc(b.latest_revision)}` : ''})</span>`).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享工程规程（按 1600 字基线运行）</div>'}
+      ${eff?.t0_compiled_anchor ? `<pre class="gov-t0-preview-pre text-[10.5px]">${esc(eff.t0_compiled_anchor)}</pre>` : ''}
+      ${guards.length ? `<div class="text-[10.5px] text-slate-600"><span class="font-semibold text-slate-700">生效托管门禁 (${guards.length})：</span>${guards.map(g => `<span class="badge-mono inline-block mr-2">${esc(g.rule_id)}[${esc(g.enforcement)}]</span>`).join('')}</div>` : ''}
+    </div>
+  `;
+}
+
+// Scene 5: Promote Lesson Modal
+function syncGovPromoteSectionInputs() {
+  const sec = document.getElementById('gpm-section-select')?.value || 'charter_rules';
+  const isGuard = sec === 'guard_rules';
+  document.getElementById('gpm-text-wrap')?.classList.toggle('hidden', isGuard);
+  document.getElementById('gpm-guard-wrap')?.classList.toggle('hidden', !isGuard);
+}
+
+function invalidateGovPromotePreview() {
+  state.govPromoteState.preview = null;
+  const resEl = document.getElementById('gpm-preview-result');
+  if (resEl) resEl.classList.add('hidden');
+  const applyBtn = document.getElementById('gpm-apply-btn');
+  if (applyBtn) applyBtn.disabled = true;
+}
+
+async function openGovPromoteModal(wsId) {
+  state.govPromoteState = { wsId, preview: null, submitting: false };
+  if (!state.governanceProfiles.length) {
+    const list = await callGovApi('listGovernanceProfiles').catch(() => []);
+    if (Array.isArray(list)) state.governanceProfiles = list;
+  }
+  const sel = document.getElementById('gpm-profile-select');
+  if (sel) {
+    const enabled = (state.governanceProfiles || []).filter(p => p.enabled);
+    const listToShow = enabled.length ? enabled : state.governanceProfiles || [];
+    sel.innerHTML = listToShow
+      .map(p => `<option value="${esc(p.profile_id)}">${esc(p.name)} (${esc(p.slug)} · rev.${esc(p.revision)})</option>`)
+      .join('');
+  }
+  document.getElementById('gpm-ws-sub').textContent = `来源工作区：${wsId} · 需先 Dry-Run 影响预览并去重校验后再写入`;
+  document.getElementById('gpm-section-select').value = 'charter_rules';
+  document.getElementById('gpm-text-rule').value = '';
+  document.getElementById('gpm-guard-id').value = '';
+  document.getElementById('gpm-guard-name').value = '';
+  document.getElementById('gpm-guard-globs').value = '';
+  document.getElementById('gpm-guard-cmd').value = '';
+  document.getElementById('gpm-change-note').value = '';
+  document.getElementById('gpm-auto-sync').checked = true;
+  syncGovPromoteSectionInputs();
+  invalidateGovPromotePreview();
+  openModal('gov-promote-modal');
+}
+
+function buildGovPromotePayload(dryRun) {
+  const wsId = state.govPromoteState.wsId;
+  const profileId = document.getElementById('gpm-profile-select')?.value || '';
+  const section = document.getElementById('gpm-section-select')?.value || 'charter_rules';
+  const isGuard = section === 'guard_rules';
+  return {
+    profileId,
+    payload: {
+      source_workspace_id: wsId,
+      section,
+      text_rule: isGuard ? null : (document.getElementById('gpm-text-rule')?.value.trim() || ''),
+      guard_rule: isGuard
+        ? {
+            rule_id: document.getElementById('gpm-guard-id')?.value.trim() || '',
+            name:
+              document.getElementById('gpm-guard-name')?.value.trim() ||
+              document.getElementById('gpm-guard-id')?.value.trim() ||
+              '',
+            file_globs: splitCsv(document.getElementById('gpm-guard-globs')?.value),
+            cwd_scope: document.getElementById('gpm-guard-cwd')?.value || 'DATA_ROOT',
+            repo_selector: null,
+            command: document.getElementById('gpm-guard-cmd')?.value.trim() || '',
+            enforcement: document.getElementById('gpm-guard-enf')?.value || 'REQUIRED',
+            auto_run: true,
+            timeout_secs: 120,
+            platforms: [],
+          }
+        : null,
+      change_note: document.getElementById('gpm-change-note')?.value.trim() || '',
+      dry_run: Boolean(dryRun),
+      auto_sync: Boolean(document.getElementById('gpm-auto-sync')?.checked),
+    },
+  };
+}
+
+// Event Listeners for v2.7 Governance Scenes
+document.querySelectorAll('.gov-cat-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.govFilters.category = btn.dataset.govCat || 'all';
+    document.querySelectorAll('.gov-cat-pill').forEach(p => {
+      const act = (p.dataset.govCat || 'all') === state.govFilters.category;
+      p.classList.toggle('active', act);
+      p.classList.toggle('text-slate-600', !act);
+    });
+    renderGovernanceProfilesGrid();
+  });
+});
+document.getElementById('gov-filter-enabled')?.addEventListener('change', e => {
+  state.govFilters.enabled = e.target.value || 'all';
+  renderGovernanceProfilesGrid();
+});
+document.getElementById('gov-filter-q')?.addEventListener('input', e => {
+  state.govFilters.q = e.target.value || '';
+  renderGovernanceProfilesGrid();
+});
+document.getElementById('gov-filter-reset')?.addEventListener('click', () => {
+  state.govFilters = { category: 'all', enabled: 'all', q: '' };
+  document.querySelectorAll('.gov-cat-pill').forEach(p => {
+    const act = (p.dataset.govCat || 'all') === 'all';
+    p.classList.toggle('active', act);
+    p.classList.toggle('text-slate-600', !act);
+  });
+  const en = document.getElementById('gov-filter-enabled');
+  if (en) en.value = 'all';
+  const q = document.getElementById('gov-filter-q');
+  if (q) q.value = '';
+  renderGovernanceProfilesGrid();
+});
+
+document.getElementById('gov-profiles-grid')?.addEventListener('click', async e => {
+  const editBtn = e.target.closest('[data-gov-edit]');
+  if (editBtn) {
+    openGovernanceProfileModal(editBtn.getAttribute('data-gov-edit'));
+    return;
+  }
+  const toggleBtn = e.target.closest('[data-gov-toggle]');
+  if (toggleBtn) {
+    const pid = toggleBtn.getAttribute('data-gov-toggle');
+    const nextEnabled = toggleBtn.getAttribute('data-gov-next') === 'true';
+    try {
+      const res = await callGovApi('toggleGovernanceProfile', pid, {
+        enabled: nextEnabled,
+        change_note: nextEnabled ? '在工程规程库启用' : '在工程规程库停用',
+        auto_sync: true,
+      });
+      toast(`规程已${nextEnabled ? '启用' : '停用'}，同步受影响工作区 ${(res?.synced_workspaces || []).length} 个`);
+      await refreshData();
+    } catch (err) {
+      toast(`切换状态失败: ${err.message}`, true);
+    }
+    return;
+  }
+  const delBtn = e.target.closest('[data-gov-delete]');
+  if (delBtn) {
+    const pid = delBtn.getAttribute('data-gov-delete');
+    try {
+      await callGovApi('deleteGovernanceProfile', pid);
+      toast('已删除工程规程');
+      await refreshData();
+    } catch (err) {
+      if (!showGovDeleteConflict(err)) {
+        toast(`删除失败: ${err.message}`, true);
+      }
+    }
+  }
+});
+
+document.getElementById('gp-add-guard-btn')?.addEventListener('click', () => {
+  state.govEditorState.guards.push({
+    rule_id: `guard-${state.govEditorState.guards.length + 1}`,
+    name: '自定义门禁检查',
+    file_globs: [],
+    cwd_scope: 'DATA_ROOT',
+    repo_selector: null,
+    command: '',
+    enforcement: 'REQUIRED',
+    auto_run: true,
+    timeout_secs: 120,
+    platforms: [],
+  });
+  renderGovEditorGuardRows();
+});
+
+document.getElementById('gp-guards-list')?.addEventListener('click', e => {
+  const rm = e.target.closest('[data-gp-g-remove]');
+  if (!rm) return;
+  const idx = Number(rm.getAttribute('data-gp-g-remove'));
+  if (Number.isInteger(idx)) {
+    state.govEditorState.guards.splice(idx, 1);
+    renderGovEditorGuardRows();
+  }
+});
+
+document.getElementById('gp-guards-list')?.addEventListener('input', e => {
+  const t = e.target;
+  const field = t?.getAttribute?.('data-gp-g-field');
+  const idx = Number(t?.getAttribute?.('data-gp-g-idx'));
+  if (!field || !Number.isInteger(idx) || !state.govEditorState.guards[idx]) return;
+  const row = state.govEditorState.guards[idx];
+  if (field === 'file_globs') row.file_globs = splitCsv(t.value);
+  else if (field === 'auto_run') row.auto_run = Boolean(t.checked);
+  else row[field] = t.value;
+});
+document.getElementById('gp-guards-list')?.addEventListener('change', e => {
+  const t = e.target;
+  const field = t?.getAttribute?.('data-gp-g-field');
+  const idx = Number(t?.getAttribute?.('data-gp-g-idx'));
+  if (!field || !Number.isInteger(idx) || !state.govEditorState.guards[idx]) return;
+  const row = state.govEditorState.guards[idx];
+  if (field === 'auto_run') row.auto_run = Boolean(t.checked);
+  else if (field !== 'file_globs') row[field] = t.value;
+});
+
+document.getElementById('gp-toggle-enable-btn')?.addEventListener('click', async () => {
+  const pid = state.govEditorState.profileId;
+  const curEnabled = Boolean(state.govEditorState.detail?.profile?.enabled);
+  if (!pid) return;
+  try {
+    await callGovApi('toggleGovernanceProfile', pid, {
+      enabled: !curEnabled,
+      change_note: document.getElementById('gp-change-note')?.value.trim() || (!curEnabled ? '启用规程' : '停用规程'),
+      auto_sync: Boolean(document.getElementById('gp-auto-sync')?.checked),
+    });
+    closeModal('gov-profile-modal');
+    toast(`已${!curEnabled ? '启用' : '停用'}工程规程`);
+    await refreshData();
+  } catch (err) {
+    toast(`操作失败: ${err.message}`, true);
+  }
+});
+
+document.getElementById('gp-delete-btn')?.addEventListener('click', async () => {
+  const pid = state.govEditorState.profileId;
+  if (!pid) return;
+  try {
+    await callGovApi('deleteGovernanceProfile', pid);
+    closeModal('gov-profile-modal');
+    toast('已删除工程规程');
+    await refreshData();
+  } catch (err) {
+    if (!showGovDeleteConflict(err)) {
+      toast(`删除失败: ${err.message}`, true);
+    }
+  }
+});
+
+document.getElementById('gov-profile-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (state.govEditorState.submitting) return;
+  const isEdit = state.govEditorState.mode === 'edit';
+  const slug = document.getElementById('gp-slug')?.value.trim() || '';
+  const name = document.getElementById('gp-name')?.value.trim() || '';
+  if (!slug || !name) {
+    toast('请填写规程 Slug 与名称', true);
+    return;
+  }
+  const spec = {
+    charter_rules: parseGovLines(document.getElementById('gp-charter-rules')?.value),
+    preflight_checklist: parseGovLines(document.getElementById('gp-preflight')?.value),
+    review_policy: {
+      blocking_severities: ['P0', 'P1'],
+      p2_as_info: Boolean(document.getElementById('gp-rp-p2info')?.checked),
+      allow_lgtm: Boolean(document.getElementById('gp-rp-lgtm')?.checked),
+      max_fix_rounds: Math.max(0, Math.min(3, Number(document.getElementById('gp-rp-maxfix')?.value || 1))),
+      recheck_scope_freeze: Boolean(document.getElementById('gp-rp-freeze')?.checked),
+    },
+    guard_rules: (state.govEditorState.guards || []).map(g => ({
+      rule_id: String(g.rule_id || '').trim(),
+      name: String(g.name || g.rule_id || '').trim(),
+      file_globs: Array.isArray(g.file_globs) ? g.file_globs : [],
+      cwd_scope: g.cwd_scope || 'DATA_ROOT',
+      repo_selector: g.repo_selector || null,
+      command: String(g.command || '').trim(),
+      enforcement: g.enforcement || 'REQUIRED',
+      auto_run: g.auto_run !== false,
+      timeout_secs: Number(g.timeout_secs || 120),
+      platforms: Array.isArray(g.platforms) ? g.platforms : [],
+    })),
+    playbook_markdown: document.getElementById('gp-playbook')?.value || '',
+  };
+  state.govEditorState.submitting = true;
+  try {
+    if (isEdit) {
+      const res = await callGovApi('updateGovernanceProfile', state.govEditorState.profileId, {
+        name,
+        category: document.getElementById('gp-category')?.value || 'CUSTOM',
+        owner_group: document.getElementById('gp-owner-group')?.value.trim() || 'default',
+        tags: splitCsv(document.getElementById('gp-tags')?.value),
+        description: document.getElementById('gp-desc')?.value.trim() || '',
+        enabled: Boolean(document.getElementById('gp-enabled')?.checked),
+        spec,
+        change_note: document.getElementById('gp-change-note')?.value.trim() || '',
+        auto_sync: Boolean(document.getElementById('gp-auto-sync')?.checked),
+      });
+      toast(`已保存修订 rev.${res?.profile?.revision ?? '--'}（热同步 ${(res?.synced_workspaces || []).length} 个在线工作区）`);
+    } else {
+      await callGovApi('createGovernanceProfile', {
+        slug,
+        name,
+        category: document.getElementById('gp-category')?.value || 'CUSTOM',
+        owner_group: document.getElementById('gp-owner-group')?.value.trim() || 'default',
+        tags: splitCsv(document.getElementById('gp-tags')?.value),
+        description: document.getElementById('gp-desc')?.value.trim() || '',
+        enabled: Boolean(document.getElementById('gp-enabled')?.checked),
+        spec,
+      });
+      toast(`已创建共享工程规程 ${slug}`);
+    }
+    closeModal('gov-profile-modal');
+    await refreshData();
+  } catch (err) {
+    toast(`保存失败: ${err.message}`, true);
+  } finally {
+    state.govEditorState.submitting = false;
+  }
+});
+
+// Create Workspace Governance Card Listeners
+document.getElementById('cw-gov-profiles-list')?.addEventListener('change', e => {
+  const chk = e.target.closest('[data-cw-gov-check]');
+  if (chk) {
+    const pid = chk.getAttribute('data-cw-gov-check');
+    const rev = Number(chk.getAttribute('data-cw-gov-rev') || 1);
+    if (chk.checked) {
+      if (!state.cwGovBindings.some(b => b.profile_id === pid)) {
+        state.cwGovBindings.push({ profile_id: pid, version_mode: 'FOLLOW_LATEST', pinned_revision: rev });
+      }
+    } else {
+      state.cwGovBindings = state.cwGovBindings.filter(b => b.profile_id !== pid);
+    }
+    renderCwGovernanceCard();
+    refreshCwGovernancePreviewNow();
+    return;
+  }
+  const sel = e.target.closest('[data-cw-gov-mode]');
+  if (sel) {
+    const pid = sel.getAttribute('data-cw-gov-mode');
+    const row = state.cwGovBindings.find(b => b.profile_id === pid);
+    if (row) {
+      row.version_mode = sel.value === 'PINNED_REVISION' ? 'PINNED_REVISION' : 'FOLLOW_LATEST';
+      refreshCwGovernancePreviewNow();
+    }
+  }
+});
+document.getElementById('cw-gov-extra-charter')?.addEventListener('input', () => refreshCwGovernancePreview());
+document.getElementById('cw-gov-toggle-preview-btn')?.addEventListener('click', () => refreshCwGovernancePreviewNow());
+
+// Patch Workspace Governance Listeners
+document.getElementById('pw-gov-add-btn')?.addEventListener('click', () => {
+  const sel = document.getElementById('pw-gov-add-select');
+  const pid = sel?.value || '';
+  if (!pid) return;
+  const prof = (state.governanceProfiles || []).find(p => p.profile_id === pid);
+  if (!prof || state.pwGovBindings.some(b => b.profile_id === pid)) return;
+  state.pwGovBindings.push({
+    profile_id: prof.profile_id,
+    profile_slug: prof.slug,
+    profile_name: prof.name,
+    profile_enabled: Boolean(prof.enabled),
+    version_mode: 'FOLLOW_LATEST',
+    pinned_revision: null,
+    latest_revision: prof.revision,
+    effective_revision: prof.revision,
+    update_available: false,
+    enabled: true,
+    disabled_guard_rule_ids: [],
+    extra_charter_rules: [],
+    available_guard_rules: (prof.spec?.guard_rules || []).map(g => ({
+      rule_id: g.rule_id,
+      name: g.name,
+      enforcement: g.enforcement,
+      auto_run: g.auto_run,
+      file_globs: g.file_globs || [],
+      cwd_scope: g.cwd_scope || 'DATA_ROOT',
+    })),
+    sort_order: state.pwGovBindings.length,
+  });
+  renderPwGovernanceSection();
+});
+
+document.getElementById('pw-gov-bindings-list')?.addEventListener('click', e => {
+  const rm = e.target.closest('[data-pw-gov-remove]');
+  if (rm) {
+    const idx = Number(rm.getAttribute('data-pw-gov-remove'));
+    if (Number.isInteger(idx)) {
+      state.pwGovBindings.splice(idx, 1);
+      renderPwGovernanceSection();
+    }
+    return;
+  }
+  const upg = e.target.closest('[data-pw-gov-upgrade]');
+  if (upg) {
+    const idx = Number(upg.getAttribute('data-pw-gov-upgrade'));
+    const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+    if (row) {
+      row.pinned_revision = row.latest_revision;
+      row.effective_revision = row.latest_revision;
+      row.update_available = false;
+      renderPwGovernanceSection();
+    }
+  }
+});
+
+document.getElementById('pw-gov-bindings-list')?.addEventListener('change', e => {
+  const modeSel = e.target.closest('[data-pw-gov-mode]');
+  if (modeSel) {
+    const idx = Number(modeSel.getAttribute('data-pw-gov-mode'));
+    const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+    if (row) {
+      row.version_mode = modeSel.value === 'PINNED_REVISION' ? 'PINNED_REVISION' : 'FOLLOW_LATEST';
+      if (row.version_mode === 'PINNED_REVISION' && !row.pinned_revision) {
+        row.pinned_revision = row.effective_revision || row.latest_revision || 1;
+      }
+      renderPwGovernanceSection();
+    }
+    return;
+  }
+  const disChk = e.target.closest('[data-pw-gov-disable-rule]');
+  if (disChk) {
+    const idx = Number(disChk.getAttribute('data-pw-gov-disable-rule'));
+    const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+    if (row) {
+      const ruleId = disChk.value;
+      if (disChk.checked) {
+        if (!row.disabled_guard_rule_ids.includes(ruleId)) row.disabled_guard_rule_ids.push(ruleId);
+      } else {
+        row.disabled_guard_rule_ids = row.disabled_guard_rule_ids.filter(x => x !== ruleId);
+      }
+    }
+  }
+});
+
+document.getElementById('pw-gov-bindings-list')?.addEventListener('input', e => {
+  const extraEl = e.target.closest('[data-pw-gov-extra]');
+  if (!extraEl) return;
+  const idx = Number(extraEl.getAttribute('data-pw-gov-extra'));
+  const row = Number.isInteger(idx) ? state.pwGovBindings[idx] : null;
+  if (row) row.extra_charter_rules = parseGovLines(extraEl.value);
+});
+
+// Promote Lesson Modal Listeners
+document.getElementById('gpm-section-select')?.addEventListener('change', () => {
+  syncGovPromoteSectionInputs();
+  invalidateGovPromotePreview();
+});
+['gpm-profile-select', 'gpm-text-rule', 'gpm-guard-id', 'gpm-guard-name', 'gpm-guard-globs', 'gpm-guard-cwd', 'gpm-guard-enf', 'gpm-guard-cmd'].forEach(id => {
+  document.getElementById(id)?.addEventListener('input', () => invalidateGovPromotePreview());
+  document.getElementById(id)?.addEventListener('change', () => invalidateGovPromotePreview());
+});
+
+document.getElementById('gpm-preview-btn')?.addEventListener('click', async () => {
+  const { profileId, payload } = buildGovPromotePayload(true);
+  if (!profileId) {
+    toast('请选择目标共享工程规程', true);
+    return;
+  }
+  if (payload.section === 'guard_rules' && (!payload.guard_rule?.rule_id || !payload.guard_rule?.command)) {
+    toast('请填写 Guard Rule ID 与执行命令', true);
+    return;
+  }
+  if (payload.section !== 'guard_rules' && !payload.text_rule) {
+    toast('请填写要沉淀的规则内容', true);
+    return;
+  }
+  try {
+    const res = await callGovApi('promoteGovernanceLesson', profileId, payload);
+    state.govPromoteState.preview = res;
+    const resEl = document.getElementById('gpm-preview-result');
+    const applyBtn = document.getElementById('gpm-apply-btn');
+    const affected = Array.isArray(res?.affected_workspaces) ? res.affected_workspaces : [];
+    const autoList = affected.filter(a => a.will_auto_sync).map(a => a.workspace_name || a.workspace_id);
+    if (resEl) {
+      resEl.classList.remove('hidden');
+      resEl.innerHTML = res?.duplicate
+        ? '<div class="font-bold text-amber-800">检测到重复条款：目标规程中已存在相同内容，无需重复写入。</div>'
+        : `<div class="font-bold text-indigo-900">预览通过：将升级至 rev.${esc(res?.next_revision ?? '--')}（影响 ${affected.length} 个工作区，其中 ${autoList.length} 个将自动热同步）</div>${autoList.length ? `<div class="text-slate-600">自动热同步列表：${esc(autoList.join('、'))}</div>` : ''}`;
+    }
+    if (applyBtn) applyBtn.disabled = Boolean(res?.duplicate);
+  } catch (err) {
+    toast(`Dry-Run 预览失败: ${err.message}`, true);
+  }
+});
+
+document.getElementById('gov-promote-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (state.govPromoteState.submitting || !state.govPromoteState.preview || state.govPromoteState.preview.duplicate) {
+    toast('请先执行 Dry-Run 影响预览并确认无重复条款', true);
+    return;
+  }
+  const { profileId, payload } = buildGovPromotePayload(false);
+  state.govPromoteState.submitting = true;
+  try {
+    const res = await callGovApi('promoteGovernanceLesson', profileId, payload);
+    closeModal('gov-promote-modal');
+    toast(`已沉淀至规程 rev.${res?.next_revision ?? '--'}（热同步 ${(res?.synced_workspaces || []).length} 个工作区）`);
+    await refreshData();
+  } catch (err) {
+    toast(`沉淀写入失败: ${err.message}`, true);
+  } finally {
+    state.govPromoteState.submitting = false;
   }
 });

@@ -6,19 +6,21 @@ use crate::{
     },
     acp_profiles::{AgentProfileConfig, AgentProfileRegistry, detect_agy_settings_default_model},
     git_workspace::{CheckpointPushOutput, GitWorkspaceService},
+    guard_runner::{GuardExecutionContext, run_governance_guards},
     ipc_sidecar::IpcSidecarServer,
     messages::{
         AgentProfilesSnapshotMsg, AgentTriageRunMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg,
         WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
         WorkspaceInputMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
-        WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
-        WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
-        WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, reply_result,
+        WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg,
+        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg,
+        WorkspaceSyncFilesMsg, WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
     runtime_resources::{
-        RedactorStreamState, SecretRedactor, materialize_runtime_resources,
-        wipe_legacy_workspace_runtime_resources, wipe_runtime_resources,
+        RedactorStreamState, SecretRedactor, materialize_governance_profiles,
+        materialize_runtime_resources, wipe_legacy_workspace_runtime_resources,
+        wipe_runtime_resources,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -39,24 +41,27 @@ use taskflow_proto::{
     ActiveExecutionContext, AgentProfileInfo, AgentTriageRequest, AgentTriageResponse,
     AgentWorkspaceActionResponse, CommitReason, CommitWorkspaceStateRequest, ConsoleStreamEvent,
     DataRepoAnchor, DataRepoRole, DataRepoRuntimeState, DataRepoSyncPolicy, DataStoreLayoutMode,
-    ExecutionDriverMode, FeatureContextEntry, HostedSessionSummary, HostedWorkspaceReport,
-    HostedWorkspaceSnapshot, InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage,
-    IpcOutboundMessage, OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
-    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
-    RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest,
-    SealedDataRepoRef, SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
-    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    TaskItem, TaskItemStatus, TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord,
-    WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
-    WorkspaceRuntimeStateFile, WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
+    EffectiveGovernancePolicy, ExecutionDriverMode, FeatureContextEntry, GuardRunEvidence,
+    HostedSessionSummary, HostedWorkspaceReport, HostedWorkspaceSnapshot, InteractionPromptKind,
+    InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage, OutputChunk,
+    OutputStreamChannel, PendingInteraction, ProcessDataAnchor, ProcessDataStoreConfig,
+    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
+    RefreshDataRepoResponse, ReportWorkspaceStatusRequest, ReviewSeverityCounts,
+    RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, SealedDataRepoRef, SessionMode,
+    SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest, SyncDataRepoConfigRequest,
+    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
+    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus,
+    TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord, WorkTask, WorkspaceAction,
+    WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
+    WorkspaceStatus, filter_p2_info_open_items, sanitize_git_url_for_display,
+    sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
-        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_SYNC_RESOURCES,
-        AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
+        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
@@ -516,6 +521,8 @@ pub struct HostedWorkspaceRuntime {
     pub retention_policy: WorkspaceRetentionPolicy,
     pub context_manifest: WorkspaceContextManifest,
     pub metadata_version: i64,
+    pub governance_policy_revision: i64,
+    pub effective_governance_policy: Option<EffectiveGovernancePolicy>,
     pub pending_goal_anchor_refresh: bool,
     pub reanchor_generation: u64,
     session_anchor_cursors: HashMap<String, SessionAnchorCursor>,
@@ -753,6 +760,13 @@ impl HostedWorkspaceRuntime {
             local_resource_digest: self.synced_resource_digest.clone(),
             runtime_seq: self.runtime_seq,
             metadata_version: Some(self.metadata_version),
+            governance_policy_revision: (self.governance_policy_revision > 0
+                || self.effective_governance_policy.is_some())
+            .then_some(self.governance_policy_revision),
+            governance_policy_hash: self
+                .effective_governance_policy
+                .as_ref()
+                .map(|p| p.compiled_hash.clone()),
         }
     }
 
@@ -778,6 +792,8 @@ impl HostedWorkspaceRuntime {
             runtime_seq: self.runtime_seq,
             context_manifest: Some(self.context_manifest.clone()),
             metadata_version: Some(self.metadata_version),
+            governance_policy_revision: Some(self.governance_policy_revision),
+            effective_governance_policy: self.effective_governance_policy.clone(),
             status: self.status,
             saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         }
@@ -985,7 +1001,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1214, target.clone(), AGENT_TRIAGE_RUN),
                 SubscriptionSpec::new(1215, target.clone(), AGENT_WORKSPACE_DATA_REFRESH),
                 SubscriptionSpec::new(1216, target.clone(), AGENT_WORKSPACE_DATA_CONFIG_SYNC),
-                SubscriptionSpec::new(1217, target, AGENT_WORKSPACE_METADATA_SYNC),
+                SubscriptionSpec::new(1217, target.clone(), AGENT_WORKSPACE_METADATA_SYNC),
+                SubscriptionSpec::new(1218, target, AGENT_WORKSPACE_RUN_GUARDS),
             ],
         }))
     }
@@ -1318,6 +1335,12 @@ impl SerialHandler for SessionSupervisorHandler {
                 .await;
                 reply_result(res)
             }
+            AGENT_WORKSPACE_RUN_GUARDS => {
+                let msg = message.payload::<WorkspaceRunGuardsMsg>()?;
+                let res =
+                    handle_run_workspace_guards(&self.workspaces, &git_lease, &msg.0).await;
+                reply_result(res)
+            }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
                 let msg = message.payload::<WorkspaceSyncResourcesMsg>()?;
                 let res =
@@ -1390,6 +1413,16 @@ async fn activate_workspace_session(
     } else {
         None
     };
+    if let Err(err) = materialize_governance_profiles(
+        &tmp_dir,
+        req.runtime_spec.effective_governance_policy.as_ref(),
+    ) {
+        tracing::warn!(
+            workspace_id = %req.workspace_id,
+            error = %err,
+            "failed materializing governance profiles during activate"
+        );
+    }
 
     let mut active_data_dir: Option<PathBuf> = None;
     let mut data_repo_branch: Option<String> = None;
@@ -1461,6 +1494,8 @@ async fn activate_workspace_session(
             .clone()
             .unwrap_or_default(),
         metadata_version: req.runtime_spec.metadata_version.max(1),
+        governance_policy_revision: req.runtime_spec.governance_policy_revision.max(0),
+        effective_governance_policy: req.runtime_spec.effective_governance_policy.clone(),
         pending_goal_anchor_refresh: false,
         reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
@@ -1790,6 +1825,7 @@ async fn handle_sync_workspace_resources(
             .with_orchestrator_token(orch_tok_for_redact.as_deref()),
     );
     let rule_count = eff_redactor.rule_count();
+    let gov_policy_to_rematerialize: Option<EffectiveGovernancePolicy>;
     let stale_sessions: Vec<PersistentAcpSession> = {
         let mut g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
@@ -1798,6 +1834,7 @@ async fn handle_sync_workspace_resources(
                 req.workspace_id
             )));
         }
+        gov_policy_to_rematerialize = g.effective_governance_policy.clone();
         g.resource_env_vars = mat.env_vars;
         g.synced_resource_digest = mat.synced_digest.clone();
         if g.active_run.is_some() || g.active_acp_turn.is_some() {
@@ -1824,6 +1861,9 @@ async fn handle_sync_workspace_resources(
     };
     for sess in stale_sessions {
         sess.client.terminate().await;
+    }
+    if gov_policy_to_rematerialize.is_some() {
+        let _ = materialize_governance_profiles(&tmp_dir, gov_policy_to_rematerialize.as_ref());
     }
 
     Ok(SyncWorkspaceResourcesResponse {
@@ -2332,7 +2372,14 @@ async fn handle_sync_workspace_metadata(
         None
     };
 
-    let (epoch, instance_token, goal_changed, can_idle_checkpoint, pruned_delivery_count) = {
+    let (
+        epoch,
+        instance_token,
+        goal_changed,
+        can_idle_checkpoint,
+        pruned_delivery_count,
+        gov_sync_target,
+    ) = {
         let mut g = rt.lock().await;
         if g.fenced {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -2371,8 +2418,19 @@ async fn handle_sync_workspace_metadata(
                 || v.charter_notes != g.context_manifest.charter_notes
                 || v.pinned_t2_notes != g.context_manifest.pinned_t2_notes
         });
+        let gov_rev_advanced = req.governance_policy_revision > g.governance_policy_revision;
+        let gov_policy_changed = if req.clear_governance_policy {
+            g.effective_governance_policy.is_some()
+        } else if let Some(ref next_gov) = req.effective_governance_policy {
+            g.effective_governance_policy
+                .as_ref()
+                .is_none_or(|cur| cur.compiled_hash != next_gov.compiled_hash)
+        } else {
+            false
+        };
+        let governance_changed = gov_rev_advanced || gov_policy_changed;
         let any_field_changed =
-            name_changed || goal_field_changed || retention_changed || manifest_changed;
+            name_changed || goal_field_changed || retention_changed || manifest_changed || governance_changed;
         let force_ops_requested = req.force_reanchor
             || req.rebuild_t2_memory
             || !req.prune_recent_delivery_keys.is_empty();
@@ -2384,6 +2442,7 @@ async fn handle_sync_workspace_metadata(
             )));
         }
         if req.metadata_version > 0
+            && !governance_changed
             && (req.metadata_version < g.metadata_version
                 || (req.metadata_version == g.metadata_version
                     && !any_field_changed
@@ -2411,7 +2470,7 @@ async fn handle_sync_workspace_metadata(
             });
         }
 
-        let changed_goal = goal_field_changed || tier0_changed;
+        let changed_goal = goal_field_changed || tier0_changed || gov_policy_changed;
         if let Some(ref name) = req.name {
             g.name = name.clone();
         }
@@ -2423,6 +2482,14 @@ async fn handle_sync_workspace_metadata(
         }
         if let Some(ref manifest) = req.context_manifest {
             g.context_manifest = manifest.clone();
+        }
+        if req.governance_policy_revision > g.governance_policy_revision {
+            g.governance_policy_revision = req.governance_policy_revision;
+        }
+        if req.clear_governance_policy {
+            g.effective_governance_policy = None;
+        } else if let Some(ref next_gov) = req.effective_governance_policy {
+            g.effective_governance_policy = Some(next_gov.clone());
         }
         if req.metadata_version > g.metadata_version {
             g.metadata_version = req.metadata_version;
@@ -2460,14 +2527,27 @@ async fn handle_sync_workspace_metadata(
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
             && !g.is_busy_for_new_execution()
             && !g.git_repo_url.trim().is_empty();
+        let gov_sync = governance_changed
+            .then(|| (g.tmp_dir.clone(), g.effective_governance_policy.clone()));
         (
             g.epoch,
             g.instance_token.clone(),
             changed_goal,
             can_ckpt,
             pruned_count,
+            gov_sync,
         )
     };
+
+    if let Some((gov_tmp_dir, gov_policy_opt)) = gov_sync_target
+        && let Err(err) = materialize_governance_profiles(&gov_tmp_dir, gov_policy_opt.as_ref())
+    {
+        tracing::warn!(
+            workspace_id = %req.workspace_id,
+            error = %err,
+            "failed materializing governance profiles on metadata sync"
+        );
+    }
 
     // Never bare-write `.taskflow/context.json`; persist runtime state only and rely on
     // `checkpoint_push_with_token_refresh` when IDLE so BuiltinGit never reverts edits.
@@ -2509,6 +2589,105 @@ async fn handle_sync_workspace_metadata(
         reanchor_scheduled: goal_changed || req.force_reanchor,
         pruned_delivery_count,
         synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    })
+}
+
+async fn handle_run_workspace_guards(
+    workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
+    req: &RunWorkspaceGuardsRequest,
+) -> TaskFlowResult<RunWorkspaceGuardsResponse> {
+    let rt = {
+        let map = workspaces.read().await;
+        map.get(&req.workspace_id).cloned().ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "workspace {} is not hosted on this node",
+                req.workspace_id
+            ))
+        })?
+    };
+
+    let (ws_dir, data_dir, pds, policy_opt, policy_rev, redactor) = {
+        let g = rt.lock().await;
+        let policy = req
+            .effective_governance_policy
+            .clone()
+            .or_else(|| g.effective_governance_policy.clone());
+        let rev = policy
+            .as_ref()
+            .map(|p| p.policy_revision)
+            .unwrap_or(g.governance_policy_revision);
+        (
+            g.workspace_dir.clone(),
+            g.active_data_dir.clone(),
+            g.process_data_store.clone(),
+            policy,
+            rev,
+            g.ring.lock().unwrap().redactor(),
+        )
+    };
+
+    let Some(ref gov_policy) = policy_opt else {
+        return Ok(RunWorkspaceGuardsResponse {
+            workspace_id: req.workspace_id.clone(),
+            policy_revision: policy_rev,
+            changed_files: Vec::new(),
+            guard_runs: Vec::new(),
+            total_duration_ms: 0,
+        });
+    };
+
+    let started = std::time::Instant::now();
+    let empty_heads = HashMap::new();
+    let (ws_changed, data_changed) = git_lease
+        .list_changed_files_for_guards(
+            &ws_dir,
+            data_dir.as_deref(),
+            pds.as_ref(),
+            None,
+            None,
+            &empty_heads,
+        )
+        .await;
+
+    let mut changed_set = std::collections::BTreeSet::new();
+    for p in &ws_changed {
+        changed_set.insert(p.clone());
+    }
+    for (repo_opt, p) in &data_changed {
+        if let Some(rid) = repo_opt {
+            changed_set.insert(format!("{rid}:{p}"));
+        } else {
+            changed_set.insert(p.clone());
+        }
+    }
+    let changed_files: Vec<String> = changed_set.into_iter().collect();
+
+    let filter_ids = (!req.rule_ids.is_empty()).then_some(req.rule_ids.as_slice());
+    let guard_runs = run_governance_guards(GuardExecutionContext {
+        policy: gov_policy,
+        workspace_dir: &ws_dir,
+        data_dir: data_dir.as_deref(),
+        process_data_store: pds.as_ref(),
+        ws_changed_files: &ws_changed,
+        data_changed_files: &data_changed,
+        secret_redactor: &redactor,
+        filter_rule_ids: filter_ids,
+        manual_run: true,
+    })
+    .await;
+
+    let total_duration_ms = started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+
+    Ok(RunWorkspaceGuardsResponse {
+        workspace_id: req.workspace_id.clone(),
+        policy_revision: policy_rev,
+        changed_files,
+        guard_runs,
+        total_duration_ms,
     })
 }
 
@@ -3330,6 +3509,54 @@ async fn spawn_item_into_runtime(
             item_status = ?item_status,
             "workspace item process exited"
         );
+
+        let git_handle_for_pty = git_handle.clone();
+        let (ws_dir_pty_snap, data_dir_pty_snap, pds_pty_snap, gov_pty_snap, redactor_pty_snap) = {
+            let g = rt_clone.lock().await;
+            (
+                g.workspace_dir.clone(),
+                g.active_data_dir.clone(),
+                g.process_data_store.clone(),
+                g.effective_governance_policy.clone(),
+                g.ring.lock().unwrap().redactor(),
+            )
+        };
+        if ok_exit
+            && let Some(ref gov_pol) = gov_pty_snap
+            && gov_pol.guard_rules.iter().any(|r| r.auto_run)
+            && let Ok(git_lease_pty) = git_handle_for_pty.acquire()
+        {
+            let empty_heads = HashMap::new();
+            let (ws_changed, data_changed) = git_lease_pty
+                .list_changed_files_for_guards(
+                    &ws_dir_pty_snap,
+                    data_dir_pty_snap.as_deref(),
+                    pds_pty_snap.as_ref(),
+                    None,
+                    None,
+                    &empty_heads,
+                )
+                .await;
+            let pty_guard_runs = run_governance_guards(GuardExecutionContext {
+                policy: gov_pol,
+                workspace_dir: &ws_dir_pty_snap,
+                data_dir: data_dir_pty_snap.as_deref(),
+                process_data_store: pds_pty_snap.as_ref(),
+                ws_changed_files: &ws_changed,
+                data_changed_files: &data_changed,
+                secret_redactor: &redactor_pty_snap,
+                filter_rule_ids: None,
+                manual_run: false,
+            })
+            .await;
+            if !pty_guard_runs.is_empty() {
+                let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert("guard_runs".to_string(), json!(pty_guard_runs));
+                }
+                outcome_val = Some(doc);
+            }
+        }
 
         let (ckpt_lock, end_runtime_seq, outcome_commit_guard) = {
             let mut g = rt_clone.lock().await;
@@ -5793,6 +6020,8 @@ async fn recover_workspace_after_restart(
     let mut recovered_retention_policy: Option<WorkspaceRetentionPolicy> = None;
     let mut recovered_context_manifest: Option<WorkspaceContextManifest> = None;
     let mut recovered_metadata_version: Option<i64> = None;
+    let mut recovered_gov_rev: Option<i64> = None;
+    let mut recovered_gov_policy: Option<EffectiveGovernancePolicy> = None;
     let tmp_dir = git_lease.workspace_tmp_dir(&rec.workspace_id);
 
     match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
@@ -5858,6 +6087,8 @@ async fn recover_workspace_after_restart(
             recovered_retention_policy = ctx_resp.retention_policy;
             recovered_context_manifest = ctx_resp.context_manifest;
             recovered_metadata_version = Some(ctx_resp.metadata_version);
+            recovered_gov_rev = Some(ctx_resp.governance_policy_revision);
+            recovered_gov_policy = ctx_resp.effective_governance_policy;
         }
         RecoveryContextFetch::Unreachable => {}
     }
@@ -6078,6 +6309,17 @@ async fn recover_workspace_after_restart(
         Arc::new(base_redactor.with_orchestrator_token(recovered_orchestrator_token.as_deref()));
     ring.lock().unwrap().set_redactor(rec_redactor.clone());
     git_lease.set_workspace_redactor(&rec.workspace_id, rec.epoch, rec_redactor);
+    let eff_rec_gov_policy = if confirmed_by_control {
+        recovered_gov_policy
+    } else {
+        rec.effective_governance_policy.clone()
+    };
+    let eff_rec_gov_rev = if confirmed_by_control {
+        recovered_gov_rev.unwrap_or(0).max(0)
+    } else {
+        rec.governance_policy_revision.unwrap_or(0).max(0)
+    };
+    let _ = materialize_governance_profiles(&tmp_dir, eff_rec_gov_policy.as_ref());
 
     let recovered_seq_seed = if confirmed_by_control {
         recovered_runtime_seq.max(rec.runtime_seq).saturating_add(1)
@@ -6112,6 +6354,8 @@ async fn recover_workspace_after_restart(
             // Force catch-up /metadata/sync on first heartbeat once Control reconnects.
             0
         },
+        governance_policy_revision: eff_rec_gov_rev,
+        effective_governance_policy: eff_rec_gov_policy,
         pending_goal_anchor_refresh: false,
         reanchor_generation: 0,
         session_anchor_cursors: HashMap::new(),
@@ -6239,6 +6483,7 @@ async fn recover_workspace_after_restart(
                 progress_pct: 0,
                 structured_outcome: None,
                 turn_harvest: None,
+                guard_runs: Vec::new(),
                 last_error: None,
                 started_at: Some(now.clone()),
                 updated_at: now,
@@ -6443,6 +6688,11 @@ async fn post_workspace_state_commit(
         config.control_url.trim_end_matches('/'),
         workspace_id
     );
+    let guard_runs: Vec<GuardRunEvidence> = structured_outcome
+        .as_ref()
+        .and_then(|v| v.get("guard_runs"))
+        .and_then(|gv| serde_json::from_value::<Vec<GuardRunEvidence>>(gv.clone()).ok())
+        .unwrap_or_default();
     let body = CommitWorkspaceStateRequest {
         epoch,
         context_revision,
@@ -6459,6 +6709,7 @@ async fn post_workspace_state_commit(
         item_status,
         item_progress_pct,
         structured_outcome,
+        guard_runs,
         item_error,
         data_repo_branch,
         data_repo_commit_sha,
@@ -6898,9 +7149,11 @@ fn compute_t0_fingerprint(
         common_goal,
         metadata_version,
         None,
+        None,
     )
 }
 
+#[allow(dead_code)]
 fn compute_t0_fingerprint_for_manifest(
     workspace_dir: &Path,
     manifest: &WorkspaceContextManifest,
@@ -6913,6 +7166,24 @@ fn compute_t0_fingerprint_for_manifest(
         common_goal,
         metadata_version,
         Some(manifest),
+        None,
+    )
+}
+
+fn compute_t0_fingerprint_for_manifest_with_gov(
+    workspace_dir: &Path,
+    manifest: &WorkspaceContextManifest,
+    common_goal: &str,
+    metadata_version: i64,
+    gov_hash: Option<&str>,
+) -> String {
+    compute_t0_fingerprint_parts(
+        workspace_dir,
+        &manifest.tier0_charter_files,
+        common_goal,
+        metadata_version,
+        Some(manifest),
+        gov_hash,
     )
 }
 
@@ -6922,6 +7193,7 @@ fn compute_t0_fingerprint_parts(
     common_goal: &str,
     metadata_version: i64,
     manifest_extra: Option<&WorkspaceContextManifest>,
+    gov_hash: Option<&str>,
 ) -> String {
     let mut h = Sha256::new();
     h.update(common_goal.as_bytes());
@@ -6941,6 +7213,11 @@ fn compute_t0_fingerprint_parts(
             h.update(note.trim().as_bytes());
             h.update(b"\n");
         }
+    }
+    if let Some(hash) = gov_hash.map(str::trim).filter(|s| !s.is_empty()) {
+        h.update(b"gov:");
+        h.update(hash.as_bytes());
+        h.update(b"\n");
     }
     let canon_root = std::fs::canonicalize(workspace_dir).ok();
     for rel in tier0_files.iter().take(32) {
@@ -7324,6 +7601,7 @@ struct GoalAnchorInput<'a> {
     shared_facts: &'a Value,
     inherited_feature_keys: &'a [String],
     is_multi_repo: bool,
+    effective_governance_policy: Option<&'a EffectiveGovernancePolicy>,
 }
 
 fn extract_focus_repos_from_brief(brief_body: &str) -> Vec<String> {
@@ -7388,30 +7666,48 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
 fn compose_budgeted_goal_anchor_with_meta(
     inp: &GoalAnchorInput<'_>,
 ) -> (String, Vec<String>, bool) {
-    const TOTAL_BUDGET: usize = 1600;
+    let total_budget: usize = if inp.effective_governance_policy.is_some() {
+        taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDGET
+    } else {
+        taskflow_proto::GOVERNANCE_DEFAULT_ANCHOR_BUDGET
+    };
     const MIN_T0_FLOOR: usize = 400;
     const MIN_T2_RESERVED: usize = 160;
 
+    let t0_policy_line = inp
+        .effective_governance_policy
+        .map(|p| clip_chars_budget(&p.t0_compiled_anchor, taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS))
+        .filter(|s| !s.is_empty());
+
     let header = "[TaskFlow Goal & Contract Anchor]";
+    let stop_hint = if inp.effective_governance_policy.is_some() {
+        ", review_verdict: LGTM|NEEDS_FIX|BLOCKED, severity_counts: {p0,p1,p2}"
+    } else {
+        ""
+    };
     let footer = if inp.is_multi_repo {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — gaps only, not user approval).",
             inp.task_id
         )
     } else {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — gaps only, not user approval).",
             inp.task_id
         )
     };
-    let fixed_overhead = header.chars().count() + footer.chars().count() + 4;
+    let t0_policy_overhead = t0_policy_line
+        .as_ref()
+        .map(|s| s.chars().count() + 1)
+        .unwrap_or(0);
+    let fixed_overhead = header.chars().count() + footer.chars().count() + 4 + t0_policy_overhead;
 
     let tw = inp.manifest.tier_weights;
     let is_default_weights = tw == taskflow_proto::ContextTierWeights::default();
     let (t0_budget, _t1_cap_budget, t2_budget) = if is_default_weights {
         (500usize, 750usize, 350usize)
     } else {
-        let content_budget = TOTAL_BUDGET
+        let content_budget = total_budget
             .saturating_sub(fixed_overhead)
             .max(MIN_T0_FLOOR + 200 + MIN_T2_RESERVED);
         let sum_w = (u32::from(tw.t0) + u32::from(tw.t1) + u32::from(tw.t2)).max(1);
@@ -7517,10 +7813,21 @@ fn compose_budgeted_goal_anchor_with_meta(
             .collect::<Vec<_>>()
             .join("; ")
     };
-    let guards: Vec<String> = matched
+    let mut guards: Vec<String> = matched
         .iter()
         .flat_map(|f| f.test_commands.iter().take(2).cloned())
         .collect();
+    if let Some(gov) = inp.effective_governance_policy {
+        let auto_rule_ids: Vec<&str> = gov
+            .guard_rules
+            .iter()
+            .filter(|r| r.auto_run)
+            .map(|r| r.rule_id.as_str())
+            .collect();
+        if !auto_rule_ids.is_empty() {
+            guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
+        }
+    }
     let guard_desc = if guards.is_empty() {
         "-".to_string()
     } else {
@@ -7591,10 +7898,14 @@ fn compose_budgeted_goal_anchor_with_meta(
         )
     };
 
-    // Fixed non-trimmable budget: header + T0 + footer + newlines.
-    let fixed_len =
-        header.chars().count() + 1 + t0_line.chars().count() + 1 + footer.chars().count();
-    let mut avail = TOTAL_BUDGET.saturating_sub(fixed_len);
+    // Fixed non-trimmable budget: header + T0 (+ optional T0 Policy) + footer + newlines.
+    let fixed_len = header.chars().count()
+        + 1
+        + t0_line.chars().count()
+        + t0_policy_overhead
+        + 1
+        + footer.chars().count();
+    let mut avail = total_budget.saturating_sub(fixed_len);
 
     // Priority order when fitting remaining slots: T1 first, then reserve configured T2 budget (MIN_T2_RESERVED floor).
     let desired_t2 = if is_default_weights {
@@ -7610,6 +7921,9 @@ fn compose_budgeted_goal_anchor_with_meta(
         0
     };
     let mut lines = vec![header.to_string(), t0_line];
+    if let Some(policy_line) = t0_policy_line {
+        lines.push(policy_line);
+    }
     if avail > 20 && !t1_line.is_empty() {
         let t1_budget = avail.saturating_sub(
             1 + if avail > t2_reserve + 80 {
@@ -9258,6 +9572,29 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         _ => {}
     }
 
+    let review_verdict = map.get("review_verdict").and_then(Value::as_str).and_then(|s| {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "LGTM" => Some("LGTM".to_string()),
+            "NEEDS_FIX" => Some("NEEDS_FIX".to_string()),
+            "BLOCKED" => Some("BLOCKED".to_string()),
+            _ => None,
+        }
+    });
+    let severity_counts = map.get("severity_counts").and_then(Value::as_object).map(|obj| {
+        let get_u32 = |k: &str| -> u32 {
+            obj.get(k)
+                .or_else(|| obj.get(&k.to_ascii_uppercase()))
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u32::MAX as u64) as u32)
+                .unwrap_or(0)
+        };
+        ReviewSeverityCounts {
+            p0: get_u32("p0"),
+            p1: get_u32("p1"),
+            p2: get_u32("p2"),
+        }
+    });
+
     Some(TurnHarvestRecord {
         scope,
         goal_alignment,
@@ -9266,6 +9603,8 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         verification,
         open_items,
         source_kind: String::new(),
+        review_verdict,
+        severity_counts,
     })
 }
 
@@ -9405,6 +9744,8 @@ fn extract_turn_harvest(
         verification: Vec::new(),
         open_items: Vec::new(),
         source_kind: "FINAL_SEGMENT".to_string(),
+        review_verdict: None,
+        severity_counts: None,
     }
 }
 
@@ -10559,6 +10900,7 @@ async fn launch_acp_turn(
                 active_data_dir_snap,
                 cached_data_head_snap,
                 effective_turn_index,
+                gov_policy_snap,
             ) = {
                 let g = rt.lock().await;
                 let eff_idx = g
@@ -10580,6 +10922,7 @@ async fn launch_acp_turn(
                     g.active_data_dir.clone(),
                     g.data_repo_head_sha.clone(),
                     eff_idx,
+                    g.effective_governance_policy.clone(),
                 )
             };
             let (writable_repo_ids_snap, single_root_readonly_snap) =
@@ -10605,42 +10948,46 @@ async fn launch_acp_turn(
             let is_multi_repo_anchor = pds_snap_for_hint
                 .as_ref()
                 .is_some_and(|p| p.enabled && p.is_multi_repo());
-            let (pre_turn_data_head_sha_snap, pre_turn_repo_heads_snap) =
-                if let Some(ref ddir) = active_data_dir_snap
-                    && let Ok(git_lease) = git_handle.acquire()
-                {
-                    if let Some(ref pds) = pds_snap_for_hint
-                        && pds.enabled
-                        && pds.is_multi_repo()
-                    {
-                        let mut heads_map = BTreeMap::new();
-                        let mut primary_head = None;
-                        for (idx, repo) in pds.effective_repos().iter().enumerate() {
-                            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                                continue;
-                            }
-                            if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
-                                ddir,
-                                &repo.effective_mount_path(),
-                                &format!("pre_turn.repos[{idx}]"),
-                            ) && let Some(sha) = git_lease.read_head_sha(&sub_dir).await
-                            {
-                                if repo.role == DataRepoRole::Primary || primary_head.is_none() {
-                                    primary_head = Some(sha.clone());
+            let (pre_turn_ws_sha_snap, pre_turn_data_head_sha_snap, pre_turn_repo_heads_snap) =
+                if let Ok(git_lease) = git_handle.acquire() {
+                    let ws_sha = git_lease.read_head_sha(&workspace_dir).await;
+                    let (data_head, repo_heads) = if let Some(ref ddir) = active_data_dir_snap {
+                        if let Some(ref pds) = pds_snap_for_hint
+                            && pds.enabled
+                            && pds.is_multi_repo()
+                        {
+                            let mut heads_map = BTreeMap::new();
+                            let mut primary_head = None;
+                            for (idx, repo) in pds.effective_repos().iter().enumerate() {
+                                if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                                    continue;
                                 }
-                                heads_map.insert(repo.repo_id.clone(), sha);
+                                if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                                    ddir,
+                                    &repo.effective_mount_path(),
+                                    &format!("pre_turn.repos[{idx}]"),
+                                ) && let Some(sha) = git_lease.read_head_sha(&sub_dir).await
+                                {
+                                    if repo.role == DataRepoRole::Primary || primary_head.is_none() {
+                                        primary_head = Some(sha.clone());
+                                    }
+                                    heads_map.insert(repo.repo_id.clone(), sha);
+                                }
                             }
+                            (primary_head.or(cached_data_head_snap), heads_map)
+                        } else {
+                            let single = git_lease
+                                .read_head_sha(ddir)
+                                .await
+                                .or(cached_data_head_snap);
+                            (single, BTreeMap::new())
                         }
-                        (primary_head.or(cached_data_head_snap), heads_map)
                     } else {
-                        let single = git_lease
-                            .read_head_sha(ddir)
-                            .await
-                            .or(cached_data_head_snap);
-                        (single, BTreeMap::new())
-                    }
+                        (cached_data_head_snap, BTreeMap::new())
+                    };
+                    (ws_sha, data_head, repo_heads)
                 } else {
-                    (cached_data_head_snap, BTreeMap::new())
+                    (None, cached_data_head_snap, BTreeMap::new())
                 };
             let ws_dir_anchor = workspace_dir.clone();
             let sess_key_anchor = session_key.clone();
@@ -10648,13 +10995,17 @@ async fn launch_acp_turn(
             let item_id_anchor = item.item_id.clone();
             let item_name_anchor = item.name.clone();
             let prompt_anchor = prompt_text.clone();
+            let gov_policy_anchor = gov_policy_snap;
             let has_boot_anchor = bootstrap.is_some();
             let (goal_anchor_block, next_anchor_cursor) = tokio::task::spawn_blocking(move || {
-                let t0_fp = compute_t0_fingerprint_for_manifest(
+                let t0_fp = compute_t0_fingerprint_for_manifest_with_gov(
                     &ws_dir_anchor,
                     &manifest_snap,
                     &goal_snap,
                     meta_ver_snap,
+                    gov_policy_anchor
+                        .as_ref()
+                        .map(|p| p.compiled_hash.as_str()),
                 );
                 let can_inherit =
                     cursor_snap.last_anchored_item_id.as_deref() == Some(item_id_anchor.as_str())
@@ -10688,6 +11039,7 @@ async fn launch_acp_turn(
                             shared_facts: &shared_facts_snap,
                             inherited_feature_keys: &inherited_keys,
                             is_multi_repo: is_multi_repo_anchor,
+                            effective_governance_policy: gov_policy_anchor.as_ref(),
                         });
                     let (next_matched_keys, next_matched_turn) = if was_fresh_match {
                         (matched_keys, effective_turn_index)
@@ -11416,6 +11768,55 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
+            let acp_guard_runs: Vec<GuardRunEvidence> = if turn_res.is_ok()
+                && !session_key.starts_with("draft-")
+            {
+                let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
+                    let g = rt.lock().await;
+                    (
+                        g.workspace_dir.clone(),
+                        g.active_data_dir.clone(),
+                        g.process_data_store.clone(),
+                        g.effective_governance_policy.clone(),
+                        g.ring.lock().unwrap().redactor(),
+                    )
+                };
+                if let Some(ref gov_pol) = gov_snap
+                    && gov_pol.guard_rules.iter().any(|r| r.auto_run)
+                    && let Ok(git_lease_acp) = git_handle.acquire()
+                {
+                    let pre_repo_heads_map: HashMap<String, String> = pre_turn_repo_heads_snap
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let (ws_changed, data_changed) = git_lease_acp
+                        .list_changed_files_for_guards(
+                            &ws_snap,
+                            data_snap.as_deref(),
+                            pds_snap.as_ref(),
+                            pre_turn_ws_sha_snap.as_deref(),
+                            pre_turn_data_head_sha_snap.as_deref(),
+                            &pre_repo_heads_map,
+                        )
+                        .await;
+                    run_governance_guards(GuardExecutionContext {
+                        policy: gov_pol,
+                        workspace_dir: &ws_snap,
+                        data_dir: data_snap.as_deref(),
+                        process_data_store: pds_snap.as_ref(),
+                        ws_changed_files: &ws_changed,
+                        data_changed_files: &data_changed,
+                        secret_redactor: &redactor_snap,
+                        filter_rule_ids: None,
+                        manual_run: false,
+                    })
+                    .await
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             let (
                 turn_count,
                 stop_reason_done,
@@ -11504,7 +11905,7 @@ async fn launch_acp_turn(
                                     linked_draft_ids.push(did);
                                 }
                             }
-                            let harvest = extract_turn_harvest(
+                            let mut harvest = extract_turn_harvest(
                                 &text_ring.snapshot_segments(),
                                 &assistant_chunks,
                                 &redactor,
@@ -11512,6 +11913,14 @@ async fn launch_acp_turn(
                                 &item.item_id,
                                 &linked_draft_ids,
                                 &session_key,
+                            );
+                            let p2_as_info = g
+                                .effective_governance_policy
+                                .as_ref()
+                                .is_some_and(|p| p.review_policy.p2_as_info);
+                            harvest.open_items = filter_p2_info_open_items(
+                                harvest.open_items,
+                                p2_as_info,
                             );
                             let eff_tc = tc.max(turn_index).max(1);
                             let mut harvest_for_t2_check = harvest.clone();
@@ -11562,6 +11971,11 @@ async fn launch_acp_turn(
                                 "response_preview": harvest.summary,
                                 "turn_harvest": harvest,
                             });
+                            if !acp_guard_runs.is_empty()
+                                && let Some(obj) = outcome.as_object_mut()
+                            {
+                                obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
+                            }
                             if let Some(ref tid) = active_turn_id
                                 && let Some(obj) = outcome.as_object_mut()
                             {
@@ -14364,6 +14778,7 @@ while True:
             progress_pct: 0,
             structured_outcome: None,
             turn_harvest: None,
+            guard_runs: Vec::new(),
             last_error: None,
             started_at: None,
             updated_at: now,
@@ -14387,6 +14802,8 @@ while True:
             retention_policy: WorkspaceRetentionPolicy::ContextOnly,
             context_manifest: taskflow_proto::WorkspaceContextManifest::default(),
             metadata_version: 1,
+            governance_policy_revision: 0,
+            effective_governance_policy: None,
             pending_goal_anchor_refresh: false,
             reanchor_generation: 0,
             session_anchor_cursors: HashMap::new(),
@@ -18085,6 +18502,7 @@ while True:
             shared_facts: &huge_facts,
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(
             anchor_main.chars().count() <= 1600,
@@ -18116,6 +18534,7 @@ while True:
             shared_facts: &huge_facts,
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(anchor_sub.chars().count() <= 1600);
         assert!(anchor_sub.contains("[T0 Charter (Weight 100)]"));
@@ -18498,6 +18917,8 @@ while True:
             verification: vec!["Read files".into()],
             open_items: vec![],
             source_kind: "STRUCTURED_BLOCK".into(),
+            review_verdict: None,
+            severity_counts: None,
         };
         assert!(!super::is_substantive_t2_delivery(&qa_unchanged, None));
         assert!(!super::is_substantive_t2_delivery(
@@ -18710,6 +19131,7 @@ while True:
             shared_facts: &json!({}),
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(
             anchor_sub.contains("brief=subsessions/SUB-BRIEF1/BRIEF.md"),
@@ -18736,6 +19158,7 @@ while True:
             shared_facts: &json!({}),
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(
             anchor_draft.contains("preview-sandbox(artifacts/preview.md)"),
@@ -18898,6 +19321,7 @@ while True:
             shared_facts: &t2_facts,
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(anchor.chars().count() <= 1600);
         assert!(anchor.contains("gaps only, not user approval"));
@@ -19212,6 +19636,7 @@ while True:
                 shared_facts: &t2_facts,
                 inherited_feature_keys: &["console-ui".into()],
                 is_multi_repo: false,
+                effective_governance_policy: None,
             });
         assert!(!fresh_short);
         assert_eq!(matched_short, vec!["console-ui".to_string()]);
@@ -19236,6 +19661,7 @@ while True:
                 shared_facts: &t2_facts,
                 inherited_feature_keys: &["console-ui".into()],
                 is_multi_repo: false,
+                effective_governance_policy: None,
             });
         assert!(!fresh_long);
         assert!(matched_long.is_empty());
@@ -19255,6 +19681,7 @@ while True:
                 shared_facts: &t2_facts,
                 inherited_feature_keys: &["console-ui".into()],
                 is_multi_repo: false,
+                effective_governance_policy: None,
             });
         assert!(matched_sub.is_empty());
 
@@ -19555,6 +19982,7 @@ while True:
                 shared_facts: &facts_after,
                 inherited_feature_keys: &[],
                 is_multi_repo: false,
+                effective_governance_policy: None,
             });
         assert!(anchor.contains("[T0 Charter (Weight 100)]"));
         assert!(anchor.contains("Notes: Never bypass manual completion"));
@@ -19751,6 +20179,7 @@ while True:
                 shared_facts: &json!({"recent_deliveries": []}),
                 inherited_feature_keys: &[],
                 is_multi_repo: false,
+                effective_governance_policy: None,
             });
         assert!(def_anchor.contains("MUST keep drawer read-only"));
         assert_eq!(def_matched, vec!["active-lo"]);
@@ -19783,6 +20212,7 @@ while True:
                 shared_facts: &big_facts,
                 inherited_feature_keys: &[],
                 is_multi_repo: false,
+                effective_governance_policy: None,
             });
         let t2_line = hi_t2_anchor
             .lines()
@@ -19864,6 +20294,7 @@ while True:
             shared_facts: &facts_chrono,
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(anchor_def.chars().count() <= 1600);
         let t2_def = anchor_def
@@ -19901,6 +20332,7 @@ while True:
             shared_facts: &facts_chrono,
             inherited_feature_keys: &[],
             is_multi_repo: false,
+            effective_governance_policy: None,
         });
         assert!(anchor_sat.chars().count() <= 1600);
         let t2_sat = anchor_sat
@@ -20193,6 +20625,7 @@ while True:
                 shared_facts: &json!({}),
                 inherited_feature_keys: &[],
                 is_multi_repo: true,
+                effective_governance_policy: None,
             });
         assert!(
             anchor.contains("FocusRepos: [backend,shared-proto]"),
@@ -20202,5 +20635,149 @@ while True:
             anchor.contains("data_repo_commits{}"),
             "missing multi-repo harvest footer: {anchor}"
         );
+    }
+
+    #[test]
+    fn governance_anchor_expands_budget_to_1920_injects_t0_policy_and_preserves_t2_reserve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path();
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            charter_notes: vec!["Preserve UI invariants and three-dir isolation".into()],
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "gov".into(),
+                match_keywords: vec!["governance".into()],
+                spec_files: vec!["artifacts/design_v2.7.md".into()],
+                test_commands: vec!["cargo test -p taskflow-agent-mods --lib".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let facts = json!({
+            "recent_deliveries": [{
+                "task_id": "TSK-5390CFDF",
+                "summary": "Delivered prior milestone cleanly with full guard evidence and verification",
+                "open_items": []
+            }]
+        });
+        let gov_policy = taskflow_proto::EffectiveGovernancePolicy {
+            workspace_id: "WS-GOV-UNIT".to_string(),
+            policy_revision: 3,
+            compiled_hash: "hash-gov-v3".to_string(),
+            t0_compiled_anchor: "[T0 Policy] rev=3 profiles=[gov-rust-workspace@v3] | Charter: Never auto-complete dispatched drafts; always run cargo test before finish.".to_string(),
+            source_profiles: Vec::new(),
+            charter_rules: vec![
+                "Never auto-complete dispatched drafts".to_string(),
+                "Always run cargo test before finish".to_string(),
+            ],
+            preflight_checklist: vec!["Verify git cleanliness".to_string()],
+            review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+            guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                rule_id: "rust-clippy".to_string(),
+                name: "Rust Clippy".to_string(),
+                source_profile_id: "prof-1".to_string(),
+                source_profile_slug: "gov-rust-workspace".to_string(),
+                file_globs: vec!["**/*.rs".to_string()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRoot,
+                repo_selector: None,
+                command: "cargo clippy -- -D warnings".to_string(),
+                enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: Vec::new(),
+            }],
+            materializations: Vec::new(),
+        };
+
+        let anchor_unbound = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: &"Long project goal ".repeat(25),
+            manifest: &manifest,
+            task_id: "TSK-5390CFDF",
+            item_id: "ITM-1",
+            item_name: "Check governance anchor",
+            prompt_text: "Verify governance expansion",
+            workspace_dir: ws_dir,
+            shared_facts: &facts,
+            inherited_feature_keys: &[],
+            is_multi_repo: false,
+            effective_governance_policy: None,
+        });
+        assert!(anchor_unbound.chars().count() <= taskflow_proto::GOVERNANCE_DEFAULT_ANCHOR_BUDGET);
+        assert!(!anchor_unbound.contains("[T0 Policy]"));
+
+        let anchor_bound = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: &"Long project goal ".repeat(25),
+            manifest: &manifest,
+            task_id: "TSK-5390CFDF",
+            item_id: "ITM-1",
+            item_name: "Check governance anchor",
+            prompt_text: "Verify governance expansion",
+            workspace_dir: ws_dir,
+            shared_facts: &facts,
+            inherited_feature_keys: &[],
+            is_multi_repo: false,
+            effective_governance_policy: Some(&gov_policy),
+        });
+        assert!(anchor_bound.chars().count() <= taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDGET);
+        assert!(anchor_bound.contains("[T0 Policy]"));
+        assert!(anchor_bound.contains("AgentManagedGuards"));
+        let t2_line = anchor_bound
+            .lines()
+            .find(|l| l.starts_with("[T2 Memory"))
+            .expect("T2 memory must stay preserved with >= MIN_T2_RESERVED=160");
+        assert!(t2_line.contains("TSK-5390CFDF"));
+
+        let fp_none = super::compute_t0_fingerprint_for_manifest_with_gov(
+            ws_dir,
+            &manifest,
+            "Goal",
+            1,
+            None,
+        );
+        let fp_gov1 = super::compute_t0_fingerprint_for_manifest_with_gov(
+            ws_dir,
+            &manifest,
+            "Goal",
+            1,
+            Some("hash-gov-v3"),
+        );
+        let fp_gov2 = super::compute_t0_fingerprint_for_manifest_with_gov(
+            ws_dir,
+            &manifest,
+            "Goal",
+            1,
+            Some("hash-gov-v4"),
+        );
+        assert_ne!(fp_none, fp_gov1);
+        assert_ne!(fp_gov1, fp_gov2);
+    }
+
+    #[test]
+    fn harvest_parser_supports_review_verdict_severity_counts_and_p2_info_filter() {
+        let raw = r#"{
+  "scope": "TSK-5390CFDF",
+  "goal_alignment": "PASS",
+  "review_verdict": "LGTM",
+  "severity_counts": { "p0": 0, "p1": 0, "p2": 2 },
+  "summary": "All required checks passed.",
+  "deliverables": { "workspace_docs": [], "data_repo_commit": "abc1234", "release_tag": null },
+  "verification": ["cargo test passed"],
+  "open_items": [
+    "[P2] Optional cosmetic refactor later",
+    "[INFO] Advisory note",
+    "[P1] Real blocker if present"
+  ]
+}"#;
+        let parsed = super::parse_tolerant_turn_harvest(raw).expect("valid harvest JSON");
+        assert_eq!(parsed.review_verdict.as_deref(), Some("LGTM"));
+        assert_eq!(
+            parsed.severity_counts,
+            Some(taskflow_proto::ReviewSeverityCounts { p0: 0, p1: 0, p2: 2 })
+        );
+        let filtered = taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items.clone(), true);
+        assert_eq!(filtered, vec!["[P1] Real blocker if present".to_string()]);
+        let kept = taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items, false);
+        assert_eq!(kept.len(), 3);
     }
 }

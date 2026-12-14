@@ -2129,6 +2129,11 @@ async fn build_activate_workspace_request(
     let effective_scoped_tok =
         crate::resource_sync::resolve_external_git_token(lease, &ws.git_source, scoped_git_token)
             .await;
+    let effective_governance_policy = lease
+        .compile_effective_governance_policy(&ws.workspace_id)
+        .await
+        .ok()
+        .flatten();
     ActivateWorkspaceRequest {
         workspace_id: ws.workspace_id.clone(),
         new_epoch: ws.current_epoch,
@@ -2168,6 +2173,8 @@ async fn build_activate_workspace_request(
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws.workspace_id)),
             context_manifest: ws.context_manifest.clone(),
             metadata_version: ws.metadata_version,
+            governance_policy_revision: ws.governance_policy_revision,
+            effective_governance_policy,
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
@@ -2612,10 +2619,19 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         return false;
     }
 
+    let ws_opt = lease.get_workspace(workspace_id).await.ok();
+    let compiled_governance_policy = lease
+        .compile_effective_governance_policy(workspace_id)
+        .await
+        .ok()
+        .flatten();
+    let effective_review_policy = compiled_governance_policy
+        .as_ref()
+        .map(|p| p.review_policy.clone());
+
     let (common_goal, t0_charter_excerpt, diff_stat_summary) = if settings.mode
         == taskflow_proto::DraftTriageMode::LlmApi
     {
-        let ws_opt = lease.get_workspace(workspace_id).await.ok();
         let common_goal = ws_opt
             .as_ref()
             .map(|w| w.common_goal.clone())
@@ -2724,7 +2740,14 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         };
         (common_goal, t0_charter_excerpt, diff_stat_summary)
     } else {
-        (None, None, None)
+        (
+            ws_opt
+                .as_ref()
+                .map(|w| w.common_goal.clone())
+                .filter(|s| !s.trim().is_empty()),
+            None,
+            None,
+        )
     };
 
     let evidence = crate::draft_triage::AutoReviewEvidence {
@@ -2732,6 +2755,9 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         diff_stat_summary,
         t0_charter_excerpt,
         common_goal,
+        guard_runs: completed_item.guard_runs.clone(),
+        effective_review_policy: effective_review_policy.clone(),
+        prior_auto_followup_count: draft.followup_count,
     };
 
     let verdict = crate::draft_triage::review_completed_draft_execution(
@@ -2755,7 +2781,13 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         return false;
     }
 
-    let max_rounds = settings.auto_review_max_followups.clamp(1, 3);
+    let max_rounds = if let Some(ref rp) = effective_review_policy {
+        settings
+            .auto_review_max_followups
+            .min(u32::from(rp.max_fix_rounds))
+    } else {
+        settings.auto_review_max_followups.clamp(1, 3)
+    };
     if draft.followup_count >= max_rounds {
         let note = format!(
             "已达自动补充上限（{} 轮），仍检测到可能遗漏：{}",

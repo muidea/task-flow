@@ -1403,6 +1403,12 @@ async fn activate_on_target(
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws_after.workspace_id)),
             context_manifest: ws_after.context_manifest.clone(),
             metadata_version: ws_after.metadata_version,
+            governance_policy_revision: ws_after.governance_policy_revision,
+            effective_governance_policy: lease
+                .compile_effective_governance_policy(&ws_after.workspace_id)
+                .await
+                .ok()
+                .flatten(),
         },
         scoped_git_token: scoped_tok,
         resolved_resources,

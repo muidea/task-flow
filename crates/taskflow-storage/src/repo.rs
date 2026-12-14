@@ -124,6 +124,7 @@ struct WorkspaceRow {
     runtime_seq: i64,
     metadata_version: i64,
     context_manifest_json: Option<String>,
+    governance_policy_revision: i64,
     last_harvest_audit_json: Option<String>,
     last_harvest_audited_at: Option<String>,
     version: i64,
@@ -167,6 +168,7 @@ struct TaskItemRow {
     progress_pct: i32,
     structured_outcome_json: Option<String>,
     turn_harvest_json: Option<String>,
+    guard_runs_json: String,
     last_error: Option<String>,
     started_at: Option<String>,
     updated_at: String,
@@ -503,6 +505,7 @@ impl WorkspaceRow {
             runtime_seq: self.runtime_seq.max(0) as u64,
             metadata_version: self.metadata_version.max(1),
             context_manifest,
+            governance_policy_revision: self.governance_policy_revision.max(0),
             last_harvest_audit,
             last_harvest_audited_at: self.last_harvest_audited_at,
             version: self.version,
@@ -565,6 +568,22 @@ impl TaskItemRow {
                     .and_then(|v| v.get("turn_harvest"))
                     .and_then(|v| serde_json::from_value::<TurnHarvestRecord>(v.clone()).ok())
             });
+        let guard_runs: Vec<taskflow_proto::GuardRunEvidence> =
+            serde_json::from_str::<Vec<taskflow_proto::GuardRunEvidence>>(&self.guard_runs_json)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    structured_outcome
+                        .as_ref()
+                        .and_then(|v| v.get("guard_runs"))
+                        .and_then(|v| {
+                            serde_json::from_value::<Vec<taskflow_proto::GuardRunEvidence>>(
+                                v.clone(),
+                            )
+                            .ok()
+                        })
+                })
+                .unwrap_or_default();
         Ok(TaskItem {
             item_id: self.item_id,
             task_id: self.task_id,
@@ -584,6 +603,7 @@ impl TaskItemRow {
             progress_pct: self.progress_pct.clamp(0, 100) as u8,
             structured_outcome,
             turn_harvest,
+            guard_runs,
             last_error: self.last_error,
             started_at: self.started_at,
             updated_at: self.updated_at,
@@ -674,6 +694,7 @@ const WORKSPACE_SELECT: &str = r#"
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, runtime_seq, metadata_version, context_manifest_json,
+           governance_policy_revision,
            last_harvest_audit_json, last_harvest_audited_at,
            version, created_at, updated_at
     FROM workspaces
@@ -781,11 +802,13 @@ impl TaskFlowRepo {
             .await
             .map_err(|e| TaskFlowError::Internal(format!("migration failed: {e}")))?;
 
-        Ok(Self {
+        let repo = Self {
             pool,
             slot_alloc_lock: Arc::new(Mutex::new(())),
             master_key: Arc::new(master_key),
-        })
+        };
+        repo.seed_builtin_governance_profiles().await?;
+        Ok(repo)
     }
 
     pub(crate) async fn begin_read(&self) -> TaskFlowResult<sqlx::Transaction<'_, Sqlite>> {
@@ -1260,9 +1283,10 @@ impl TaskFlowRepo {
                 String,
                 i64,
                 i64,
+                i64,
             );
             let ws_info: Option<WsHeartbeatRow> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq, metadata_version FROM workspaces WHERE workspace_id = ?",
+                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq, metadata_version, governance_policy_revision FROM workspaces WHERE workspace_id = ?",
             )
             .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
@@ -1279,6 +1303,7 @@ impl TaskFlowRepo {
                 ws_updated_at,
                 raw_runtime_seq,
                 db_metadata_version,
+                db_governance_policy_revision,
             )) = ws_info
             else {
                 fenced_workspace_ids.push(report.workspace_id.clone());
@@ -1457,9 +1482,14 @@ impl TaskFlowRepo {
                 resource_drift_workspace_ids.push(report.workspace_id.clone());
             }
 
+            let has_governance_drift = db_governance_policy_revision > 0
+                && report
+                    .governance_policy_revision
+                    .is_none_or(|reported_gov| reported_gov < db_governance_policy_revision);
             let has_metadata_drift = report
                 .metadata_version
-                .is_some_and(|reported_mv| reported_mv < db_metadata_version);
+                .is_some_and(|reported_mv| reported_mv < db_metadata_version)
+                || has_governance_drift;
             if !matches!(status.as_str(), "UNBOUND" | "PAUSED" | "MIGRATING") && has_metadata_drift
             {
                 metadata_drift_workspace_ids.push(report.workspace_id.clone());
@@ -1825,6 +1855,15 @@ impl TaskFlowRepo {
         if !req.resource_bindings.is_empty() {
             self.put_workspace_resources_in_tx(&mut tx, &workspace_id, req.resource_bindings)
                 .await?;
+        }
+        if !req.governance_bindings.is_empty() {
+            self.put_workspace_governance_bindings_in_tx(
+                &mut tx,
+                &workspace_id,
+                &req.governance_bindings,
+                &now,
+            )
+            .await?;
         }
 
         if let Some(key) = idempotency_key {
@@ -2306,7 +2345,7 @@ impl TaskFlowRepo {
                 SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                        name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                        env_overrides_json, resumable, cross_platform, status, progress_pct,
-                       structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                       structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
                 FROM task_items
                 WHERE workspace_id = ?
                   AND driver_mode = 'ACP_AGENT'
@@ -3381,7 +3420,7 @@ impl TaskFlowRepo {
             SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
                    i.name, i.exec_type, i.driver_mode, i.driver_config_json, i.exec_command, i.quiesce_hook_cmd,
                    i.env_overrides_json, i.resumable, i.cross_platform, i.status, i.progress_pct,
-                   i.structured_outcome_json, i.turn_harvest_json, i.last_error, i.started_at, i.updated_at, i.completed_at
+                   i.structured_outcome_json, i.turn_harvest_json, i.guard_runs_json, i.last_error, i.started_at, i.updated_at, i.completed_at
             FROM task_items i
             JOIN work_tasks t ON i.task_id = t.task_id
             WHERE i.workspace_id = ?
@@ -3402,7 +3441,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE task_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -3421,7 +3460,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE item_id = ?
             "#,
@@ -4198,7 +4237,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -4347,6 +4386,7 @@ impl TaskFlowRepo {
                     last_error = CASE WHEN status = 'FAILED' THEN NULL ELSE last_error END,
                     completed_at = CASE WHEN status = 'FAILED' THEN NULL ELSE completed_at END,
                     turn_harvest_json = CASE WHEN status = 'FAILED' THEN NULL ELSE turn_harvest_json END,
+                    guard_runs_json = CASE WHEN status = 'FAILED' THEN '[]' ELSE guard_runs_json END,
                     driver_config_json = ?,
                     exec_command = ?,
                     updated_at = ?
@@ -4775,6 +4815,7 @@ impl TaskFlowRepo {
             SET status = 'RUNNING',
                 structured_outcome_json = NULL,
                 turn_harvest_json = NULL,
+                guard_runs_json = '[]',
                 updated_at = ?
             WHERE item_id = ?
               AND workspace_id = ?
@@ -4936,7 +4977,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             "#,
@@ -5033,7 +5074,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             "#,
@@ -5116,7 +5157,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, guard_runs_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE item_id = ?
             "#,
@@ -5790,6 +5831,24 @@ impl TaskFlowRepo {
                 } else {
                     None
                 };
+                let guard_runs_json: Option<String> = if allow_meta_enrichment {
+                    if !req.guard_runs.is_empty() {
+                        serde_json::to_string(&req.guard_runs).ok()
+                    } else {
+                        req.structured_outcome
+                            .as_ref()
+                            .and_then(|v| v.get("guard_runs"))
+                            .and_then(|gv| {
+                                serde_json::from_value::<Vec<taskflow_proto::GuardRunEvidence>>(
+                                    gv.clone(),
+                                )
+                                .ok()
+                            })
+                            .and_then(|v| serde_json::to_string(&v).ok())
+                    }
+                } else {
+                    None
+                };
                 let err_bind = if allow_meta_enrichment {
                     req.item_error.clone()
                 } else {
@@ -5817,6 +5876,7 @@ impl TaskFlowRepo {
                         progress_pct = COALESCE(?, progress_pct),
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
                         turn_harvest_json = CASE WHEN ? THEN ? ELSE turn_harvest_json END,
+                        guard_runs_json = CASE WHEN ? THEN ? ELSE guard_runs_json END,
                         last_error = COALESCE(?, last_error),
                         started_at = COALESCE(started_at, ?),
                         completed_at = COALESCE(?, completed_at),
@@ -5829,6 +5889,8 @@ impl TaskFlowRepo {
                 .bind(&outcome_json)
                 .bind(outcome_json.is_some())
                 .bind(&turn_harvest_json)
+                .bind(guard_runs_json.is_some())
+                .bind(guard_runs_json.as_deref().unwrap_or("[]"))
                 .bind(&err_bind)
                 .bind(&started_at_opt)
                 .bind(&completed_at)

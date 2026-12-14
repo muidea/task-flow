@@ -4767,6 +4767,7 @@ mod tests {
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),
+            governance_policy_revision: 0,
         };
 
         let fallback = taskflow_proto::AcpDriverConfig {

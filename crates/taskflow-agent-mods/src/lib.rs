@@ -5,6 +5,7 @@ pub mod acp_profiles;
 pub mod agent_rpc;
 pub mod bootstrap;
 pub mod git_workspace;
+pub mod guard_runner;
 pub mod heartbeat_reporter;
 pub mod ipc_sidecar;
 pub mod messages;

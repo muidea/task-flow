@@ -27,12 +27,12 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use modorch::{prelude::*, *};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -47,22 +47,30 @@ use taskflow_proto::{
     ClusterAgentProfilesResponse, CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery,
     ContextInspectorResponse, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
     ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, CreateCredentialRequest,
-    CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, CreateNodeRequest,
-    CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
-    CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
-    DataRepoRuntimeState, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
-    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
+    CreateGovernanceProfileRequest, CreateManagedSubsessionRequest,
+    CreateManagedSubsessionResponse, CreateNodeRequest, CreateSharedResourceRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
+    CredentialReferencesResponse, CredentialSummary, DataRepoRuntimeState, DataRepoStatusSummary,
+    DataRepoSyncPolicy, DataStoreLayoutMode, DeleteSharedResourceResponse,
+    DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest, EffectiveGovernancePolicy,
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
-    GitRepoSource, GitStatusSource, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
-    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
-    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NamedDataRepoStatusSummary,
-    NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest,
-    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PushDataRepoRequest,
-    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
+    GitRepoSource, GitStatusSource, GovernanceProfile, GovernanceProfileDetailResponse,
+    GovernanceProfileMutationResponse, GuardEnforcementMode, HarvestAuditCheckItem,
+    HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot, HostingMode,
+    ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    NamedDataRepoStatusSummary, NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
+    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
+    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PromoteGovernanceLessonRequest,
+    PromoteGovernanceLessonResponse, PushDataRepoRequest, PushDataRepoResponse,
+    PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
+    PutWorkspaceGovernanceBindingsResponse, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
+    RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
+    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
+    WorkspaceGovernanceResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
     RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
     ReviewManagedSubsessionResponse, RotateCredentialRequest, RotateCredentialResponse,
@@ -783,6 +791,41 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/resources/sync",
             post(post_sync_workspace_resources),
+        )
+        // v2.7 Shared Governance Profiles & Guard Runner
+        .route(
+            "/api/v1/governance/profiles",
+            get(list_governance_profiles).post(create_governance_profile),
+        )
+        .route(
+            "/api/v1/governance/profiles/{profile_id}",
+            get(get_governance_profile_detail)
+                .put(update_governance_profile)
+                .delete(delete_governance_profile),
+        )
+        .route(
+            "/api/v1/governance/profiles/{profile_id}/toggle",
+            post(toggle_governance_profile),
+        )
+        .route(
+            "/api/v1/governance/profiles/{profile_id}/promote-lesson",
+            post(promote_governance_lesson),
+        )
+        .route(
+            "/api/v1/governance/preview-effective",
+            post(preview_effective_governance),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/governance",
+            get(get_workspace_governance),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/governance/bindings",
+            put(put_workspace_governance_bindings),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/governance/run-guards",
+            post(post_run_workspace_guards),
         )
         // Online Version Update routes
         .route("/api/v1/updates/status", get(get_update_status))
@@ -1810,9 +1853,22 @@ async fn patch_workspace(
     }
 
     if metadata_patched && let Some(ref ep) = online_node_ep {
-        let _ =
-            send_workspace_metadata_sync_to_endpoint(&s.int_http, &s.cluster_token, ep, &updated)
-                .await;
+        let effective_gov = lease
+            .compile_effective_governance_policy(&updated.workspace_id)
+            .await
+            .ok()
+            .flatten();
+        let _ = send_workspace_metadata_sync_to_endpoint_with_gov(
+            &s.int_http,
+            &s.cluster_token,
+            ep,
+            &updated,
+            false,
+            false,
+            vec![],
+            effective_gov,
+        )
+        .await;
     }
     if catalog_relevant {
         s.triage_coord
@@ -1821,18 +1877,8 @@ async fn patch_workspace(
     Ok(Json(updated))
 }
 
-async fn send_workspace_metadata_sync_to_endpoint(
-    http: &reqwest::Client,
-    cluster_token: &str,
-    ep: &str,
-    ws: &Workspace,
-) -> bool {
-    send_workspace_metadata_sync_to_endpoint_ex(http, cluster_token, ep, ws, false, false, vec![])
-        .await
-        .is_some()
-}
-
-pub(crate) async fn send_workspace_metadata_sync_to_endpoint_ex(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
     http: &reqwest::Client,
     cluster_token: &str,
     ep: &str,
@@ -1840,7 +1886,9 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_ex(
     force_reanchor: bool,
     rebuild_t2_memory: bool,
     prune_recent_delivery_keys: Vec<String>,
+    effective_governance_policy: Option<EffectiveGovernancePolicy>,
 ) -> Option<SyncWorkspaceMetadataResponse> {
+    let clear_governance_policy = effective_governance_policy.is_none();
     let meta_req = SyncWorkspaceMetadataRequest {
         workspace_id: ws.workspace_id.clone(),
         epoch: ws.current_epoch,
@@ -1853,6 +1901,9 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_ex(
         force_reanchor,
         rebuild_t2_memory,
         prune_recent_delivery_keys,
+        governance_policy_revision: ws.governance_policy_revision,
+        effective_governance_policy,
+        clear_governance_policy,
     };
     let timeout_secs = if meta_req.force_reanchor
         || meta_req.rebuild_t2_memory
@@ -1933,7 +1984,23 @@ pub(crate) async fn push_workspace_metadata_sync(
     {
         return false;
     }
-    send_workspace_metadata_sync_to_endpoint(http, cluster_token, &node.node.endpoint, &ws).await
+    let effective_gov = repo
+        .compile_effective_governance_policy(&ws.workspace_id)
+        .await
+        .ok()
+        .flatten();
+    send_workspace_metadata_sync_to_endpoint_with_gov(
+        http,
+        cluster_token,
+        &node.node.endpoint,
+        &ws,
+        false,
+        false,
+        vec![],
+        effective_gov,
+    )
+    .await
+    .is_some()
 }
 
 async fn delete_workspace(
@@ -6755,6 +6822,119 @@ async fn get_workspace_harvest_audit(
         });
     }
 
+    // 6. governance_guards
+    match lease.get_workspace_governance(&ws_id).await {
+        Ok(gov) => {
+            let active_bindings: Vec<_> =
+                gov.bindings.iter().filter(|b| b.enabled && b.profile_enabled).collect();
+            let required_failures: Vec<_> = gov
+                .latest_guard_runs
+                .iter()
+                .filter(|g| g.enforcement == GuardEnforcementMode::Required && g.status.is_failure())
+                .collect();
+            let advisory_failures: Vec<_> = gov
+                .latest_guard_runs
+                .iter()
+                .filter(|g| g.enforcement == GuardEnforcementMode::Advisory && g.status.is_failure())
+                .collect();
+            let pinned_updates: Vec<_> = gov
+                .bindings
+                .iter()
+                .filter(|b| b.update_available)
+                .collect();
+
+            if gov.bindings.is_empty() {
+                checks.push(HarvestAuditCheckItem {
+                    key: "governance_guards".into(),
+                    title: "共享规程与托管门禁".into(),
+                    status: "OK".into(),
+                    summary: "未挂载共享工程规程（按默认基线运行）".into(),
+                    details: Vec::new(),
+                });
+            } else if !required_failures.is_empty() {
+                escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                let mut details = Vec::new();
+                for g in &required_failures {
+                    details.push(format!(
+                        "REQUIRED `{}` ({}) 失败：status={}, exit={:?}",
+                        g.rule_id,
+                        g.rule_name,
+                        g.status.as_str(),
+                        g.exit_code
+                    ));
+                }
+                checks.push(HarvestAuditCheckItem {
+                    key: "governance_guards".into(),
+                    title: "共享规程与托管门禁".into(),
+                    status: "WARN".into(),
+                    summary: format!(
+                        "{} 条 REQUIRED 客观门禁最近执行失败（可通过「重新运行门禁」复测）",
+                        required_failures.len()
+                    ),
+                    details,
+                });
+            } else if !advisory_failures.is_empty() || !pinned_updates.is_empty() {
+                // Advisory alerts & outdated pinned revisions report INFO without escalating overall_level.
+                let mut details = Vec::new();
+                for g in &advisory_failures {
+                    details.push(format!(
+                        "ADVISORY `{}` ({}) 非阻塞告警：status={}, exit={:?}",
+                        g.rule_id,
+                        g.rule_name,
+                        g.status.as_str(),
+                        g.exit_code
+                    ));
+                }
+                for b in &pinned_updates {
+                    details.push(format!(
+                        "锁定规程 `{}` 当前为 rev.{}，库中已有新版 rev.{}",
+                        b.profile_slug, b.effective_revision, b.latest_revision
+                    ));
+                }
+                checks.push(HarvestAuditCheckItem {
+                    key: "governance_guards".into(),
+                    title: "共享规程与托管门禁".into(),
+                    status: "INFO".into(),
+                    summary: format!(
+                        "已挂载 {} 项规程（policy_rev={}；{} 条建议告警 / {} 项可升级锁定版本）",
+                        active_bindings.len(),
+                        gov.governance_policy_revision,
+                        advisory_failures.len(),
+                        pinned_updates.len()
+                    ),
+                    details,
+                });
+            } else {
+                let guard_note = if gov.latest_guard_runs.is_empty() {
+                    "尚未触发托管门禁".to_string()
+                } else {
+                    format!("最近 {} 条门禁全部通过或未改动跳过", gov.latest_guard_runs.len())
+                };
+                checks.push(HarvestAuditCheckItem {
+                    key: "governance_guards".into(),
+                    title: "共享规程与托管门禁".into(),
+                    status: "OK".into(),
+                    summary: format!(
+                        "已生效 {} 项共享规程（policy_rev={}），{}",
+                        active_bindings.len(),
+                        gov.governance_policy_revision,
+                        guard_note
+                    ),
+                    details: Vec::new(),
+                });
+            }
+        }
+        Err(_) => {
+            checks.push(HarvestAuditCheckItem {
+                key: "governance_guards".into(),
+                title: "共享规程与托管门禁".into(),
+                status: "SKIPPED".into(),
+                summary: "读取工作区共享规程配置失败，已跳过".into(),
+                details: Vec::new(),
+            });
+        }
+    }
+
     let report = WorkspaceHarvestAuditReport {
         workspace_id: ws_id.clone(),
         level,
@@ -9388,7 +9568,14 @@ async fn get_recovery_context(
     let head_commit_sha = ws.head_commit_sha.clone();
     let context_revision = ws.context_revision;
 
-    let (active_task, active_item, process_data_store, resolved_resources, orchestrator_token) = {
+    let (
+        active_task,
+        active_item,
+        process_data_store,
+        resolved_resources,
+        orchestrator_token,
+        effective_gov,
+    ) = {
         let lease = s
             .repo_handle
             .acquire()
@@ -9443,6 +9630,15 @@ async fn get_recovery_context(
         } else {
             None
         };
+        let effective_gov = if is_assigned_requester {
+            lease
+                .compile_effective_governance_policy(&ws.workspace_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let orch_tok =
             is_assigned_requester.then(|| lease.derive_orchestrator_token(&ws.workspace_id));
         (
@@ -9451,6 +9647,7 @@ async fn get_recovery_context(
             resolved_pds,
             resolved_res,
             orch_tok,
+            effective_gov,
         )
     };
 
@@ -9476,6 +9673,8 @@ async fn get_recovery_context(
         retention_policy: Some(ws.retention_policy),
         context_manifest: ws.context_manifest,
         metadata_version: ws.metadata_version,
+        governance_policy_revision: ws.governance_policy_revision,
+        effective_governance_policy: effective_gov,
     }))
 }
 
@@ -9845,6 +10044,355 @@ async fn post_sync_workspace_resources(
     Ok(Json(view))
 }
 
+#[derive(Debug, Deserialize)]
+struct GovernanceProfileListQuery {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn list_governance_profiles(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<GovernanceProfileListQuery>,
+) -> Result<Json<Vec<GovernanceProfile>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let profiles = lease
+        .list_governance_profiles(
+            query.category.as_deref(),
+            query.enabled,
+            query.q.as_deref(),
+        )
+        .await?;
+    Ok(Json(profiles))
+}
+
+async fn create_governance_profile(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGovernanceProfileRequest>,
+) -> Result<(StatusCode, Json<GovernanceProfile>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let profile = lease.create_governance_profile(req).await?;
+    Ok((StatusCode::CREATED, Json(profile)))
+}
+
+async fn get_governance_profile_detail(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<String>,
+) -> Result<Json<GovernanceProfileDetailResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let detail = lease
+        .get_governance_profile_detail(&profile_id)
+        .await?
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!("governance profile '{profile_id}' not found"))
+        })?;
+    Ok(Json(detail))
+}
+
+async fn update_governance_profile(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<String>,
+    Json(req): Json<UpdateGovernanceProfileRequest>,
+) -> Result<Json<GovernanceProfileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let auto_sync = req.auto_sync;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (profile, follow_ws_ids, pinned_workspace_count) =
+        lease.update_governance_profile(&profile_id, req).await?;
+    let synced_workspaces = if auto_sync && !follow_ws_ids.is_empty() {
+        crate::resource_sync::broadcast_governance_policy_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &follow_ws_ids,
+        )
+        .await
+    } else {
+        follow_ws_ids
+            .into_iter()
+            .map(|workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
+                workspace_id,
+                status: "PENDING_OFFLINE".to_string(),
+                detail: Some("auto_sync disabled".to_string()),
+            })
+            .collect()
+    };
+    Ok(Json(GovernanceProfileMutationResponse {
+        profile,
+        synced_workspaces,
+        pinned_workspace_count,
+    }))
+}
+
+async fn toggle_governance_profile(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<String>,
+    Json(req): Json<ToggleGovernanceProfileRequest>,
+) -> Result<Json<GovernanceProfileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let auto_sync = req.auto_sync;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (profile, affected_ws_ids, pinned_workspace_count) =
+        lease.toggle_governance_profile(&profile_id, req).await?;
+    let synced_workspaces = if auto_sync && !affected_ws_ids.is_empty() {
+        crate::resource_sync::broadcast_governance_policy_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &affected_ws_ids,
+        )
+        .await
+    } else {
+        affected_ws_ids
+            .into_iter()
+            .map(|workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
+                workspace_id,
+                status: "PENDING_OFFLINE".to_string(),
+                detail: Some("auto_sync disabled".to_string()),
+            })
+            .collect()
+    };
+    Ok(Json(GovernanceProfileMutationResponse {
+        profile,
+        synced_workspaces,
+        pinned_workspace_count,
+    }))
+}
+
+async fn delete_governance_profile(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<String>,
+) -> Result<Response, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    match lease.delete_governance_profile(&profile_id).await? {
+        taskflow_storage::DeleteGovernanceProfileOutcome::Deleted => {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        taskflow_storage::DeleteGovernanceProfileOutcome::NotFound => Err(TaskFlowError::NotFound(
+            format!("governance profile '{profile_id}' not found"),
+        )
+        .into()),
+        taskflow_storage::DeleteGovernanceProfileOutcome::InUse(bound_workspaces) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "CONFLICT",
+                "message": format!(
+                    "governance profile '{}' is still bound by {} workspace(s)",
+                    profile_id,
+                    bound_workspaces.len()
+                ),
+                "bound_workspaces": bound_workspaces,
+            })),
+        )
+            .into_response()),
+    }
+}
+
+async fn promote_governance_lesson(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<String>,
+    Json(req): Json<PromoteGovernanceLessonRequest>,
+) -> Result<Json<PromoteGovernanceLessonResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let auto_sync = req.auto_sync;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    match lease.promote_governance_lesson(&profile_id, req).await? {
+        taskflow_storage::PromoteGovernanceLessonOutcome::Preview(resp) => Ok(Json(resp)),
+        taskflow_storage::PromoteGovernanceLessonOutcome::Applied(mut resp, follow_ws_ids) => {
+            if auto_sync && !follow_ws_ids.is_empty() {
+                resp.synced_workspaces =
+                    crate::resource_sync::broadcast_governance_policy_updates(
+                        &lease,
+                        &s.int_http,
+                        &s.cluster_token,
+                        &follow_ws_ids,
+                    )
+                    .await;
+            }
+            Ok(Json(resp))
+        }
+    }
+}
+
+async fn preview_effective_governance(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewEffectiveGovernanceRequest>,
+) -> Result<Json<PreviewEffectiveGovernanceResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.preview_effective_governance_policy(req).await?))
+}
+
+async fn get_workspace_governance(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<WorkspaceGovernanceResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_workspace_governance(&ws_id).await?))
+}
+
+async fn put_workspace_governance_bindings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<PutWorkspaceGovernanceBindingsRequest>,
+) -> Result<Json<PutWorkspaceGovernanceBindingsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let governance = lease
+        .put_workspace_governance_bindings(&ws_id, &req.bindings)
+        .await?;
+    let sync_result = if req.sync_if_online {
+        crate::resource_sync::broadcast_governance_policy_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            std::slice::from_ref(&ws_id),
+        )
+        .await
+        .into_iter()
+        .next()
+    } else {
+        None
+    };
+    Ok(Json(PutWorkspaceGovernanceBindingsResponse {
+        governance,
+        sync_result,
+    }))
+}
+
+async fn post_run_workspace_guards(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    body: Option<Json<RunWorkspaceGuardsApiRequest>>,
+) -> Result<Json<RunWorkspaceGuardsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let rule_ids = body.map(|b| b.0.rule_ids).unwrap_or_default();
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
+    ) || ws.current_epoch <= 0
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' in status {:?} cannot execute guards remotely",
+            ws.workspace_id, ws.status
+        ))
+        .into());
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return Err(
+            TaskFlowError::Conflict("workspace has no assigned host node".to_string()).into(),
+        );
+    };
+    let node_view = lease.get_node(node_id).await?;
+    let ep = node_view.node.endpoint.trim();
+    if ep.is_empty()
+        || ep.starts_with("sim://")
+        || node_view.node.admin_status == NodeAdminStatus::Offline
+        || node_view.node.health_status != NodeHealthStatus::Healthy
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "host node '{}' is offline or unreachable",
+            node_id
+        ))
+        .into());
+    }
+    let effective_governance_policy = lease
+        .compile_effective_governance_policy(&ws.workspace_id)
+        .await?;
+    let agent_req = RunWorkspaceGuardsRequest {
+        workspace_id: ws.workspace_id.clone(),
+        rule_ids,
+        effective_governance_policy,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/guards/run", ws.workspace_id);
+    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
+        .timeout(Duration::from_secs(330))
+        .json(&agent_req)
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent guards/run request failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read agent guards/run response: {e}")))?;
+    if !status.is_success() {
+        let msg = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
+        return Err(match status.as_u16() {
+            400 => TaskFlowError::InvalidRequest(msg),
+            401 => TaskFlowError::Unauthorized(msg),
+            404 => TaskFlowError::NotFound(msg),
+            409 => TaskFlowError::Conflict(msg),
+            _ => TaskFlowError::Internal(msg),
+        }
+        .into());
+    }
+    let parsed: RunWorkspaceGuardsResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode guards/run response: {e}")))?;
+    Ok(Json(parsed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -10023,6 +10571,7 @@ mod tests {
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),
+            governance_policy_revision: 0,
         };
         let make_node =
             |admin_status: NodeAdminStatus, health_status: NodeHealthStatus| WorkerNodeView {
@@ -10205,6 +10754,7 @@ mod tests {
             started_at: None,
             updated_at: "2026-12-12T00:00:00Z".into(),
             completed_at: None,
+            guard_runs: vec![],
         };
 
         let mk_task = |id: &str, status: TaskStatus| WorkTask {

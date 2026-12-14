@@ -116,6 +116,10 @@ pub struct WorkspaceRuntimeSpec {
     pub context_manifest: Option<WorkspaceContextManifest>,
     #[serde(default)]
     pub metadata_version: i64,
+    #[serde(default)]
+    pub governance_policy_revision: i64,
+    #[serde(default)]
+    pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +267,10 @@ pub struct WorkspaceRecoveryContextResponse {
     pub context_manifest: Option<WorkspaceContextManifest>,
     #[serde(default)]
     pub metadata_version: i64,
+    #[serde(default)]
+    pub governance_policy_revision: i64,
+    #[serde(default)]
+    pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +417,33 @@ pub struct SyncWorkspaceMetadataRequest {
     pub rebuild_t2_memory: bool,
     #[serde(default)]
     pub prune_recent_delivery_keys: Vec<String>,
+    #[serde(default)]
+    pub governance_policy_revision: i64,
+    #[serde(default)]
+    pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
+    #[serde(default)]
+    pub clear_governance_policy: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunWorkspaceGuardsRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
+    #[serde(default)]
+    pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunWorkspaceGuardsResponse {
+    pub workspace_id: String,
+    pub policy_revision: i64,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub guard_runs: Vec<crate::governance::GuardRunEvidence>,
+    #[serde(default)]
+    pub total_duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

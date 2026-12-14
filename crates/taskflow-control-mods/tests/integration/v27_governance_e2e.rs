@@ -1,0 +1,1435 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+use modorch::{
+    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
+    config::CompositionConfig,
+};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use taskflow_agent_mods::{
+    AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
+};
+use taskflow_control_mods::{
+    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
+    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
+};
+use taskflow_proto::{
+    CreateCredentialRequest, CreateDraftRequest, CreateGovernanceProfileRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialSecretPayload,
+    CredentialSummary, DispatchDraftRequest, DispatchDraftResponse, DraftDispatchMode, DraftDomain,
+    DraftEntry, DraftKind, DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings,
+    ExecutionDriverMode, GitRepoSource, GovernanceGuardRule, GovernanceProfile,
+    GovernanceProfileCategory, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
+    GovernanceProfileSpec, GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope,
+    GuardEnforcementMode, GuardRunStatus, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MigrationPhase, PreviewEffectiveGovernanceRequest,
+    PreviewEffectiveGovernanceResponse, PromoteGovernanceLessonRequest,
+    PromoteGovernanceLessonResponse, PromoteGovernanceLessonSection,
+    PutWorkspaceGovernanceBindingsRequest, PutWorkspaceGovernanceBindingsResponse,
+    ResourceBindingTarget, RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsResponse, TaskItem,
+    TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest,
+    UpdateDraftTriageSettingsRequest, UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView,
+    Workspace, WorkspaceGovernanceBindingInput, WorkspaceGovernanceResponse,
+    WorkspaceHarvestAuditReport, WorkspaceResourceBindingInput, WorkspaceRetentionPolicy,
+};
+use taskflow_storage::StorageFactory;
+use tempfile::TempDir;
+
+fn toml_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .unwrap()
+}
+
+async fn shutdown_app(app: ApplicationHandle) {
+    let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+async fn start_control_with_scheduler(
+    root: &Path,
+    admin_token: Option<&str>,
+    cluster_token: Option<&str>,
+    enable_auto_scheduler: bool,
+) -> (ApplicationHandle, String) {
+    let db_path = root.join("control.db");
+    let git_dir = root.join("git-repos");
+    let draft_att_dir = root.join("draft-attachments");
+    let upd_cache = root.join("updates/cache");
+    let upd_backup = root.join("updates/backup");
+    let upd_state = root.join("updates/state");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&draft_att_dir).unwrap();
+    std::fs::create_dir_all(&upd_cache).unwrap();
+    std::fs::create_dir_all(&upd_backup).unwrap();
+    std::fs::create_dir_all(&upd_state).unwrap();
+
+    let adm_line = admin_token
+        .map(|t| format!("admin_api_token = \"{t}\"\n"))
+        .unwrap_or_default();
+    let cls_line = cluster_token
+        .map(|t| format!("cluster_token = \"{t}\"\n"))
+        .unwrap_or_default();
+    let scheduler_section = if enable_auto_scheduler {
+        "[modules.auto-scheduler]\nenabled = true\n[modules.auto-scheduler.config]\nscan_interval_secs = 2\n"
+    } else {
+        "[modules.auto-scheduler]\nenabled = false\n"
+    };
+
+    let toml_text = format!(
+        r#"
+[application]
+name = "taskflow-control-v27-e2e"
+
+[initiators.storage]
+enabled = true
+[initiators.storage.config]
+database_url = "sqlite://{}"
+
+[initiators.builtin-git]
+enabled = true
+[initiators.builtin-git.config]
+repos_dir = "{}"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
+[modules.node-registry]
+enabled = true
+[modules.node-registry.config]
+health_sweep_interval_secs = 2
+suspect_after_secs = 15
+unreachable_after_secs = 45
+
+[modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
+enabled = true
+[modules.hosting-proxy.config]
+{cls_line}
+
+[modules.migration-orchestrator]
+enabled = true
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 10
+gc_retain_secs = 0
+wait_for_heartbeat = true
+{cls_line}
+
+{scheduler_section}
+
+[modules.control-http]
+enabled = true
+[modules.control-http.config]
+listen_addr = "127.0.0.1:0"
+enable_ui = false
+draft_attachments_dir = "{}"
+update_cache_dir = "{}"
+update_backup_dir = "{}"
+update_state_dir = "{}"
+update_check_interval_secs = 0
+{adm_line}{cls_line}
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 15
+"#,
+        toml_path(&db_path),
+        toml_path(&git_dir),
+        toml_path(&draft_att_dir),
+        toml_path(&upd_cache),
+        toml_path(&upd_backup),
+        toml_path(&upd_state),
+    );
+
+    let mut comp = CompositionConfig::parse(&toml_text).unwrap();
+    taskflow_control_mods::propagate_shared_control_config(&mut comp);
+    let runtime_health = RuntimeHealthSlot::new("taskflow-control-v27-e2e");
+    let http_factory = ControlHttpFactory::new(runtime_health.clone());
+    let bound = http_factory.bound_addr.clone();
+
+    let mut builder = ApplicationBuilder::new("taskflow-control-v27-e2e");
+    builder
+        .register_initiator(StorageFactory)
+        .unwrap()
+        .register_initiator(BuiltinGitFactory)
+        .unwrap()
+        .register_module(NodeRegistryFactory)
+        .unwrap()
+        .register_module(StateLedgerFactory)
+        .unwrap()
+        .register_module(HostingProxyFactory)
+        .unwrap()
+        .register_module(MigrationOrchestratorFactory)
+        .unwrap()
+        .register_module(AutoSchedulerFactory)
+        .unwrap()
+        .register_module(http_factory)
+        .unwrap();
+
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    runtime_health.attach(handle.clone());
+    let addr = bound.lock().unwrap().unwrap();
+    (handle, format!("http://{addr}"))
+}
+
+async fn start_agent(
+    node_id: &str,
+    workspace_root: &Path,
+    scratch_root: &Path,
+    control_url: &str,
+    cluster_token: Option<&str>,
+    agent_profiles_toml: &str,
+) -> (ApplicationHandle, String) {
+    let cls_line = cluster_token
+        .map(|t| format!("cluster_token = \"{t}\"\n"))
+        .unwrap_or_default();
+
+    for attempt in 0..8 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let toml_text = format!(
+            r#"
+[application]
+name = "taskflow-agent-{node_id}"
+
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "{}"
+scratch_root = "{}"
+
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = "{node_id}"
+control_url = "{control_url}"
+safepoint_interval_secs = 2
+auto_detect_acp_agents = false
+{cls_line}
+{agent_profiles_toml}
+
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = "{node_id}"
+node_name = "Worker {node_id}"
+advertise_endpoint = "{endpoint}"
+zone = "AZ-Test"
+max_slots = 4
+interval_secs = 1
+control_url = "{control_url}"
+auto_register = true
+workspace_root = "{}"
+{cls_line}
+
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "127.0.0.1:{port}"
+{cls_line}
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 10
+"#,
+            toml_path(workspace_root),
+            toml_path(scratch_root),
+            toml_path(workspace_root),
+        );
+
+        let comp = CompositionConfig::parse(&toml_text).unwrap();
+        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+        builder
+            .register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(HeartbeatReporterFactory)
+            .unwrap()
+            .register_module(AgentRpcFactory::default())
+            .unwrap();
+
+        match builder
+            .selection(comp.selection().unwrap())
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .task_limits(512, 128)
+            .build()
+            .unwrap()
+            .start()
+            .await
+        {
+            Ok(handle) => return (handle, endpoint),
+            Err(err) => {
+                let msg = format!("{err:?}");
+                let is_addr_in_use = msg.contains("Address already in use")
+                    || msg.contains("os error 98")
+                    || msg.contains("os error 10048")
+                    || msg.contains("Only one usage of each socket address");
+                if is_addr_in_use && attempt + 1 < 8 {
+                    continue;
+                }
+                panic!("start_agent({node_id}) failed on attempt {attempt}: {err:?}");
+            }
+        }
+    }
+    unreachable!("start_agent retry loop exhausted")
+}
+
+async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_id: &str) {
+    for _ in 0..300 {
+        if let Ok(resp) = client
+            .get(format!("{ctrl}/api/v1/nodes"))
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(nodes) = resp.json::<Vec<WorkerNodeView>>().await
+            && nodes.iter().any(|n| n.node.node_id == node_id)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("node {node_id} did not register in time");
+}
+
+async fn wait_migration_succeeded(
+    client: &reqwest::Client,
+    ctrl: &str,
+    token: &str,
+    order_id: &str,
+) -> MigrationOrder {
+    let mut last_phase: Option<MigrationPhase> = None;
+    let mut last_err: Option<String> = None;
+    for _ in 0..600 {
+        if let Ok(resp) = client
+            .get(format!("{ctrl}/api/v1/migrations/{order_id}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(ord) = resp.json::<MigrationOrder>().await
+        {
+            last_phase = Some(ord.phase);
+            last_err = ord.error_detail.clone();
+            match ord.phase {
+                MigrationPhase::Succeeded => return ord,
+                MigrationPhase::Failed | MigrationPhase::RolledBack => {
+                    panic!("migration {order_id} failed: {:?}", ord.error_detail);
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("migration {order_id} timed out (last_phase={last_phase:?}, last_error={last_err:?})");
+}
+
+fn base_ws_req(
+    name: &str,
+    bindings: Vec<WorkspaceGovernanceBindingInput>,
+) -> CreateWorkspaceRequest {
+    CreateWorkspaceRequest {
+        workspace_id: None,
+        name: name.to_string(),
+        owner_group: "core".to_string(),
+        common_goal: format!("Verify {name}"),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".to_string(),
+        },
+        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 512,
+        affinity_tags: vec![],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        governance_bindings: bindings,
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+    }
+}
+
+#[tokio::test]
+async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection() {
+    let dir = TempDir::new().unwrap();
+    let adm = "adm-gov-e2e-1";
+    let (ctrl_h, ctrl_url) = start_control_with_scheduler(dir.path(), Some(adm), None, false).await;
+    let client = no_proxy_client();
+
+    // 1. Built-in 3 seeds exist cleanly.
+    let initial: Vec<GovernanceProfile> = client
+        .get(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = initial.iter().map(|p| p.profile_id.as_str()).collect();
+    let slugs: Vec<&str> = initial.iter().map(|p| p.slug.as_str()).collect();
+    assert!(ids.contains(&"gov-core-engineering"));
+    assert!(ids.contains(&"gov-frontend-web"));
+    assert!(ids.contains(&"gov-rust-workspace"));
+    assert!(slugs.contains(&"core-engineering"));
+    assert!(slugs.contains(&"frontend-web"));
+    assert!(slugs.contains(&"rust-workspace"));
+
+    // 2. Preview effective policy: 1600 unbound vs 1920 bound + Layer-2 extra_charter_rules.
+    let unbound_preview: PreviewEffectiveGovernanceResponse = client
+        .post(format!("{ctrl_url}/api/v1/governance/preview-effective"))
+        .bearer_auth(adm)
+        .json(&PreviewEffectiveGovernanceRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unbound_preview.total_anchor_budget, 1600);
+    assert!(unbound_preview.effective_policy.is_none());
+
+    let core_profile = initial
+        .iter()
+        .find(|p| p.profile_id == "gov-core-engineering")
+        .unwrap();
+    let bound_preview: PreviewEffectiveGovernanceResponse = client
+        .post(format!("{ctrl_url}/api/v1/governance/preview-effective"))
+        .bearer_auth(adm)
+        .json(&PreviewEffectiveGovernanceRequest {
+            workspace_id: None,
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: core_profile.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec!["Layer-2 workspace redline must lead".into()],
+                sort_order: 0,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bound_preview.total_anchor_budget, 1920);
+    let eff = bound_preview.effective_policy.unwrap();
+    assert!(eff.t0_compiled_anchor.contains("[T0 Policy"));
+    assert!(eff.charter_rules[0].contains("Layer-2 workspace redline"));
+    assert!(bound_preview.t0_char_count <= bound_preview.t0_budget_max);
+
+    // 3. Create custom profile + detail + bind to ws_follow (FOLLOW_LATEST) & ws_pinned (PINNED_REVISION rev 1).
+    let created: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "custom-qa-suite".into(),
+            name: "Custom QA Suite".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "qa".into(),
+            tags: vec!["e2e".into()],
+            description: "Reusable QA profile".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Baseline rule rev 1".into()],
+                preflight_checklist: vec!["Check test suite before stop".into()],
+                review_policy: GovernanceReviewPolicy::default(),
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "echo-ok".into(),
+                    name: "Echo OK".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "echo ok".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                }],
+                playbook_markdown: "# QA Playbook\nAlways check results.".into(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.revision, 1);
+
+    let ws_follow: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&base_ws_req(
+            "ws-gov-follow",
+            vec![WorkspaceGovernanceBindingInput {
+                profile_id: created.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_pinned: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&base_ws_req(
+            "ws-gov-pinned",
+            vec![WorkspaceGovernanceBindingInput {
+                profile_id: created.profile_id.clone(),
+                version_mode: GovernanceVersionMode::PinnedRevision,
+                pinned_revision: Some(1),
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 4. Deleting a bound profile MUST return 409 Conflict with bound_workspaces.
+    let del_conflict = client
+        .delete(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_conflict.status(), reqwest::StatusCode::CONFLICT);
+    let conflict_json: Value = del_conflict.json().await.unwrap();
+    assert_eq!(
+        conflict_json["bound_workspaces"].as_array().unwrap().len(),
+        2
+    );
+
+    // 5. Update custom profile to rev 2 -> FOLLOW_LATEST updates cleanly while PINNED_REVISION marks update_available.
+    let updated: GovernanceProfileMutationResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&UpdateGovernanceProfileRequest {
+            name: created.name.clone(),
+            category: created.category,
+            owner_group: created.owner_group.clone(),
+            tags: created.tags.clone(),
+            description: created.description.clone(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![
+                    "Baseline rule rev 1".into(),
+                    "Updated charter rule rev 2".into(),
+                ],
+                ..created.spec.clone()
+            },
+            change_note: "add rev 2 rule".into(),
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated.profile.revision, 2);
+    assert_eq!(updated.pinned_workspace_count, 1);
+
+    let follow_gov: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws_follow.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(follow_gov.bindings[0].effective_revision, 2);
+    assert!(!follow_gov.bindings[0].update_available);
+
+    let pinned_gov: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws_pinned.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pinned_gov.bindings[0].effective_revision, 1);
+    assert!(pinned_gov.bindings[0].update_available);
+    let rev_before_toggle = pinned_gov.governance_policy_revision;
+
+    // Pinned workspace harvest-audit must emit INFO without escalating level.
+    let pinned_audit: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit",
+            ws_pinned.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gov_chk = pinned_audit
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .expect("6th check governance_guards must exist");
+    assert_eq!(gov_chk.status, "INFO");
+
+    // 6. Toggle disable/enable MUST affect BOTH FOLLOW_LATEST and PINNED_REVISION workspaces.
+    let toggled_off: GovernanceProfileMutationResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/toggle",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&ToggleGovernanceProfileRequest {
+            enabled: false,
+            change_note: "temporarily pause profile".into(),
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!toggled_off.profile.enabled);
+    assert_eq!(toggled_off.synced_workspaces.len(), 2);
+
+    let pinned_after_toggle: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws_pinned.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pinned_after_toggle.governance_policy_revision > rev_before_toggle);
+
+    // 7. Promote lesson dry_run preview + apply + duplicate detection.
+    let dry_res: PromoteGovernanceLessonResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/promote-lesson",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&PromoteGovernanceLessonRequest {
+            source_workspace_id: ws_follow.workspace_id.clone(),
+            source_task_id: None,
+            section: PromoteGovernanceLessonSection::CharterRules,
+            text_rule: Some("Promoted lesson: verify all callers after refactor".into()),
+            guard_rule: None,
+            change_note: "dry run check".into(),
+            dry_run: true,
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dry_res.dry_run);
+    assert!(!dry_res.duplicate);
+    assert_eq!(dry_res.next_revision, 4);
+    assert_eq!(dry_res.affected_workspaces.len(), 2);
+
+    let detail_still_rev3: GovernanceProfileDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_still_rev3.profile.revision, 3);
+
+    let applied_res: PromoteGovernanceLessonResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/promote-lesson",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&PromoteGovernanceLessonRequest {
+            source_workspace_id: ws_follow.workspace_id.clone(),
+            source_task_id: None,
+            section: PromoteGovernanceLessonSection::CharterRules,
+            text_rule: Some("Promoted lesson: verify all callers after refactor".into()),
+            guard_rule: None,
+            change_note: "commit promoted rule".into(),
+            dry_run: false,
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!applied_res.dry_run);
+    assert_eq!(applied_res.next_revision, 4);
+    assert_eq!(applied_res.profile.unwrap().revision, 4);
+
+    let dup_res: PromoteGovernanceLessonResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/promote-lesson",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&PromoteGovernanceLessonRequest {
+            source_workspace_id: ws_follow.workspace_id.clone(),
+            source_task_id: None,
+            section: PromoteGovernanceLessonSection::CharterRules,
+            text_rule: Some("Promoted lesson: verify all callers after refactor".into()),
+            guard_rule: None,
+            change_note: "duplicate check".into(),
+            dry_run: true,
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dup_res.duplicate);
+
+    // 8. Unbind both workspaces -> DELETE succeeds with 204 No Content.
+    for ws_id in [&ws_follow.workspace_id, &ws_pinned.workspace_id] {
+        let _: PutWorkspaceGovernanceBindingsResponse = client
+            .put(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/governance/bindings"))
+            .bearer_auth(adm)
+            .json(&PutWorkspaceGovernanceBindingsRequest {
+                bindings: vec![],
+                sync_if_online: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+    let del_ok = client
+        .delete(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), reqwest::StatusCode::NO_CONTENT);
+
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn v27_agent_guard_runner_required_veto_p2_info_awaiting_review_and_audit_warn() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    // Mock ACP agent:
+    // - Round 0 (VETO_FIRST_PASS without 第 1 轮补充执行): modifies artifacts/work.txt WITHOUT creating
+    //   artifacts/sentinel.ok and emits optimistic PASS harvest -> REQUIRED guard must veto!
+    // - Round 1 (第 1 轮补充执行): creates artifacts/sentinel.ok and emits LGTM harvest with P2-only open item ->
+    //   REQUIRED guard passes & auto-review marks PASSED while draft stays DISPATCHED + AWAITING_REVIEW.
+    let mock_script = tmp.path().join("mock_gov_acp.py");
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, os, re
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+session_cwds = {}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        sid = f"gov-sid-{sid_counter}"
+        session_cwds[sid] = params.get("cwd") or os.getcwd()
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method in ("session/load", "session/resume"):
+        sid = params.get("sessionId") or "gov-sid-1"
+        session_cwds[sid] = params.get("cwd") or session_cwds.get(sid) or os.getcwd()
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "gov-sid-1")
+        cwd = session_cwds.get(sid) or os.getcwd()
+        prompt_parts = params.get("prompt") or []
+        text = " ".join(p.get("text", "") for p in prompt_parts if isinstance(p, dict))
+        m = re.search(r"task=(TSK-[A-Za-z0-9-]+)", text)
+        scope = m.group(1) if m else "TSK-GOV"
+        art_dir = os.path.join(cwd, "artifacts")
+        os.makedirs(art_dir, exist_ok=True)
+        with open(os.path.join(art_dir, "work.txt"), "w", encoding="utf-8") as f:
+            f.write("edited\n")
+        sentinel = os.path.join(art_dir, "sentinel.ok")
+        if "第 1 轮补充执行" in text:
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("sentinel-ready\n")
+            harvest = {
+                "scope": scope,
+                "goal_alignment": "PASS",
+                "review_verdict": "LGTM",
+                "severity_counts": {"p0": 0, "p1": 0, "p2": 1},
+                "summary": "Created sentinel file and fixed all blocking checks cleanly.",
+                "deliverables": {"workspace_docs": ["artifacts/work.txt"], "data_repo_commit": None, "release_tag": None},
+                "verification": ["sentinel-check passed"],
+                "open_items": ["[P2] optional cosmetic refactor"]
+            }
+        else:
+            if os.path.exists(sentinel):
+                os.remove(sentinel)
+            harvest = {
+                "scope": scope,
+                "goal_alignment": "PASS",
+                "review_verdict": "LGTM",
+                "severity_counts": {"p0": 0, "p1": 0, "p2": 0},
+                "summary": "Claimed done optimistically without sentinel file.",
+                "deliverables": {"workspace_docs": ["artifacts/work.txt"], "data_repo_commit": None, "release_tag": None},
+                "verification": ["optimistic self-check"],
+                "open_items": []
+            }
+        reply = "执行完毕。\n\n```taskflow-harvest\n" + json.dumps(harvest, ensure_ascii=False) + "\n```\n"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock Gov ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-gov-e2e-2";
+    let cls = "cls-gov-e2e-2";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), true).await;
+    let (agent_h, _) = start_agent(
+        "node-gov-e2e",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-gov-e2e").await;
+
+    // Profile 1: REQUIRED sentinel guard + p2_as_info=true + max_fix_rounds=2
+    let sentinel_profile: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "sentinel-guard-prof".into(),
+            name: "Sentinel Guard".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "Requires artifacts/sentinel.ok on artifact changes".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Always create artifacts/sentinel.ok".into()],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 2,
+                    recheck_scope_freeze: true,
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "sentinel-check".into(),
+                    name: "Sentinel Check".into(),
+                    file_globs: vec!["artifacts/**".into()],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "sh -c 'test -f artifacts/sentinel.ok'".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Profile 2: zero fix rounds + always failing REQUIRED guard (for WARN harvest-audit check)
+    let warn_profile: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "failing-warn-prof".into(),
+            name: "Always Fail Guard".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "Forces WARN on harvest audit when required guard fails".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    max_fix_rounds: 0,
+                    ..Default::default()
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "always-fail-req".into(),
+                    name: "Required Always Fail".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "sh -c 'echo missing required token=gov_secret_xyz_123_secret; exit 1'"
+                        .into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Workspace 1: ACP auto-review loop + run-guards
+    let ws1: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&base_ws_req(
+            "ws-gov-autoreview",
+            vec![WorkspaceGovernanceBindingInput {
+                profile_id: sentinel_profile.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord1: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-gov-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "host ws1".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord1.order_id).await;
+
+    // Enable auto_review_enabled = true in RulesOnly mode.
+    let _: DraftTriageSettings = client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::RulesOnly,
+            auto_review_enabled: Some(true),
+            auto_review_max_followups: Some(2),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "VETO_FIRST_PASS 验证客观门禁否决乐观收割与 P2 放行".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("门禁否决闭环验证".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws1.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("门禁闭环任务".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let round0_item_id = disp.created_item_id.unwrap();
+
+    // Round 0 must fail REQUIRED guard -> trigger round 1 follow-up -> Round 1 passes REQUIRED guard + P2-only open item ->
+    // draft reaches PASSED + stays DISPATCHED + AWAITING_REVIEW (T0 never auto-completes).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.followup_count == 1
+            && cur.dispatched_item_id.as_deref() != Some(round0_item_id.as_str())
+            && cur.last_review_status.as_deref() == Some("PASSED")
+            && cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Completed)
+        {
+            assert_eq!(cur.status, DraftStatus::Dispatched);
+            assert_eq!(
+                cur.execution.as_ref().map(|e| e.summary_state.as_str()),
+                Some("AWAITING_REVIEW")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for guard veto follow-up & PASSED AWAITING_REVIEW (followup={}, review={:?}, exec={:?})",
+            cur.followup_count,
+            cur.last_review_status,
+            cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Remote manual run-guards via Control -> Agent RPC.
+    let manual_run: RunWorkspaceGuardsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/run-guards",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&RunWorkspaceGuardsApiRequest { rule_ids: vec![] })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manual_run.guard_runs.len(), 1);
+    assert_eq!(manual_run.guard_runs[0].rule_id, "sentinel-check");
+    assert_eq!(manual_run.guard_runs[0].status, GuardRunStatus::Passed);
+
+    // Harvest-audit on ws1 shows OK governance_guards after sentinel passes.
+    let audit1: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chk1 = audit1
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(chk1.status, "OK");
+
+    // Workspace 2: PTY item commits failing REQUIRED guard -> harvest-audit reports WARN & escalates level,
+    // and bound credential value is scrubbed from output_tail_redacted by SecretRedactor.
+    let _cred: CredentialSummary = client
+        .post(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-GOV-REDACT".into()),
+            name: "Gov Test Secret".into(),
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "redact test".into(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "gov_secret_xyz_123_secret".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws2_req = base_ws_req(
+        "ws-gov-warn-audit",
+        vec![WorkspaceGovernanceBindingInput {
+            profile_id: warn_profile.profile_id.clone(),
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            enabled: true,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec![],
+            sort_order: 0,
+        }],
+    );
+    ws2_req.resource_bindings = vec![WorkspaceResourceBindingInput {
+        binding_id: None,
+        target: ResourceBindingTarget::DirectCredential {
+            credential_id: "CRED-GOV-REDACT".into(),
+            alias: "gov_redact".into(),
+            env_aliases: std::collections::BTreeMap::from([(
+                "TOKEN".into(),
+                "GOV_REDACT_TOKEN".into(),
+            )]),
+        },
+        read_only_notice: None,
+    }];
+    let ws2: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&ws2_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord2: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-gov-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "host ws2".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord2.order_id).await;
+
+    let wt: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "Warn Guard PTY".into(),
+            goal_description: "run pty step with failing required guard".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let it: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws2.workspace_id, wt.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "pty quick exit".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "echo done".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let pty_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let items: Vec<TaskItem> = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+                ws2.workspace_id, wt.task_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cur = items.iter().find(|x| x.item_id == it.item_id).unwrap();
+        if cur.status == TaskItemStatus::Completed {
+            assert_eq!(cur.guard_runs.len(), 1);
+            assert_eq!(cur.guard_runs[0].status, GuardRunStatus::Failed);
+            assert!(!cur.guard_runs[0].output_tail_redacted.contains("gov_secret_xyz_123_secret"));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < pty_deadline);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let audit2: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chk2 = audit2
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(chk2.status, "WARN");
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

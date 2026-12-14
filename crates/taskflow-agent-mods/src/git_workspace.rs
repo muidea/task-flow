@@ -5791,6 +5791,133 @@ impl GitWorkspaceService {
         })
     }
 
+    pub async fn read_head_sha_for_guard(&self, dir: &Path) -> Option<String> {
+        self.read_head_sha(dir).await
+    }
+
+    async fn collect_single_repo_changed_paths(
+        &self,
+        dir: &Path,
+        pre_sha: Option<&str>,
+        exclude_taskflow: bool,
+    ) -> Vec<String> {
+        const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+        let mut paths = std::collections::BTreeSet::new();
+        if !dir.exists() {
+            return Vec::new();
+        }
+        if let Ok(raw) = self
+            .run_git_raw_with_timeout(
+                dir,
+                &[],
+                &["--no-optional-locks", "status", "--porcelain=v1", "-uall", "-z"],
+                LOCAL_GIT_TIMEOUT,
+            )
+            .await
+        {
+            let mut iter = raw.split('\0');
+            while let Some(rec) = iter.next() {
+                if rec.len() < 4 || !rec.is_char_boundary(2) || !rec.is_char_boundary(3) {
+                    continue;
+                }
+                let status_xy = &rec[..2];
+                let raw_path = &rec[3..];
+                if status_xy.starts_with('R') || status_xy.starts_with('C') {
+                    let _ = iter.next();
+                }
+                let clean = raw_path.trim_end_matches('/').replace('\\', "/");
+                if clean.is_empty()
+                    || clean == ".git"
+                    || clean.starts_with(".git/")
+                    || (exclude_taskflow && is_internal_taskflow_runtime_path(&clean))
+                {
+                    continue;
+                }
+                paths.insert(clean);
+            }
+        }
+        if let Some(base) = pre_sha.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(head) = self.read_head_sha(dir).await.ok_or(())
+            && !head.eq_ignore_ascii_case(base)
+        {
+            let range = format!("{base}..{head}");
+            if let Ok(raw_diff) = self
+                .run_git_raw_with_timeout(
+                    dir,
+                    &[],
+                    &["--no-optional-locks", "diff", "--name-only", "-z", &range],
+                    LOCAL_GIT_TIMEOUT,
+                )
+                .await
+            {
+                for raw_path in raw_diff.split('\0') {
+                    let clean = raw_path.trim_end_matches('/').replace('\\', "/");
+                    if clean.is_empty()
+                        || clean == ".git"
+                        || clean.starts_with(".git/")
+                        || (exclude_taskflow && is_internal_taskflow_runtime_path(&clean))
+                    {
+                        continue;
+                    }
+                    paths.insert(clean);
+                }
+            }
+        }
+        paths.into_iter().collect()
+    }
+
+    /// Collects changed/untracked paths across `$WORKSPACE` and writable `$DATA` repos
+    /// (unconditionally skipping `READ_ONLY_PULL` sub-repos) without the `dirty_sample` cap.
+    pub async fn list_changed_files_for_guards(
+        &self,
+        ws_dir: &Path,
+        data_dir: Option<&Path>,
+        pds: Option<&ProcessDataStoreConfig>,
+        pre_ws_sha: Option<&str>,
+        pre_data_head: Option<&str>,
+        pre_repo_heads: &HashMap<String, String>,
+    ) -> (Vec<String>, Vec<(Option<String>, String)>) {
+        let ws_paths = self
+            .collect_single_repo_changed_paths(ws_dir, pre_ws_sha, true)
+            .await;
+
+        let mut data_out = std::collections::BTreeSet::new();
+        if let (Some(ddir), Some(cfg)) = (data_dir, pds)
+            && cfg.enabled
+        {
+            match cfg.layout_mode {
+                taskflow_proto::DataStoreLayoutMode::SingleRoot => {
+                    if cfg.sync_policy != DataRepoSyncPolicy::ReadOnlyPull {
+                        for p in self
+                            .collect_single_repo_changed_paths(ddir, pre_data_head, false)
+                            .await
+                        {
+                            data_out.insert((None, p));
+                        }
+                    }
+                }
+                taskflow_proto::DataStoreLayoutMode::MultiSubdir => {
+                    for repo in cfg.effective_repos() {
+                        if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                            continue;
+                        }
+                        let mount = repo.effective_mount_path();
+                        let sub_dir = ddir.join(&mount);
+                        let pre = pre_repo_heads.get(&repo.repo_id).map(String::as_str);
+                        for p in self
+                            .collect_single_repo_changed_paths(&sub_dir, pre, false)
+                            .await
+                        {
+                            data_out.insert((Some(repo.repo_id.clone()), p));
+                        }
+                    }
+                }
+            }
+        }
+
+        (ws_paths, data_out.into_iter().collect())
+    }
+
     fn is_transient_git_remote_error(err: &TaskFlowError) -> bool {
         if is_git_auth_error(err) {
             return true;
@@ -10333,6 +10460,8 @@ mod tests {
                 orchestrator_token: None,
                 context_manifest: None,
                 metadata_version: 1,
+                governance_policy_revision: 0,
+                effective_governance_policy: None,
             },
             scoped_git_token: None,
             resolved_resources: None,
@@ -11298,6 +11427,8 @@ mod tests {
                 orchestrator_token: None,
                 context_manifest: None,
                 metadata_version: 1,
+                governance_policy_revision: 0,
+                effective_governance_policy: None,
             },
             scoped_git_token: None,
             resolved_resources: None,

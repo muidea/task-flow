@@ -985,4 +985,78 @@ export class TaskFlowApiClient {
       body: JSON.stringify(payload || {}),
     });
   }
+
+  listGovernanceProfiles(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.category && params.category !== 'all') qs.set('category', params.category);
+    if (params.enabled !== undefined && params.enabled !== null && params.enabled !== 'all') {
+      qs.set('enabled', String(params.enabled));
+    }
+    if (params.q && String(params.q).trim()) qs.set('q', String(params.q).trim());
+    const q = qs.toString();
+    return this._request(`/governance/profiles${q ? `?${q}` : ''}`);
+  }
+
+  getGovernanceProfile(profileId) {
+    return this._request(`/governance/profiles/${encodeURIComponent(profileId)}`);
+  }
+
+  createGovernanceProfile(payload) {
+    return this._request('/governance/profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  updateGovernanceProfile(profileId, payload) {
+    return this._request(`/governance/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  toggleGovernanceProfile(profileId, payload) {
+    return this._request(`/governance/profiles/${encodeURIComponent(profileId)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  deleteGovernanceProfile(profileId) {
+    return this._request(`/governance/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  promoteGovernanceLesson(profileId, payload) {
+    return this._request(`/governance/profiles/${encodeURIComponent(profileId)}/promote-lesson`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  previewEffectiveGovernance(payload) {
+    return this._request('/governance/preview-effective', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  getWorkspaceGovernance(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/governance`);
+  }
+
+  putWorkspaceGovernanceBindings(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/governance/bindings`, {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  runWorkspaceGuards(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/governance/run-guards`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
 }

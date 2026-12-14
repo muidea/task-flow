@@ -6,13 +6,15 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    ResolvedSecretEntry, ResolvedWorkspaceResourcesPayload, TaskFlowError, TaskFlowResult,
+    EffectiveGovernancePolicy, ResolvedSecretEntry, ResolvedWorkspaceResourcesPayload,
+    TaskFlowError, TaskFlowResult,
 };
 
 pub const RUNTIME_DIR_REL: &str = "runtime";
 pub const RUNTIME_STAGING_DIR_REL: &str = "runtime.staging";
 pub const RUNTIME_OLD_DIR_REL: &str = "runtime.old";
 pub const RUNTIME_SSH_DIR_REL: &str = "runtime/ssh";
+pub const RUNTIME_PROFILES_DIR_REL: &str = "runtime/profiles";
 pub const LEGACY_TASKFLOW_RUNTIME_DIR_REL: &str = ".taskflow/runtime";
 pub const LEGACY_TASKFLOW_RUNTIME_STAGING_DIR_REL: &str = ".taskflow/runtime.staging";
 pub const LEGACY_TASKFLOW_RUNTIME_OLD_DIR_REL: &str = ".taskflow/runtime.old";
@@ -686,6 +688,131 @@ pub fn materialize_runtime_resources(
     })
 }
 
+fn validate_safe_profile_filename(rel: &str) -> TaskFlowResult<&str> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty()
+        || !trimmed.ends_with(".md")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "unsafe governance profile materialization filename '{trimmed}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+#[cfg(unix)]
+fn set_readonly_playbook_permissions(path: &Path) -> TaskFlowResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed setting readonly mode on {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn set_readonly_playbook_permissions(path: &Path) -> TaskFlowResult<()> {
+    let mut perms = std::fs::metadata(path)
+        .map_err(|e| TaskFlowError::Internal(format!("stat {}: {e}", path.display())))?
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(path, perms).map_err(|e| {
+        TaskFlowError::Internal(format!("set readonly on {}: {e}", path.display()))
+    })
+}
+
+#[cfg(unix)]
+fn reset_writable_for_replace(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o200 == 0 {
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
+fn reset_writable_for_replace(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+/// Atomically writes or clears `<tmp_dir>/runtime/profiles/*.md` without polluting workspace Git.
+pub fn materialize_governance_profiles(
+    tmp_dir: &Path,
+    policy: Option<&EffectiveGovernancePolicy>,
+) -> TaskFlowResult<()> {
+    let profiles_dir = tmp_dir.join(RUNTIME_PROFILES_DIR_REL);
+    let Some(policy) = policy.filter(|p| !p.materializations.is_empty()) else {
+        safe_wipe_tree(&profiles_dir);
+        return Ok(());
+    };
+
+    for mat in &policy.materializations {
+        validate_safe_profile_filename(&mat.rel_path)?;
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&profiles_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            safe_wipe_tree(&profiles_dir);
+        }
+    }
+    std::fs::create_dir_all(&profiles_dir).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating governance profiles dir {}: {e}",
+            profiles_dir.display()
+        ))
+    })?;
+    restrict_dir_permissions(&profiles_dir)?;
+
+    let mut desired = HashSet::new();
+    for mat in &policy.materializations {
+        let name = validate_safe_profile_filename(&mat.rel_path)?;
+        desired.insert(name.to_string());
+        let target = profiles_dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            remove_symlink_entry(&target);
+        }
+        reset_writable_for_replace(&target);
+        std::fs::write(&target, mat.content_markdown.as_bytes()).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed writing governance playbook {}: {e}",
+                target.display()
+            ))
+        })?;
+        set_readonly_playbook_permissions(&target)?;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if !desired.contains(&file_name) {
+                safe_wipe_tree(&entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_blocked_runtime_rel_path_with_bases(rel_path: &str, bases: &[&str]) -> bool {
     let trimmed = rel_path.trim().replace('\\', "/");
     let lower = trimmed
@@ -693,11 +820,16 @@ fn is_blocked_runtime_rel_path_with_bases(rel_path: &str, bases: &[&str]) -> boo
         .trim_end_matches('/')
         .to_ascii_lowercase();
     for base in bases {
-        if lower == *base || lower == format!("{base}/ssh") {
+        if lower == *base
+            || lower == format!("{base}/ssh")
+            || lower == format!("{base}/profiles")
+        {
             return false;
         }
         if let Some(rest) = lower.strip_prefix(&format!("{base}/")) {
-            return rest != "resources.json" && rest != "ssh/config";
+            return rest != "resources.json"
+                && rest != "ssh/config"
+                && !rest.starts_with("profiles/");
         }
         let staging = format!("{base}.staging");
         let old = format!("{base}.old");
@@ -1287,5 +1419,63 @@ mod tests {
         let full = format!("{p1}{p2}{tail}");
         assert!(!full.contains("Dabc_random_token_12345"));
         assert!(full.contains("tok=[REDACTED:orchestrator_token]\n"));
+    }
+
+    #[test]
+    fn materialize_governance_profiles_writes_readonly_and_allowlists_profiles_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(tmp.join("runtime/ssh")).unwrap();
+        let ssh_key = tmp.join("runtime/ssh/prod.key");
+        std::fs::write(&ssh_key, "KEY").unwrap();
+
+        let policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-1".into(),
+            policy_revision: 1,
+            compiled_hash: "abc".into(),
+            materializations: vec![
+                taskflow_proto::ProfileRuntimeMaterialization {
+                    rel_path: "_effective_playbook.md".into(),
+                    content_markdown: "# Effective\n".into(),
+                },
+                taskflow_proto::ProfileRuntimeMaterialization {
+                    rel_path: "core-engineering.md".into(),
+                    content_markdown: "# Core\n".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        materialize_governance_profiles(&tmp, Some(&policy)).unwrap();
+        let playbook = tmp.join("runtime/profiles/_effective_playbook.md");
+        assert!(playbook.exists());
+        assert!(!is_blocked_tmp_runtime_rel_path(
+            "runtime/profiles/_effective_playbook.md"
+        ));
+        assert!(!is_blocked_runtime_secret_path(&ws, Some(&tmp), &playbook));
+        assert!(is_blocked_runtime_secret_path(&ws, Some(&tmp), &ssh_key));
+
+        // Overwrite with fewer files -> stale file pruned, remaining overwritten cleanly even when 0444.
+        let policy2 = EffectiveGovernancePolicy {
+            workspace_id: "WS-1".into(),
+            policy_revision: 2,
+            compiled_hash: "def".into(),
+            materializations: vec![taskflow_proto::ProfileRuntimeMaterialization {
+                rel_path: "_effective_playbook.md".into(),
+                content_markdown: "# Effective v2\n".into(),
+            }],
+            ..Default::default()
+        };
+        materialize_governance_profiles(&tmp, Some(&policy2)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&playbook).unwrap(),
+            "# Effective v2\n"
+        );
+        assert!(!tmp.join("runtime/profiles/core-engineering.md").exists());
+
+        // Clear removes directory.
+        materialize_governance_profiles(&tmp, None).unwrap();
+        assert!(!tmp.join("runtime/profiles").exists());
     }
 }

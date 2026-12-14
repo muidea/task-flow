@@ -2363,8 +2363,10 @@ dependencies = [
 name = "taskflow-proto"
 version = "0.2.0-rc.63"
 dependencies = [
+ "globset",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

@@ -320,6 +320,10 @@
                     <span>凭据保险库</span>
                     <span id="res-stat-creds" class="res-tab-badge">0</span>
                   </button>
+                  <button id="res-subtab-governance" type="button" class="res-subtab px-3 py-1.5 rounded-md font-semibold text-slate-600 inline-flex items-center gap-1.5">
+                    <span>工程规程库</span>
+                    <span id="res-stat-governance" class="res-tab-badge">0</span>
+                  </button>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                   <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200" title="按资产统计的工作区挂载总次数（不含资产间跳板机依赖）">工作区挂载 <strong id="res-stat-ws-mounts" class="text-slate-900">0</strong></span>
@@ -327,6 +331,7 @@
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-2">
+                <button id="open-create-governance-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新建工程规程</button>
                 <button id="open-create-credential-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新增凭据</button>
                 <button id="open-create-resource-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 font-semibold">+ 新建共享资产</button>
               </div>
@@ -371,6 +376,24 @@
                 <button id="cred-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
               </div>
             </div>
+            <div id="res-toolbar-filter-governance" class="hidden p-3 bg-slate-50/40 rounded-b-2xl flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                  <button type="button" data-gov-cat="all" class="gov-cat-pill active px-2.5 py-1 rounded-md font-semibold">全部</button>
+                  <button type="button" data-gov-cat="CORE" class="gov-cat-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">通用底座</button>
+                  <button type="button" data-gov-cat="STACK" class="gov-cat-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">技术栈</button>
+                  <button type="button" data-gov-cat="DOMAIN" class="gov-cat-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">业务域</button>
+                  <button type="button" data-gov-cat="CUSTOM" class="gov-cat-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">自定义</button>
+                </div>
+                <select id="gov-filter-enabled" class="res-select px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                  <option value="all">全部状态</option>
+                  <option value="true">仅已启用</option>
+                  <option value="false">仅已停用</option>
+                </select>
+                <input id="gov-filter-q" placeholder="搜索规程名称 / Slug / 标签..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-60" />
+                <button id="gov-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
+              </div>
+            </div>
           </div>
 
           <!-- Sub-view A: Shared Assets Catalog -->
@@ -402,6 +425,15 @@
                 </table>
               </div>
             </div>
+          </div>
+
+          <!-- Sub-view C: Shared Engineering Governance Profiles Library -->
+          <div id="res-subview-governance" class="hidden space-y-4">
+            <div class="px-4 py-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/70 text-indigo-950 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span><strong>跨工作区共享工程规程与托管门禁</strong>：挂载后自动下发至节点 <code class="font-mono">&lt;tmp_dir&gt;/runtime/profiles/</code> 并在 T0 注入紧凑锚点（预算自适应扩展至 <code class="font-mono">1920</code> 字），回合结束由 Agent 串行执行受沙箱约束的 Guard 命令并用真实结果否决乐观自评。</span>
+              <span class="text-[11px] text-indigo-800">支持 FOLLOW_LATEST 自动热同步与 PINNED_REVISION 锁定版本</span>
+            </div>
+            <div id="gov-profiles-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
           </div>
         </section>
 
@@ -609,6 +641,7 @@
                     <button id="wc-act-states" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">检查点</button>
                     <button id="wc-act-patch" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">工作区设置</button>
                     <button id="wc-act-context-refresh" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-indigo-50 text-indigo-700 font-medium">🔄 强制刷新上下文</button>
+                    <button id="wc-act-promote-lesson" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-emerald-50 text-emerald-700 font-medium">⬆ 提炼为共享规程…</button>
                     <button id="wc-act-migrate" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">跨节点迁移</button>
                     <div role="separator" class="border-t border-slate-100 my-1"></div>
                     <button id="wc-more-release-host" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-600 font-medium">释放节点托管</button>
@@ -1054,6 +1087,34 @@
                   </div>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Shared Governance Profiles Mounting Card (Scene 2) -->
+        <div id="cw-governance-card" class="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-bold text-slate-800">挂载共享工程规程（可多选复用，按需注入 T0 Policy 与托管门禁）</span>
+                <span id="cw-gov-budget-pill" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-600 text-[10px] font-mono font-semibold">未挂载 · 1600 字基线</span>
+              </div>
+              <p class="text-[11px] text-slate-500 mt-0.5">从工程规程库勾选规程并配置跟随策略；切换工作区后无需重复提示即可延续已有护栏与客观门禁。</p>
+            </div>
+            <button type="button" id="cw-gov-toggle-preview-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 text-[11px] font-semibold shrink-0">实时 T0 预览</button>
+          </div>
+          <div id="cw-gov-profiles-list" class="grid grid-cols-1 md:grid-cols-2 gap-2"></div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-2.5 pt-1">
+            <div>
+              <label for="cw-gov-extra-charter" class="block text-[11px] font-medium text-slate-700 mb-1">本工作区额外 L2 宪法红线（可选，每行一条）</label>
+              <textarea id="cw-gov-extra-charter" rows="2" placeholder="例如：严禁修改历史迁移文件 0001..0020&#10;禁止在前端模板中使用内联事件处理器" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-[11px]"></textarea>
+            </div>
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-700">
+                <span>实时生效 <code class="font-mono">[T0 Policy]</code> 预览</span>
+                <span id="cw-gov-char-stats" class="font-mono text-[10px] text-slate-500">0 / 320 字符</span>
+              </div>
+              <pre id="cw-gov-preview-box" class="gov-t0-preview-pre max-h-24 overflow-y-auto text-[10.5px]">未挂载共享工程规程：保持 1600 字默认 T0/T1/T2 锚点预算。</pre>
             </div>
           </div>
         </div>
@@ -1782,6 +1843,25 @@
             <button type="button" id="pm-open-res-bind-btn" class="px-3 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-semibold shrink-0">管理挂载...</button>
           </div>
           <div id="pm-res-summary" class="text-[11px] text-slate-600">正在加载当前工作区绑定...</div>
+        </div>
+        <div id="pw-governance-section" class="p-3 rounded-xl border border-emerald-200 bg-emerald-50/30 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-slate-800">共享工程规程与门禁挂载</span>
+                <span id="pw-gov-rev-badge" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-[10px] font-mono text-slate-700">policy_rev=0</span>
+              </div>
+              <p class="text-[11px] text-slate-500 mt-0.5">支持锁定特定版本、一键升级新版、按单条 Guard 豁免及追加工作区本地宪法红线，保存后实时下发节点</p>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <select id="pw-gov-add-select" class="px-2 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
+                <option value="">选择工程规程挂载...</option>
+              </select>
+              <button type="button" id="pw-gov-add-btn" class="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 font-semibold">+ 挂载</button>
+            </div>
+          </div>
+          <div id="pw-gov-bindings-list" class="space-y-2 text-[11px]"></div>
+          <div id="pw-gov-sync-status" class="hidden text-[11px]"></div>
         </div>
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
@@ -2605,6 +2685,218 @@
       <div id="crw-body" class="p-5 overflow-y-auto flex-1 space-y-4"></div>
       <div id="crw-footer" class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
     </div>
+  </div>
+
+  <!-- Shared Governance Profile Editor & Detail Modal (Scene 1) -->
+  <div id="gov-profile-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[59]">
+    <form id="gov-profile-form" novalidate class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70">
+        <div class="min-w-0 flex items-center gap-2">
+          <h3 id="gp-modal-title" class="text-sm font-bold text-slate-900">新建工程规程</h3>
+          <span id="gp-modal-rev-badge" class="hidden px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-mono font-semibold">rev.1</span>
+        </div>
+        <button type="button" data-close-modal="gov-profile-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700">×</button>
+      </div>
+      <div id="gp-modal-body" class="p-5 overflow-y-auto flex-1 space-y-3.5">
+        <div id="gp-delete-conflict-box" class="hidden p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-1"></div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="gp-slug" class="block font-semibold text-slate-700 mb-1">唯一标识 (Slug) <span class="text-rose-600">*</span></label>
+            <input id="gp-slug" required placeholder="例如 team-rust-strict" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div>
+            <label for="gp-name" class="block font-semibold text-slate-700 mb-1">规程名称 <span class="text-rose-600">*</span></label>
+            <input id="gp-name" required placeholder="例如 Rust 严控工程门禁" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label for="gp-category" class="block font-semibold text-slate-700 mb-1">分类</label>
+            <select id="gp-category" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <option value="CORE">CORE（通用底座）</option>
+              <option value="STACK" selected>STACK（技术栈）</option>
+              <option value="DOMAIN">DOMAIN（业务域）</option>
+              <option value="CUSTOM">CUSTOM（自定义）</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="gp-owner-group" class="block font-semibold text-slate-700 mb-1">归属分组</label>
+            <input id="gp-owner-group" value="default" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div>
+            <label for="gp-tags" class="block font-semibold text-slate-700 mb-1">标签（逗号分隔）</label>
+            <input id="gp-tags" placeholder="rust,clippy,ci" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div class="flex items-end pb-1.5">
+            <label class="inline-flex items-center gap-2 cursor-pointer font-semibold text-slate-700">
+              <input id="gp-enabled" type="checkbox" checked class="rounded border-slate-300" />
+              <span>启用该工程规程</span>
+            </label>
+          </div>
+        </div>
+        <div>
+          <label for="gp-desc" class="block font-semibold text-slate-700 mb-1">规程说明</label>
+          <input id="gp-desc" placeholder="简述该规程适用的项目类型与保障边界..." class="w-full px-3 py-1.5 border border-slate-200 rounded-lg" />
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="gp-charter-rules" class="block font-semibold text-slate-700 mb-1">Charter 宪法规则（每行一条）</label>
+            <textarea id="gp-charter-rules" rows="3" placeholder="例如：修改接口后必须同步检查全仓调用方" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono text-[11px]"></textarea>
+          </div>
+          <div>
+            <label for="gp-preflight" class="block font-semibold text-slate-700 mb-1">Preflight 交付自检清单（每行一条）</label>
+            <textarea id="gp-preflight" rows="3" placeholder="例如：确认空态/只读态/错误态均已覆盖单测" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono text-[11px]"></textarea>
+          </div>
+        </div>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+          <div class="font-bold text-slate-800">停止标准与复核策略 (<code class="font-mono text-[11px]">review_policy</code>)</div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 items-center">
+            <label class="flex items-center gap-1.5 cursor-pointer"><input id="gp-rp-p2info" type="checkbox" checked class="rounded border-slate-300" /><span>P2 降级 INFO 放行</span></label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input id="gp-rp-lgtm" type="checkbox" checked class="rounded border-slate-300" /><span>允许 LGTM 收口</span></label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input id="gp-rp-freeze" type="checkbox" checked class="rounded border-slate-300" /><span>复核冻结新范围</span></label>
+            <div>
+              <label for="gp-rp-maxfix" class="block text-[11px] text-slate-600 mb-0.5">最大追修轮次 (0..3)</label>
+              <input id="gp-rp-maxfix" type="number" min="0" max="3" value="1" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+          </div>
+        </div>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <span class="font-bold text-slate-800">客观门禁规则 (<code class="font-mono text-[11px]">guard_rules</code>)</span>
+              <span class="text-[11px] text-slate-500 ml-1.5">匹配改动路径 globs 后在沙箱串行执行，REQUIRED 失败直接否决通过</span>
+            </div>
+            <button type="button" id="gp-add-guard-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold">+ 添加 Guard</button>
+          </div>
+          <div id="gp-guards-list" class="space-y-2"></div>
+        </div>
+        <div>
+          <label for="gp-playbook" class="block font-semibold text-slate-700 mb-1">Playbook 详细说明（Markdown）</label>
+          <textarea id="gp-playbook" rows="3" placeholder="下发至 <tmp_dir>/runtime/profiles/<slug>.md 供智能体按需读取..." class="w-full px-3 py-1.5 border border-slate-200 rounded-lg font-mono text-[11px]"></textarea>
+        </div>
+        <div id="gp-edit-meta-row" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3 p-2.5 rounded-xl border border-amber-200 bg-amber-50/50">
+          <div>
+            <label for="gp-change-note" class="block font-semibold text-slate-700 mb-1">本次变更说明 (change_note)</label>
+            <input id="gp-change-note" placeholder="简述修订原因，将写入修订历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+          </div>
+          <div class="flex items-end pb-1.5">
+            <label class="inline-flex items-center gap-2 cursor-pointer text-slate-700 font-medium">
+              <input id="gp-auto-sync" type="checkbox" checked class="rounded border-slate-300" />
+              <span>自动热同步到所有在线 FOLLOW_LATEST 工作区</span>
+            </label>
+          </div>
+        </div>
+        <div id="gp-detail-extra" class="hidden space-y-2 pt-2 border-t border-slate-200">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <div class="font-bold text-slate-700 mb-1">已挂载工作区 (<span id="gp-bound-ws-count">0</span>)</div>
+              <div id="gp-bound-ws-list" class="max-h-32 overflow-y-auto space-y-1 text-[11px]"></div>
+            </div>
+            <div>
+              <div class="font-bold text-slate-700 mb-1">历史修订版本</div>
+              <div id="gp-revisions-list" class="max-h-32 overflow-y-auto space-y-1 text-[11px]"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2">
+          <button type="button" id="gp-toggle-enable-btn" class="hidden px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">停用</button>
+          <button type="button" id="gp-delete-btn" class="hidden px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold">删除规程</button>
+        </div>
+        <div class="flex items-center gap-2 ml-auto">
+          <button type="button" data-close-modal="gov-profile-modal" class="px-4 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+          <button type="submit" id="gp-submit-btn" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存规程</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Promote Lesson from Workspace to Shared Governance Modal (Scene 5) -->
+  <div id="gov-promote-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[60]">
+    <form id="gov-promote-form" novalidate class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 bg-slate-50/70">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">⬆ 从当前工作区提炼工程经验至共享规程库</h3>
+          <p id="gpm-ws-sub" class="text-[11px] text-slate-500 mt-0.5">需先执行 Dry-Run 影响预览并去重校验后才能确认写入目标规程</p>
+        </div>
+        <button type="button" data-close-modal="gov-promote-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700">×</button>
+      </div>
+      <div class="p-5 overflow-y-auto flex-1 space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="gpm-profile-select" class="block font-semibold text-slate-700 mb-1">目标共享规程 <span class="text-rose-600">*</span></label>
+            <select id="gpm-profile-select" required class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white"></select>
+          </div>
+          <div>
+            <label for="gpm-section-select" class="block font-semibold text-slate-700 mb-1">写入段落下属类型</label>
+            <select id="gpm-section-select" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <option value="charter_rules">Charter 宪法规则</option>
+              <option value="preflight_checklist">Preflight 自检项</option>
+              <option value="guard_rules">托管 Guard 校验规则</option>
+            </select>
+          </div>
+        </div>
+        <div id="gpm-text-wrap">
+          <label for="gpm-text-rule" class="block font-semibold text-slate-700 mb-1">提炼的工程规则内容 <span class="text-rose-600">*</span></label>
+          <textarea id="gpm-text-rule" rows="2" placeholder="例如：所有弹窗关闭及重新打开前必须将主体滚动容器 scrollTop 归零" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg"></textarea>
+        </div>
+        <div id="gpm-guard-wrap" class="hidden space-y-2 p-3 rounded-xl border border-slate-200 bg-slate-50">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label for="gpm-guard-id" class="block text-[11px] font-semibold text-slate-600 mb-0.5">Rule ID <span class="text-rose-600">*</span></label>
+              <input id="gpm-guard-id" placeholder="例如 check-scroll-reset" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+            <div>
+              <label for="gpm-guard-name" class="block text-[11px] font-semibold text-slate-600 mb-0.5">规则名称</label>
+              <input id="gpm-guard-name" placeholder="例如 Modal ScrollTop Check" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white" />
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div>
+              <label for="gpm-guard-globs" class="block text-[11px] font-semibold text-slate-600 mb-0.5">路径 Globs (逗号分隔)</label>
+              <input id="gpm-guard-globs" placeholder="frontend/**/*.js" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+            <div>
+              <label for="gpm-guard-cwd" class="block text-[11px] font-semibold text-slate-600 mb-0.5">工作目录作用域</label>
+              <select id="gpm-guard-cwd" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white">
+                <option value="DATA_ROOT">DATA_ROOT</option>
+                <option value="WORKSPACE">WORKSPACE</option>
+              </select>
+            </div>
+            <div>
+              <label for="gpm-guard-enf" class="block text-[11px] font-semibold text-slate-600 mb-0.5">执行级别</label>
+              <select id="gpm-guard-enf" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white">
+                <option value="REQUIRED">REQUIRED (阻塞)</option>
+                <option value="ADVISORY">ADVISORY (仅告警)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label for="gpm-guard-cmd" class="block text-[11px] font-semibold text-slate-600 mb-0.5">检查命令 <span class="text-rose-600">*</span></label>
+            <input id="gpm-guard-cmd" placeholder="例如 node frontend/tests/run.mjs" class="w-full px-2.5 py-1 border border-slate-200 rounded bg-white font-mono" />
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+          <div>
+            <label for="gpm-change-note" class="block font-semibold text-slate-700 mb-1">变更摘要</label>
+            <input id="gpm-change-note" placeholder="来源于本工作区复盘经验沉淀" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg" />
+          </div>
+          <label class="inline-flex items-center gap-2 cursor-pointer pt-4 font-medium text-slate-700">
+            <input id="gpm-auto-sync" type="checkbox" checked class="rounded border-slate-300" />
+            <span>写入后热同步至在线 FOLLOW_LATEST 工作区</span>
+          </label>
+        </div>
+        <div id="gpm-preview-result" class="hidden p-3 rounded-xl border border-indigo-200 bg-indigo-50/50 space-y-1.5 text-[11px]"></div>
+      </div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+        <button type="button" id="gpm-preview-btn" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">1. Dry-Run 影响预览</button>
+        <div class="flex items-center gap-2">
+          <button type="button" data-close-modal="gov-promote-modal" class="px-4 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+          <button type="submit" id="gpm-apply-btn" disabled class="px-4 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed">2. 确认写入规程</button>
+        </div>
+      </div>
+    </form>
   </div>
 
   <div id="ws-row-menu" role="menu" aria-hidden="true" class="hidden fixed z-50 w-48 max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 text-xs text-slate-700"></div>

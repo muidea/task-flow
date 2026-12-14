@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use taskflow_proto::{
     AgentTriageRequest, AgentTriageResponse, AgentTriageWorkspaceDigest, CredentialSecretPayload,
     DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftMatchCandidate, DraftStatus,
-    DraftTriageMode, DraftTriageSettings, DraftTriageStatus, NodeAdminStatus, NodeHealthStatus,
+    DraftTriageMode, DraftTriageSettings, DraftTriageStatus, GovernanceReviewPolicy,
+    GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus, NodeHealthStatus,
     SharedResourceSpec, TaskFlowError, TaskFlowResult, TaskItem, TaskPriority,
     TestDraftTriageSettingsResponse, UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace,
-    WorkspaceListQuery,
+    WorkspaceListQuery, filter_p2_info_open_items,
 };
 use taskflow_storage::{DraftTriageUpdate, TaskFlowRepo};
 use taskflow_updater::resolve_outbound_proxy;
@@ -2703,6 +2704,75 @@ pub struct AutoReviewEvidence {
     pub diff_stat_summary: Option<String>,
     pub t0_charter_excerpt: Option<String>,
     pub common_goal: Option<String>,
+    pub guard_runs: Vec<GuardRunEvidence>,
+    pub effective_review_policy: Option<GovernanceReviewPolicy>,
+    pub prior_auto_followup_count: u32,
+}
+
+fn find_required_guard_failures(guard_runs: &[GuardRunEvidence]) -> Vec<&GuardRunEvidence> {
+    guard_runs
+        .iter()
+        .filter(|g| g.enforcement == GuardEnforcementMode::Required && g.status.is_failure())
+        .collect()
+}
+
+fn build_guard_failure_details(
+    failures: &[&GuardRunEvidence],
+) -> (Vec<String>, String, String) {
+    let mut missing = Vec::new();
+    let mut lines = Vec::new();
+    for g in failures.iter().take(6) {
+        let exit_desc = g
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        missing.push(format!(
+            "REQUIRED 门禁 `{}` ({}) 失败：status={}, exit={}",
+            g.rule_id,
+            g.rule_name,
+            g.status.as_str(),
+            exit_desc
+        ));
+        let tail_preview = clip_head_tail_chars(&g.output_tail_redacted, 400).0;
+        let files_note = if g.matched_files.is_empty() {
+            String::new()
+        } else {
+            format!(" [matched: {}]", g.matched_files.join(", "))
+        };
+        if tail_preview.trim().is_empty() {
+            lines.push(format!(
+                "- `{}` ({}, status={}, exit={}){files_note}",
+                g.rule_id,
+                g.rule_name,
+                g.status.as_str(),
+                exit_desc
+            ));
+        } else {
+            lines.push(format!(
+                "- `{}` ({}, status={}, exit={}){files_note}\n  tail: {}",
+                g.rule_id,
+                g.rule_name,
+                g.status.as_str(),
+                exit_desc,
+                tail_preview.replace('\n', " ")
+            ));
+        }
+    }
+    let summary = format!(
+        "客观托管门禁触发硬阻断：{} 条 REQUIRED 门禁未通过（{}）。",
+        failures.len(),
+        failures
+            .iter()
+            .take(3)
+            .map(|g| g.rule_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let instruction = format!(
+        "平台托管 Guard Runner 客观核验失败（REQUIRED 硬门禁未通过），请修复后重新验证：\n{}",
+        lines.join("\n")
+    );
+    (missing, summary, instruction)
 }
 
 fn extract_item_outcome_text(item: &TaskItem) -> String {
@@ -2991,6 +3061,22 @@ pub fn run_rules_execution_review_with_evidence(
     completed_item: &TaskItem,
     evidence: Option<&AutoReviewEvidence>,
 ) -> DraftExecutionReviewVerdict {
+    let effective_guards: &[GuardRunEvidence] = evidence
+        .filter(|e| !e.guard_runs.is_empty())
+        .map(|e| e.guard_runs.as_slice())
+        .unwrap_or(completed_item.guard_runs.as_slice());
+    let required_failures = find_required_guard_failures(effective_guards);
+    if !required_failures.is_empty() {
+        let (missing, summary, instruction) = build_guard_failure_details(&required_failures);
+        return DraftExecutionReviewVerdict {
+            passed: false,
+            missing_points: missing,
+            summary,
+            followup_instruction: Some(instruction),
+            provider: "RULES".into(),
+        };
+    }
+
     let unchecked_actions: Vec<String> = draft
         .action_items
         .iter()
@@ -3006,6 +3092,10 @@ pub fn run_rules_execution_review_with_evidence(
         })
         .collect();
 
+    let p2_as_info = evidence
+        .and_then(|e| e.effective_review_policy.as_ref())
+        .is_some_and(|p| p.p2_as_info);
+
     let mut human_confirmation_items: Vec<String> = Vec::new();
     let mut skip_prose_gap_signals = false;
     let turn_harvest = evidence
@@ -3020,6 +3110,15 @@ pub fn run_rules_execution_review_with_evidence(
             .to_ascii_uppercase();
         let alignment_positive = matches!(status_upper.as_str(), "PASS" | "INTENTIONAL_CHANGE");
         let alignment_blocked = status_upper == "PARTIAL" || status_upper == "BLOCKED";
+        let verdict_blocked = th.review_verdict.as_deref().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_uppercase().as_str(),
+                "BLOCKED" | "NEEDS_FIX"
+            )
+        });
+        let severity_blocked = th
+            .severity_counts
+            .is_some_and(|c| c.p0 > 0 || c.p1 > 0);
 
         let mut all_open: Vec<String> = Vec::new();
         for s in &th.open_items {
@@ -3028,15 +3127,16 @@ pub fn run_rules_execution_review_with_evidence(
                 all_open.push(clean.to_string());
             }
         }
+        let filtered_open = filter_p2_info_open_items(all_open, p2_as_info);
         let mut actionable_open = Vec::new();
-        for item in &all_open {
+        for item in &filtered_open {
             if (alignment_positive || alignment_blocked) && is_human_confirmation_open_item(item) {
                 human_confirmation_items.push(item.clone());
             } else {
                 actionable_open.push(item.clone());
             }
         }
-        if alignment_blocked || !actionable_open.is_empty() {
+        if alignment_blocked || verdict_blocked || severity_blocked || !actionable_open.is_empty() {
             let status_label = if status_upper.is_empty() {
                 "UNSET"
             } else {
@@ -3055,6 +3155,15 @@ pub fn run_rules_execution_review_with_evidence(
             if alignment_blocked {
                 missing.push(format!("结构化目标对齐状态为 {status_upper}"));
             }
+            if severity_blocked && let Some(counts) = th.severity_counts {
+                missing.push(format!(
+                    "结构化自检报告存在阻断缺陷（P0={}, P1={}）",
+                    counts.p0, counts.p1
+                ));
+            }
+            if verdict_blocked && let Some(ref rv) = th.review_verdict {
+                missing.push(format!("review_verdict 为 {}", rv.trim()));
+            }
             for item in &ordered_items {
                 if missing.len() < 6 {
                     missing.push(item.clone());
@@ -3070,7 +3179,7 @@ pub fn run_rules_execution_review_with_evidence(
                 .collect::<Vec<_>>();
             let instruction = if detail_list.is_empty() {
                 format!(
-                    "本轮交付汇总显示执行目标对齐为 {status_label}。请基于已有改动继续补齐全部未完项实现与测试验证，直至 `goal_alignment=PASS` 且无遗漏项。"
+                    "本轮交付汇总显示执行目标对齐为 {status_label}。请基于已有改动继续补齐全部未完项实现与测试验证，直至 `goal_alignment=PASS` 且无阻断 P0/P1 缺陷。"
                 )
             } else {
                 format!(
@@ -3082,7 +3191,7 @@ pub fn run_rules_execution_review_with_evidence(
                 passed: false,
                 missing_points: missing,
                 summary: format!(
-                    "规则核验检测到交付汇总存在未完项或未完全对齐（goal_alignment={status_label}, open_items={}），触发补充执行。",
+                    "规则核验检测到交付汇总存在未完项或阻断缺陷（goal_alignment={status_label}, open_items={}），触发补充执行。",
                     detail_list.len()
                 ),
                 followup_instruction: Some(instruction),
@@ -3259,6 +3368,29 @@ fn build_bounded_review_user_prompt(
                 "source_kind": clip_head_tail_chars(&th.source_kind, 80).0,
             })
         });
+        let effective_guards: &[GuardRunEvidence] = evidence
+            .filter(|e| !e.guard_runs.is_empty())
+            .map(|e| e.guard_runs.as_slice())
+            .unwrap_or(completed_item.guard_runs.as_slice());
+        let guard_runs_val: Vec<Value> = effective_guards
+            .iter()
+            .take(12)
+            .map(|g| {
+                json!({
+                    "rule_id": g.rule_id,
+                    "enforcement": g.enforcement.as_str(),
+                    "status": g.status.as_str(),
+                    "exit_code": g.exit_code,
+                    "duration_ms": g.duration_ms,
+                    "matched_files": g.matched_files.iter().take(6).collect::<Vec<_>>(),
+                    "tail": if g.status.is_failure() {
+                        Some(clip_head_tail_chars(&g.output_tail_redacted, 400).0)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
         let payload = json!({
             "tier0_goal_and_charter": {
                 "common_goal": common_goal,
@@ -3271,6 +3403,8 @@ fn build_bounded_review_user_prompt(
             "action_items": action_items_json,
             "followup_round": draft.followup_count,
             "turn_harvest": harvest_val,
+            "guard_runs": guard_runs_val,
+            "effective_review_policy": evidence.and_then(|e| e.effective_review_policy.as_ref()),
             "data_repo_diff_stat_summary": diff_stat,
             "execution_outcome_summary": outcome_clipped,
         })
@@ -3390,10 +3524,32 @@ fn build_bounded_review_user_prompt(
     .to_string()
 }
 
+#[cfg(test)]
 fn parse_llm_execution_review_with_harvest_veto(
     val: &Value,
     effective_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
 ) -> Option<DraftExecutionReviewVerdict> {
+    parse_llm_execution_review_with_evidence(val, effective_harvest, &[], None)
+}
+
+fn parse_llm_execution_review_with_evidence(
+    val: &Value,
+    effective_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
+    guard_runs: &[GuardRunEvidence],
+    review_policy: Option<&GovernanceReviewPolicy>,
+) -> Option<DraftExecutionReviewVerdict> {
+    let required_failures = find_required_guard_failures(guard_runs);
+    if !required_failures.is_empty() {
+        let (missing, summary, instruction) = build_guard_failure_details(&required_failures);
+        return Some(DraftExecutionReviewVerdict {
+            passed: false,
+            missing_points: missing,
+            summary,
+            followup_instruction: Some(instruction),
+            provider: "LLM_API".into(),
+        });
+    }
+
     let passed = val.get("passed").and_then(Value::as_bool)?;
     let mut missing_points: Vec<String> = val
         .get("missing_points")
@@ -3409,6 +3565,7 @@ fn parse_llm_execution_review_with_harvest_veto(
         })
         .unwrap_or_default();
 
+    let p2_as_info = review_policy.is_some_and(|p| p.p2_as_info);
     let harvest_alignment = effective_harvest
         .and_then(|th| th.goal_alignment.as_deref())
         .map(|s| s.trim().to_ascii_uppercase())
@@ -3417,6 +3574,15 @@ fn parse_llm_execution_review_with_harvest_veto(
         harvest_alignment.as_deref(),
         Some("PASS") | Some("INTENTIONAL_CHANGE")
     );
+    let verdict_blocked = effective_harvest.and_then(|th| th.review_verdict.as_deref()).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_uppercase().as_str(),
+            "BLOCKED" | "NEEDS_FIX"
+        )
+    });
+    let severity_blocked = effective_harvest
+        .and_then(|th| th.severity_counts)
+        .is_some_and(|c| c.p0 > 0 || c.p1 > 0);
     let mut harvest_open_items: Vec<String> = Vec::new();
     if let Some(th) = effective_harvest {
         for s in &th.open_items {
@@ -3426,6 +3592,7 @@ fn parse_llm_execution_review_with_harvest_veto(
             }
         }
     }
+    let harvest_open_items = filter_p2_info_open_items(harvest_open_items, p2_as_info);
     let mut actionable_open_items: Vec<String> = Vec::new();
     let mut human_confirmation_items: Vec<String> = Vec::new();
     for item in &harvest_open_items {
@@ -3439,7 +3606,10 @@ fn parse_llm_execution_review_with_harvest_veto(
         harvest_alignment.as_deref(),
         Some("PARTIAL") | Some("BLOCKED")
     );
-    let hard_veto = hard_veto_alignment || !actionable_open_items.is_empty();
+    let hard_veto = hard_veto_alignment
+        || verdict_blocked
+        || severity_blocked
+        || !actionable_open_items.is_empty();
     let final_passed = passed && !hard_veto;
 
     if hard_veto {
@@ -3453,6 +3623,15 @@ fn parse_llm_execution_review_with_harvest_veto(
             && hard_veto_alignment
         {
             missing_points.push(format!("TurnHarvest 目标对齐为 {ga}（尚未完全对齐）"));
+        }
+        if severity_blocked && let Some(counts) = effective_harvest.and_then(|th| th.severity_counts) {
+            missing_points.push(format!(
+                "TurnHarvest 存在阻断级缺陷（P0={}, P1={}）",
+                counts.p0, counts.p1
+            ));
+        }
+        if verdict_blocked && let Some(rv) = effective_harvest.and_then(|th| th.review_verdict.as_deref()) {
+            missing_points.push(format!("TurnHarvest review_verdict 为 {}", rv.trim()));
         }
         for item in &actionable_open_items {
             if !missing_points.iter().any(|p| p == item) {
@@ -3553,33 +3732,75 @@ pub async fn review_completed_draft_execution(
     settings: &DraftTriageSettings,
     evidence: Option<&AutoReviewEvidence>,
 ) -> DraftExecutionReviewVerdict {
+    let effective_guards: &[GuardRunEvidence] = evidence
+        .filter(|e| !e.guard_runs.is_empty())
+        .map(|e| e.guard_runs.as_slice())
+        .unwrap_or(completed_item.guard_runs.as_slice());
+    let effective_review_policy = evidence.and_then(|e| e.effective_review_policy.as_ref());
+
     if settings.mode != DraftTriageMode::LlmApi {
         return run_rules_execution_review_with_evidence(draft, completed_item, evidence);
     }
 
-    let system_prompt = "You are a strict software delivery reviewer for TaskFlow. \
+    let required_failures = find_required_guard_failures(effective_guards);
+    if !required_failures.is_empty() {
+        let (missing, summary, instruction) = build_guard_failure_details(&required_failures);
+        return DraftExecutionReviewVerdict {
+            passed: false,
+            missing_points: missing,
+            summary,
+            followup_instruction: Some(instruction),
+            provider: "RULES".into(),
+        };
+    }
+
+    let mut system_prompt = String::from(
+        "You are a strict software delivery reviewer for TaskFlow. \
 Evaluate against the tiered workspace context: \
 Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0; \
 Tier-2 historical summaries/soft guidance are advisory only and NEVER justify false blocking when Tier-0 invariants and Tier-1 requirements are met. \
 Distinguish pure investigation/diagnosis/analysis/confirmation drafts (where empty `data_repo_diff_stat_summary` is expected and NOT an omission) from code-delivery drafts. \
-Use objective evidence first (`turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
+Use objective evidence first (`guard_runs` objective exit codes, `turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
 Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` contains unclosed execution/verification gaps, changes violate Tier-0 invariants, or required implementation/verification is clearly missing — NOT merely because the agent completed the requested analysis/proposal and is awaiting human confirmation/approval (since `PASSED` still goes to human final inspection and NEVER auto-completes the draft). \
-Do NOT invent nitpicks when evidence supports completion. \
-Return ONLY a single JSON object with keys: \
+Do NOT invent nitpicks when evidence supports completion.",
+    );
+    if let Some(rp) = effective_review_policy {
+        system_prompt.push_str(&format!(
+            " Governance stop policy: blocking severities=[{}]; p2_as_info={} (if true, NEVER block on P2 nitpicks/refactors/naming/docs — pass if P0=0, P1=0, and all REQUIRED guard_runs passed/skipped); allow_lgtm={}.",
+            rp.blocking_severities.join(","),
+            rp.p2_as_info,
+            rp.allow_lgtm
+        ));
+        let prior_round = evidence
+            .map(|e| e.prior_auto_followup_count)
+            .unwrap_or(draft.followup_count);
+        if rp.recheck_scope_freeze && prior_round > 0 {
+            system_prompt.push_str(&format!(
+                " RECHECK SCOPE FREEZE (follow-up round {}): Verify ONLY whether the prior P0/P1 defects, REQUIRED guard_runs, and the patch's own regressions are resolved; strictly FORBID expanding scan scope to raise new P2 items.",
+                prior_round
+            ));
+        }
+    }
+    system_prompt.push_str(
+        " Return ONLY a single JSON object with keys: \
 `passed` (boolean), `missing_points` (array of concise Chinese strings, empty when passed=true), \
 `summary` (concise Chinese verdict <= 200 chars), \
-`followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).";
+`followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).",
+    );
 
     let user_prompt = build_bounded_review_user_prompt(draft, completed_item, evidence);
     let effective_harvest = evidence
         .and_then(|e| e.turn_harvest.as_ref())
         .or(completed_item.turn_harvest.as_ref());
 
-    match invoke_llm_api(repo, settings, system_prompt, &user_prompt).await {
+    match invoke_llm_api(repo, settings, &system_prompt, &user_prompt).await {
         Ok(val) => {
-            if let Some(verdict) =
-                parse_llm_execution_review_with_harvest_veto(&val, effective_harvest)
-            {
+            if let Some(verdict) = parse_llm_execution_review_with_evidence(
+                &val,
+                effective_harvest,
+                effective_guards,
+                effective_review_policy,
+            ) {
                 return verdict;
             }
             tracing::warn!(
@@ -3659,6 +3880,7 @@ mod tests {
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),
+            governance_policy_revision: 0,
         }
     }
 
@@ -3790,6 +4012,7 @@ mod tests {
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
+                    governance_bindings: vec![],
                 },
                 None,
             )
@@ -4673,6 +4896,7 @@ mod tests {
             started_at: None,
             updated_at: String::new(),
             completed_at: None,
+            guard_runs: vec![],
         };
 
         let v_empty = run_rules_execution_review(&draft, &mk_item(None));
@@ -4733,11 +4957,14 @@ mod tests {
                 verification: vec!["cargo check".into()],
                 open_items: vec!["补充前端 v25_anchor_and_harvest.test.mjs".into()],
                 source_kind: "STRUCTURED_BLOCK".into(),
+                review_verdict: None,
+                severity_counts: None,
             }),
             last_error: None,
             started_at: None,
             updated_at: String::new(),
             completed_at: None,
+            guard_runs: vec![],
         };
 
         let verdict = run_rules_execution_review(&draft, &item);
@@ -4755,6 +4982,9 @@ mod tests {
             diff_stat_summary: Some(" src/lib.rs | 120 +++\n".repeat(400)),
             t0_charter_excerpt: Some("T0 Red Line ".repeat(500)),
             common_goal: Some("Core Goal ".repeat(300)),
+            guard_runs: vec![],
+            effective_review_policy: None,
+            prior_auto_followup_count: 0,
         };
         let bounded = build_bounded_review_user_prompt(&draft, &item, Some(&evidence));
         assert!(
@@ -5050,6 +5280,8 @@ mod tests {
             verification: vec!["cargo check".into()],
             open_items: vec!["补齐 E2E 回归测试".into()],
             source_kind: "STRUCTURED_BLOCK".into(),
+            review_verdict: None,
+            severity_counts: None,
         };
         let item = TaskItem {
             item_id: "ITM-FB".into(),
@@ -5074,12 +5306,16 @@ mod tests {
             started_at: None,
             updated_at: String::new(),
             completed_at: None,
+            guard_runs: vec![],
         };
         let ev = AutoReviewEvidence {
             turn_harvest: Some(partial_harvest.clone()),
             diff_stat_summary: None,
             t0_charter_excerpt: Some("Tier-0 Charter Invariant".into()),
             common_goal: Some("Ship reliable TaskFlow".into()),
+            guard_runs: vec![],
+            effective_review_policy: None,
+            prior_auto_followup_count: 0,
         };
 
         // >12KiB payload triggers fallback path, which must still retain T0, harvest & action items.
@@ -5174,6 +5410,8 @@ mod tests {
                 .map(|i| format!("中文未闭环项_{i}_{}", "遗留待补齐内容".repeat(80)))
                 .collect(),
             source_kind: "STRUCTURED_BLOCK".into(),
+            review_verdict: None,
+            severity_counts: None,
         };
         let item = TaskItem {
             item_id: "ITM-CJK".into(),
@@ -5198,12 +5436,16 @@ mod tests {
             started_at: None,
             updated_at: String::new(),
             completed_at: None,
+            guard_runs: vec![],
         };
         let ev = AutoReviewEvidence {
             turn_harvest: Some(big_harvest),
             diff_stat_summary: Some("变更统计".repeat(700)),
             t0_charter_excerpt: Some("核心宪章不可退让红线".repeat(800)),
             common_goal: Some("系统全局核心目标".repeat(400)),
+            guard_runs: vec![],
+            effective_review_policy: None,
+            prior_auto_followup_count: 0,
         };
 
         let bounded = build_bounded_review_user_prompt(&draft, &item, Some(&ev));
@@ -5230,6 +5472,8 @@ mod tests {
             verification: vec![],
             open_items: vec!["   ".into(), "补齐单测与文档".into()],
             source_kind: "STRUCTURED_BLOCK".into(),
+            review_verdict: None,
+            severity_counts: None,
         };
 
         // 1. passed=true with optimistic filler in missing_points must drop LLM filler
@@ -5284,6 +5528,7 @@ mod tests {
             started_at: None,
             updated_at: String::new(),
             completed_at: None,
+            guard_runs: vec![],
         };
         let rules_v = run_rules_execution_review_with_evidence(&draft, &item, None);
         assert!(!rules_v.passed);
@@ -5351,6 +5596,8 @@ mod tests {
                 "待用户确认是否实施前端收割块自动折叠剥离 + 后端契约/容错解析修复方案".into(),
             ],
             source_kind: "STRUCTURED_BLOCK".into(),
+            review_verdict: None,
+            severity_counts: None,
         };
         let mut item = TaskItem {
             item_id: "ITM-C".into(),
@@ -5377,6 +5624,7 @@ mod tests {
             started_at: None,
             updated_at: String::new(),
             completed_at: None,
+            guard_runs: vec![],
         };
 
         let bounded = build_bounded_review_user_prompt(&legacy_draft, &item, None);

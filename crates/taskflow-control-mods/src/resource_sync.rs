@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use taskflow_proto::{
-    GitRepoSource, NodeAdminStatus, NodeHealthStatus, ProcessDataStoreConfig,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    Workspace, WorkspaceStatus, parse_credential_ref_id,
+    GitRepoSource, GovernanceSyncWorkspaceResult, NodeAdminStatus, NodeHealthStatus,
+    ProcessDataStoreConfig, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    TaskFlowError, TaskFlowResult, Workspace, WorkspaceStatus, parse_credential_ref_id,
 };
 use taskflow_storage::TaskFlowRepo;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 pub async fn sync_workspace_resources_to_node(
     repo: &TaskFlowRepo,
@@ -154,6 +157,117 @@ pub async fn propagate_workspace_resource_updates(
     }
 
     (dispatched, pending)
+}
+
+/// Fan-out governance policy metadata sync across affected workspaces with bounded concurrency (<= 4).
+pub async fn broadcast_governance_policy_updates(
+    repo: &TaskFlowRepo,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    workspace_ids: &[String],
+) -> Vec<GovernanceSyncWorkspaceResult> {
+    let unique: Vec<String> = workspace_ids
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    if unique.is_empty() {
+        return Vec::new();
+    }
+    let sem = Arc::new(Semaphore::new(4));
+    let mut set = JoinSet::new();
+    for ws_id in unique {
+        let repo = repo.clone();
+        let http = http.clone();
+        let tok = cluster_token.to_string();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let Ok(ws) = repo.get_workspace(&ws_id).await else {
+                return GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some("workspace not found".to_string()),
+                };
+            };
+            if matches!(
+                ws.status,
+                WorkspaceStatus::Unbound | WorkspaceStatus::Paused | WorkspaceStatus::Migrating
+            ) || ws.current_epoch <= 0
+            {
+                return GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some(format!("workspace in {:?} state", ws.status)),
+                };
+            }
+            let Some(ref node_id) = ws.assigned_node_id else {
+                return GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some("workspace has no assigned node".to_string()),
+                };
+            };
+            let Ok(node_view) = repo.get_node(node_id).await else {
+                return GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some(format!("node {} not found", node_id)),
+                };
+            };
+            let ep = node_view.node.endpoint.trim();
+            let reachable = !ep.is_empty()
+                && !ep.starts_with("sim://")
+                && node_view.node.admin_status != NodeAdminStatus::Offline
+                && node_view.node.health_status == NodeHealthStatus::Healthy;
+            if !reachable {
+                return GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some(format!("node {} offline or unreachable", node_id)),
+                };
+            }
+            let effective_governance_policy = repo
+                .compile_effective_governance_policy(&ws.workspace_id)
+                .await
+                .ok()
+                .flatten();
+            let sync_resp = crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
+                &http,
+                &tok,
+                ep,
+                &ws,
+                false,
+                false,
+                Vec::new(),
+                effective_governance_policy,
+            )
+            .await;
+            if sync_resp.is_some() {
+                GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "SYNCED".to_string(),
+                    detail: Some(format!("rev={}", ws.governance_policy_revision)),
+                }
+            } else {
+                GovernanceSyncWorkspaceResult {
+                    workspace_id: ws_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some("agent metadata/sync request deferred".to_string()),
+                }
+            }
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            results.push(item);
+        }
+    }
+    results.sort_by(|a, b| a.workspace_id.cmp(&b.workspace_id));
+    results
 }
 
 /// Resolves `cred:<credential_id>` on `ProcessDataStoreConfig.credential_ref` transiently for outbound Agent RPCs.

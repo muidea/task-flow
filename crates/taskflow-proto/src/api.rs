@@ -706,6 +706,8 @@ pub struct CreateWorkspaceRequest {
     #[serde(default)]
     pub resource_bindings: Vec<crate::resources::WorkspaceResourceBindingInput>,
     #[serde(default)]
+    pub governance_bindings: Vec<crate::governance::WorkspaceGovernanceBindingInput>,
+    #[serde(default)]
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
@@ -1083,6 +1085,8 @@ pub struct CommitWorkspaceStateRequest {
     pub item_progress_pct: Option<u8>,
     #[serde(default)]
     pub structured_outcome: Option<Value>,
+    #[serde(default)]
+    pub guard_runs: Vec<crate::governance::GuardRunEvidence>,
     #[serde(default)]
     pub item_error: Option<String>,
     #[serde(default)]

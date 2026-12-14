@@ -3,12 +3,14 @@
 pub mod crypto;
 pub mod drafts_repo;
 pub mod fsm;
+pub mod governance_repo;
 pub mod initiator;
 pub mod repo;
 pub mod resources_repo;
 pub mod subsessions_repo;
 
 pub use crypto::MasterKey;
+pub use governance_repo::{DeleteGovernanceProfileOutcome, PromoteGovernanceLessonOutcome};
 pub use drafts_repo::{
     AtomicAcpTurnDispatchResult, AtomicAcpTurnDraftDispatch, AtomicDraftDispatchResult,
     AtomicDraftFollowupInput, AtomicDraftFollowupResult, AtomicWorkTaskDraftDispatch,

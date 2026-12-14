@@ -4,9 +4,10 @@ use crate::{
         AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
         WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg,
         WorkspacePrefetchMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
-        WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
-        WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
-        WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceRefreshDataRepoMsg, WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg,
+        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg,
+        WorkspaceSyncFilesMsg, WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg,
+        WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
         AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH,
@@ -50,13 +51,13 @@ use taskflow_proto::{
     HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
     QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
-    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
-    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole,
-    UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
-    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
-    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    RefreshDataRepoResponse, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
+    RuntimeSnapshotQuery, SyncDataRepoConfigRequest, SyncDataRepoConfigResponse,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest,
+    SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    TaskFlowError, TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
     WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
@@ -64,8 +65,8 @@ use taskflow_proto::{
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
-        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_SYNC_RESOURCES,
-        AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
+        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACES_SNAPSHOT,
     },
     validate_workspace_id_segment,
 };
@@ -325,6 +326,10 @@ impl Module for AgentRpcModule {
             .route(
                 "/agent/v1/workspaces/{ws_id}/metadata/sync",
                 post(post_sync_workspace_metadata),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/guards/run",
+                post(post_run_workspace_guards),
             )
             .route(
                 "/agent/v1/workspaces/{ws_id}/tmp/stats",
@@ -1616,6 +1621,35 @@ async fn post_sync_workspace_metadata(
         .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_run_workspace_guards(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<RunWorkspaceGuardsRequest>,
+) -> Result<Json<RunWorkspaceGuardsResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_RUN_GUARDS,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceRunGuardsMsg(req),
+            MessageOptions {
+                lane_key: Some(format!("ws:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(330))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))

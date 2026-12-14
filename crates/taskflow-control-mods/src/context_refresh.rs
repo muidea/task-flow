@@ -14,7 +14,6 @@ use crate::builtin_git::WorkspaceFileOp;
 use crate::control_http::{
     AgentFetchOutcome, AppHttpError, HttpState, commit_and_maybe_dispatch_workspace_files,
     fetch_agent_json_with_fallback, resolve_workspace_file_target,
-    send_workspace_metadata_sync_to_endpoint_ex,
 };
 use crate::draft_triage::{inspect_llm_endpoint_availability, invoke_llm_api};
 
@@ -1909,9 +1908,14 @@ pub(crate) async fn apply_workspace_context_refresh(
         None
     };
 
+    let effective_governance_policy = lease
+        .compile_effective_governance_policy(ws_id)
+        .await
+        .ok()
+        .flatten();
     let (agent_sync_status, checkpoint_triggered, reanchor_scheduled, pruned_delivery_count) =
         if let Some(ref ep) = online_node_ep {
-            if let Some(sync_resp) = send_workspace_metadata_sync_to_endpoint_ex(
+            if let Some(sync_resp) = crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
                 &s.int_http,
                 &s.cluster_token,
                 ep,
@@ -1919,6 +1923,7 @@ pub(crate) async fn apply_workspace_context_refresh(
                 req.force_reanchor,
                 req.rebuild_t2_memory,
                 req.prune_recent_delivery_keys,
+                effective_governance_policy,
             )
             .await
             {
@@ -2512,6 +2517,7 @@ mod tests {
             version: 1,
             created_at: "2026-12-13T00:00:00Z".into(),
             updated_at: "2026-12-13T00:00:00Z".into(),
+            governance_policy_revision: 0,
         };
         let manifest = WorkspaceContextManifest {
             tier2_index_files: vec![

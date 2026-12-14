@@ -1011,6 +1011,10 @@ pub struct TurnHarvestRecord {
     /// `"STRUCTURED_BLOCK"` | `"FINAL_SEGMENT"`
     #[serde(default)]
     pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_counts: Option<crate::governance::ReviewSeverityCounts>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1372,6 +1376,8 @@ pub struct Workspace {
     #[serde(default)]
     pub context_manifest: Option<WorkspaceContextManifest>,
     #[serde(default)]
+    pub governance_policy_revision: i64,
+    #[serde(default)]
     pub last_harvest_audit: Option<WorkspaceHarvestAuditReport>,
     #[serde(default)]
     pub last_harvest_audited_at: Option<String>,
@@ -1420,6 +1426,8 @@ pub struct TaskItem {
     pub structured_outcome: Option<Value>,
     #[serde(default)]
     pub turn_harvest: Option<TurnHarvestRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_runs: Vec<crate::governance::GuardRunEvidence>,
     pub last_error: Option<String>,
     pub started_at: Option<String>,
     pub updated_at: String,
@@ -1874,6 +1882,10 @@ pub struct WorkspaceRuntimeStateFile {
     pub context_manifest: Option<WorkspaceContextManifest>,
     #[serde(default)]
     pub metadata_version: Option<i64>,
+    #[serde(default)]
+    pub governance_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
     pub status: WorkspaceStatus,
     pub saved_at: String,
 }
@@ -2050,4 +2062,8 @@ pub struct HostedWorkspaceReport {
     pub runtime_seq: u64,
     #[serde(default)]
     pub metadata_version: Option<i64>,
+    #[serde(default)]
+    pub governance_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub governance_policy_hash: Option<String>,
 }
