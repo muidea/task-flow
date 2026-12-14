@@ -9031,20 +9031,6 @@ pub(crate) async fn submit_workspace_turn_inner(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let preflight = prepare_workspace_turn_preflight(&lease, &s.transport, &ws_id, &req).await?;
 
-    let (task, item, reused_idle) = lease
-        .ensure_session_turn_item_with_options(
-            &ws_id,
-            &preflight.session_key,
-            &preflight.agent_profile,
-            preflight.permission_mode,
-            &preflight.prompt_trimmed,
-            preflight.req_model.as_deref(),
-            preflight.req_thought_level.as_deref(),
-            &preflight.attachments,
-        )
-        .await?;
-    let ws = lease.get_workspace(&ws_id).await?;
-
     let main_system_context = if preflight.session_key == "main" {
         crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id)
             .await
@@ -9053,6 +9039,22 @@ pub(crate) async fn submit_workspace_turn_inner(
     } else {
         None
     };
+
+    let (task, item, reused_idle) = lease
+        .ensure_session_turn_item_with_context(
+            &ws_id,
+            &preflight.session_key,
+            &preflight.agent_profile,
+            preflight.permission_mode,
+            &preflight.prompt_trimmed,
+            preflight.req_model.as_deref(),
+            preflight.req_thought_level.as_deref(),
+            &preflight.attachments,
+            main_system_context.as_deref(),
+            None,
+        )
+        .await?;
+    let ws = lease.get_workspace(&ws_id).await?;
 
     let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
         || ws.assigned_node_id.is_none()
@@ -9107,21 +9109,6 @@ pub(crate) async fn submit_workspace_turn_inner(
                     updated_item = resumed;
                 }
             }
-        } else if let Some(ref sys_ctx) = main_system_context {
-            let mut cfg = updated_item
-                .acp_driver_config()
-                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
-            cfg.system_context = Some(sys_ctx.clone());
-            cfg.turn_id = None;
-            updated_item = lease
-                .patch_task_item(
-                    &updated_item.item_id,
-                    PatchTaskItemRequest {
-                        driver_config: serde_json::to_value(&cfg).ok(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
         }
     } else if reused_idle {
         let mut cfg = updated_item
@@ -9151,21 +9138,6 @@ pub(crate) async fn submit_workspace_turn_inner(
                 PatchTaskItemRequest {
                     driver_config: serde_json::to_value(&cfg).ok(),
                     exec_command: Some(preflight.prompt_trimmed.clone()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-    } else if let Some(ref sys_ctx) = main_system_context {
-        let mut cfg = updated_item
-            .acp_driver_config()
-            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
-        cfg.system_context = Some(sys_ctx.clone());
-        cfg.turn_id = None;
-        updated_item = lease
-            .patch_task_item(
-                &updated_item.item_id,
-                PatchTaskItemRequest {
-                    driver_config: serde_json::to_value(&cfg).ok(),
                     ..Default::default()
                 },
             )

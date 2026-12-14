@@ -19,7 +19,7 @@ use crate::agent_transport::AgentTransport;
 use crate::builtin_git::{BuiltinGitService, WorkspaceFileOp};
 use crate::messages::{WorkspaceReclaimSubsessionsMsg, decode_agent_http_error};
 use crate::state_ledger::{
-    DispatchAttempt, WorkspaceDispatchLocks, dispatch_next_runnable_item_inner,
+    DispatchAttempt, WorkspaceDispatchLocks, dispatch_next_runnable_item_unlocked,
     reactivate_fenced_workspace, resolve_git_activation_source_async,
     sync_pending_workspace_edits_if_needed, sync_pending_workspace_resources_if_needed,
 };
@@ -1114,8 +1114,13 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .ok()
         .flatten();
 
+    let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
+    let _dispatch_guard =
+        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, &msg.workspace_id)
+            .await;
+
     let (task, item, reused_idle) = match lease
-        .ensure_session_turn_item_with_options(
+        .ensure_session_turn_item_with_context(
             &msg.workspace_id,
             "main",
             &agent_profile,
@@ -1124,6 +1129,8 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
             None,
             None,
             &[],
+            sys_ctx.as_deref(),
+            Some(&review_turn_id),
         )
         .await
     {
@@ -1145,7 +1152,6 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     };
 
     let created_new_item = !reused_idle && !ws_items.iter().any(|it| it.item_id == item.item_id);
-    let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
 
     // Persist `main_review_item_id` and `main_review_turn_id` BEFORE calling Agent so fast
     // mock-ACP commits never race.
@@ -1160,12 +1166,11 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         return Err(err);
     }
 
-    let wake_res = dispatch_prepared_main_turn(
+    let wake_res = dispatch_prepared_main_turn_unlocked(
         repo_handle,
         git_handle,
         transport,
         control_advertise_url,
-        dispatch_locks,
         &msg.workspace_id,
         node_id,
         ep,
@@ -1218,12 +1223,11 @@ enum MainWakeOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_prepared_main_turn(
+async fn dispatch_prepared_main_turn_unlocked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
-    dispatch_locks: &WorkspaceDispatchLocks,
     workspace_id: &str,
     node_id: &str,
     ep: &str,
@@ -1249,9 +1253,6 @@ async fn dispatch_prepared_main_turn(
         if taskflow_proto::is_sim_endpoint(ep) {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_NO_HEALTHY_NODE"));
         }
-        let _dispatch_guard =
-            crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id)
-                .await;
         let ws_latest = lease.get_workspace(workspace_id).await?;
         let has_blocking = lease
             .list_workspace_items(workspace_id)
@@ -1463,10 +1464,7 @@ async fn dispatch_prepared_main_turn(
         return Ok(MainWakeOutcome::Dispatched(updated_item.item_id));
     }
 
-    let updated_item = if !reused_idle {
-        let _dispatch_guard =
-            crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id)
-                .await;
+    if !reused_idle {
         let ws_latest = lease.get_workspace(workspace_id).await?;
         let has_blocking = lease
             .list_workspace_items(workspace_id)
@@ -1482,40 +1480,22 @@ async fn dispatch_prepared_main_turn(
         {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"));
         }
-        lease
-            .patch_task_item(
-                &item.item_id,
-                PatchTaskItemRequest {
-                    driver_config: serde_json::to_value(&cfg).ok(),
-                    exec_command: Some(prompt.to_string()),
-                    step_index: None,
-                    depends_on: None,
-                    name: None,
-                    driver_mode: None,
-                    quiesce_hook_cmd: None,
-                    env_overrides: None,
-                    resumable: None,
-                    cross_platform: None,
-                },
-            )
-            .await?
     } else {
         unreachable!("reused_idle returns above")
-    };
+    }
 
-    match dispatch_next_runnable_item_inner(
+    match dispatch_next_runnable_item_unlocked(
         repo_handle,
         git_handle,
-        dispatch_locks,
         transport,
         control_advertise_url,
         workspace_id,
-        Some(&updated_item.item_id),
+        Some(&item.item_id),
         true,
     )
     .await?
     {
-        DispatchAttempt::Dispatched => Ok(MainWakeOutcome::Dispatched(updated_item.item_id)),
+        DispatchAttempt::Dispatched => Ok(MainWakeOutcome::Dispatched(item.item_id.clone())),
         DispatchAttempt::Busy | DispatchAttempt::IdleOrSkipped => {
             Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"))
         }
@@ -2500,8 +2480,11 @@ async fn trigger_main_review_for_managed_subsessions(
         .ok()
         .flatten();
 
+    let _dispatch_guard =
+        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+
     let Ok((task, item, reused_idle)) = lease
-        .ensure_session_turn_item_with_options(
+        .ensure_session_turn_item_with_context(
             workspace_id,
             "main",
             &agent_profile,
@@ -2510,6 +2493,8 @@ async fn trigger_main_review_for_managed_subsessions(
             None,
             None,
             &[],
+            sys_ctx.as_deref(),
+            None,
         )
         .await
     else {
@@ -2554,12 +2539,11 @@ async fn trigger_main_review_for_managed_subsessions(
         return;
     }
 
-    let wake_res = dispatch_prepared_main_turn(
+    let wake_res = dispatch_prepared_main_turn_unlocked(
         repo_handle,
         git_handle,
         transport,
         control_advertise_url,
-        dispatch_locks,
         workspace_id,
         &node_id,
         ep,

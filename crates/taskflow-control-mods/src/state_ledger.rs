@@ -1964,7 +1964,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_next_runnable_item_unlocked(
+pub(crate) async fn dispatch_next_runnable_item_unlocked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,

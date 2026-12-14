@@ -3366,6 +3366,8 @@ impl TaskFlowRepo {
                 input.model.as_deref(),
                 input.thought_level.as_deref(),
                 &input.attachments,
+                input.main_system_context.as_deref(),
+                None,
             )
             .await?;
 
@@ -3418,20 +3420,6 @@ impl TaskFlowRepo {
                     item = resumed;
                 }
             }
-        } else if let Some(ref sys_ctx) = input.main_system_context {
-            let mut cfg = item.acp_driver_config().unwrap_or_default();
-            cfg.system_context = Some(sys_ctx.clone());
-            cfg.turn_id = None;
-            item = self
-                .patch_task_item_tx(
-                    &mut tx,
-                    &item.item_id,
-                    PatchTaskItemRequest {
-                        driver_config: serde_json::to_value(&cfg).ok(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
         }
 
         let (_, cleanup_paths) = apply_mark_draft_dispatched_tx(

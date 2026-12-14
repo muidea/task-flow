@@ -4549,6 +4549,8 @@ impl TaskFlowRepo {
         model: Option<&str>,
         thought_level: Option<&str>,
         attachments: &[taskflow_proto::TurnAttachmentRef],
+        system_context: Option<&str>,
+        turn_id: Option<&str>,
     ) -> TaskFlowResult<(Workspace, WorkTask, TaskItem, bool)> {
         let prompt_trimmed = prompt.trim();
         if prompt_trimmed.is_empty() && attachments.is_empty() {
@@ -4700,8 +4702,8 @@ impl TaskFlowRepo {
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.to_string();
             cfg.attachments = attachments.to_vec();
-            cfg.system_context = None;
-            cfg.turn_id = None;
+            cfg.system_context = system_context.map(str::to_string);
+            cfg.turn_id = turn_id.map(str::to_string);
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
                 if m.to_ascii_lowercase().contains("orchestrator")
@@ -4818,8 +4820,8 @@ impl TaskFlowRepo {
                 .map(str::to_string),
             agent_name: None,
             attachments: attachments.to_vec(),
-            system_context: None,
-            turn_id: None,
+            system_context: system_context.map(str::to_string),
+            turn_id: turn_id.map(str::to_string),
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
@@ -4868,6 +4870,35 @@ impl TaskFlowRepo {
         thought_level: Option<&str>,
         attachments: &[taskflow_proto::TurnAttachmentRef],
     ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
+        self.ensure_session_turn_item_with_context(
+            workspace_id,
+            session_key,
+            agent_profile,
+            permission_mode,
+            prompt,
+            model,
+            thought_level,
+            attachments,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_session_turn_item_with_context(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+        agent_profile: &str,
+        permission_mode: AcpPermissionMode,
+        prompt: &str,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+        attachments: &[taskflow_proto::TurnAttachmentRef],
+        system_context: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
         let mut tx = self.begin_write().await?;
         let (_, task, item, reused_idle) = self
             .ensure_session_turn_item_tx(
@@ -4880,6 +4911,8 @@ impl TaskFlowRepo {
                 model,
                 thought_level,
                 attachments,
+                system_context,
+                turn_id,
             )
             .await?;
         tx.commit().await.map_err(db_err)?;

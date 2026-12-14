@@ -16404,3 +16404,141 @@ async fn upsert_node_trims_node_id_name_and_endpoint() {
         taskflow_proto::NodeConnectionMode::Sim
     );
 }
+
+#[tokio::test]
+async fn ensure_session_turn_item_with_context_persists_system_context_and_turn_id_atomically() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-ctx".into()),
+        name: "NodeCtx".into(),
+        endpoint: "tunnel://node-ctx".into(),
+        zone: "default".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 2,
+        disk_total_mb: 1000,
+        disk_used_mb: 10,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CTX-ATOMIC".into()),
+                name: "AtomicTurnCtx".into(),
+                owner_group: "ops".into(),
+                common_goal: "test atomic turn context".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-ctx".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-ctx"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (_task1, item1, reused_idle1) = repo
+        .ensure_session_turn_item_with_context(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "turn 1",
+            None,
+            None,
+            &[],
+            Some("ctx-1"),
+            Some("trv_1"),
+        )
+        .await
+        .unwrap();
+    assert!(!reused_idle1);
+    assert_eq!(item1.status, TaskItemStatus::Ready);
+    let cfg1 = item1.acp_driver_config().unwrap();
+    assert_eq!(cfg1.system_context.as_deref(), Some("ctx-1"));
+    assert_eq!(cfg1.turn_id.as_deref(), Some("trv_1"));
+
+    // Re-calling while still Ready updates the pending_ready_match item in-place atomically.
+    let (_task2, item2, reused_idle2) = repo
+        .ensure_session_turn_item_with_context(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "turn 2",
+            None,
+            None,
+            &[],
+            Some("ctx-2"),
+            Some("trv_2"),
+        )
+        .await
+        .unwrap();
+    assert!(!reused_idle2);
+    assert_eq!(item2.item_id, item1.item_id);
+    assert_eq!(item2.status, TaskItemStatus::Ready);
+    let cfg2 = item2.acp_driver_config().unwrap();
+    assert_eq!(cfg2.system_context.as_deref(), Some("ctx-2"));
+    assert_eq!(cfg2.turn_id.as_deref(), Some("trv_2"));
+
+    // Simulate background AutoScheduler transitioning the Ready item to Running immediately.
+    assert!(
+        repo.mark_item_dispatched_running(&ws.workspace_id, &item2.item_id, ws.current_epoch)
+            .await
+            .unwrap()
+    );
+    let dispatched = repo.get_task_item(&item2.item_id).await.unwrap();
+    assert_eq!(dispatched.status, TaskItemStatus::Running);
+    let cfg_dispatched = dispatched.acp_driver_config().unwrap();
+    assert_eq!(cfg_dispatched.system_context.as_deref(), Some("ctx-2"));
+    assert_eq!(cfg_dispatched.turn_id.as_deref(), Some("trv_2"));
+}
