@@ -1,7 +1,9 @@
-use crate::messages::reply_result;
+use crate::{
+    agent_transport::AgentTransport, agent_tunnel::AgentTunnelHub, messages::reply_result,
+};
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -89,6 +91,7 @@ pub fn hosting_proxy_descriptor() -> ComponentDescriptor {
         ComponentRef::module("node-registry"),
         ComponentRef::module("state-ledger"),
     ];
+    desc.optional = vec![ComponentRef::initiator("agent-tunnel")];
     desc.execution = ExecutionPolicy::Concurrent {
         max_in_flight: std::num::NonZeroUsize::new(128).expect("non-zero"),
     };
@@ -124,16 +127,17 @@ impl ModuleFactory for HostingProxyFactory {
                 FrameworkError::InvalidConfig(format!("invalid hosting-proxy config: {e}"))
             })?
         };
-        let svc = HostingProxyService::new(cfg).map_err(FrameworkError::InvalidConfig)?;
         Ok(Box::new(HostingProxyModule {
-            service: Arc::new(svc),
+            config: cfg,
+            service: None,
             repo_handle: None,
         }))
     }
 }
 
 pub struct HostingProxyModule {
-    service: Arc<HostingProxyService>,
+    config: HostingProxyConfig,
+    service: Option<Arc<HostingProxyService>>,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
 }
 
@@ -143,12 +147,20 @@ impl Lifecycle for HostingProxyModule {
         let repo = ctx
             .services
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
+        let tunnel = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
+            .ok();
+        let svc = HostingProxyService::new(self.config.clone(), tunnel)
+            .map_err(FrameworkError::InvalidConfig)?;
         self.repo_handle = Some(repo);
+        self.service = Some(Arc::new(svc));
         Ok(())
     }
 
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
+        self.service.take();
         Ok(())
     }
 }
@@ -162,12 +174,15 @@ impl Module for HostingProxyModule {
         let repo_handle = self.repo_handle.clone().ok_or_else(|| {
             FrameworkError::ServiceUnavailable("storage repo handle missing".into())
         })?;
+        let service = self.service.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("hosting-proxy service missing".into())
+        })?;
         let target = ComponentRef::module("hosting-proxy");
         Ok(Some(HandlerRegistration::Concurrent {
             max_in_flight: std::num::NonZeroUsize::new(128).expect("non-zero"),
             handler: Arc::new(HostingProxyHandler {
                 repo_handle,
-                service: self.service.clone(),
+                service,
             }),
             subscriptions: vec![
                 SubscriptionSpec::new(500, target.clone(), HOSTING_PROXY_ISSUE_TICKET),
@@ -255,13 +270,15 @@ struct StreamTicketEntry {
 
 pub struct HostingProxyService {
     config: HostingProxyConfig,
-    http: reqwest::Client,
-    stream_http: reqwest::Client,
+    transport: AgentTransport,
     tickets: RwLock<HashMap<String, StreamTicketEntry>>,
 }
 
 impl HostingProxyService {
-    pub fn new(config: HostingProxyConfig) -> Result<Self, String> {
+    pub fn new(
+        config: HostingProxyConfig,
+        tunnel_hub: Option<ServiceHandle<AgentTunnelHub>>,
+    ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(30))
@@ -269,12 +286,13 @@ impl HostingProxyService {
             .map_err(|e| e.to_string())?;
         let stream_http = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
+        let cluster_token = config.cluster_token.clone();
         Ok(Self {
             config,
-            http,
-            stream_http,
+            transport: AgentTransport::new(tunnel_hub, http, stream_http, cluster_token),
             tickets: RwLock::new(HashMap::new()),
         })
     }
@@ -340,27 +358,25 @@ impl HostingProxyService {
                 if let Ok(node) = repo.get_node(node_id).await {
                     let ep = node.node.endpoint.trim_end_matches('/');
                     if !ep.starts_with("sim://") {
-                        let url = format!(
-                            "{ep}/agent/v1/workspaces/{workspace_id}/runtime?tail_lines={tail_lines}"
-                        );
-                        let mut builder = self.http.get(&url);
-                        if !self.config.cluster_token.trim().is_empty() {
-                            builder = builder.header(
-                                "X-TaskFlow-Cluster-Token",
-                                self.config.cluster_token.trim(),
-                            );
-                        }
-                        if let Ok(resp) = builder.send().await {
-                            if resp.status().is_success() {
-                                if let Ok(mut snap) = resp.json::<HostedWorkspaceSnapshot>().await {
-                                    if snap.epoch == ws.current_epoch {
-                                        for (k, v) in db_summary {
-                                            snap.items_runtime_summary.entry(k).or_insert(v);
-                                        }
-                                        return Ok(snap);
-                                    }
-                                }
+                        let tail_s = tail_lines.to_string();
+                        if let Ok(resp) = self
+                            .transport
+                            .get(
+                                node_id,
+                                ep,
+                                &format!("/agent/v1/workspaces/{workspace_id}/runtime"),
+                                &[("tail_lines", &tail_s)],
+                                None,
+                            )
+                            .await
+                            && resp.status().is_success()
+                            && let Ok(mut snap) = resp.json::<HostedWorkspaceSnapshot>().await
+                            && snap.epoch == ws.current_epoch
+                        {
+                            for (k, v) in db_summary {
+                                snap.items_runtime_summary.entry(k).or_insert(v);
                             }
+                            return Ok(snap);
                         }
                     }
                 }
@@ -411,18 +427,28 @@ impl HostingProxyService {
             ));
         }
 
-        let url = format!("{ep}/agent/v1/workspaces/{workspace_id}/stream?since_seq={since_seq}");
-        let mut builder = self.stream_http.get(&url);
+        let path = format!("/agent/v1/workspaces/{workspace_id}/stream");
+        let since_s = since_seq.to_string();
+        let mut extra_headers: Vec<(&str, &str)> = Vec::new();
         if let Some(id) = last_event_id {
-            builder = builder.header("Last-Event-ID", id);
-        }
-        if !self.config.cluster_token.trim().is_empty() {
-            builder = builder.header("X-TaskFlow-Cluster-Token", self.config.cluster_token.trim());
+            extra_headers.push(("Last-Event-ID", id));
         }
 
-        let upstream = builder.send().await.map_err(|e| {
-            TaskFlowError::GitSyncFailed(format!("upstream stream connect to {url} failed: {e}"))
-        })?;
+        let upstream = self
+            .transport
+            .get_stream(
+                node_id,
+                ep,
+                &path,
+                &[("since_seq", &since_s)],
+                &extra_headers,
+            )
+            .await
+            .map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!(
+                    "upstream stream connect to node {node_id} ({ep}) failed: {e}"
+                ))
+            })?;
         let status = upstream.status();
         if !status.is_success() {
             let text = upstream.text().await.unwrap_or_default();
@@ -434,14 +460,20 @@ impl HostingProxyService {
             )));
         }
 
-        let body = Body::from_stream(upstream.bytes_stream());
+        let body = Body::from_stream(upstream.into_bytes_stream());
         let mut headers = HeaderMap::new();
         headers.insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            axum::http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        headers.insert(
+            header::CONNECTION,
+            axum::http::HeaderValue::from_static("keep-alive"),
+        );
         Ok((StatusCode::OK, headers, body).into_response())
     }
 
@@ -544,12 +576,8 @@ impl HostingProxyService {
             });
         }
 
-        let url = format!("{ep}/agent/v1/workspaces/{workspace_id}/input");
-        let mut builder = self.http.post(&url).json(&cmd);
-        if !self.config.cluster_token.trim().is_empty() {
-            builder = builder.header("X-TaskFlow-Cluster-Token", self.config.cluster_token.trim());
-        }
-        let resp = match builder.send().await {
+        let path = format!("/agent/v1/workspaces/{workspace_id}/input");
+        let resp = match self.transport.post_json(node_id, ep, &path, &cmd, None).await {
             Ok(r) => r,
             Err(e) => {
                 if let Some(ref pi) = restored_interaction {
@@ -563,7 +591,7 @@ impl HostingProxyService {
                         .await;
                 }
                 return Err(TaskFlowError::GitSyncFailed(format!(
-                    "agent input RPC {url} failed: {e}"
+                    "agent input RPC {path} on node {node_id} failed: {e}"
                 )));
             }
         };

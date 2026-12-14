@@ -12,8 +12,10 @@ base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 globset.workspace = true
+http-body-util.workspace = true
 modorch.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,8 +23,12 @@ taskflow-proto.workspace = true
 taskflow-updater.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 portable-pty.workspace = true

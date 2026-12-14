@@ -15,6 +15,7 @@ use taskflow_storage::TaskFlowRepo;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
+use crate::agent_transport::AgentTransport;
 use crate::builtin_git::{BuiltinGitService, WorkspaceFileOp};
 use crate::messages::{WorkspaceReclaimSubsessionsMsg, decode_agent_http_error};
 use crate::state_ledger::{
@@ -318,19 +319,6 @@ fn build_reclaim_record_json(d: &DraftEntry, reason: &str) -> Value {
     })
 }
 
-fn build_cluster_post(
-    http: &reqwest::Client,
-    url: &str,
-    cluster_token: &str,
-) -> reqwest::RequestBuilder {
-    let b = http.post(url);
-    if cluster_token.trim().is_empty() {
-        b
-    } else {
-        b.header("X-TaskFlow-Cluster-Token", cluster_token.trim())
-    }
-}
-
 /// Physically destroys an ephemeral `draft-*` sub-session (runtime, Agent disk `.taskflow/sessions/`,
 /// and Git HEAD / BuiltinGit), records compact metadata in `.taskflow/context.json` when online,
 /// completes lingering `SessionIdle` items for that session, and updates `draft_entries` to `DESTROYED`.
@@ -338,8 +326,7 @@ fn build_cluster_post(
 pub(crate) async fn destroy_ephemeral_draft_subsession(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     workspace_id: &str,
     session_key: &str,
     draft_id: Option<&str>,
@@ -356,7 +343,7 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(workspace_id).await?;
 
-    let mut online_ep: Option<String> = None;
+    let mut online_target: Option<(String, String)> = None;
     if let Some(ref node_id) = ws.assigned_node_id
         && !matches!(
             ws.status,
@@ -369,13 +356,15 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
             && !ep.starts_with("sim://")
             && nv.node.admin_status != NodeAdminStatus::Offline
             && nv.node.health_status != NodeHealthStatus::Unreachable
+            && (!taskflow_proto::is_tunnel_endpoint(&ep)
+                || transport.is_tunnel_connected(node_id).await)
         {
-            online_ep = Some(ep);
+            online_target = Some((node_id.clone(), ep));
         }
     }
 
-    let mut need_offline_git_purge = online_ep.is_none();
-    if let Some(ep) = online_ep {
+    let mut need_offline_git_purge = online_target.is_none();
+    if let Some((target_node_id, ep)) = online_target {
         let cmd = WorkspaceInputCommand {
             expected_epoch: ws.current_epoch,
             idempotency_key: format!(
@@ -390,26 +379,27 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
                 reclaim_record,
             },
         };
-        let url = format!("{ep}/agent/v1/workspaces/{}/input", ws.workspace_id);
-        let resp = build_cluster_post(http, &url, cluster_token)
-            .json(&cmd)
-            .send()
+        let input_path = format!("/agent/v1/workspaces/{}/input", ws.workspace_id);
+        let resp = transport
+            .post_json(&target_node_id, &ep, &input_path, &cmd, None)
             .await
             .map_err(|e| {
-                TaskFlowError::GitSyncFailed(format!("agent CloseSession {url} failed: {e}"))
+                TaskFlowError::GitSyncFailed(format!(
+                    "agent CloseSession {ep}{input_path} failed: {e}"
+                ))
             })?;
         let st = resp.status();
         if st.is_success() {
             let _: Result<WorkspaceInputAck, _> = resp.json().await;
             need_offline_git_purge = false;
-        } else if st == reqwest::StatusCode::NOT_FOUND {
+        } else if st.as_u16() == 404 {
             need_offline_git_purge = true;
         } else {
             let body = resp.text().await.unwrap_or_default();
             return Err(decode_agent_http_error(
                 st,
                 &body,
-                format!("agent CloseSession purge {url} returned {st}: {body}"),
+                format!("agent CloseSession purge {ep}{input_path} returned {st}: {body}"),
             ));
         }
     }
@@ -805,8 +795,7 @@ async fn collect_orphan_git_subsession_keys(
 pub(crate) async fn reclaim_workspace_subsessions_inner(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
     dispatch_locks: &WorkspaceDispatchLocks,
@@ -876,8 +865,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         match destroy_ephemeral_draft_subsession(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             &msg.workspace_id,
             &clean_sk,
             Some(&d.draft_id),
@@ -909,8 +897,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
             match destroy_ephemeral_draft_subsession(
                 repo_handle,
                 git_handle,
-                http,
-                cluster_token,
+                transport,
                 &msg.workspace_id,
                 &orphan_sk,
                 None,
@@ -1052,6 +1039,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     if ep.is_empty()
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
+        || (taskflow_proto::is_tunnel_endpoint(ep) && !transport.is_tunnel_connected(node_id).await)
     {
         return Ok(ReclaimWorkspaceSubsessionsResponse {
             workspace_id: msg.workspace_id,
@@ -1176,8 +1164,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     let wake_res = dispatch_prepared_main_turn(
         repo_handle,
         git_handle,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         dispatch_locks,
         &msg.workspace_id,
@@ -1235,8 +1222,7 @@ enum MainWakeOutcome {
 async fn dispatch_prepared_main_turn(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     dispatch_locks: &WorkspaceDispatchLocks,
     workspace_id: &str,
@@ -1304,21 +1290,13 @@ async fn dispatch_prepared_main_turn(
         sync_pending_workspace_edits_if_needed(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             &ws_latest,
             ep,
         )
         .await;
-        sync_pending_workspace_resources_if_needed(
-            repo_handle,
-            http,
-            cluster_token,
-            &ws_latest,
-            ep,
-        )
-        .await;
+        sync_pending_workspace_resources_if_needed(repo_handle, transport, &ws_latest, ep).await;
 
         let marked_running_seq = lease
             .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
@@ -1344,10 +1322,9 @@ async fn dispatch_prepared_main_turn(
                 turn_id: turn_id.map(str::to_string),
             },
         };
-        let input_url = format!("{ep}/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
-        let input_res = build_cluster_post(http, &input_url, cluster_token)
-            .json(&cmd)
-            .send()
+        let input_path = format!("/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
+        let input_res = transport
+            .post_json(node_id, ep, &input_path, &cmd, None)
             .await;
 
         let need_exec_fallback = match input_res {
@@ -1358,7 +1335,7 @@ async fn dispatch_prepared_main_turn(
                 let err = decode_agent_http_error(
                     st,
                     &body,
-                    format!("agent SendTurn {input_url} returned {st}: {body}"),
+                    format!("agent SendTurn {ep}{input_path} returned {st}: {body}"),
                 );
                 match &err {
                     TaskFlowError::Conflict(_) | TaskFlowError::NotFound(_) => true,
@@ -1392,7 +1369,7 @@ async fn dispatch_prepared_main_turn(
                         .await;
                 }
                 return Err(TaskFlowError::GitSyncFailed(format!(
-                    "agent SendTurn {input_url} failed: {e}"
+                    "agent SendTurn {ep}{input_path} failed: {e}"
                 )));
             }
         };
@@ -1402,8 +1379,8 @@ async fn dispatch_prepared_main_turn(
             if marked_running_seq.is_some() {
                 exec_item.status = TaskItemStatus::Running;
             }
-            let exec_url = format!(
-                "{ep}/agent/v1/workspaces/{}/items/execute",
+            let exec_path = format!(
+                "/agent/v1/workspaces/{}/items/execute",
                 ws_latest.workspace_id
             );
             let exec_req = ExecuteWorkspaceItemRequest {
@@ -1412,18 +1389,20 @@ async fn dispatch_prepared_main_turn(
                 task: task.clone(),
                 item: exec_item,
             };
-            match build_cluster_post(http, &exec_url, cluster_token)
-                .json(&exec_req)
-                .send()
+            match transport
+                .post_json(node_id, ep, &exec_path, &exec_req, None)
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {}
-                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                Ok(resp) if resp.status().as_u16() == 404 => {
                     let _ = lease
                         .apply_task_item_action(&updated_item.item_id, TaskItemAction::Pause, None)
                         .await;
                     let _ = lease
                         .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
+                        .await;
+                    let effective_adv = transport
+                        .resolve_control_base_for_node(control_advertise_url, node_id)
                         .await;
                     let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
                         git_handle,
@@ -1431,15 +1410,14 @@ async fn dispatch_prepared_main_turn(
                         &ws_latest.workspace_id,
                         node_id,
                         ws_latest.current_epoch,
-                        control_advertise_url,
+                        effective_adv.as_deref(),
                         ep,
                     )
                     .await;
                     reactivate_fenced_workspace(
                         repo_handle,
-                        http,
-                        cluster_token,
-                        control_advertise_url,
+                        transport,
+                        effective_adv.as_deref(),
                         ep,
                         &ws_latest.workspace_id,
                         node_id,
@@ -1467,7 +1445,7 @@ async fn dispatch_prepared_main_turn(
                     return Err(decode_agent_http_error(
                         st,
                         &body,
-                        format!("agent execute {exec_url} returned {st}: {body}"),
+                        format!("agent execute {ep}{exec_path} returned {st}: {body}"),
                     ));
                 }
                 Err(e) => {
@@ -1481,7 +1459,7 @@ async fn dispatch_prepared_main_turn(
                             .await;
                     }
                     return Err(TaskFlowError::GitSyncFailed(format!(
-                        "agent execute {exec_url} failed: {e}"
+                        "agent execute {ep}{exec_path} failed: {e}"
                     )));
                 }
             }
@@ -1533,8 +1511,7 @@ async fn dispatch_prepared_main_turn(
         repo_handle,
         git_handle,
         dispatch_locks,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         workspace_id,
         Some(&updated_item.item_id),
@@ -1565,8 +1542,7 @@ fn sanitize_single_line(s: &str) -> String {
 pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     ops: Vec<WorkspaceFileOp>,
@@ -1705,8 +1681,7 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
         sync_pending_workspace_edits_if_needed(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             updated_ws,
             &nv.node.endpoint,
@@ -2023,8 +1998,7 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     trigger_item_id: &str,
@@ -2099,8 +2073,7 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     if let Err(err) = commit_and_sync_workspace_ops_best_effort(
         repo_handle,
         git_handle,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         workspace_id,
         vec![WorkspaceFileOp::UpsertBytes {
@@ -2129,8 +2102,7 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
 pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     dispatch_locks: &crate::state_ledger::WorkspaceDispatchLocks,
     workspace_id: &str,
@@ -2171,8 +2143,7 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
             &lease,
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             workspace_id,
             Some(&updated_ids),
@@ -2194,8 +2165,7 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
             &lease,
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             workspace_id,
             draft_ids,
@@ -2210,8 +2180,7 @@ async fn flush_pending_delivery_markdown_locked(
     lease: &TaskFlowRepo,
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     draft_ids: Option<&[String]>,
@@ -2360,8 +2329,7 @@ async fn flush_pending_delivery_markdown_locked(
     let commit_outcome = commit_and_sync_workspace_ops_best_effort(
         repo_handle,
         git_handle,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         workspace_id,
         ops,
@@ -2451,8 +2419,7 @@ fn build_managed_subsession_review_prompt(
 async fn trigger_main_review_for_managed_subsessions(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
     dispatch_locks: &WorkspaceDispatchLocks,
@@ -2501,6 +2468,8 @@ async fn trigger_main_review_for_managed_subsessions(
     if ep.is_empty()
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
+        || (taskflow_proto::is_tunnel_endpoint(ep)
+            && !transport.is_tunnel_connected(&node_id).await)
     {
         return;
     }
@@ -2592,8 +2561,7 @@ async fn trigger_main_review_for_managed_subsessions(
     let wake_res = dispatch_prepared_main_turn(
         repo_handle,
         git_handle,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         dispatch_locks,
         workspace_id,
@@ -2647,8 +2615,7 @@ async fn draft_task_has_remaining_work(lease: &TaskFlowRepo, draft: &DraftEntry)
 pub(crate) async fn handle_post_commit_subsession_lifecycle(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
     dispatch_locks: &WorkspaceDispatchLocks,
@@ -2682,8 +2649,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         trigger_main_review_for_managed_subsessions(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             inflight_reclaims,
             dispatch_locks,
@@ -2716,8 +2682,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         trigger_main_review_for_managed_subsessions(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             inflight_reclaims,
             dispatch_locks,
@@ -2798,8 +2763,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         let _ = reclaim_workspace_subsessions_inner(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             inflight_reclaims,
             dispatch_locks,
@@ -2822,8 +2786,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
 pub(crate) async fn handle_report_item_status_subsession_lifecycle(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
     dispatch_locks: &WorkspaceDispatchLocks,
@@ -2914,8 +2877,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
         let _ = reclaim_workspace_subsessions_inner(
             repo_handle,
             git_handle,
-            http,
-            cluster_token,
+            transport,
             control_advertise_url,
             inflight_reclaims,
             dispatch_locks,

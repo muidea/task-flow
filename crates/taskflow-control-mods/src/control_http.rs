@@ -1,4 +1,6 @@
 use crate::{
+    agent_transport::AgentTransport,
+    agent_tunnel::AgentTunnelHub,
     builtin_git::{BuiltinGitService, WorkspaceFileOp},
     hosting_proxy::{
         ConsumeTicketMsg, HOSTING_PROXY_CONSUME_TICKET, HOSTING_PROXY_INPUT,
@@ -24,7 +26,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State, ws::WebSocketUpgrade},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
@@ -93,7 +95,7 @@ use taskflow_proto::{
     WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
     WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
     classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    is_ephemeral_subsession_key, normalize_and_validate_dir_path,
+    is_ephemeral_subsession_key, is_tunnel_endpoint, normalize_and_validate_dir_path,
     normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
     sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -161,6 +163,7 @@ pub fn control_http_descriptor() -> ComponentDescriptor {
         ComponentRef::module("migration-orchestrator"),
         ComponentRef::module("hosting-proxy"),
     ];
+    desc.optional = vec![ComponentRef::initiator("agent-tunnel")];
     desc.execution = ExecutionPolicy::Concurrent {
         max_in_flight: NonZeroUsize::new(256).expect("non-zero"),
     };
@@ -249,6 +252,7 @@ impl ModuleFactory for ControlHttpFactory {
             socket: None,
             repo_handle: None,
             git_handle: None,
+            tunnel_handle: None,
             server_task: None,
             update_timer: None,
             draft_cleanup_timer: None,
@@ -264,6 +268,7 @@ pub struct ControlHttpModule {
     socket: Option<TcpSocket>,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
+    tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     server_task: Option<TaskHandle>,
     update_timer: Option<TimerHandle>,
     draft_cleanup_timer: Option<TimerHandle>,
@@ -284,6 +289,13 @@ impl Lifecycle for ControlHttpModule {
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")?;
         self.repo_handle = Some(repo);
         self.git_handle = Some(git);
+        self.tunnel_handle = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
+            .ok();
+        if let Some(ref th) = self.tunnel_handle {
+            self.update_coord.attach_tunnel(th.clone());
+        }
 
         let addr: SocketAddr = self
             .config
@@ -338,6 +350,7 @@ impl Lifecycle for ControlHttpModule {
         self.draft_cleanup_timer.take();
         self.repo_handle.take();
         self.git_handle.take();
+        self.tunnel_handle.take();
         Ok(())
     }
 }
@@ -391,10 +404,20 @@ impl Module for ControlHttpModule {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?;
+        let stream_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?;
+        let transport = AgentTransport::new(
+            self.tunnel_handle.clone(),
+            int_http,
+            stream_http,
+            self.config.cluster_token.trim().to_string(),
+        );
         let triage_coord = crate::draft_triage::DraftTriageCoordinator::new(
             repo_handle.clone(),
-            int_http.clone(),
-            self.config.cluster_token.trim().to_string(),
+            transport.clone(),
             2,
         );
         if let Ok(lease) = repo_handle.acquire() {
@@ -445,12 +468,7 @@ impl Module for ControlHttpModule {
             dispatching_drafts: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             ingest_inflight: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             triage_coord,
-            int_http,
-            stream_http: reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
+            transport,
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -556,8 +574,7 @@ pub(crate) struct HttpState {
     pub(crate) dispatching_drafts: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     pub(crate) ingest_inflight: Arc<tokio::sync::Mutex<std::collections::HashMap<String, usize>>>,
     pub(crate) triage_coord: crate::draft_triage::DraftTriageCoordinator,
-    pub(crate) int_http: reqwest::Client,
-    stream_http: reqwest::Client,
+    pub(crate) transport: AgentTransport,
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -860,6 +877,10 @@ fn build_router(state: HttpState) -> Router {
             post(post_heartbeat),
         )
         .route(
+            "/internal/v1/nodes/{node_id}/tunnel",
+            get(ws_agent_tunnel),
+        )
+        .route(
             "/internal/v1/workspaces/{ws_id}/recovery-context",
             get(get_recovery_context),
         )
@@ -976,6 +997,42 @@ fn check_cluster_auth(s: &HttpState, headers: &HeaderMap) -> Result<(), AppHttpE
         .into());
     }
     Ok(())
+}
+
+fn extract_host_hint_from_headers(headers: &HeaderMap) -> Option<String> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "http".to_string());
+    Some(format!("{proto}://{host}"))
+}
+
+async fn ws_agent_tunnel(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
+    let hub = s
+        .transport
+        .hub_handle()
+        .and_then(|h| h.acquire().ok())
+        .map(|lease| (*lease).clone())
+        .ok_or_else(|| TaskFlowError::Internal("agent-tunnel service unavailable".into()))?;
+    let host_hint = extract_host_hint_from_headers(&headers);
+    Ok(ws
+        .max_message_size(512 * 1024)
+        .on_upgrade(move |socket| hub.accept_websocket(socket, node_id, host_hint)))
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -1285,7 +1342,20 @@ async fn get_overview(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let summary = s.runtime_health.summary();
-    let overview = lease.get_overview(summary).await?;
+    let mut overview = lease.get_overview(summary).await?;
+    if let Ok(nodes) = lease.list_nodes().await {
+        let mut offline_tunnel_count = 0i64;
+        for n in nodes {
+            if n.node.admin_status == NodeAdminStatus::Online
+                && n.node.health_status == NodeHealthStatus::Healthy
+                && is_tunnel_endpoint(&n.node.endpoint)
+                && !s.transport.is_tunnel_connected(&n.node.node_id).await
+            {
+                offline_tunnel_count += 1;
+            }
+        }
+        overview.schedulable_nodes = (overview.schedulable_nodes - offline_tunnel_count).max(0);
+    }
     Ok(Json(serde_json::to_value(overview).unwrap()))
 }
 
@@ -1298,7 +1368,9 @@ async fn list_nodes(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(lease.list_nodes().await?))
+    let mut nodes = lease.list_nodes().await?;
+    s.transport.enrich_node_views(&mut nodes).await;
+    Ok(Json(nodes))
 }
 
 async fn create_node_admin(
@@ -1340,7 +1412,8 @@ async fn dispatch_register_node(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_hub_err)?;
-    let node: WorkerNodeView = decode_reply(reply)?;
+    let mut node: WorkerNodeView = decode_reply(reply)?;
+    s.transport.enrich_node_view(&mut node).await;
     Ok((StatusCode::CREATED, Json(node)))
 }
 
@@ -1370,7 +1443,8 @@ async fn patch_node(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_hub_err)?;
-    let node: WorkerNodeView = decode_reply(reply)?;
+    let mut node: WorkerNodeView = decode_reply(reply)?;
+    s.transport.enrich_node_view(&mut node).await;
     Ok(Json(node))
 }
 
@@ -1608,12 +1682,21 @@ async fn patch_workspace(
         && prev_ws.current_epoch > 0
         && let Some(ref node_id) = prev_ws.assigned_node_id
     {
-        let node = lease.get_node(node_id).await.ok().filter(|n| {
+        let node_cand = lease.get_node(node_id).await.ok().filter(|n| {
             n.node.admin_status == NodeAdminStatus::Online
                 && n.node.health_status == NodeHealthStatus::Healthy
                 && !n.node.endpoint.trim().is_empty()
                 && !n.node.endpoint.starts_with("sim://")
         });
+        let node = match node_cand {
+            Some(n)
+                if !is_tunnel_endpoint(&n.node.endpoint)
+                    || s.transport.is_tunnel_connected(&n.node.node_id).await =>
+            {
+                Some(n)
+            }
+            _ => None,
+        };
         if node.is_none() {
             if need_removal_live_check {
                 let ids: Vec<&str> = removed_repos.iter().map(|(id, _)| id.as_str()).collect();
@@ -1627,8 +1710,7 @@ async fn patch_workspace(
             let live_res = fetch_live_workspace_git_status(
                 &s.repo_handle,
                 &s.git_handle,
-                &s.stream_http,
-                &s.cluster_token,
+                &s.transport,
                 s.control_advertise_url.as_deref(),
                 &prev_ws,
                 &n,
@@ -1738,23 +1820,20 @@ async fn patch_workspace(
     }
 
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
-    let online_node_ep = if (pds_patched || metadata_patched)
+    let online_node_target = if (pds_patched || metadata_patched)
         && updated.status != WorkspaceStatus::Unbound
         && updated.status != WorkspaceStatus::Migrating
         && updated.current_epoch > 0
         && let Some(ref node_id) = updated.assigned_node_id
         && let Ok(node) = lease.get_node(node_id).await
-        && node.node.admin_status == NodeAdminStatus::Online
-        && node.node.health_status == NodeHealthStatus::Healthy
-        && !node.node.endpoint.trim().is_empty()
-        && !node.node.endpoint.starts_with("sim://")
+        && s.transport.is_node_live_reachable(&node.node).await
     {
-        Some(node.node.endpoint)
+        Some((node_id.clone(), node.node.endpoint))
     } else {
         None
     };
 
-    if pds_patched && let Some(ref ep) = online_node_ep {
+    if pds_patched && let Some((ref target_node_id, ref ep)) = online_node_target {
         let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
             &lease,
             updated.process_data_store.as_ref(),
@@ -1773,10 +1852,15 @@ async fn patch_workspace(
             "/agent/v1/workspaces/{}/data-repo/config",
             updated.workspace_id
         );
-        match agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
-            .timeout(Duration::from_secs(if topology_changed { 30 } else { 5 }))
-            .json(&sync_req)
-            .send()
+        match s
+            .transport
+            .post_json(
+                target_node_id,
+                ep,
+                &url_path,
+                &sync_req,
+                Some(Duration::from_secs(if topology_changed { 30 } else { 5 })),
+            )
             .await
         {
             Ok(resp) => {
@@ -1851,7 +1935,7 @@ async fn patch_workspace(
         }
     }
 
-    if metadata_patched && let Some(ref ep) = online_node_ep {
+    if metadata_patched && let Some((ref target_node_id, ref ep)) = online_node_target {
         let gov_update = match resolve_governance_sync_update(&lease, &updated).await {
             Ok(up) => up,
             Err(err) => {
@@ -1864,8 +1948,8 @@ async fn patch_workspace(
             }
         };
         let (sync_resp, synced_gov_rev) = send_workspace_metadata_sync_to_endpoint_with_gov(
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
+            target_node_id,
             ep,
             &updated,
             false,
@@ -1913,8 +1997,8 @@ pub(crate) async fn resolve_governance_sync_update(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
+    node_id: &str,
     ep: &str,
     ws: &Workspace,
     force_reanchor: bool,
@@ -1962,10 +2046,14 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
         10
     };
     let url_path = format!("/agent/v1/workspaces/{}/metadata/sync", ws.workspace_id);
-    match agent_files_post_with(http, cluster_token, ep, &url_path)
-        .timeout(Duration::from_secs(timeout_secs))
-        .json(&meta_req)
-        .send()
+    match transport
+        .post_json(
+            node_id,
+            ep,
+            &url_path,
+            &meta_req,
+            Some(Duration::from_secs(timeout_secs)),
+        )
         .await
     {
         Ok(resp) if resp.status().is_success() => {
@@ -1974,7 +2062,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
                 Err(err) => {
                     tracing::warn!(
                         workspace_id = %ws.workspace_id,
-                        error = %err.without_url(),
+                        error = %err,
                         "workspace metadata/sync response JSON decode failed"
                     );
                     (None, None)
@@ -2005,8 +2093,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
 
 pub(crate) async fn push_workspace_metadata_sync(
     repo: &TaskFlowRepo,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     ws_id: &str,
 ) -> bool {
     let Ok(ws) = repo.get_workspace(ws_id).await else {
@@ -2029,6 +2116,8 @@ pub(crate) async fn push_workspace_metadata_sync(
         || node.node.health_status != NodeHealthStatus::Healthy
         || node.node.endpoint.trim().is_empty()
         || node.node.endpoint.starts_with("sim://")
+        || (is_tunnel_endpoint(&node.node.endpoint)
+            && !transport.is_tunnel_connected(node_id).await)
     {
         return false;
     }
@@ -2044,8 +2133,8 @@ pub(crate) async fn push_workspace_metadata_sync(
         }
     };
     let (sync_resp, synced_gov_rev) = send_workspace_metadata_sync_to_endpoint_with_gov(
-        http,
-        cluster_token,
+        transport,
+        node_id,
         &node.node.endpoint,
         &ws,
         false,
@@ -2086,7 +2175,7 @@ async fn delete_workspace(
         .into());
     }
 
-    let bound_node_endpoint = if let Some(ref node_id) = ws.assigned_node_id {
+    let bound_node_target = if let Some(ref node_id) = ws.assigned_node_id {
         let lease = s
             .repo_handle
             .acquire()
@@ -2095,8 +2184,13 @@ async fn delete_workspace(
             .get_node(node_id)
             .await
             .ok()
-            .map(|n| n.node.endpoint.trim_end_matches('/').to_string())
-            .filter(|ep| !ep.starts_with("sim://"))
+            .map(|n| {
+                (
+                    node_id.clone(),
+                    n.node.endpoint.trim_end_matches('/').to_string(),
+                )
+            })
+            .filter(|(_, ep)| !ep.is_empty() && !ep.starts_with("sim://"))
     } else {
         None
     };
@@ -2124,20 +2218,17 @@ async fn delete_workspace(
         .notify_workspace_catalog_changed("workspace_deleted");
 
     // Stop active child process tree and clean active directory on bound Agent ONLY AFTER DB deletion succeeds.
-    if let Some(ep) = bound_node_endpoint {
+    if let Some((target_node_id, ep)) = bound_node_target {
         let pause_req = serde_json::json!({
             "epoch": ws.current_epoch,
             "instance_token": ws.instance_token.clone().unwrap_or_default(),
             "action": "PAUSE"
         });
-        let mut b1 = s
-            .int_http
-            .post(format!("{ep}/agent/v1/workspaces/{ws_id}/action"))
-            .json(&pause_req);
-        if !s.cluster_token.is_empty() {
-            b1 = b1.header("X-TaskFlow-Cluster-Token", &s.cluster_token);
-        }
-        let _ = b1.send().await;
+        let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
+        let _ = s
+            .transport
+            .post_json(&target_node_id, &ep, &action_path, &pause_req, None)
+            .await;
 
         let gc_req = GcWorkspaceRequest {
             workspace_id: ws_id,
@@ -2145,14 +2236,16 @@ async fn delete_workspace(
             expected_epoch: ws.current_epoch,
             retain_secs: 0,
         };
-        let mut b2 = s
-            .int_http
-            .post(format!("{ep}/agent/v1/workspaces/gc"))
-            .json(&gc_req);
-        if !s.cluster_token.is_empty() {
-            b2 = b2.header("X-TaskFlow-Cluster-Token", &s.cluster_token);
-        }
-        let _ = b2.send().await;
+        let _ = s
+            .transport
+            .post_json(
+                &target_node_id,
+                &ep,
+                "/agent/v1/workspaces/gc",
+                &gc_req,
+                None,
+            )
+            .await;
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -2402,12 +2495,17 @@ pub(crate) async fn resolve_workspace_file_target(
         Some(nid) => lease.get_node(nid).await.ok(),
         None => None,
     };
-    let can_live = ws.status != WorkspaceStatus::Migrating
+    let can_live = if ws.status != WorkspaceStatus::Migrating
         && ws.status != WorkspaceStatus::Unbound
-        && node.as_ref().is_some_and(|n| {
-            n.node.admin_status == NodeAdminStatus::Online
-                && n.node.health_status == NodeHealthStatus::Healthy
-        });
+        && let Some(ref n) = node
+        && n.node.admin_status == NodeAdminStatus::Online
+        && n.node.health_status == NodeHealthStatus::Healthy
+    {
+        !is_tunnel_endpoint(&n.node.endpoint)
+            || s.transport.is_tunnel_connected(&n.node.node_id).await
+    } else {
+        false
+    };
     Ok((ws, node, can_live))
 }
 
@@ -2438,34 +2536,6 @@ fn validate_process_data_store(
         validate_process_data_store_config(cfg)?;
     }
     Ok(())
-}
-
-fn agent_files_request_with(
-    client: &reqwest::Client,
-    cluster_token: &str,
-    endpoint: &str,
-    url_path: &str,
-) -> reqwest::RequestBuilder {
-    let base = endpoint.trim_end_matches('/');
-    let mut b = client.get(format!("{base}{url_path}"));
-    if !cluster_token.trim().is_empty() {
-        b = b.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    b
-}
-
-fn agent_files_post_with(
-    client: &reqwest::Client,
-    cluster_token: &str,
-    endpoint: &str,
-    url_path: &str,
-) -> reqwest::RequestBuilder {
-    let base = endpoint.trim_end_matches('/');
-    let mut b = client.post(format!("{base}{url_path}"));
-    if !cluster_token.trim().is_empty() {
-        b = b.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    b
 }
 
 fn primary_repo_of(pds: &ProcessDataStoreConfig) -> Option<taskflow_proto::DataRepoConfig> {
@@ -2934,8 +3004,7 @@ async fn cross_check_builtin_workspace_git_status(
 pub(crate) async fn fetch_live_workspace_git_status(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: &ServiceHandle<BuiltinGitService>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     ws: &Workspace,
     n: &WorkerNodeView,
@@ -2955,11 +3024,14 @@ pub(crate) async fn fetch_live_workspace_git_status(
                 base_ref.clone()
             };
             let (url, tok) = if q.scope.includes_workspace() && q.refresh_remote {
+                let effective_adv = transport
+                    .resolve_control_base_for_node(control_advertise_url, &n.node.node_id)
+                    .await;
                 if let Ok(gl) = git_handle.acquire() {
                     let _ = gl.ensure_repo(&ws.workspace_id).await;
                     let u = gl.resolve_git_repo_url(
                         &ws.workspace_id,
-                        control_advertise_url,
+                        effective_adv.as_deref(),
                         &n.node.endpoint,
                     );
                     let t = gl
@@ -3056,10 +3128,14 @@ pub(crate) async fn fetch_live_workspace_git_status(
     };
 
     let url_path = format!("/agent/v1/workspaces/{}/git-status", ws.workspace_id);
-    let rpc_res = agent_files_post_with(http, cluster_token, &n.node.endpoint, &url_path)
-        .timeout(timeout)
-        .json(&agent_req)
-        .send()
+    let rpc_res = transport
+        .post_json(
+            &n.node.node_id,
+            &n.node.endpoint,
+            &url_path,
+            &agent_req,
+            Some(timeout),
+        )
         .await;
 
     match rpc_res {
@@ -3161,8 +3237,7 @@ async fn get_workspace_git_status(
     match fetch_live_workspace_git_status(
         &s.repo_handle,
         &s.git_handle,
-        &s.stream_http,
-        &s.cluster_token,
+        &s.transport,
         s.control_advertise_url.as_deref(),
         &ws,
         &n,
@@ -3252,14 +3327,16 @@ async fn decode_agent_err(status: reqwest::StatusCode, body_bytes: &[u8]) -> App
 
 pub(crate) async fn fetch_agent_json_with_fallback<T: serde::de::DeserializeOwned>(
     s: &HttpState,
+    node_id: &str,
     endpoint: &str,
     url_path: &str,
     query: &[(&str, String)],
     allow_fallback: bool,
 ) -> AgentFetchOutcome<T> {
-    let resp = match agent_files_request_with(&s.int_http, &s.cluster_token, endpoint, url_path)
-        .query(query)
-        .send()
+    let query_refs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let resp = match s
+        .transport
+        .get(node_id, endpoint, url_path, &query_refs, None)
         .await
     {
         Ok(r) => r,
@@ -3650,6 +3727,7 @@ async fn get_workspace_files_tree(
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                 &s,
+                &n.node.node_id,
                 &n.node.endpoint,
                 &url_path,
                 &query,
@@ -3739,6 +3817,7 @@ async fn get_workspace_files_tree(
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                 &s,
+                &n.node.node_id,
                 &n.node.endpoint,
                 &url_path,
                 &query,
@@ -3800,6 +3879,7 @@ async fn get_workspace_files_tree(
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                 &s,
+                &n.node.node_id,
                 &n.node.endpoint,
                 &url_path,
                 &query,
@@ -3973,6 +4053,7 @@ async fn get_workspace_files_search(
         }
         match fetch_agent_json_with_fallback::<WorkspaceFileSearchResponse>(
             &s,
+            &n.node.node_id,
             &n.node.endpoint,
             &url_path,
             &query,
@@ -4134,6 +4215,7 @@ async fn get_workspace_file_content(
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
                 &s,
+                &n.node.node_id,
                 &n.node.endpoint,
                 &url_path,
                 &query,
@@ -4198,20 +4280,16 @@ async fn get_workspace_file_download(
             }
         } else if let Some(ref n) = node {
             let url_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
+            let scope_str = scope_query_str(q.scope);
             let query = [
-                ("path", clean_rel.clone()),
-                ("scope", scope_query_str(q.scope).to_string()),
-                ("work_dir", ws.work_dir.clone()),
+                ("path", clean_rel.as_str()),
+                ("scope", scope_str),
+                ("work_dir", ws.work_dir.as_str()),
             ];
-            match agent_files_request_with(
-                &s.stream_http,
-                &s.cluster_token,
-                &n.node.endpoint,
-                &url_path,
-            )
-            .query(&query)
-            .send()
-            .await
+            match s
+                .transport
+                .get_stream(&n.node.node_id, &n.node.endpoint, &url_path, &query, &[])
+                .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     let content_type = resp
@@ -4242,7 +4320,7 @@ async fn get_workspace_file_download(
                         builder = builder.header(header::CONTENT_LENGTH, len);
                     }
                     return builder
-                        .body(Body::from_stream(resp.bytes_stream()))
+                        .body(Body::from_stream(resp.into_bytes_stream()))
                         .map_err(|e| {
                             TaskFlowError::Internal(format!("proxy download response: {e}")).into()
                         });
@@ -4284,13 +4362,17 @@ async fn sync_workspace_files_to_node(
     let target_commit_sha = ws.head_commit_sha.clone().ok_or_else(|| {
         TaskFlowError::Conflict("workspace has no commit snapshot to dispatch".into())
     })?;
+    let effective_adv = s
+        .transport
+        .resolve_control_base_for_node(s.control_advertise_url.as_deref(), &node.node.node_id)
+        .await;
     let gl = s
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let repo_url = gl.resolve_git_repo_url(
         &ws.workspace_id,
-        s.control_advertise_url.as_deref(),
+        effective_adv.as_deref(),
         &node.node.endpoint,
     );
     let scoped_tok = gl
@@ -4309,17 +4391,17 @@ async fn sync_workspace_files_to_node(
         force_overwrite,
     };
     let url_path = format!("/agent/v1/workspaces/{}/sync-files", ws.workspace_id);
-    let resp = agent_files_post_with(
-        &s.int_http,
-        &s.cluster_token,
-        &node.node.endpoint,
-        &url_path,
-    )
-    .timeout(Duration::from_secs(30))
-    .json(&req)
-    .send()
-    .await
-    .map_err(|e| TaskFlowError::Internal(format!("agent sync-files failed: {e}")))?;
+    let resp = s
+        .transport
+        .post_json(
+            &node.node.node_id,
+            &node.node.endpoint,
+            &url_path,
+            &req,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent sync-files failed: {e}")))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -4953,9 +5035,15 @@ async fn post_push_workspace_data_repo(
         enforce_sync_policy: false,
     };
     let url_path = format!("/agent/v1/workspaces/{}/data-repo/push", ws.workspace_id);
-    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
-        .json(&agent_req)
-        .send()
+    let resp = s
+        .transport
+        .post_json(
+            &n.node.node_id,
+            &n.node.endpoint,
+            &url_path,
+            &agent_req,
+            None,
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("agent data-repo/push failed: {e}")))?;
     let status = resp.status();
@@ -5088,9 +5176,15 @@ async fn post_refresh_workspace_data_repo(
         repo_id: repo_id.clone(),
     };
     let url_path = format!("/agent/v1/workspaces/{}/data-repo/refresh", ws.workspace_id);
-    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
-        .json(&agent_req)
-        .send()
+    let resp = s
+        .transport
+        .post_json(
+            &n.node.node_id,
+            &n.node.endpoint,
+            &url_path,
+            &agent_req,
+            None,
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("agent data-repo/refresh failed: {e}")))?;
     let status = resp.status();
@@ -5173,9 +5267,15 @@ async fn get_workspace_tmp_stats(
         return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
     };
     let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
-    let resp = agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
-        .query(&[("work_dir", ws.work_dir.as_str())])
-        .send()
+    let resp = s
+        .transport
+        .get(
+            &n.node.node_id,
+            &n.node.endpoint,
+            &url_path,
+            &[("work_dir", ws.work_dir.as_str())],
+            None,
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("agent tmp/stats failed: {e}")))?;
     let status = resp.status();
@@ -5208,9 +5308,19 @@ async fn post_clean_workspace_tmp(
         return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
     };
     let url_path = format!("/agent/v1/workspaces/{}/tmp/clean", ws.workspace_id);
-    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
-        .query(&[("work_dir", ws.work_dir.as_str())])
-        .send()
+    let resp = s
+        .transport
+        .send_request(
+            &n.node.node_id,
+            &n.node.endpoint,
+            reqwest::Method::POST,
+            &url_path,
+            &[("work_dir", ws.work_dir.as_str())],
+            &[],
+            Bytes::new(),
+            None,
+            false,
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("agent tmp/clean failed: {e}")))?;
     let status = resp.status();
@@ -6341,8 +6451,7 @@ async fn get_workspace_harvest_audit(
         match fetch_live_workspace_git_status(
             &s.repo_handle,
             &s.git_handle,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             s.control_advertise_url.as_deref(),
             &ws,
             n,
@@ -6673,12 +6782,16 @@ async fn get_workspace_harvest_audit(
 
     if let Some(n) = live_node {
         let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
-        let probe =
-            agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
-                .timeout(Duration::from_secs(3))
-                .query(&[("work_dir", ws.work_dir.as_str())])
-                .send()
-                .await;
+        let probe = s
+            .transport
+            .get(
+                &n.node.node_id,
+                &n.node.endpoint,
+                &url_path,
+                &[("work_dir", ws.work_dir.as_str())],
+                Some(Duration::from_secs(3)),
+            )
+            .await;
         match probe {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(stats) = resp.json::<WorkspaceTmpStatsResponse>().await {
@@ -7976,8 +8089,7 @@ async fn review_managed_subsession(
             if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
                 &s.repo_handle,
                 Some(&s.git_handle),
-                &s.int_http,
-                &s.cluster_token,
+                &s.transport,
                 &ws_id,
                 &sub.session_key,
                 None,
@@ -8216,6 +8328,8 @@ async fn post_normalize_workspace_data_repo_branch(
         && let Ok(node) = lease.get_node(nid).await
         && node.node.admin_status != NodeAdminStatus::Offline
         && node.node.health_status == NodeHealthStatus::Healthy
+        && (!is_tunnel_endpoint(&node.node.endpoint)
+            || s.transport.is_tunnel_connected(nid).await)
     {
         let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
             &lease,
@@ -8235,16 +8349,16 @@ async fn post_normalize_workspace_data_repo_branch(
             "/agent/v1/workspaces/{}/data-repo/config",
             updated.workspace_id
         );
-        if let Ok(resp) = agent_files_post_with(
-            &s.int_http,
-            &s.cluster_token,
-            &node.node.endpoint,
-            &url_path,
-        )
-        .timeout(Duration::from_secs(5))
-        .json(&sync_req)
-        .send()
-        .await
+        if let Ok(resp) = s
+            .transport
+            .post_json(
+                nid,
+                &node.node.endpoint,
+                &url_path,
+                &sync_req,
+                Some(Duration::from_secs(5)),
+            )
+            .await
             && resp.status().is_success()
             && let Ok(parsed) = resp.json::<SyncDataRepoConfigResponse>().await
             && lease
@@ -8413,10 +8527,15 @@ async fn post_upload_workspace_chat_attachments(
         files: items,
     };
     let url_path = format!("/agent/v1/workspaces/{}/chat-attachments", ws.workspace_id);
-    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
-        .timeout(Duration::from_secs(60))
-        .json(&agent_req)
-        .send()
+    let resp = s
+        .transport
+        .post_json(
+            &n.node.node_id,
+            &n.node.endpoint,
+            &url_path,
+            &agent_req,
+            Some(Duration::from_secs(60)),
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("agent chat-attachments failed: {e}")))?;
     let status = resp.status();
@@ -8708,11 +8827,12 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 && !ep.starts_with("sim://")
                 && node_view.node.admin_status != NodeAdminStatus::Offline
                 && node_view.node.health_status != NodeHealthStatus::Unreachable
+                && (!is_tunnel_endpoint(ep) || s.transport.is_tunnel_connected(node_id).await)
                 && let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
                     lease,
-                    &s.int_http,
-                    &s.cluster_token,
+                    &s.transport,
                     ws,
+                    node_id,
                     ep,
                 )
                 .await
@@ -9076,24 +9196,26 @@ async fn fallback_execute_acp_turn(
     }
     let nv = lease.get_node(nid).await?;
     let ep = nv.node.endpoint.trim_end_matches('/');
-    let exec_url = format!("{ep}/agent/v1/workspaces/{}/items/execute", ws.workspace_id);
+    let exec_path = format!("/agent/v1/workspaces/{}/items/execute", ws.workspace_id);
     let exec_req = ExecuteWorkspaceItemRequest {
         epoch: ws.current_epoch,
         instance_token: ws.instance_token.clone().unwrap_or_default(),
         task: task.clone(),
         item: updated_item.clone(),
     };
-    let mut b = s
-        .int_http
-        .post(&exec_url)
-        .timeout(Duration::from_secs(30))
-        .json(&exec_req);
-    if !s.cluster_token.trim().is_empty() {
-        b = b.header("X-TaskFlow-Cluster-Token", s.cluster_token.trim());
-    }
-    let resp = b.send().await.map_err(|e| {
-        TaskFlowError::Internal(format!("agent execute RPC {exec_url} failed: {e}"))
-    })?;
+    let resp = s
+        .transport
+        .post_json(
+            nid,
+            ep,
+            &exec_path,
+            &exec_req,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("agent execute RPC {ep}{exec_path} failed: {e}"))
+        })?;
     if resp.status().is_success() {
         let _ = lease
             .mark_item_dispatched_running(&ws.workspace_id, &updated_item.item_id, ws.current_epoch)
@@ -9165,14 +9287,19 @@ async fn get_workspace_session_history(
             let mut got_live = false;
             // Read meta.json BEFORE .jsonl because the agent appends Turn N's JSONL events
             // (including TurnCompleted) before writing meta.json with turn_count = N.
-            if let Ok(resp) =
-                agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
-                    .query(&[
-                        ("path", meta_rel.clone()),
-                        ("work_dir", ws.work_dir.clone()),
-                    ])
-                    .send()
-                    .await
+            if let Ok(resp) = s
+                .transport
+                .get(
+                    &n.node.node_id,
+                    &n.node.endpoint,
+                    &dl_path,
+                    &[
+                        ("path", meta_rel.as_str()),
+                        ("work_dir", ws.work_dir.as_str()),
+                    ],
+                    None,
+                )
+                .await
             {
                 if resp.status().is_success() {
                     if let Ok(b) = resp.bytes().await {
@@ -9182,19 +9309,21 @@ async fn get_workspace_session_history(
                 }
             }
             for tail_limit in [HISTORY_TAIL_BYTES, HISTORY_FALLBACK_TAIL_BYTES] {
-                if let Ok(resp) = agent_files_request_with(
-                    &s.int_http,
-                    &s.cluster_token,
-                    &n.node.endpoint,
-                    &dl_path,
-                )
-                .query(&[
-                    ("path", jsonl_rel.clone()),
-                    ("work_dir", ws.work_dir.clone()),
-                    ("tail_bytes", tail_limit.to_string()),
-                ])
-                .send()
-                .await
+                let tail_limit_str = tail_limit.to_string();
+                if let Ok(resp) = s
+                    .transport
+                    .get(
+                        &n.node.node_id,
+                        &n.node.endpoint,
+                        &dl_path,
+                        &[
+                            ("path", jsonl_rel.as_str()),
+                            ("work_dir", ws.work_dir.as_str()),
+                            ("tail_bytes", tail_limit_str.as_str()),
+                        ],
+                        None,
+                    )
+                    .await
                 {
                     if resp.status().is_success() {
                         let has_trunc_hdr =
@@ -9643,7 +9772,7 @@ async fn get_recovery_context(
     Query(q): Query<RecoveryContextQuery>,
 ) -> Result<Json<WorkspaceRecoveryContextResponse>, AppHttpError> {
     check_cluster_auth(&s, &headers)?;
-    let (ws, agent_ep) = {
+    let (ws, target_node_id, agent_ep) = {
         let lease = s
             .repo_handle
             .acquire()
@@ -9653,22 +9782,30 @@ async fn get_recovery_context(
             .node_id
             .as_deref()
             .or(ws.assigned_node_id.as_deref())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
         let ep = if !target_node.is_empty() {
             lease
-                .get_node(target_node)
+                .get_node(&target_node)
                 .await
                 .map(|n| n.node.endpoint)
                 .unwrap_or_default()
         } else {
             String::new()
         };
-        (ws, ep)
+        (ws, target_node, ep)
     };
 
     let is_assigned_requester = match (q.node_id.as_deref(), ws.assigned_node_id.as_deref()) {
         (Some(req_node), Some(assigned)) => req_node == assigned,
         _ => false,
+    };
+    let effective_adv = if !target_node_id.is_empty() {
+        s.transport
+            .resolve_control_base_for_node(s.control_advertise_url.as_deref(), &target_node_id)
+            .await
+    } else {
+        s.control_advertise_url.clone()
     };
     let (git_repo_url, git_base_ref, scoped_git_token) = match &ws.git_source {
         GitRepoSource::BuiltinManaged { base_ref } => {
@@ -9676,7 +9813,7 @@ async fn get_recovery_context(
                 let _ = gl.ensure_repo(&ws.workspace_id).await;
                 let url = gl.resolve_git_repo_url(
                     &ws.workspace_id,
-                    s.control_advertise_url.as_deref(),
+                    effective_adv.as_deref(),
                     &agent_ep,
                 );
                 let tok = if is_assigned_requester {
@@ -9924,8 +10061,7 @@ async fn rotate_credential(
     let (dispatched_count, pending_sync_count) =
         crate::resource_sync::propagate_workspace_resource_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &affected_workspace_ids,
         )
         .await;
@@ -9991,8 +10127,7 @@ async fn create_shared_resource(
     let (dispatched_count, pending_sync_count) =
         crate::resource_sync::propagate_workspace_resource_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &affected_workspace_ids,
         )
         .await;
@@ -10022,8 +10157,7 @@ async fn patch_shared_resource(
     let (dispatched_count, pending_sync_count) =
         crate::resource_sync::propagate_workspace_resource_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &affected_workspace_ids,
         )
         .await;
@@ -10062,8 +10196,7 @@ async fn delete_shared_resource(
     let (dispatched_count, pending_sync_count) =
         crate::resource_sync::propagate_workspace_resource_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &affected_workspace_ids,
         )
         .await;
@@ -10121,8 +10254,7 @@ async fn put_workspace_resources(
     lease.put_workspace_resources(&ws_id, req.bindings).await?;
     let (dispatched_count, _) = crate::resource_sync::propagate_workspace_resource_updates(
         &lease,
-        &s.int_http,
-        &s.cluster_token,
+        &s.transport,
         std::slice::from_ref(&ws_id),
     )
     .await;
@@ -10179,6 +10311,8 @@ async fn post_sync_workspace_resources(
     let node_view = lease.get_node(node_id).await?;
     if node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status == NodeHealthStatus::Unreachable
+        || (is_tunnel_endpoint(&node_view.node.endpoint)
+            && !s.transport.is_tunnel_connected(node_id).await)
     {
         return Err(TaskFlowError::Conflict(format!(
             "hosted node '{node_id}' is offline or unreachable"
@@ -10187,9 +10321,9 @@ async fn post_sync_workspace_resources(
     }
     crate::resource_sync::sync_workspace_resources_to_node(
         &lease,
-        &s.int_http,
-        &s.cluster_token,
+        &s.transport,
         &ws,
+        node_id,
         &node_view.node.endpoint,
     )
     .await?;
@@ -10274,8 +10408,7 @@ async fn update_governance_profile(
     let synced_workspaces = if auto_sync && !follow_ws_ids.is_empty() {
         crate::resource_sync::broadcast_governance_policy_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &follow_ws_ids,
         )
         .await
@@ -10315,8 +10448,7 @@ async fn toggle_governance_profile(
     let synced_workspaces = if auto_sync && !affected_ws_ids.is_empty() {
         crate::resource_sync::broadcast_governance_policy_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &affected_ws_ids,
         )
         .await
@@ -10402,8 +10534,7 @@ async fn promote_governance_lesson(
             if auto_sync && !follow_ws_ids.is_empty() {
                 resp.synced_workspaces = crate::resource_sync::broadcast_governance_policy_updates(
                     &lease,
-                    &s.int_http,
-                    &s.cluster_token,
+                    &s.transport,
                     &follow_ws_ids,
                 )
                 .await;
@@ -10467,8 +10598,7 @@ async fn put_workspace_governance_bindings(
     let sync_result = if req.sync_if_online {
         crate::resource_sync::broadcast_governance_policy_updates(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             std::slice::from_ref(&ws_id),
         )
         .await
@@ -10518,6 +10648,7 @@ async fn post_run_workspace_guards(
         || ep.starts_with("sim://")
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
+        || (is_tunnel_endpoint(ep) && !s.transport.is_tunnel_connected(node_id).await)
     {
         return Err(TaskFlowError::Conflict(format!(
             "host node '{}' is offline or unreachable",
@@ -10546,10 +10677,15 @@ async fn post_run_workspace_guards(
         effective_governance_policy: Some(effective_governance_policy),
     };
     let url_path = format!("/agent/v1/workspaces/{}/guards/run", ws.workspace_id);
-    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
-        .timeout(Duration::from_secs(330))
-        .json(&agent_req)
-        .send()
+    let resp = s
+        .transport
+        .post_json(
+            node_id,
+            ep,
+            &url_path,
+            &agent_req,
+            Some(Duration::from_secs(330)),
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("agent guards/run request failed: {e}")))?;
     let status = resp.status();
@@ -10631,6 +10767,9 @@ mod tests {
         let sh_text = std::str::from_utf8(&sh_bytes).expect("utf-8 sh");
         assert!(sh_text.contains("--control-url"));
         assert!(sh_text.contains("--data-dir"));
+        assert!(sh_text.contains("--connect-mode"));
+        assert!(sh_text.contains("tunnel-only"));
+        assert!(sh_text.contains("--cluster-token"));
 
         let ps_resp = serve_install_agent_ps1().await;
         assert_eq!(ps_resp.status(), StatusCode::OK);
@@ -10647,6 +10786,9 @@ mod tests {
         let ps_text = std::str::from_utf8(&ps_bytes).expect("utf-8 ps1");
         assert!(ps_text.contains("-ControlUrl"));
         assert!(ps_text.contains("$DataDir"));
+        assert!(ps_text.contains("-ConnectMode"));
+        assert!(ps_text.contains("tunnel-only"));
+        assert!(ps_text.contains("$ClusterToken"));
         assert!(
             ps_bytes.iter().all(|b| *b < 128),
             "ps1 must stay pure ASCII"
@@ -10801,6 +10943,9 @@ mod tests {
                 disk_free_mb: 101376,
                 hosted_workspace_count: 1,
                 busy_workspace_count: 0,
+                connection_mode: taskflow_proto::NodeConnectionMode::Direct,
+                tunnel_connected: false,
+                tunnel_connected_at: None,
             };
 
         let migrating = make_ws(WorkspaceStatus::Migrating, Some("node-1"));

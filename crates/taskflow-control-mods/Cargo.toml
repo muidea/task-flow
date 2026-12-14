@@ -22,6 +22,7 @@ taskflow-storage.workspace = true
 taskflow-updater.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tokio-util.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -29,3 +30,4 @@ uuid.workspace = true
 [dev-dependencies]
 taskflow-agent-mods.workspace = true
 tempfile.workspace = true
+tokio-tungstenite.workspace = true

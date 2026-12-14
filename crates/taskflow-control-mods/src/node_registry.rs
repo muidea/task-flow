@@ -1,4 +1,6 @@
 use crate::{
+    agent_transport::AgentTransport,
+    agent_tunnel::AgentTunnelHub,
     builtin_git::BuiltinGitService,
     messages::{
         MigrationGcMsg, NodeHealthChangedEvent, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg,
@@ -10,7 +12,7 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use taskflow_proto::{
     GitRepoSource, NodeAdminStatus, NodeHealthStatus, QuiesceWorkspaceRequest,
-    QuiesceWorkspaceResponse, WorkspaceStatus,
+    QuiesceWorkspaceResponse, WorkspaceStatus, is_tunnel_endpoint,
     topics::{
         CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, MIGRATION_GC,
         NODE_HEALTH_CHANGED,
@@ -57,7 +59,10 @@ impl Default for NodeRegistryConfig {
 pub fn node_registry_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("node-registry"));
     desc.requires = vec![ComponentRef::initiator("storage")];
-    desc.optional = vec![ComponentRef::initiator("builtin-git")];
+    desc.optional = vec![
+        ComponentRef::initiator("builtin-git"),
+        ComponentRef::initiator("agent-tunnel"),
+    ];
     desc.execution = ExecutionPolicy::Partitioned {
         shards: NonZeroUsize::new(16).expect("non-zero"),
     };
@@ -102,6 +107,7 @@ impl ModuleFactory for NodeRegistryFactory {
             config: cfg,
             repo_handle: None,
             git_handle: None,
+            tunnel_handle: None,
             tasks: None,
             sweep_timer: None,
             http: reqwest::Client::builder()
@@ -117,6 +123,7 @@ pub struct NodeRegistryModule {
     config: NodeRegistryConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
+    tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     tasks: Option<TaskScheduler>,
     sweep_timer: Option<TimerHandle>,
     http: reqwest::Client,
@@ -132,6 +139,10 @@ impl Lifecycle for NodeRegistryModule {
         self.git_handle = ctx
             .services
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")
+            .ok();
+        self.tunnel_handle = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
             .ok();
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
@@ -203,6 +214,7 @@ impl Lifecycle for NodeRegistryModule {
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
         self.git_handle.take();
+        self.tunnel_handle.take();
         self.tasks.take();
         Ok(())
     }
@@ -222,7 +234,12 @@ impl Module for NodeRegistryModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let http = self.http.clone();
+        let transport = AgentTransport::new(
+            self.tunnel_handle.clone(),
+            self.http.clone(),
+            self.http.clone(),
+            self.config.cluster_token.clone(),
+        );
         let cfg = self.config.clone();
         let git_handle = self.git_handle.clone();
         let metadata_sync_tracker = Arc::new(std::sync::Mutex::new(MetadataSyncTracker::default()));
@@ -234,7 +251,7 @@ impl Module for NodeRegistryModule {
                     repo_handle: repo_handle.clone(),
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
-                    http: http.clone(),
+                    transport: transport.clone(),
                     config: cfg.clone(),
                     metadata_sync_tracker: metadata_sync_tracker.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -294,7 +311,7 @@ struct NodeRegistryHandler {
     repo_handle: ServiceHandle<TaskFlowRepo>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
-    http: reqwest::Client,
+    transport: AgentTransport,
     config: NodeRegistryConfig,
     metadata_sync_tracker: Arc<std::sync::Mutex<MetadataSyncTracker>>,
 }
@@ -336,16 +353,24 @@ impl SerialHandler for NodeRegistryHandler {
                         {
                             let ep = view.node.endpoint.trim_end_matches('/').to_string();
                             let reachable = !ep.starts_with("sim://")
-                                && view.node.health_status != NodeHealthStatus::Unreachable;
+                                && view.node.health_status != NodeHealthStatus::Unreachable
+                                && (!is_tunnel_endpoint(&ep)
+                                    || self.transport.is_tunnel_connected(&view.node.node_id).await);
                             let repo_handle = self.repo_handle.clone();
                             let git_handle = self.git_handle.clone();
-                            let http = self.http.clone();
+                            let transport = self.transport.clone();
                             let cfg = self.config.clone();
                             let offline_node_id = view.node.node_id.clone();
                             let _ = self.tasks.spawn(move |_cancel| async move {
                                 let Ok(lease) = repo_handle.acquire() else {
                                     return Ok(());
                                 };
+                                let eff_ctrl_base = transport
+                                    .resolve_control_base_for_node(
+                                        cfg.control_advertise_url.as_deref(),
+                                        &offline_node_id,
+                                    )
+                                    .await;
                                 for ws in active_workspaces {
                                     if reachable {
                                         let (repo_url, tok) = match &ws.git_source {
@@ -354,7 +379,7 @@ impl SerialHandler for NodeRegistryHandler {
                                                     if let Ok(gl) = gh.acquire() {
                                                         let url = gl.resolve_git_repo_url(
                                                             &ws.workspace_id,
-                                                            cfg.control_advertise_url.as_deref(),
+                                                            eff_ctrl_base.as_deref(),
                                                             &ep,
                                                         );
                                                         let tok = gl
@@ -405,18 +430,14 @@ impl SerialHandler for NodeRegistryHandler {
                                             reason: Some("node set to OFFLINE".into()),
                                             process_data_store: resolved_pds,
                                         };
-                                        let url = format!(
-                                            "{ep}/agent/v1/workspaces/{}/quiesce",
+                                        let path = format!(
+                                            "/agent/v1/workspaces/{}/quiesce",
                                             ws.workspace_id
                                         );
-                                        let mut builder = http.post(&url).json(&q_req);
-                                        if !cfg.cluster_token.trim().is_empty() {
-                                            builder = builder.header(
-                                                "X-TaskFlow-Cluster-Token",
-                                                cfg.cluster_token.trim(),
-                                            );
-                                        }
-                                        match builder.send().await {
+                                        match transport
+                                            .post_json(&offline_node_id, &ep, &path, &q_req, None)
+                                            .await
+                                        {
                                             Ok(resp) if resp.status().is_success() => {
                                                 if let Ok(q_resp) =
                                                     resp.json::<QuiesceWorkspaceResponse>().await
@@ -545,15 +566,13 @@ impl SerialHandler for NodeRegistryHandler {
                         if !outcome.resource_drift_workspace_ids.is_empty() {
                             let drift_ids = outcome.resource_drift_workspace_ids.clone();
                             let repo_handle = self.repo_handle.clone();
-                            let http = self.http.clone();
-                            let cluster_token = self.config.cluster_token.clone();
+                            let transport = self.transport.clone();
                             let _ = self.tasks.spawn(move |_cancel| async move {
                                 if let Ok(lease) = repo_handle.acquire() {
                                     let _ =
                                         crate::resource_sync::propagate_workspace_resource_updates(
                                             &lease,
-                                            &http,
-                                            &cluster_token,
+                                            &transport,
                                             &drift_ids,
                                         )
                                         .await;
@@ -595,15 +614,13 @@ impl SerialHandler for NodeRegistryHandler {
                                     ws_id.clone(),
                                 );
                                 let repo_handle = self.repo_handle.clone();
-                                let http = self.http.clone();
-                                let cluster_token = self.config.cluster_token.clone();
+                                let transport = self.transport.clone();
                                 let _ = self.tasks.spawn(move |_cancel| async move {
                                     let mut guard = guard;
                                     if let Ok(lease) = repo_handle.acquire() {
                                         let ok = crate::control_http::push_workspace_metadata_sync(
                                             &lease,
-                                            &http,
-                                            &cluster_token,
+                                            &transport,
                                             &ws_id,
                                         )
                                         .await;

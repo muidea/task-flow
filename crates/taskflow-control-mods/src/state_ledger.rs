@@ -1,4 +1,6 @@
 use crate::{
+    agent_transport::AgentTransport,
+    agent_tunnel::AgentTunnelHub,
     builtin_git::BuiltinGitService,
     messages::{
         MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg,
@@ -20,10 +22,10 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     DraftDispatchMode, DraftStatus, ExecuteWorkspaceItemRequest, GitRepoSource,
-    MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus,
+    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus,
     SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
     TaskItemAction, TaskItemStatus, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec,
-    WorkspaceStatus,
+    WorkspaceStatus, is_tunnel_endpoint,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -52,7 +54,10 @@ pub struct StateLedgerConfig {
 pub fn state_ledger_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("state-ledger"));
     desc.requires = vec![ComponentRef::initiator("storage")];
-    desc.optional = vec![ComponentRef::initiator("builtin-git")];
+    desc.optional = vec![
+        ComponentRef::initiator("builtin-git"),
+        ComponentRef::initiator("agent-tunnel"),
+    ];
     desc.execution = ExecutionPolicy::Dynamic {
         max_lanes: NonZeroUsize::new(2048).expect("non-zero"),
         idle_timeout: Duration::from_secs(300),
@@ -78,6 +83,7 @@ impl ModuleFactory for StateLedgerFactory {
             config: cfg,
             repo_handle: None,
             git_handle: None,
+            tunnel_handle: None,
             tasks: None,
             deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
             pending_pause_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -98,6 +104,7 @@ pub struct StateLedgerModule {
     config: StateLedgerConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
+    tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     tasks: Option<TaskScheduler>,
     deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     pending_pause_cancels: PendingPauseCancelMap,
@@ -117,6 +124,10 @@ impl Lifecycle for StateLedgerModule {
             .services
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")
             .ok();
+        self.tunnel_handle = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
+            .ok();
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -128,6 +139,7 @@ impl Lifecycle for StateLedgerModule {
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
         self.git_handle.take();
+        self.tunnel_handle.take();
         self.tasks.take();
         Ok(())
     }
@@ -147,7 +159,12 @@ impl Module for StateLedgerModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let http = self.http.clone();
+        let transport = AgentTransport::new(
+            self.tunnel_handle.clone(),
+            self.http.clone(),
+            self.http.clone(),
+            self.config.cluster_token.clone(),
+        );
         let git_handle = self.git_handle.clone();
         let deferred_dispatches = self.deferred_dispatches.clone();
         let pending_pause_cancels = self.pending_pause_cancels.clone();
@@ -167,7 +184,7 @@ impl Module for StateLedgerModule {
                     pending_pause_cancels: pending_pause_cancels.clone(),
                     inflight_reclaims: inflight_reclaims.clone(),
                     dispatch_locks: dispatch_locks.clone(),
-                    http: http.clone(),
+                    transport: transport.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
@@ -247,7 +264,7 @@ struct StateLedgerHandler {
     pending_pause_cancels: PendingPauseCancelMap,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     dispatch_locks: WorkspaceDispatchLocks,
-    http: reqwest::Client,
+    transport: AgentTransport,
     config: StateLedgerConfig,
 }
 
@@ -551,6 +568,13 @@ impl SerialHandler for StateLedgerHandler {
                             if !ep.starts_with("sim://")
                                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                             {
+                                let effective_adv = self
+                                    .transport
+                                    .resolve_control_base_for_node(
+                                        self.config.control_advertise_url.as_deref(),
+                                        node_id,
+                                    )
+                                    .await;
                                 let (repo_url, base_ref, raw_tok) =
                                     resolve_git_activation_source_async(
                                         self.git_handle.as_ref(),
@@ -558,7 +582,7 @@ impl SerialHandler for StateLedgerHandler {
                                         &updated.workspace_id,
                                         node_id,
                                         updated.current_epoch,
-                                        self.config.control_advertise_url.as_deref(),
+                                        effective_adv.as_deref(),
                                         &ep,
                                     )
                                     .await;
@@ -596,7 +620,6 @@ impl SerialHandler for StateLedgerHandler {
                                 let action = msg.req.action;
                                 let preferred_item_id = msg.preferred_item_id.clone();
                                 let advertise_url = self.config.control_advertise_url.clone();
-                                let cluster_token = self.config.cluster_token.clone();
 
                                 if matches!(
                                     action,
@@ -607,23 +630,19 @@ impl SerialHandler for StateLedgerHandler {
                                     {
                                         let _ = prev_cancel.send(true);
                                     }
-                                    let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
-                                    let mut b = self.http.post(&url).json(&rpc_req);
-                                    if !cluster_token.trim().is_empty() {
-                                        b = b.header(
-                                            "X-TaskFlow-Cluster-Token",
-                                            cluster_token.trim(),
-                                        );
-                                    }
-                                    match b.send().await {
+                                    let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
+                                    match self
+                                        .transport
+                                        .post_json(node_id, &ep, &action_path, &rpc_req, None)
+                                        .await
+                                    {
                                         Ok(resp) if resp.status().is_success() => {
                                             if ws_before.status == WorkspaceStatus::Paused
                                                 || ws_before.governance_policy_revision > 0
                                             {
                                                 let _ = crate::control_http::push_workspace_metadata_sync(
                                                     &lease,
-                                                    &self.http,
-                                                    &cluster_token,
+                                                    &self.transport,
                                                     &ws_id,
                                                 )
                                                 .await;
@@ -632,8 +651,7 @@ impl SerialHandler for StateLedgerHandler {
                                                 &self.repo_handle,
                                                 self.git_handle.as_ref(),
                                                 &self.dispatch_locks,
-                                                &self.http,
-                                                &cluster_token,
+                                                &self.transport,
                                                 advertise_url.as_deref(),
                                                 &ws_id,
                                                 preferred_item_id.as_deref(),
@@ -664,14 +682,11 @@ impl SerialHandler for StateLedgerHandler {
                                                 );
                                             }
                                         }
-                                        Ok(resp)
-                                            if resp.status() == reqwest::StatusCode::NOT_FOUND =>
-                                        {
+                                        Ok(resp) if resp.status().as_u16() == 404 => {
                                             if let Err(err) = reactivate_fenced_workspace(
                                                 &self.repo_handle,
-                                                &self.http,
-                                                &cluster_token,
-                                                self.config.control_advertise_url.as_deref(),
+                                                &self.transport,
+                                                effective_adv.as_deref(),
                                                 &ep,
                                                 &ws_id,
                                                 node_id,
@@ -692,7 +707,9 @@ impl SerialHandler for StateLedgerHandler {
                                         Ok(resp) => {
                                             let st = resp.status();
                                             let body = resp.text().await.unwrap_or_default();
-                                            let err_msg = format!("{url} returned {st}: {body}");
+                                            let err_msg = format!(
+                                                "{ep}{action_path} returned {st}: {body}"
+                                            );
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
@@ -713,7 +730,7 @@ impl SerialHandler for StateLedgerHandler {
                                             ));
                                         }
                                         Err(e) => {
-                                            let err_msg = format!("{url}: {e}");
+                                            let err_msg = format!("{ep}{action_path}: {e}");
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
@@ -739,7 +756,8 @@ impl SerialHandler for StateLedgerHandler {
                                     return reply_result(Ok(latest));
                                 }
 
-                                let http = self.http.clone();
+                                let transport = self.transport.clone();
+                                let target_node_id = node_id.clone();
                                 let repo_handle = self.repo_handle.clone();
                                 let dispatch_locks = self.dispatch_locks.clone();
                                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -776,15 +794,11 @@ impl SerialHandler for StateLedgerHandler {
                                     {
                                         return Ok(());
                                     }
-                                    let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
-                                    let mut b = http.post(&url).json(&rpc_req);
-                                    if !cluster_token.trim().is_empty() {
-                                        b = b.header(
-                                            "X-TaskFlow-Cluster-Token",
-                                            cluster_token.trim(),
-                                        );
-                                    }
-                                    match b.send().await {
+                                    let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
+                                    match transport
+                                        .post_json(&target_node_id, &ep, &action_path, &rpc_req, None)
+                                        .await
+                                    {
                                         Ok(resp) if resp.status().is_success() => {}
                                         Ok(resp) => {
                                             let st = resp.status();
@@ -792,7 +806,7 @@ impl SerialHandler for StateLedgerHandler {
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
-                                                error = %format!("{url} returned {st}: {body}"),
+                                                error = %format!("{ep}{action_path} returned {st}: {body}"),
                                                 "async agent workspace action failed"
                                             );
                                         }
@@ -800,7 +814,7 @@ impl SerialHandler for StateLedgerHandler {
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
-                                                error = %format!("{url}: {e}"),
+                                                error = %format!("{ep}{action_path}: {e}"),
                                                 "async agent workspace action failed"
                                             );
                                         }
@@ -903,22 +917,32 @@ impl SerialHandler for StateLedgerHandler {
                                                 action_version: None,
                                                 keep_workspace_active: true,
                                             };
-                                            let url = format!(
-                                                "{ep}/agent/v1/workspaces/{}/action",
+                                            let action_path = format!(
+                                                "/agent/v1/workspaces/{}/action",
                                                 cur_ws.workspace_id
                                             );
-                                            let mut b = self
-                                                .http
-                                                .post(&url)
-                                                .timeout(Duration::from_secs(12))
-                                                .json(&rpc_req);
-                                            if !self.config.cluster_token.trim().is_empty() {
-                                                b = b.header(
-                                                    "X-TaskFlow-Cluster-Token",
-                                                    self.config.cluster_token.trim(),
-                                                );
-                                            }
-                                            if let Err(err) = send_ok(b, &url).await {
+                                            let rpc_res = self
+                                                .transport
+                                                .post_json(
+                                                    node_id,
+                                                    &ep,
+                                                    &action_path,
+                                                    &rpc_req,
+                                                    Some(Duration::from_secs(12)),
+                                                )
+                                                .await;
+                                            let stop_err = match rpc_res {
+                                                Ok(resp) if resp.status().is_success() => None,
+                                                Ok(resp) => {
+                                                    let st = resp.status();
+                                                    let body = resp.text().await.unwrap_or_default();
+                                                    Some(format!(
+                                                        "{ep}{action_path} returned {st}: {body}"
+                                                    ))
+                                                }
+                                                Err(e) => Some(format!("{ep}{action_path}: {e}")),
+                                            };
+                                            if let Some(err) = stop_err {
                                                 tracing::warn!(
                                                     workspace_id = %cur_ws.workspace_id,
                                                     item_id = %item.item_id,
@@ -934,8 +958,7 @@ impl SerialHandler for StateLedgerHandler {
                                 let repo_handle = self.repo_handle.clone();
                                 let git_handle = self.git_handle.clone();
                                 let dispatch_locks = self.dispatch_locks.clone();
-                                let http = self.http.clone();
-                                let cluster_token = self.config.cluster_token.clone();
+                                let transport = self.transport.clone();
                                 let advertise_url = self.config.control_advertise_url.clone();
                                 let ws_id = ws.workspace_id.clone();
                                 let _ = self.tasks.spawn(move |_cancel| async move {
@@ -943,8 +966,7 @@ impl SerialHandler for StateLedgerHandler {
                                         &repo_handle,
                                         git_handle.as_ref(),
                                         &dispatch_locks,
-                                        &http,
-                                        &cluster_token,
+                                        &transport,
                                         advertise_url.as_deref(),
                                         &ws_id,
                                         None,
@@ -984,8 +1006,7 @@ impl SerialHandler for StateLedgerHandler {
                                     let git_handle = self.git_handle.clone();
                                     let deferred_dispatches = self.deferred_dispatches.clone();
                                     let dispatch_locks = self.dispatch_locks.clone();
-                                    let http = self.http.clone();
-                                    let cluster_token = self.config.cluster_token.clone();
+                                    let transport = self.transport.clone();
                                     let advertise_url = self.config.control_advertise_url.clone();
                                     let ws_id = ws.workspace_id.clone();
                                     let pref_id = item.item_id.clone();
@@ -994,8 +1015,7 @@ impl SerialHandler for StateLedgerHandler {
                                             &repo_handle,
                                             git_handle.as_ref(),
                                             &dispatch_locks,
-                                            &http,
-                                            &cluster_token,
+                                            &transport,
                                             advertise_url.as_deref(),
                                             &ws_id,
                                             Some(pref_id.as_str()),
@@ -1038,8 +1058,7 @@ impl SerialHandler for StateLedgerHandler {
                                 let repo_handle = self.repo_handle.clone();
                                 let git_handle = self.git_handle.clone();
                                 let dispatch_locks = self.dispatch_locks.clone();
-                                let http = self.http.clone();
-                                let cluster_token = self.config.cluster_token.clone();
+                                let transport = self.transport.clone();
                                 let advertise_url = self.config.control_advertise_url.clone();
                                 let ws_id = ws.workspace_id.clone();
                                 let _ = self.tasks.spawn(move |_cancel| async move {
@@ -1047,8 +1066,7 @@ impl SerialHandler for StateLedgerHandler {
                                         &repo_handle,
                                         git_handle.as_ref(),
                                         &dispatch_locks,
-                                        &http,
-                                        &cluster_token,
+                                        &transport,
                                         advertise_url.as_deref(),
                                         &ws_id,
                                         None,
@@ -1221,8 +1239,7 @@ impl SerialHandler for StateLedgerHandler {
                     let inflight_reclaims = self.inflight_reclaims.clone();
                     let dispatch_locks = self.dispatch_locks.clone();
                     let event_hub = ctx.event_hub.clone();
-                    let http = self.http.clone();
-                    let cluster_token = self.config.cluster_token.clone();
+                    let transport = self.transport.clone();
                     let advertise_url = self.config.control_advertise_url.clone();
                     let ws_id = msg.workspace_id.clone();
                     let only_preferred = false;
@@ -1239,8 +1256,7 @@ impl SerialHandler for StateLedgerHandler {
                                     &repo_handle,
                                     git_handle.as_ref(),
                                     &dispatch_locks,
-                                    &http,
-                                    &cluster_token,
+                                    &transport,
                                     advertise_url.as_deref(),
                                     &ws_id,
                                     deferred_pref.as_deref(),
@@ -1286,8 +1302,7 @@ impl SerialHandler for StateLedgerHandler {
                                 git_handle.as_ref(),
                                 &deferred_dispatches,
                                 &dispatch_locks,
-                                &http,
-                                &cluster_token,
+                                &transport,
                                 advertise_url.as_deref(),
                                 &ws_id,
                                 completed_item_id,
@@ -1299,8 +1314,7 @@ impl SerialHandler for StateLedgerHandler {
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &dispatch_locks,
-                                &http,
-                                &cluster_token,
+                                &transport,
                                 advertise_url.as_deref(),
                                 &ws_id,
                                 req_trigger_item_id.as_deref().unwrap_or(""),
@@ -1359,8 +1373,7 @@ impl SerialHandler for StateLedgerHandler {
                             crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
                                 &repo_handle,
                                 git_handle.as_ref(),
-                                &http,
-                                &cluster_token,
+                                &transport,
                                 advertise_url.as_deref(),
                                 &inflight_reclaims,
                                 &dispatch_locks,
@@ -1472,8 +1485,7 @@ impl SerialHandler for StateLedgerHandler {
                         let git_handle = self.git_handle.clone();
                         let inflight_reclaims = self.inflight_reclaims.clone();
                         let dispatch_locks = self.dispatch_locks.clone();
-                        let http = self.http.clone();
-                        let cluster_token = self.config.cluster_token.clone();
+                        let transport = self.transport.clone();
                         let advertise_url = self.config.control_advertise_url.clone();
                         let ws_id = ws.workspace_id.clone();
                         let last_error = msg.req.last_error.clone();
@@ -1481,8 +1493,7 @@ impl SerialHandler for StateLedgerHandler {
                             crate::subsession_lifecycle::handle_report_item_status_subsession_lifecycle(
                                 &repo_handle,
                                 git_handle.as_ref(),
-                                &http,
-                                &cluster_token,
+                                &transport,
                                 advertise_url.as_deref(),
                                 &inflight_reclaims,
                                 &dispatch_locks,
@@ -1503,8 +1514,7 @@ impl SerialHandler for StateLedgerHandler {
                 let res = crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
-                    &self.http,
-                    &self.config.cluster_token,
+                    &self.transport,
                     self.config.control_advertise_url.as_deref(),
                     &self.inflight_reclaims,
                     &self.dispatch_locks,
@@ -1519,8 +1529,7 @@ impl SerialHandler for StateLedgerHandler {
                     crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
                         &self.repo_handle,
                         self.git_handle.as_ref(),
-                        &self.http,
-                        &self.config.cluster_token,
+                        &self.transport,
                         self.config.control_advertise_url.as_deref(),
                         &self.dispatch_locks,
                         &msg.workspace_id,
@@ -1577,8 +1586,7 @@ impl SerialHandler for StateLedgerHandler {
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.dispatch_locks,
-                    &self.http,
-                    &self.config.cluster_token,
+                    &self.transport,
                     self.config.control_advertise_url.as_deref(),
                     &msg.workspace_id,
                     msg.preferred_item_id.as_deref(),
@@ -1635,8 +1643,7 @@ impl SerialHandler for StateLedgerHandler {
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.dispatch_locks,
-                    &self.http,
-                    &self.config.cluster_token,
+                    &self.transport,
                     self.config.control_advertise_url.as_deref(),
                     &msg.workspace_id,
                 )
@@ -1683,8 +1690,7 @@ pub(crate) async fn resolve_git_activation_source_async(
 pub(crate) async fn sync_pending_workspace_edits_if_needed(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     ws: &taskflow_proto::Workspace,
     node_endpoint: &str,
@@ -1705,13 +1711,19 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
     let Some(ref node_id) = ws.assigned_node_id else {
         return;
     };
+    if is_tunnel_endpoint(ep) && !transport.is_tunnel_connected(node_id).await {
+        return;
+    }
     let Some(gh) = git_handle else {
         return;
     };
     let Ok(gl) = gh.acquire() else {
         return;
     };
-    let repo_url = gl.resolve_git_repo_url(&ws.workspace_id, control_advertise_url, ep);
+    let effective_adv = transport
+        .resolve_control_base_for_node(control_advertise_url, node_id)
+        .await;
+    let repo_url = gl.resolve_git_repo_url(&ws.workspace_id, effective_adv.as_deref(), ep);
     let scoped_tok = gl
         .issue_scoped_token(&ws.workspace_id, node_id, ws.current_epoch, Some(300))
         .await;
@@ -1727,12 +1739,11 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
         changed_paths: Vec::new(),
         force_overwrite: false,
     };
-    let url = format!("{ep}/agent/v1/workspaces/{}/sync-files", ws.workspace_id);
-    let mut builder = http.post(&url).json(&sync_req);
-    if !cluster_token.trim().is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    match builder.send().await {
+    let sync_path = format!("/agent/v1/workspaces/{}/sync-files", ws.workspace_id);
+    match transport
+        .post_json(node_id, ep, &sync_path, &sync_req, None)
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(sync_resp) = resp.json::<SyncWorkspaceFilesResponse>().await
                 && sync_resp.conflict_paths.is_empty()
@@ -1762,13 +1773,18 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
 
 pub(crate) async fn sync_pending_workspace_resources_if_needed(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     ws: &taskflow_proto::Workspace,
     node_endpoint: &str,
 ) {
     let ep = node_endpoint.trim_end_matches('/');
     if ep.is_empty() || ep.starts_with("sim://") {
+        return;
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return;
+    };
+    if is_tunnel_endpoint(ep) && !transport.is_tunnel_connected(node_id).await {
         return;
     }
     if ws.resource_bundle_digest == ws.node_synced_resource_digest {
@@ -1778,7 +1794,7 @@ pub(crate) async fn sync_pending_workspace_resources_if_needed(
         return;
     };
     if let Err(err) =
-        crate::resource_sync::sync_workspace_resources_to_node(&lease, http, cluster_token, ws, ep)
+        crate::resource_sync::sync_workspace_resources_to_node(&lease, transport, ws, node_id, ep)
             .await
     {
         tracing::warn!(
@@ -1794,8 +1810,7 @@ async fn dispatch_next_runnable_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     preferred_item_id: Option<&str>,
@@ -1804,8 +1819,7 @@ async fn dispatch_next_runnable_item(
         repo_handle,
         git_handle,
         dispatch_locks,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         workspace_id,
         preferred_item_id,
@@ -1820,8 +1834,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     preferred_item_id: Option<&str>,
@@ -1869,8 +1882,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     sync_pending_workspace_edits_if_needed(
         repo_handle,
         git_handle,
-        http,
-        cluster_token,
+        transport,
         control_advertise_url,
         &ws,
         &node.node.endpoint,
@@ -1878,8 +1890,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     .await;
     sync_pending_workspace_resources_if_needed(
         repo_handle,
-        http,
-        cluster_token,
+        transport,
         &ws,
         &node.node.endpoint,
     )
@@ -1958,12 +1969,17 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         task,
         item,
     };
-    let url = format!("{ep}/agent/v1/workspaces/{workspace_id}/items/execute");
-    let mut builder = http.post(&url).timeout(Duration::from_secs(30)).json(&req);
-    if !cluster_token.trim().is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    match builder.send().await {
+    let exec_path = format!("/agent/v1/workspaces/{workspace_id}/items/execute");
+    match transport
+        .post_json(
+            node_id,
+            &ep,
+            &exec_path,
+            &req,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             let marked_running = lease
                 .mark_item_dispatched_running(
@@ -1984,22 +2000,24 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
             }
             Ok(DispatchAttempt::Dispatched)
         }
-        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+        Ok(resp) if resp.status().as_u16() == 404 => {
+            let effective_adv = transport
+                .resolve_control_base_for_node(control_advertise_url, node_id)
+                .await;
             let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
                 git_handle,
                 &fresh_ws.git_source,
                 workspace_id,
                 node_id,
                 fresh_ws.current_epoch,
-                control_advertise_url,
+                effective_adv.as_deref(),
                 &ep,
             )
             .await;
             reactivate_fenced_workspace(
                 repo_handle,
-                http,
-                cluster_token,
-                control_advertise_url,
+                transport,
+                effective_adv.as_deref(),
                 &ep,
                 workspace_id,
                 node_id,
@@ -2016,7 +2034,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let err_msg = format!("{url} returned {st}: {body}");
+            let err_msg = format!("{ep}{exec_path} returned {st}: {body}");
             tracing::warn!(
                 workspace_id = %workspace_id,
                 error = %err_msg,
@@ -2025,7 +2043,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
             Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(err) => {
-            let err_msg = format!("{url}: {err}");
+            let err_msg = format!("{ep}{exec_path}: {err}");
             tracing::warn!(
                 workspace_id = %workspace_id,
                 error = %err,
@@ -2182,8 +2200,8 @@ async fn build_activate_workspace_request(
 #[allow(clippy::too_many_arguments)]
 async fn persist_activate_workspace_response(
     lease: &TaskFlowRepo,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
+    node_id: &str,
     ep: &str,
     ws: &taskflow_proto::Workspace,
     act_req: &ActivateWorkspaceRequest,
@@ -2222,9 +2240,9 @@ async fn persist_activate_workspace_response(
     } else if ws.resource_bundle_digest.is_some() {
         if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
             lease,
-            http,
-            cluster_token,
+            transport,
             ws,
+            node_id,
             ep,
         )
         .await
@@ -2302,8 +2320,7 @@ async fn reattach_workspace_idle_on_agent(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
 ) -> Result<bool, TaskFlowError> {
@@ -2350,30 +2367,28 @@ async fn reattach_workspace_idle_on_agent(
     let Ok(node_view) = lease.get_node(node_id).await else {
         return Ok(false);
     };
-    if node_view.node.admin_status != NodeAdminStatus::Online
-        || node_view.node.health_status != NodeHealthStatus::Healthy
-    {
+    if !transport.is_node_live_reachable(&node_view.node).await {
         return Ok(false);
     }
     let ep = node_view.node.endpoint.trim_end_matches('/').to_string();
-    if ep.is_empty() || ep.starts_with("sim://") {
-        return Ok(false);
-    }
 
+    let effective_adv = transport
+        .resolve_control_base_for_node(control_advertise_url, node_id)
+        .await;
     let (git_repo_url, git_base_ref, scoped_git_token) = resolve_git_activation_source_async(
         git_handle,
         &ws.git_source,
         &ws.workspace_id,
         node_id,
         ws.current_epoch,
-        control_advertise_url,
+        effective_adv.as_deref(),
         &ep,
     )
     .await;
     let act_req = build_activate_workspace_request(
         &lease,
         &ws,
-        control_advertise_url,
+        effective_adv.as_deref(),
         git_repo_url,
         git_base_ref,
         scoped_git_token,
@@ -2382,21 +2397,22 @@ async fn reattach_workspace_idle_on_agent(
     )
     .await?;
 
-    let url = format!("{ep}/agent/v1/workspaces/activate");
-    let mut builder = http
-        .post(&url)
-        .timeout(Duration::from_secs(60))
-        .json(&act_req);
-    if !cluster_token.trim().is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    match builder.send().await {
+    match transport
+        .post_json(
+            node_id,
+            &ep,
+            "/agent/v1/workspaces/activate",
+            &act_req,
+            Some(Duration::from_secs(60)),
+        )
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
                 persist_activate_workspace_response(
                     &lease,
-                    http,
-                    cluster_token,
+                    transport,
+                    node_id,
                     &ep,
                     &ws,
                     &act_req,
@@ -2440,8 +2456,7 @@ async fn reattach_workspace_idle_on_agent(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reactivate_fenced_workspace(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     ep: &str,
     workspace_id: &str,
@@ -2472,10 +2487,13 @@ pub(crate) async fn reactivate_fenced_workspace(
         resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;
     let active_item_id = active_item.as_ref().map(|i| i.item_id.clone());
     let has_active_item = active_item.is_some();
+    let effective_adv = transport
+        .resolve_control_base_for_node(control_advertise_url, expected_node_id)
+        .await;
     let act_req = build_activate_workspace_request(
         &lease,
         &ws,
-        control_advertise_url,
+        effective_adv.as_deref(),
         git_repo_url,
         git_base_ref,
         scoped_git_token,
@@ -2484,21 +2502,23 @@ pub(crate) async fn reactivate_fenced_workspace(
     )
     .await?;
 
-    let url = format!("{ep}/agent/v1/workspaces/activate");
-    let mut builder = http
-        .post(&url)
-        .timeout(Duration::from_secs(390))
-        .json(&act_req);
-    if !cluster_token.trim().is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    match builder.send().await {
+    let act_path = "/agent/v1/workspaces/activate";
+    match transport
+        .post_json(
+            expected_node_id,
+            ep,
+            act_path,
+            &act_req,
+            Some(Duration::from_secs(390)),
+        )
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
                 persist_activate_workspace_response(
                     &lease,
-                    http,
-                    cluster_token,
+                    transport,
+                    expected_node_id,
                     ep,
                     &ws,
                     &act_req,
@@ -2543,7 +2563,7 @@ pub(crate) async fn reactivate_fenced_workspace(
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let err_msg = format!("reactivate workspace {url} returned {st}: {body}");
+            let err_msg = format!("reactivate workspace {ep}{act_path} returned {st}: {body}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             rollback_resume_to_paused(
                 repo_handle,
@@ -2557,7 +2577,7 @@ pub(crate) async fn reactivate_fenced_workspace(
             Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(e) => {
-            let err_msg = format!("reactivate workspace {url}: {e}");
+            let err_msg = format!("reactivate workspace {ep}{act_path}: {e}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             rollback_resume_to_paused(
                 repo_handle,
@@ -2573,24 +2593,13 @@ pub(crate) async fn reactivate_fenced_workspace(
     }
 }
 
-async fn send_ok(builder: reqwest::RequestBuilder, url: &str) -> Result<(), String> {
-    let resp = builder.send().await.map_err(|e| format!("{url}: {e}"))?;
-    if !resp.status().is_success() {
-        let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("{url} returned {st}: {body}"));
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn maybe_auto_review_and_followup_draft(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     deferred_dispatches: &DeferredDispatchMap,
     dispatch_locks: &WorkspaceDispatchLocks,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     completed_item_id: &str,
@@ -2680,6 +2689,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             && node.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
             && !node.node.endpoint.trim().is_empty()
             && !node.node.endpoint.starts_with("sim://")
+            && transport.is_node_live_reachable(&node.node).await
             && let Some(gh) = git_handle
         {
             let sanitize_sha = |raw: Option<&str>| -> Option<String> {
@@ -2713,8 +2723,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             crate::control_http::fetch_live_workspace_git_status(
                 repo_handle,
                 gh,
-                http,
-                cluster_token,
+                transport,
                 control_advertise_url,
                 ws,
                 &node,
@@ -2847,8 +2856,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                 repo_handle,
                 git_handle,
                 dispatch_locks,
-                http,
-                cluster_token,
+                transport,
                 control_advertise_url,
                 workspace_id,
                 Some(&created.item_id),

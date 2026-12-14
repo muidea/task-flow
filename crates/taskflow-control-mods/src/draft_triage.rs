@@ -1,3 +1,4 @@
+use crate::agent_transport::AgentTransport;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -10,7 +11,7 @@ use taskflow_proto::{
     GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus, NodeHealthStatus, SharedResourceSpec,
     TaskFlowError, TaskFlowResult, TaskItem, TaskPriority, TestDraftTriageSettingsResponse,
     UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace, WorkspaceListQuery,
-    filter_p2_info_open_items,
+    filter_p2_info_open_items, is_tunnel_endpoint,
 };
 use taskflow_storage::{DraftTriageUpdate, TaskFlowRepo};
 use taskflow_updater::resolve_outbound_proxy;
@@ -2097,21 +2098,26 @@ pub(crate) async fn invoke_llm_api(
     }
 }
 
-fn select_acp_triage_node(
+async fn select_acp_triage_node(
+    transport: &AgentTransport,
     nodes: &[WorkerNodeView],
     preferred_node_id: Option<&str>,
     profile_id: &str,
 ) -> Option<WorkerNodeView> {
-    let is_eligible = |n: &&WorkerNodeView| {
-        n.node.admin_status == NodeAdminStatus::Online
+    let mut eligible: Vec<WorkerNodeView> = Vec::new();
+    for n in nodes {
+        let ep = n.node.endpoint.trim();
+        if n.node.admin_status == NodeAdminStatus::Online
             && n.node.health_status == NodeHealthStatus::Healthy
-            && !n.node.endpoint.trim().is_empty()
-    };
+            && !ep.is_empty()
+            && !ep.starts_with("sim://")
+            && (!is_tunnel_endpoint(ep) || transport.is_tunnel_connected(&n.node.node_id).await)
+        {
+            eligible.push(n.clone());
+        }
+    }
     if let Some(pref) = preferred_node_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = nodes
-            .iter()
-            .filter(is_eligible)
-            .find(|n| n.node.node_id == pref)
+        && let Some(found) = eligible.iter().find(|n| n.node.node_id == pref)
     {
         return Some(found.clone());
     }
@@ -2123,18 +2129,16 @@ fn select_acp_triage_node(
                 .iter()
                 .any(|p| p.available && p.id == profile_id)
     };
-    nodes
+    eligible
         .iter()
-        .filter(is_eligible)
         .find(has_profile)
-        .or_else(|| nodes.iter().find(is_eligible))
+        .or_else(|| eligible.first())
         .cloned()
 }
 
 async fn invoke_acp_agent_triage(
     repo: &TaskFlowRepo,
-    int_http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     settings: &DraftTriageSettings,
     draft: &DraftEntry,
     workspaces: &[Workspace],
@@ -2147,20 +2151,18 @@ async fn invoke_acp_agent_triage(
         .map(str::trim)
         .unwrap_or("");
     let node = select_acp_triage_node(
+        transport,
         &nodes,
         settings.acp_preferred_node_id.as_deref(),
         profile_id,
     )
+    .await
     .ok_or_else(|| {
         TaskFlowError::Conflict(
             "no online healthy agent node available for ACP_AGENT triage".into(),
         )
     })?;
 
-    let url = format!(
-        "{}/agent/v1/triage/run",
-        node.node.endpoint.trim_end_matches('/')
-    );
     let locked_workspace_id = locked_matched_workspace_id(draft).map(str::to_string);
     let clean_hint = workspace_hint
         .map(sanitize_triage_hint_line)
@@ -2179,15 +2181,14 @@ async fn invoke_acp_agent_triage(
         workspace_hint: clean_hint,
     };
 
-    let mut req = int_http
-        .post(&url)
-        .timeout(Duration::from_secs(50))
-        .json(&body);
-    if !cluster_token.trim().is_empty() {
-        req = req.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    let resp = req
-        .send()
+    let resp = transport
+        .post_json(
+            &node.node.node_id,
+            &node.node.endpoint,
+            "/agent/v1/triage/run",
+            &body,
+            Some(Duration::from_secs(50)),
+        )
         .await
         .map_err(|e| TaskFlowError::Internal(format!("call agent triage RPC failed: {e}")))?;
     let status = resp.status();
@@ -2205,8 +2206,7 @@ async fn invoke_acp_agent_triage(
 
 pub async fn execute_draft_triage(
     repo: &TaskFlowRepo,
-    int_http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     draft_id: &str,
     workspace_hint: Option<&str>,
     force_overwrite: bool,
@@ -2261,8 +2261,7 @@ pub async fn execute_draft_triage(
             DraftTriageMode::AcpAgent => {
                 match invoke_acp_agent_triage(
                     repo,
-                    int_http,
-                    cluster_token,
+                    transport,
                     &settings,
                     &draft,
                     &workspaces,
@@ -2322,8 +2321,7 @@ struct PendingTriageReq {
 #[derive(Clone)]
 pub struct DraftTriageCoordinator {
     repo_handle: modorch::ServiceHandle<TaskFlowRepo>,
-    int_http: reqwest::Client,
-    cluster_token: String,
+    transport: AgentTransport,
     semaphore: Arc<tokio::sync::Semaphore>,
     inflight: Arc<StdMutex<HashMap<String, Option<PendingTriageReq>>>>,
 }
@@ -2346,14 +2344,12 @@ impl Drop for TriageInflightGuard {
 impl DraftTriageCoordinator {
     pub fn new(
         repo_handle: modorch::ServiceHandle<TaskFlowRepo>,
-        int_http: reqwest::Client,
-        cluster_token: String,
+        transport: AgentTransport,
         max_concurrency: usize,
     ) -> Self {
         Self {
             repo_handle,
-            int_http,
-            cluster_token,
+            transport,
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1))),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -2399,8 +2395,7 @@ impl DraftTriageCoordinator {
         };
         let inflight = self.inflight.clone();
         let repo_handle = self.repo_handle.clone();
-        let int_http = self.int_http.clone();
-        let cluster_token = self.cluster_token.clone();
+        let transport = self.transport.clone();
         let semaphore = self.semaphore.clone();
         tokio::spawn(async move {
             let _inflight_guard = guard;
@@ -2420,8 +2415,7 @@ impl DraftTriageCoordinator {
                     };
                     if let Err(err) = execute_draft_triage(
                         &lease,
-                        &int_http,
-                        &cluster_token,
+                        &transport,
                         &draft_id,
                         cur_hint.as_deref(),
                         cur_force,
@@ -2538,8 +2532,7 @@ impl DraftTriageCoordinator {
 
 pub async fn test_triage_settings(
     repo: &TaskFlowRepo,
-    int_http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     candidate: Option<UpdateDraftTriageSettingsRequest>,
 ) -> TaskFlowResult<TestDraftTriageSettingsResponse> {
     let start = Instant::now();
@@ -2629,10 +2622,13 @@ pub async fn test_triage_settings(
             let nodes = repo.list_nodes().await?;
             let profile_id = settings.acp_agent_profile.as_deref().unwrap_or("");
             let Some(node) = select_acp_triage_node(
+                transport,
                 &nodes,
                 settings.acp_preferred_node_id.as_deref(),
                 profile_id,
-            ) else {
+            )
+            .await
+            else {
                 return Ok(TestDraftTriageSettingsResponse {
                     ok: false,
                     mode: DraftTriageMode::AcpAgent,
@@ -2640,10 +2636,6 @@ pub async fn test_triage_settings(
                     latency_ms: start.elapsed().as_millis() as u64,
                 });
             };
-            let url = format!(
-                "{}/agent/v1/triage/run",
-                node.node.endpoint.trim_end_matches('/')
-            );
             let probe = AgentTriageRequest {
                 draft_id: "DRF-PING".into(),
                 agent_profile: profile_id.to_string(),
@@ -2653,14 +2645,16 @@ pub async fn test_triage_settings(
                 locked_workspace_id: None,
                 workspace_hint: None,
             };
-            let mut req = int_http
-                .post(&url)
-                .timeout(Duration::from_secs(50))
-                .json(&probe);
-            if !cluster_token.trim().is_empty() {
-                req = req.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-            }
-            match req.send().await {
+            match transport
+                .post_json(
+                    &node.node.node_id,
+                    &node.node.endpoint,
+                    "/agent/v1/triage/run",
+                    &probe,
+                    Some(Duration::from_secs(50)),
+                )
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => Ok(TestDraftTriageSettingsResponse {
                     ok: true,
                     mode: DraftTriageMode::AcpAgent,
@@ -4116,16 +4110,10 @@ mod tests {
         .unwrap();
 
         let _unused = BTreeMap::<String, String>::new();
-        let out = execute_draft_triage(
-            &repo,
-            &reqwest::Client::new(),
-            "",
-            &draft.draft_id,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let transport = AgentTransport::direct_only(reqwest::Client::new(), String::new());
+        let out = execute_draft_triage(&repo, &transport, &draft.draft_id, None, false)
+            .await
+            .unwrap();
         assert_eq!(out.status, DraftStatus::Triaged);
         assert_eq!(out.triage_provider, Some(DraftTriageMode::RulesOnly));
         assert!(out.triage_error.is_some());

@@ -1,5 +1,7 @@
 //! Control-plane `modorch` modules, builtin-git, hosting-proxy, and HTTP ingress for TaskFlow (`taskflow-control`).
 
+pub mod agent_transport;
+pub mod agent_tunnel;
 pub mod auto_scheduler;
 pub mod builtin_git;
 pub mod context_refresh;
@@ -16,6 +18,8 @@ pub mod state_ledger;
 pub mod subsession_lifecycle;
 pub mod update_coordinator;
 
+pub use agent_transport::{AgentHttpResponse, AgentTransport, AgentTransportError, format_reqwest_error};
+pub use agent_tunnel::{AgentTunnelFactory, AgentTunnelHub, TunnelInfo};
 pub use auto_scheduler::AutoSchedulerFactory;
 pub use builtin_git::{BuiltinGitConfig, BuiltinGitFactory, BuiltinGitService};
 pub use control_http::ControlHttpFactory;

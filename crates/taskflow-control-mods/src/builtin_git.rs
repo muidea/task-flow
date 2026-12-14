@@ -364,14 +364,18 @@ impl BuiltinGitService {
             url.trim_end_matches('/').to_string()
         } else {
             let port = self.default_http_port.load(Ordering::SeqCst);
-            let ag_host = extract_host_from_url(agent_endpoint);
-            let ip = if ag_host.is_empty()
-                || ag_host == "127.0.0.1"
-                || ag_host.eq_ignore_ascii_case("localhost")
-            {
+            let ip = if taskflow_proto::is_tunnel_endpoint(agent_endpoint) {
                 "127.0.0.1".to_string()
             } else {
-                probe_local_ip_toward(&ag_host).unwrap_or_else(|| "127.0.0.1".to_string())
+                let ag_host = extract_host_from_url(agent_endpoint);
+                if ag_host.is_empty()
+                    || ag_host == "127.0.0.1"
+                    || ag_host.eq_ignore_ascii_case("localhost")
+                {
+                    "127.0.0.1".to_string()
+                } else {
+                    probe_local_ip_toward(&ag_host).unwrap_or_else(|| "127.0.0.1".to_string())
+                }
             };
             format!("http://{ip}:{port}")
         };

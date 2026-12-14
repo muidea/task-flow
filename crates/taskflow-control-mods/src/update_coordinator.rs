@@ -1,9 +1,11 @@
+use crate::{agent_transport::AgentTransport, agent_tunnel::AgentTunnelHub};
 use chrono::Utc;
+use modorch::ServiceHandle;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use taskflow_proto::{
@@ -11,7 +13,7 @@ use taskflow_proto::{
     BatchNodeUpdateResponse, HostingMode, NodeAdminStatus, NodeHealthStatus, NodeUpdateOverview,
     PatchNodeRequest, PlatformArtifacts, ReleaseManifest, SkippedNodeUpdate, TaskFlowError,
     TaskFlowResult, TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateJob,
-    UpdateJobStatus, UpdateRole, UpdateStatusResponse,
+    UpdateJobStatus, UpdateRole, UpdateStatusResponse, is_tunnel_endpoint,
 };
 use taskflow_storage::TaskFlowRepo;
 use taskflow_updater::{
@@ -188,6 +190,7 @@ pub struct UpdateCoordinator {
     pub service_name: Option<String>,
     pub restart_trigger: Arc<RestartTrigger>,
     int_http: reqwest::Client,
+    tunnel_hub: Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
 }
 
 impl UpdateCoordinator {
@@ -221,7 +224,21 @@ impl UpdateCoordinator {
             service_name,
             restart_trigger,
             int_http,
+            tunnel_hub: Arc::new(OnceLock::new()),
         })
+    }
+
+    pub fn attach_tunnel(&self, hub: ServiceHandle<AgentTunnelHub>) {
+        let _ = self.tunnel_hub.set(hub);
+    }
+
+    fn transport(&self) -> AgentTransport {
+        AgentTransport::new(
+            self.tunnel_hub.get().cloned(),
+            self.int_http.clone(),
+            self.int_http.clone(),
+            self.config.cluster_token.clone(),
+        )
     }
 
     async fn ext_http_for(&self, target_url: &str) -> TaskFlowResult<reqwest::Client> {
@@ -471,6 +488,7 @@ impl UpdateCoordinator {
             .get_active_update_job(UpdateRole::Control, "control")
             .await?;
 
+        let transport = self.transport();
         let node_views = repo.list_nodes().await?;
         let mut nodes = Vec::with_capacity(node_views.len());
         for view in node_views {
@@ -518,6 +536,11 @@ impl UpdateCoordinator {
             } else if n.endpoint.starts_with("sim://") {
                 can_upgrade = false;
                 block_reason = Some("模拟节点不支持在线升级".to_string());
+            } else if is_tunnel_endpoint(&n.endpoint)
+                && !transport.is_tunnel_connected(&n.node_id).await
+            {
+                can_upgrade = false;
+                block_reason = Some("反向隧道未连接，暂无法下发升级指令".to_string());
             }
 
             nodes.push(NodeUpdateOverview {
@@ -1063,6 +1086,15 @@ impl UpdateCoordinator {
             )));
         }
 
+        let transport = self.transport();
+        if is_tunnel_endpoint(&view.node.endpoint)
+            && !transport.is_tunnel_connected(node_id).await
+        {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {node_id} reverse tunnel is offline"
+            )));
+        }
+
         let prev_admin = view.node.admin_status;
         if prev_admin != NodeAdminStatus::Draining {
             repo.patch_node(
@@ -1135,8 +1167,11 @@ impl UpdateCoordinator {
         })
         .await?;
 
+        let effective_adv = transport
+            .resolve_control_base_for_node(self.config.control_advertise_url.as_deref(), node_id)
+            .await;
         let base = resolve_agent_package_base_url(
-            self.config.control_advertise_url.as_deref(),
+            effective_adv.as_deref(),
             control_base_url,
             &view.node.endpoint,
         );
@@ -1144,26 +1179,22 @@ impl UpdateCoordinator {
             "{base}/internal/v1/updates/packages/{}/{}/agent",
             manifest.version, platform
         );
-        let agent_upgrade_url = format!(
-            "{}/agent/v1/upgrade",
-            view.node.endpoint.trim_end_matches('/')
-        );
-
-        let mut req_builder = self
-            .int_http
-            .post(&agent_upgrade_url)
-            .json(&AgentUpgradeRequest {
-                job_id: job_id.clone(),
-                target_version: manifest.version.clone(),
-                package_url: pkg_url,
-                sha256: entry.sha256.clone(),
-                expected_size_bytes: entry.size_bytes,
-            });
-        if !self.config.cluster_token.trim().is_empty() {
-            req_builder =
-                req_builder.header("X-TaskFlow-Cluster-Token", self.config.cluster_token.trim());
-        }
-        let rpc_res = req_builder.send().await;
+        let upgrade_req = AgentUpgradeRequest {
+            job_id: job_id.clone(),
+            target_version: manifest.version.clone(),
+            package_url: pkg_url,
+            sha256: entry.sha256.clone(),
+            expected_size_bytes: entry.size_bytes,
+        };
+        let rpc_res = transport
+            .post_json(
+                node_id,
+                &view.node.endpoint,
+                "/agent/v1/upgrade",
+                &upgrade_req,
+                Some(Duration::from_secs(240)),
+            )
+            .await;
 
         let restore_prev_admin = || async {
             if prev_admin != NodeAdminStatus::Draining {

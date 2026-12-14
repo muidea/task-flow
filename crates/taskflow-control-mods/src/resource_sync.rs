@@ -1,9 +1,11 @@
+use crate::agent_transport::AgentTransport;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use taskflow_proto::{
     GitRepoSource, GovernanceSyncWorkspaceResult, NodeAdminStatus, NodeHealthStatus,
     ProcessDataStoreConfig, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    TaskFlowError, TaskFlowResult, Workspace, WorkspaceStatus, parse_credential_ref_id,
+    TaskFlowError, TaskFlowResult, Workspace, WorkspaceStatus, is_tunnel_endpoint,
+    parse_credential_ref_id,
 };
 use taskflow_storage::TaskFlowRepo;
 use tokio::sync::Semaphore;
@@ -11,9 +13,9 @@ use tokio::task::JoinSet;
 
 pub async fn sync_workspace_resources_to_node(
     repo: &TaskFlowRepo,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     ws: &Workspace,
+    node_id: &str,
     node_endpoint: &str,
 ) -> TaskFlowResult<SyncWorkspaceResourcesResponse> {
     let ep = node_endpoint.trim_end_matches('/');
@@ -32,18 +34,11 @@ pub async fn sync_workspace_resources_to_node(
         instance_token: ws.instance_token.clone().unwrap_or_default(),
         payload,
     };
-    let url = format!(
-        "{ep}/agent/v1/workspaces/{}/resources/sync",
-        ws.workspace_id
-    );
-    let mut builder = http.post(&url).json(&req);
-    let tok = cluster_token.trim();
-    if !tok.is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", tok);
-    }
-    let resp = builder.send().await.map_err(|e| {
-        TaskFlowError::Internal(format!("agent resources/sync request failed: {e}"))
-    })?;
+    let path = format!("/agent/v1/workspaces/{}/resources/sync", ws.workspace_id);
+    let resp = transport
+        .post_json(node_id, ep, &path, &req, None)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent resources/sync request failed: {e}")))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -96,8 +91,7 @@ pub async fn sync_workspace_resources_to_node(
 /// Returns `(dispatched_count, pending_sync_count)`.
 pub async fn propagate_workspace_resource_updates(
     repo: &TaskFlowRepo,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     workspace_ids: &[String],
 ) -> (usize, usize) {
     let unique: BTreeSet<&str> = workspace_ids.iter().map(String::as_str).collect();
@@ -137,12 +131,13 @@ pub async fn propagate_workspace_resource_updates(
         let reachable = !ep.is_empty()
             && !ep.starts_with("sim://")
             && node_view.node.admin_status != NodeAdminStatus::Offline
-            && node_view.node.health_status != NodeHealthStatus::Unreachable;
+            && node_view.node.health_status != NodeHealthStatus::Unreachable
+            && (!is_tunnel_endpoint(ep) || transport.is_tunnel_connected(node_id).await);
         if !reachable {
             pending += 1;
             continue;
         }
-        match sync_workspace_resources_to_node(repo, http, cluster_token, &ws, ep).await {
+        match sync_workspace_resources_to_node(repo, transport, &ws, node_id, ep).await {
             Ok(_) => dispatched += 1,
             Err(err) => {
                 tracing::warn!(
@@ -162,8 +157,7 @@ pub async fn propagate_workspace_resource_updates(
 /// Fan-out governance policy metadata sync across affected workspaces with bounded concurrency (<= 4).
 pub async fn broadcast_governance_policy_updates(
     repo: &TaskFlowRepo,
-    http: &reqwest::Client,
-    cluster_token: &str,
+    transport: &AgentTransport,
     workspace_ids: &[String],
 ) -> Vec<GovernanceSyncWorkspaceResult> {
     let unique: Vec<String> = workspace_ids
@@ -179,8 +173,7 @@ pub async fn broadcast_governance_policy_updates(
     let mut set = JoinSet::new();
     for ws_id in unique {
         let repo = repo.clone();
-        let http = http.clone();
-        let tok = cluster_token.to_string();
+        let transport = transport.clone();
         let sem = sem.clone();
         set.spawn(async move {
             let _permit = sem.acquire_owned().await;
@@ -217,11 +210,7 @@ pub async fn broadcast_governance_policy_updates(
                 };
             };
             let ep = node_view.node.endpoint.trim();
-            let reachable = !ep.is_empty()
-                && !ep.starts_with("sim://")
-                && node_view.node.admin_status != NodeAdminStatus::Offline
-                && node_view.node.health_status == NodeHealthStatus::Healthy;
-            if !reachable {
+            if !transport.is_node_live_reachable(&node_view.node).await {
                 return GovernanceSyncWorkspaceResult {
                     workspace_id: ws_id,
                     status: "PENDING_OFFLINE".to_string(),
@@ -241,8 +230,8 @@ pub async fn broadcast_governance_policy_updates(
                 };
             let (sync_resp, synced_rev) =
                 crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
-                    &http,
-                    &tok,
+                    &transport,
+                    node_id,
                     ep,
                     &ws,
                     false,

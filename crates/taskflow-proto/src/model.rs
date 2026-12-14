@@ -1965,6 +1965,55 @@ pub struct WorkerNode {
     pub host_info: HostInfo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NodeConnectionMode {
+    #[default]
+    Direct,
+    Tunnel,
+    TunnelOffline,
+    Sim,
+}
+
+impl NodeConnectionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Tunnel => "TUNNEL",
+            Self::TunnelOffline => "TUNNEL_OFFLINE",
+            Self::Sim => "SIM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentConnectMode {
+    #[default]
+    TunnelOnly,
+    Auto,
+    Direct,
+}
+
+impl AgentConnectMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tunnel-only" | "tunnel_only" | "tunnel" => Some(Self::TunnelOnly),
+            "auto" => Some(Self::Auto),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TunnelOnly => "tunnel-only",
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerNodeView {
     #[serde(flatten)]
@@ -1976,6 +2025,12 @@ pub struct WorkerNodeView {
     pub hosted_workspace_count: i64,
     #[serde(default)]
     pub busy_workspace_count: i64,
+    #[serde(default)]
+    pub connection_mode: NodeConnectionMode,
+    #[serde(default)]
+    pub tunnel_connected: bool,
+    #[serde(default)]
+    pub tunnel_connected_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

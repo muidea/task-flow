@@ -12,6 +12,8 @@ param(
     [string]$NodeName = '',
     [int]$ListenPort = 8081,
     [string]$AdvertiseEndpoint = '',
+    [string]$ConnectMode = '',
+    [string]$ClusterToken = '',
     [string]$Zone = 'default',
     [int]$MaxSlots = 0,
     [switch]$AsService,
@@ -726,32 +728,40 @@ try {
     }
     Stop-TrackedProcess $pidFile @($targetExe, $legacyExe)
 
-    $outboundIp = '127.0.0.1'
-    try {
-        $uri = [Uri]$ControlUrl
-        $ctrlHost = $uri.Host
-        $ctrlPort = if ($uri.Port -gt 0) { $uri.Port } elseif ($uri.Scheme -eq 'https') { 443 } else { 80 }
-        if ($ctrlHost -notin @('localhost', '127.0.0.1', '::1')) {
-            $udp = [System.Net.Sockets.UdpClient]::new()
-            $udp.Connect($ctrlHost, $ctrlPort)
-            $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
-            $udp.Close()
-            if ($ep -and $ep.Address) {
-                $outboundIp = $ep.Address.IPAddressToString
+    $resolvedConnectMode = $ConnectMode.Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($resolvedConnectMode)) {
+        if (Test-Path $tomlPath) {
+            $cm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*connect_mode\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if ($cm -and $cm.Matches.Count -gt 0) {
+                $resolvedConnectMode = $cm.Matches[0].Groups[1].Value.Trim().ToLowerInvariant()
+            } else {
+                $resolvedConnectMode = 'auto'
             }
+        } else {
+            $resolvedConnectMode = 'tunnel-only'
         }
-    } catch {
-        $outboundIp = '127.0.0.1'
+    }
+    if ($resolvedConnectMode -notin @('tunnel-only', 'auto', 'direct')) {
+        throw "Invalid -ConnectMode '$resolvedConnectMode' (expected tunnel-only, auto, or direct)."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ClusterToken) -and (Test-Path $tomlPath)) {
+        $tm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*cluster_token\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($tm -and $tm.Matches.Count -gt 0) {
+            $ClusterToken = $tm.Matches[0].Groups[1].Value.Trim()
+        }
     }
 
     $existingNodes = @()
-    try {
-        $nodesRaw = Invoke-DirectGetText "$ControlUrl/api/v1/nodes" 3000
-        if (-not [string]::IsNullOrWhiteSpace($nodesRaw)) {
-            $parsed = $nodesRaw | ConvertFrom-Json
-            if ($parsed) { $existingNodes = @($parsed) }
-        }
-    } catch {}
+    if ($resolvedConnectMode -ne 'tunnel-only' -or ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath))) {
+        try {
+            $nodesRaw = Invoke-DirectGetText "$ControlUrl/api/v1/nodes" 3000
+            if (-not [string]::IsNullOrWhiteSpace($nodesRaw)) {
+                $parsed = $nodesRaw | ConvertFrom-Json
+                if ($parsed) { $existingNodes = @($parsed) }
+            }
+        } catch {}
+    }
 
     $existingNodeId = ''
     if ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath)) {
@@ -775,65 +785,102 @@ try {
 
     $selfNodeId = if (-not [string]::IsNullOrWhiteSpace($NodeId)) { Normalize-NodeId $NodeId } else { $existingNodeId }
 
-    if (-not $listenPortExplicit -and (Test-Path $tomlPath)) {
-        $pm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*listen_addr\s*=\s*"[^"]*:([0-9]+)"' | Select-Object -First 1
-        if ($pm -and $pm.Matches.Count -gt 0) {
-            $parsedPort = 0
-            if ([int]::TryParse($pm.Matches[0].Groups[1].Value, [ref]$parsedPort) -and $parsedPort -gt 0) {
-                $ListenPort = $parsedPort
+    $listenAddr = '127.0.0.1:0'
+    if ($resolvedConnectMode -eq 'tunnel-only') {
+        if ([string]::IsNullOrWhiteSpace($NodeId)) {
+            if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
+                $NodeId = $existingNodeId
+            } else {
+                $NodeId = Get-UniqueNodeId $rawHost 'tunnel'
             }
-        }
-    }
-
-    $testPortConflicts = {
-        param([int]$CandPort)
-        if (-not (Test-PortFree $CandPort $outboundIp)) { return $true }
-        if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
-            $candEp = "http://${outboundIp}:${CandPort}"
-            foreach ($n in $existingNodes) {
-                $nEp = ([string]$n.endpoint).TrimEnd('/')
-                if ($nEp -eq $candEp -and ([string]::IsNullOrWhiteSpace($selfNodeId) -or $n.node_id -ne $selfNodeId)) {
-                    return $true
-                }
-            }
-        }
-        return $false
-    }
-
-    if (& $testPortConflicts $ListenPort) {
-        if (-not $listenPortExplicit -or $ListenPort -eq 8081) {
-            if ($listenPortExplicit -and $ListenPort -eq 8081) {
-                Write-Host "[install] WARNING: Explicit port 8081 conflicts with another service/node; auto-selecting an available port."
-            }
-            $foundPort = $false
-            foreach ($candPort in 8081..8099) {
-                if (-not (& $testPortConflicts $candPort)) {
-                    Write-Host "[install] Port $ListenPort conflicts locally or on Control; selected available port $candPort."
-                    $ListenPort = $candPort
-                    $foundPort = $true
-                    break
-                }
-            }
-            if (-not $foundPort) {
-                Write-Host "[install] WARNING: No free non-conflicting port found in 8081..8099; continuing with port $ListenPort."
-            }
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
-        $AdvertiseEndpoint = "http://${outboundIp}:${ListenPort}"
-    } else {
-        $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
-    }
-
-    if ([string]::IsNullOrWhiteSpace($NodeId)) {
-        if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
-            $NodeId = $existingNodeId
         } else {
-            $NodeId = Get-UniqueNodeId $rawHost $AdvertiseEndpoint
+            $NodeId = Normalize-NodeId $NodeId
+        }
+        if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
+            $AdvertiseEndpoint = "tunnel://$NodeId"
+        } else {
+            $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
         }
     } else {
-        $NodeId = Normalize-NodeId $NodeId
+        $outboundIp = '127.0.0.1'
+        try {
+            $uri = [Uri]$ControlUrl
+            $ctrlHost = $uri.Host
+            $ctrlPort = if ($uri.Port -gt 0) { $uri.Port } elseif ($uri.Scheme -eq 'https') { 443 } else { 80 }
+            if ($ctrlHost -notin @('localhost', '127.0.0.1', '::1')) {
+                $udp = [System.Net.Sockets.UdpClient]::new()
+                $udp.Connect($ctrlHost, $ctrlPort)
+                $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
+                $udp.Close()
+                if ($ep -and $ep.Address) {
+                    $outboundIp = $ep.Address.IPAddressToString
+                }
+            }
+        } catch {
+            $outboundIp = '127.0.0.1'
+        }
+
+        if (-not $listenPortExplicit -and (Test-Path $tomlPath)) {
+            $pm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*listen_addr\s*=\s*"[^"]*:([0-9]+)"' | Select-Object -First 1
+            if ($pm -and $pm.Matches.Count -gt 0) {
+                $parsedPort = 0
+                if ([int]::TryParse($pm.Matches[0].Groups[1].Value, [ref]$parsedPort) -and $parsedPort -gt 0) {
+                    $ListenPort = $parsedPort
+                }
+            }
+        }
+
+        $testPortConflicts = {
+            param([int]$CandPort)
+            if (-not (Test-PortFree $CandPort $outboundIp)) { return $true }
+            if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
+                $candEp = "http://${outboundIp}:${CandPort}"
+                foreach ($n in $existingNodes) {
+                    $nEp = ([string]$n.endpoint).TrimEnd('/')
+                    if ($nEp -eq $candEp -and ([string]::IsNullOrWhiteSpace($selfNodeId) -or $n.node_id -ne $selfNodeId)) {
+                        return $true
+                    }
+                }
+            }
+            return $false
+        }
+
+        if (& $testPortConflicts $ListenPort) {
+            if (-not $listenPortExplicit -or $ListenPort -eq 8081) {
+                if ($listenPortExplicit -and $ListenPort -eq 8081) {
+                    Write-Host "[install] WARNING: Explicit port 8081 conflicts with another service/node; auto-selecting an available port."
+                }
+                $foundPort = $false
+                foreach ($candPort in 8081..8099) {
+                    if (-not (& $testPortConflicts $candPort)) {
+                        Write-Host "[install] Port $ListenPort conflicts locally or on Control; selected available port $candPort."
+                        $ListenPort = $candPort
+                        $foundPort = $true
+                        break
+                    }
+                }
+                if (-not $foundPort) {
+                    Write-Host "[install] WARNING: No free non-conflicting port found in 8081..8099; continuing with port $ListenPort."
+                }
+            }
+        }
+
+        $listenAddr = "0.0.0.0:$ListenPort"
+        if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
+            $AdvertiseEndpoint = "http://${outboundIp}:${ListenPort}"
+        } else {
+            $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
+        }
+
+        if ([string]::IsNullOrWhiteSpace($NodeId)) {
+            if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
+                $NodeId = $existingNodeId
+            } else {
+                $NodeId = Get-UniqueNodeId $rawHost $AdvertiseEndpoint
+            }
+        } else {
+            $NodeId = Normalize-NodeId $NodeId
+        }
     }
 
     $wsDir = Join-Path $resolvedDataDir "workspaces\$NodeId"
@@ -859,6 +906,13 @@ try {
     $ctrlToml = Escape-TomlStr $ControlUrl
     $advToml = Escape-TomlStr $AdvertiseEndpoint
     $zoneToml = Escape-TomlStr $Zone
+    $listenAddrToml = Escape-TomlStr $listenAddr
+    $connectModeToml = Escape-TomlStr $resolvedConnectMode
+    $clusterTokenLine = ''
+    if (-not [string]::IsNullOrWhiteSpace($ClusterToken)) {
+        $clusterTokenToml = Escape-TomlStr $ClusterToken
+        $clusterTokenLine = "`ncluster_token = `"$clusterTokenToml`""
+    }
 
     $tomlContent = @"
 [application]
@@ -878,7 +932,7 @@ enabled = true
 [modules.session-supervisor.config]
 node_id = "$nodeIdToml"
 control_url = "$ctrlToml"
-safepoint_interval_secs = 10
+safepoint_interval_secs = 10$clusterTokenLine
 
 [modules.heartbeat-reporter]
 enabled = true
@@ -893,14 +947,17 @@ max_slots = $MaxSlots
 control_url = "$ctrlToml"
 interval_secs = 5
 auto_register = true
-workspace_root = "$wsDirToml"
+workspace_root = "$wsDirToml"$clusterTokenLine
 
 [modules.agent-rpc]
 enabled = true
 
 [modules.agent-rpc.config]
-listen_addr = "0.0.0.0:$ListenPort"
-update_state_dir = "$updateStateToml"
+listen_addr = "$listenAddrToml"
+connect_mode = "$connectModeToml"
+control_url = "$ctrlToml"
+node_id = "$nodeIdToml"
+update_state_dir = "$updateStateToml"$clusterTokenLine
 
 [messaging]
 default_queue_capacity = 128

@@ -3,6 +3,7 @@
 pub mod acp_driver;
 pub mod acp_profiles;
 pub mod agent_rpc;
+pub mod agent_tunnel_client;
 pub mod bootstrap;
 pub mod git_workspace;
 pub mod guard_runner;

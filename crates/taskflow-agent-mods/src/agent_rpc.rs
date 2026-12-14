@@ -42,10 +42,10 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
-    AgentUpgradeRequest, AgentUpgradeResponse, AgentUploadChatAttachmentsRequest,
-    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest,
-    ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole,
+    AgentConnectMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest,
+    AgentTriageResponse, AgentUpgradeRequest, AgentUpgradeResponse,
+    AgentUploadChatAttachmentsRequest, AgentWorkspaceActionRequest, AgentWorkspaceActionResponse,
+    AgentWorkspaceGitStatusRequest, ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole,
     DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
     ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
     HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
@@ -86,6 +86,12 @@ pub struct AgentRpcConfig {
     pub update_http_proxy: String,
     #[serde(default)]
     pub cluster_token: String,
+    #[serde(default)]
+    pub control_url: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default = "default_connect_mode")]
+    pub connect_mode: String,
 }
 
 fn default_listen_addr() -> String {
@@ -96,6 +102,10 @@ fn default_update_state_dir() -> String {
     "./data/update-state".to_string()
 }
 
+fn default_connect_mode() -> String {
+    AgentConnectMode::Direct.as_str().to_string()
+}
+
 impl Default for AgentRpcConfig {
     fn default() -> Self {
         Self {
@@ -103,7 +113,19 @@ impl Default for AgentRpcConfig {
             update_state_dir: default_update_state_dir(),
             update_http_proxy: String::new(),
             cluster_token: String::new(),
+            control_url: String::new(),
+            node_id: String::new(),
+            connect_mode: default_connect_mode(),
         }
+    }
+}
+
+fn resolve_control_relative_url(control_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') && !control_url.trim().is_empty() {
+        format!("{}{}", control_url.trim().trim_end_matches('/'), trimmed)
+    } else {
+        raw.to_string()
     }
 }
 
@@ -166,6 +188,12 @@ impl ModuleFactory for AgentRpcFactory {
         cfg.listen_addr.parse::<SocketAddr>().map_err(|e| {
             FrameworkError::InvalidConfig(format!("invalid listen_addr {}: {e}", cfg.listen_addr))
         })?;
+        if AgentConnectMode::parse(&cfg.connect_mode).is_none() {
+            return Err(FrameworkError::InvalidConfig(format!(
+                "invalid connect_mode '{}': expected tunnel-only, auto, or direct",
+                cfg.connect_mode
+            )));
+        }
         Ok(())
     }
 
@@ -184,8 +212,10 @@ impl ModuleFactory for AgentRpcFactory {
             service_name: self.service_name.clone(),
             restart_trigger: self.restart_trigger.clone(),
             git_handle: None,
+            ephemeral_listen_port: false,
             socket: None,
             server_task: None,
+            tunnel_task: None,
         }))
     }
 }
@@ -197,8 +227,10 @@ pub struct AgentRpcModule {
     service_name: Option<String>,
     restart_trigger: Arc<RestartTrigger>,
     git_handle: Option<ServiceHandle<GitWorkspaceService>>,
+    ephemeral_listen_port: bool,
     socket: Option<TcpSocket>,
     server_task: Option<TaskHandle>,
+    tunnel_task: Option<TaskHandle>,
 }
 
 fn io_err(e: std::io::Error) -> FrameworkError {
@@ -218,6 +250,7 @@ impl Lifecycle for AgentRpcModule {
             .listen_addr
             .parse()
             .map_err(|e| FrameworkError::InvalidConfig(format!("bad listen_addr: {e}")))?;
+        self.ephemeral_listen_port = addr.port() == 0;
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()
         } else {
@@ -233,6 +266,9 @@ impl Lifecycle for AgentRpcModule {
     }
 
     async fn begin_shutdown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        if let Some(task) = &self.tunnel_task {
+            task.cancel();
+        }
         if let Some(task) = &self.server_task {
             task.cancel();
         }
@@ -240,6 +276,9 @@ impl Lifecycle for AgentRpcModule {
     }
 
     async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        if let Some(task) = &self.tunnel_task {
+            let _ = task.wait_finished().await;
+        }
         if let Some(task) = &self.server_task {
             let _ = task.wait_finished().await;
         }
@@ -249,6 +288,7 @@ impl Lifecycle for AgentRpcModule {
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.socket.take();
         self.server_task.take();
+        self.tunnel_task.take();
         Ok(())
     }
 }
@@ -271,6 +311,26 @@ impl Module for AgentRpcModule {
         } else {
             format!("http://{local_addr}/healthz")
         };
+        let state_dir = PathBuf::from(&self.config.update_state_dir);
+        let health_url_file = state_dir.join("active-health-url.txt");
+        if let Some(parent) = health_url_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&health_url_file, format!("{local_health_url}\n"));
+
+        let connect_mode = AgentConnectMode::parse(&self.config.connect_mode).ok_or_else(|| {
+            FrameworkError::InvalidConfig(format!(
+                "invalid connect_mode '{}'",
+                self.config.connect_mode
+            ))
+        })?;
+        let control_url = self
+            .config
+            .control_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let node_id = self.config.node_id.trim().to_string();
         let external = ctx.event_hub.external();
 
         let router = Router::new()
@@ -361,11 +421,41 @@ impl Module for AgentRpcModule {
                 update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
                     .then(|| self.config.update_http_proxy.trim().to_string()),
                 local_health_url,
+                ephemeral_listen_port: self.ephemeral_listen_port,
+                control_url: control_url.clone(),
                 cluster_token: self.config.cluster_token.trim().to_string(),
                 upgrade_in_progress: Arc::new(AtomicBool::new(false)),
             });
 
-        tracing::info!(addr = %local_addr, "agent-rpc listening");
+        if matches!(
+            connect_mode,
+            AgentConnectMode::TunnelOnly | AgentConnectMode::Auto
+        ) && !control_url.is_empty()
+            && !node_id.is_empty()
+        {
+            let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
+                control_url: control_url.clone(),
+                node_id: node_id.clone(),
+                cluster_token: self.config.cluster_token.trim().to_string(),
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            let tunnel_router = router.clone();
+            self.tunnel_task = Some(ctx.tasks.spawn(move |cancel| async move {
+                crate::agent_tunnel_client::run_tunnel_client_loop(
+                    tunnel_cfg,
+                    tunnel_router,
+                    cancel,
+                )
+                .await;
+                Ok(())
+            })?);
+        }
+
+        tracing::info!(
+            addr = %local_addr,
+            connect_mode = %connect_mode.as_str(),
+            "agent-rpc listening"
+        );
         self.server_task = Some(ctx.tasks.spawn(move |cancel| async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
@@ -388,6 +478,8 @@ struct AgentRpcState {
     update_state_dir: PathBuf,
     update_http_proxy: Option<String>,
     local_health_url: String,
+    ephemeral_listen_port: bool,
+    control_url: String,
     cluster_token: String,
     upgrade_in_progress: Arc<AtomicBool>,
 }
@@ -508,9 +600,10 @@ async fn healthz(State(s): State<AgentRpcState>) -> impl IntoResponse {
 async fn post_prefetch(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
-    Json(req): Json<PrefetchWorkspaceRequest>,
+    Json(mut req): Json<PrefetchWorkspaceRequest>,
 ) -> Result<Json<PrefetchWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    req.git_repo_url = resolve_control_relative_url(&s.control_url, &req.git_repo_url);
     let has_pds = req.process_data_store.as_ref().is_some_and(|c| c.enabled);
     let lane = req.workspace_id.clone();
     let handle = s
@@ -537,10 +630,23 @@ async fn post_prefetch(
 async fn post_activate(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
-    Json(req): Json<ActivateWorkspaceRequest>,
+    Json(mut req): Json<ActivateWorkspaceRequest>,
 ) -> Result<Json<ActivateWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
+    req.runtime_spec.git_repo_url =
+        resolve_control_relative_url(&s.control_url, &req.runtime_spec.git_repo_url);
+    if req
+        .runtime_spec
+        .orchestrator_api_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+        && !s.control_url.is_empty()
+    {
+        req.runtime_spec.orchestrator_api_url = Some(s.control_url.clone());
+    }
     let has_pds = req
         .runtime_spec
         .process_data_store
@@ -640,9 +746,12 @@ async fn post_action(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
     AxumPath(ws_id): AxumPath<String>,
-    Json(req): Json<AgentWorkspaceActionRequest>,
+    Json(mut req): Json<AgentWorkspaceActionRequest>,
 ) -> Result<Json<AgentWorkspaceActionResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    if let Some(ref mut u) = req.git_repo_url {
+        *u = resolve_control_relative_url(&s.control_url, u);
+    }
     if matches!(req.action, WorkspaceAction::Start | WorkspaceAction::Resume) {
         reject_if_upgrading(&s.upgrade_in_progress)?;
     }
@@ -884,9 +993,10 @@ async fn post_input(
 async fn post_upgrade(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
-    Json(req): Json<AgentUpgradeRequest>,
+    Json(mut req): Json<AgentUpgradeRequest>,
 ) -> Result<(StatusCode, Json<AgentUpgradeResponse>), RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    req.package_url = resolve_control_relative_url(&s.control_url, &req.package_url);
     let guard = UpgradeFlightGuard::acquire(s.upgrade_in_progress.clone())?;
 
     let snapshot_handle = s
@@ -969,6 +1079,11 @@ async fn post_upgrade(
         .map_err(map_err)?;
     let _: Value = decode_reply(q_reply)?;
 
+    let health_url_arg = if s.ephemeral_listen_port {
+        ""
+    } else {
+        &s.local_health_url
+    };
     let (_backup_path, plan) = stage_and_swap_binary(
         &staged_path,
         &s.update_state_dir.join("backup"),
@@ -978,7 +1093,7 @@ async fn post_upgrade(
         env!("CARGO_PKG_VERSION"),
         &req.target_version,
         s.hosting_mode,
-        &s.local_health_url,
+        health_url_arg,
         s.service_name.as_deref(),
     )
     .map_err(|e| TaskFlowError::UpdateFailed(format!("stage/swap agent binary: {e}")))?;
@@ -1444,6 +1559,7 @@ async fn post_sync_workspace_files(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
+    req.git_repo_url = resolve_control_relative_url(&s.control_url, &req.git_repo_url);
     let handle = s
         .external
         .request::<_, Value>(
@@ -1795,6 +1911,9 @@ async fn post_workspace_git_status(
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id;
+    if let Some(ref mut u) = req.workspace_git_repo_url {
+        *u = resolve_control_relative_url(&s.control_url, u);
+    }
     let git = s
         .git_handle
         .acquire()

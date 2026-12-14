@@ -1,0 +1,444 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+function createV28TunnelHarness() {
+  const domById = new Map();
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '').split(/\s+/).filter(c => c && !rm.has(c)).join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) {
+          this.add(c);
+          return true;
+        }
+        this.remove(c);
+        return false;
+      },
+    };
+  }
+
+  function createEl(tagName = 'div', id = '') {
+    const el = {
+      tagName: String(tagName).toUpperCase(),
+      id,
+      className: '',
+      attributes: {},
+      dataset: {},
+      style: {},
+      value: '',
+      checked: false,
+      disabled: false,
+      children: [],
+      _innerHTML: '',
+      _textContent: '',
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+      },
+      get textContent() {
+        return this._textContent;
+      },
+      set textContent(v) {
+        this._textContent = String(v ?? '');
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      remove() {},
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      addEventListener() {},
+      dispatchEvent() {},
+      closest() {
+        return null;
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const tagWithIdRe = /<([a-zA-Z0-9-]+)([^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*)>/g;
+  let im;
+  while ((im = tagWithIdRe.exec(indexHtmlRaw)) !== null) {
+    const [, tName, attrs, idVal] = im;
+    const el = createEl(tName, idVal);
+    const clsMatch = /\bclass="([^"]*)"/.exec(attrs);
+    if (clsMatch) el.className = clsMatch[1];
+    const valMatch = /\bvalue="([^"]*)"/.exec(attrs);
+    if (valMatch) el.value = valMatch[1];
+    if (/\bdisabled\b/.test(attrs)) el.disabled = true;
+    domById.set(idVal, el);
+  }
+
+  const selectBlockRe = /<select[^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*>([\s\S]*?)<\/select>/g;
+  let sm;
+  while ((sm = selectBlockRe.exec(indexHtmlRaw)) !== null) {
+    const [, selId, body] = sm;
+    const el = domById.get(selId);
+    if (!el) continue;
+    const optSel = /<option[^>]*\bvalue="([^"]*)"[^>]*\bselected\b/.exec(body)
+      || /<option[^>]*\bselected\b[^>]*\bvalue="([^"]*)"/.exec(body)
+      || /<option[^>]*\bvalue="([^"]*)"/.exec(body);
+    if (optSel) el.value = optSel[1];
+  }
+
+  if (!domById.has('toast-box')) domById.set('toast-box', createEl('div', 'toast-box'));
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    URLSearchParams,
+    Uint8Array,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    Blob: class MockBlob {
+      constructor(parts = [], opts = {}) {
+        this.parts = parts;
+        this.type = opts.type || '';
+      }
+    },
+    URL: {
+      createObjectURL: () => 'blob:mock/1',
+      revokeObjectURL: () => {},
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: {
+      _m: {},
+      getItem(k) {
+        return this._m[k] || null;
+      },
+      setItem(k, v) {
+        this._m[k] = String(v);
+      },
+      removeItem(k) {
+        delete this._m[k];
+      },
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    confirm: () => true,
+    EventSource: class {
+      addEventListener() {}
+      close() {}
+    },
+    document: {
+      body: createEl('body', ''),
+      hidden: false,
+      activeElement: null,
+      createElement: t => createEl(t, ''),
+      getElementById: id => domById.get(id) || null,
+      querySelector: sel => (sel.startsWith('#') ? domById.get(sel.slice(1)) || null : null),
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    window: null,
+    Event: class Event {
+      constructor(t) {
+        this.type = t;
+      }
+    },
+    TaskFlowApiClient: class MockApi {},
+  };
+  sandbox.window = sandbox;
+  sandbox.location = { hash: '', origin: 'http://192.168.11.186:19080' };
+  sandbox.history = { replaceState() {}, pushState() {} };
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.scrollTo = () => {};
+  sandbox.window.addEventListener = () => {};
+
+  vm.createContext(sandbox);
+  const draftsSource = draftsCodeRaw.replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule');
+  vm.runInContext(draftsSource, sandbox, { filename: 'drafts.js' });
+
+  const strippedApp = appCodeRaw
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .concat(
+      '\n;globalThis.__v28Hooks = { state, CONNECTION_MODE_META, resolveNodeConnectionMode, renderTopology, renderHostDrawer, updateOnboardCommandPreview };\n'
+    );
+  vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
+
+  return { hooks: sandbox.__v28Hooks, domById };
+}
+
+test('HTML onboard panel defaults to tunnel-only with zero inline event handlers', () => {
+  assert.match(indexHtmlRaw, /<select id="ob-connect-mode"[\s\S]*?<option value="tunnel-only" selected>/);
+  assert.match(indexHtmlRaw, /<div id="ob-port-group" class="hidden">/);
+  assert.doesNotMatch(
+    indexHtmlRaw,
+    /\son(click|change|input|submit|keydown|keyup|mouseover|focus|blur)\s*=/i
+  );
+  assert.doesNotMatch(
+    appCodeRaw,
+    /\son(click|change|input|submit|keydown|keyup|mouseover|focus|blur)\s*=/i
+  );
+
+  const { hooks, domById } = createV28TunnelHarness();
+  assert.equal(domById.get('ob-connect-mode').value, 'tunnel-only');
+  assert.equal(domById.get('ob-port-group').classList.contains('hidden'), true);
+  assert.equal(domById.get('ob-port').disabled, true);
+  assert.ok(hooks.CONNECTION_MODE_META.TUNNEL);
+  assert.ok(hooks.CONNECTION_MODE_META.TUNNEL_OFFLINE);
+});
+
+test('renderTopology displays connection mode badges and disables upgrade when TUNNEL_OFFLINE', () => {
+  const { hooks, domById } = createV28TunnelHarness();
+  hooks.state.allWorkspaces = [];
+  hooks.state.updateStatus = {
+    latest_release: { version: '0.2.0-rc.66' },
+    nodes: [
+      {
+        node_id: 'node-tunnel-off',
+        update_available: true,
+        can_upgrade: false,
+        block_reason: '反向隧道未连接，暂无法下发升级指令',
+        current_version: '0.2.0-rc.65',
+        hosted_workspace_count: 0,
+        busy_task_count: 0,
+      },
+      {
+        node_id: 'node-tunnel-on',
+        update_available: true,
+        can_upgrade: true,
+        current_version: '0.2.0-rc.65',
+        hosted_workspace_count: 0,
+        busy_task_count: 0,
+      },
+    ],
+  };
+  hooks.state.nodes = [
+    {
+      node_id: 'node-tunnel-on',
+      name: 'Tunnel Online',
+      endpoint: 'tunnel://node-tunnel-on',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+      tunnel_connected_at: '2026-12-14T10:00:00Z',
+      last_heartbeat_at: '2026-12-14T10:01:00Z',
+      used_slots: 0,
+      max_slots: 4,
+      cpu_usage_pct: 5.0,
+      mem_usage_pct: 20.0,
+      disk_used_mb: 1000,
+      disk_total_mb: 10000,
+      capability_tags: ['Process'],
+      host_info: { supports_idle_inplace_upgrade: true },
+    },
+    {
+      node_id: 'node-tunnel-off',
+      name: 'Tunnel Offline',
+      endpoint: 'tunnel://node-tunnel-off',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'SUSPECT',
+      connection_mode: 'TUNNEL_OFFLINE',
+      tunnel_connected: false,
+      last_heartbeat_at: '2026-12-14T09:50:00Z',
+      used_slots: 0,
+      max_slots: 4,
+      cpu_usage_pct: 1.0,
+      mem_usage_pct: 10.0,
+      disk_used_mb: 1000,
+      disk_total_mb: 10000,
+      capability_tags: ['Process'],
+      host_info: { supports_idle_inplace_upgrade: true },
+    },
+    {
+      node_id: 'node-direct',
+      name: 'Direct Node',
+      endpoint: 'http://192.168.11.186:8081',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'DIRECT',
+      tunnel_connected: false,
+      last_heartbeat_at: '2026-12-14T10:01:00Z',
+      used_slots: 0,
+      max_slots: 4,
+      cpu_usage_pct: 2.0,
+      mem_usage_pct: 15.0,
+      disk_used_mb: 1000,
+      disk_total_mb: 10000,
+      capability_tags: ['Process'],
+      host_info: {},
+    },
+  ];
+
+  hooks.renderTopology();
+  const gridHtml = domById.get('nodes-grid').innerHTML;
+  assert.match(gridHtml, /反向隧道/);
+  assert.match(gridHtml, /隧道断开/);
+  assert.match(gridHtml, /直连/);
+  assert.match(gridHtml, /<button disabled type="button" title="反向隧道未连接，暂无法下发升级指令"[^>]*>\s*隧道未连接\s*<\/button>/);
+  assert.doesNotMatch(gridHtml, /data-action="drain-node" data-id="node-tunnel-off"/);
+  assert.match(gridHtml, /data-action="upgrade-node" data-id="node-tunnel-on"/);
+});
+
+test('renderHostDrawer renders connection mode badge and tunnel connection timestamp', () => {
+  const { hooks, domById } = createV28TunnelHarness();
+  hooks.state.nodes = [
+    {
+      node_id: 'node-win-nat',
+      name: 'NAT Windows',
+      endpoint: 'tunnel://node-win-nat',
+      zone: 'az-nat',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+      tunnel_connected_at: '2026-12-14T08:30:00Z',
+      last_heartbeat_at: '2026-12-14T08:31:00Z',
+      last_report_seq: 42,
+      cpu_usage_pct: 12.3,
+      mem_usage_pct: 45.6,
+      disk_used_mb: 2048,
+      disk_total_mb: 20480,
+      used_slots: 1,
+      reserved_slots: 0,
+      max_slots: 4,
+      capability_tags: ['Process'],
+      host_info: { os_family: 'windows', hosting_mode: 'WIN_SERVICE', agent_version: '0.2.0-rc.65' },
+    },
+    {
+      node_id: 'node-nat-off',
+      name: 'NAT Lost',
+      endpoint: 'tunnel://node-nat-off',
+      zone: 'az-nat',
+      admin_status: 'ONLINE',
+      health_status: 'UNREACHABLE',
+      connection_mode: 'TUNNEL_OFFLINE',
+      tunnel_connected: false,
+      last_heartbeat_at: '2026-12-14T08:00:00Z',
+      last_report_seq: 9,
+      cpu_usage_pct: 0,
+      mem_usage_pct: 0,
+      disk_used_mb: 512,
+      disk_total_mb: 10240,
+      used_slots: 0,
+      reserved_slots: 0,
+      max_slots: 2,
+      capability_tags: [],
+      host_info: { os_family: 'linux' },
+    },
+  ];
+
+  hooks.renderHostDrawer('node-win-nat');
+  const onlineHtml = domById.get('host-drawer-body').innerHTML;
+  assert.match(onlineHtml, /连接模式/);
+  assert.match(onlineHtml, /反向隧道/);
+  assert.match(onlineHtml, /隧道状态/);
+  assert.match(onlineHtml, /已连接/);
+
+  hooks.renderHostDrawer('node-nat-off');
+  const offlineHtml = domById.get('host-drawer-body').innerHTML;
+  assert.match(offlineHtml, /隧道断开/);
+  assert.match(offlineHtml, /隧道未连接/);
+});
+
+test('updateOnboardCommandPreview adapts port visibility and flags across tunnel-only, auto, direct, and CLI', () => {
+  const { hooks, domById } = createV28TunnelHarness();
+  const ctrlEl = domById.get('ob-control-url');
+  const modeEl = domById.get('ob-connect-mode');
+  const portGroupEl = domById.get('ob-port-group');
+  const portEl = domById.get('ob-port');
+  const deployEl = domById.get('ob-deploy-source');
+  const previewEl = domById.get('ob-cmd-preview');
+
+  ctrlEl.value = 'http://192.168.11.186:19080';
+  hooks.state.osCmdMode = 'windows';
+  modeEl.value = 'tunnel-only';
+  deployEl.value = 'intranet';
+  hooks.updateOnboardCommandPreview();
+  assert.equal(portGroupEl.classList.contains('hidden'), true);
+  assert.equal(portEl.disabled, true);
+  assert.doesNotMatch(previewEl.textContent, /-ListenPort/);
+  assert.doesNotMatch(previewEl.textContent, /-ConnectMode/);
+
+  modeEl.value = 'auto';
+  portEl.value = '8095';
+  hooks.updateOnboardCommandPreview();
+  assert.equal(portGroupEl.classList.contains('hidden'), false);
+  assert.equal(portEl.disabled, false);
+  assert.match(previewEl.textContent, /-ConnectMode "auto"/);
+  assert.match(previewEl.textContent, /-ListenPort 8095/);
+
+  hooks.state.osCmdMode = 'linux';
+  modeEl.value = 'direct';
+  hooks.updateOnboardCommandPreview();
+  assert.match(previewEl.textContent, /--connect-mode "direct"/);
+  assert.match(previewEl.textContent, /--listen-port 8095/);
+
+  deployEl.value = 'cli';
+  modeEl.value = 'tunnel-only';
+  hooks.updateOnboardCommandPreview();
+  assert.doesNotMatch(previewEl.textContent, /--listen-addr/);
+  assert.doesNotMatch(previewEl.textContent, /--connect-mode/);
+
+  modeEl.value = 'direct';
+  hooks.updateOnboardCommandPreview();
+  assert.match(previewEl.textContent, /--connect-mode "direct"/);
+  assert.match(previewEl.textContent, /--listen-addr "0\.0\.0\.0:8095"/);
+});

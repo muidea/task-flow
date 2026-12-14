@@ -15,6 +15,9 @@ repos_dir = "./data/git-repos"
 keep_recent_epochs = 2
 default_token_ttl_secs = 3600
 
+[initiators.agent-tunnel]
+enabled = true
+
 [modules.node-registry]
 enabled = true
 

@@ -65,6 +65,24 @@ const HEALTH_META = {
   UNREACHABLE: { label: '失联', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
 };
 
+const CONNECTION_MODE_META = {
+  TUNNEL: { label: '反向隧道', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  DIRECT: { label: '直连', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+  TUNNEL_OFFLINE: { label: '隧道断开', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  SIM: { label: '模拟', cls: 'bg-purple-50 text-purple-700 border-purple-200' },
+};
+
+function resolveNodeConnectionMode(node) {
+  const explicit = String(node?.connection_mode || '').trim().toUpperCase();
+  if (explicit && CONNECTION_MODE_META[explicit]) return explicit;
+  const ep = String(node?.endpoint || '').trim().toLowerCase();
+  if (ep.startsWith('tunnel://')) {
+    return node?.tunnel_connected ? 'TUNNEL' : 'TUNNEL_OFFLINE';
+  }
+  if (ep.startsWith('sim://')) return 'SIM';
+  return 'DIRECT';
+}
+
 const PHASE_META = {
   PRE_FETCHING: { label: '预拉取', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
   QUIESCING_SOURCE: { label: '冻结源端', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
@@ -3907,7 +3925,13 @@ function updateOnboardCommandPreview() {
   const ctrlInput = document.getElementById('ob-control-url');
   const rawControlUrl = (ctrlInput?.value || '').trim().replace(/\/+$/, '');
   const controlUrl = sanitizeCliValue(rawControlUrl || defaultControlOrigin());
-  const port = document.getElementById('ob-port')?.value.trim() || '8081';
+  const connectMode = document.getElementById('ob-connect-mode')?.value || 'tunnel-only';
+  const isTunnelOnly = connectMode === 'tunnel-only';
+  const portGroupEl = document.getElementById('ob-port-group');
+  if (portGroupEl) portGroupEl.classList.toggle('hidden', isTunnelOnly);
+  const portEl = document.getElementById('ob-port');
+  if (portEl) portEl.disabled = isTunnelOnly;
+  const port = portEl?.value.trim() || '8081';
   const nodeId = sanitizeCliValue(document.getElementById('ob-node-id')?.value.trim() || '');
   const nodeName = sanitizeCliValue(document.getElementById('ob-node-name')?.value.trim() || '');
   const zone = sanitizeCliValue(document.getElementById('ob-zone')?.value.trim() || 'default');
@@ -3938,7 +3962,8 @@ function updateOnboardCommandPreview() {
     const parts = [
       exe,
       `  --control-url "${controlUrl}"`,
-      `  --listen-addr "0.0.0.0:${port}"`,
+      isTunnelOnly ? null : `  --connect-mode "${connectMode}"`,
+      isTunnelOnly ? null : `  --listen-addr "0.0.0.0:${port}"`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,
@@ -3957,8 +3982,9 @@ function updateOnboardCommandPreview() {
       head,
       `  -ControlUrl "${controlUrl}"`,
       deploySource === 'intranet' ? '  -FromControl' : null,
+      isTunnelOnly ? null : `  -ConnectMode "${connectMode}"`,
       dataDir ? `  -DataDir "${dataDir}"` : null,
-      port === '8081' ? null : `  -ListenPort ${port}`,
+      isTunnelOnly || port === '8081' ? null : `  -ListenPort ${port}`,
       nodeId ? `  -NodeId "${nodeId}"` : null,
       nodeName ? `  -NodeName "${nodeName}"` : null,
       zone ? `  -Zone "${zone}"` : null,
@@ -3981,8 +4007,9 @@ function updateOnboardCommandPreview() {
       head,
       `  --control-url "${controlUrl}"`,
       deploySource === 'intranet' ? '  --from-control' : null,
+      isTunnelOnly ? null : `  --connect-mode "${connectMode}"`,
       dataDir ? `  --data-dir "${dataDir}"` : null,
-      omitDefaultPort ? null : `  --listen-port ${port}`,
+      isTunnelOnly || omitDefaultPort ? null : `  --listen-port ${port}`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,
@@ -14718,6 +14745,8 @@ function renderTopology() {
     const diskPct = Math.min(100, Math.round((n.disk_used_mb / Math.max(1, n.disk_total_mb)) * 100));
     const adm = ADMIN_META[n.admin_status] || { label: n.admin_status, cls: 'bg-slate-100' };
     const hlth = HEALTH_META[n.health_status] || { label: n.health_status, cls: 'bg-slate-100' };
+    const connMode = resolveNodeConnectionMode(n);
+    const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.DIRECT;
     const hi = n.host_info || {};
     const disks = Array.isArray(hi.disks) ? hi.disks : [];
     const wsDisk = disks.find(d => d.is_workspace) || disks[0] || null;
@@ -14752,21 +14781,26 @@ function renderTopology() {
           : '节点当前空闲，可直接升级';
         upgradeControlHtml = `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" title="${esc(upgradeTitle)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">升级 -> v${esc(latestVersion)}${idleCnt > 0 ? ` (含 ${idleCnt} 空闲)` : ''}</button>`;
       } else {
+        const isTunnelOffline = connMode === 'TUNNEL_OFFLINE';
         const reason = upd.block_reason || (busyCnt > 0
           ? `仍有 ${busyCnt} 个运行中工作区，请等待完成或先排空`
           : needsLegacyDrain
             ? `旧版客户端托管了 ${hostedCnt} 个工作区，首次升级需先排空`
-            : '当前不可升级');
+            : isTunnelOffline
+              ? '反向隧道未连接，暂无法下发升级指令'
+              : '当前不可升级');
         const disabledLabel = busyCnt > 0
           ? `运行中暂不可升 (${busyCnt})`
           : needsLegacyDrain
             ? `需先排空 (${hostedCnt})`
-            : '暂不可升级';
+            : isTunnelOffline
+              ? '隧道未连接'
+              : '暂不可升级';
         upgradeControlHtml = `
           <button disabled type="button" title="${esc(reason)}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 text-[11px] cursor-not-allowed">
             ${disabledLabel}
           </button>
-          ${n.admin_status !== 'DRAINING' && (busyCnt > 0 || needsLegacyDrain) ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
+          ${n.admin_status !== 'DRAINING' && !isTunnelOffline && (busyCnt > 0 || needsLegacyDrain) ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
         `;
       }
     } else if (latestVersion && currentVer) {
@@ -14784,6 +14818,7 @@ function renderTopology() {
               <span class="badge-mono text-xs text-slate-500">(${esc(n.node_id)})</span>
               <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${adm.cls}">${adm.label}</span>
               <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${hlth.cls}">${hlth.label}</span>
+              <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${connMeta.cls}">${connMeta.label}</span>
               <span class="px-1.5 py-0.5 rounded border text-[10px] ${supportsInplace ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'}">${supportsInplace ? '支持原地升级' : '需排空升级'}</span>
             </div>
             <div class="badge-mono text-[11px] text-slate-500 mt-0.5 truncate">${esc(n.endpoint)} · ${esc(n.zone)} · 心跳 ${formatTimeHtml(n.last_heartbeat_at)}</div>
@@ -14885,6 +14920,13 @@ function renderHostDrawer(nodeId) {
   const hi = node.host_info || {};
   const adm = ADMIN_META[node.admin_status] || { label: node.admin_status, cls: 'bg-slate-100' };
   const hlth = HEALTH_META[node.health_status] || { label: node.health_status, cls: 'bg-slate-100' };
+  const connMode = resolveNodeConnectionMode(node);
+  const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.DIRECT;
+  const tunnelStatusHtml = connMode === 'TUNNEL'
+    ? `<span class="text-emerald-700 font-semibold">已连接</span>${node.tunnel_connected_at ? ` · <span class="badge-mono text-slate-600">${formatTimeHtml(node.tunnel_connected_at)}</span>` : ''}`
+    : (connMode === 'TUNNEL_OFFLINE'
+      ? '<span class="text-rose-600 font-semibold">隧道未连接</span>'
+      : '<span class="text-slate-500">直连 / 未启用隧道</span>');
 
   document.getElementById('host-drawer-title').textContent = `${node.name} (${node.node_id})`;
   const stBadge = document.getElementById('host-drawer-status');
@@ -14953,6 +14995,8 @@ function renderHostDrawer(nodeId) {
           <div><div class="text-[11px] text-slate-500">主机名称</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.hostname || '--')}</div></div>
           <div><div class="text-[11px] text-slate-500">通信地址</div><div class="badge-mono font-semibold text-slate-900 break-all">${esc(node.endpoint)}</div></div>
           <div><div class="text-[11px] text-slate-500">运行时长</div><div class="font-semibold text-slate-900">${esc(formatUptime(hi.boot_uptime_secs))}</div></div>
+          <div><div class="text-[11px] text-slate-500">连接模式</div><div class="mt-0.5"><span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${connMeta.cls}">${connMeta.label}</span></div></div>
+          <div><div class="text-[11px] text-slate-500">隧道状态</div><div class="text-xs font-medium text-slate-900 mt-0.5">${tunnelStatusHtml}</div></div>
         </div>
       `}
     </div>
@@ -17568,7 +17612,7 @@ document.querySelectorAll('.os-mode-btn').forEach(btn => {
   });
 });
 
-['ob-control-url', 'ob-port', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-data-dir', 'ob-deploy-source', 'ob-run-mode'].forEach(id => {
+['ob-control-url', 'ob-connect-mode', 'ob-port', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-data-dir', 'ob-deploy-source', 'ob-run-mode'].forEach(id => {
   const el = document.getElementById(id);
   el?.addEventListener('input', updateOnboardCommandPreview);
   el?.addEventListener('change', updateOnboardCommandPreview);

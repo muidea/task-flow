@@ -1530,8 +1530,7 @@ async fn create_draft(
         } else {
             created = execute_draft_triage(
                 &lease,
-                &s.int_http,
-                &s.cluster_token,
+                &s.transport,
                 &created.draft_id,
                 input.workspace_hint.as_deref(),
                 false,
@@ -1598,8 +1597,7 @@ async fn patch_draft(
         } else {
             updated = execute_draft_triage(
                 &lease,
-                &s.int_http,
-                &s.cluster_token,
+                &s.transport,
                 &draft_id,
                 None,
                 false,
@@ -1656,8 +1654,7 @@ async fn retriage_draft(
     } else {
         execute_draft_triage(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &draft_id,
             None,
             force_overwrite,
@@ -1868,8 +1865,7 @@ async fn merge_drafts(
         } else {
             merged = execute_draft_triage(
                 &lease,
-                &s.int_http,
-                &s.cluster_token,
+                &s.transport,
                 &merged.draft_id,
                 None,
                 false,
@@ -3509,8 +3505,7 @@ async fn followup_draft(
     {
         let repo_handle = s.repo_handle.clone();
         let git_handle = s.git_handle.clone();
-        let int_http = s.int_http.clone();
-        let cluster_token = s.cluster_token.clone();
+        let transport = s.transport.clone();
         let prev_ws = prev_ws.to_string();
         let prev_sk = prev_sk.to_string();
         let prev_draft_id = prev.draft_id.clone();
@@ -3520,8 +3515,7 @@ async fn followup_draft(
             if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
                 &repo_handle,
                 Some(&git_handle),
-                &int_http,
-                &cluster_token,
+                &transport,
                 &prev_ws,
                 &prev_sk,
                 None,
@@ -3654,8 +3648,7 @@ async fn reclaim_draft_subsession_best_effort(
         if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
             &s.repo_handle,
             Some(&s.git_handle),
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             ws_id,
             &session_key,
             if mark_destroyed {
@@ -4249,8 +4242,7 @@ async fn post_test_triage(
     Ok(Json(
         test_triage_settings(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             candidate.map(|c| c.0),
         )
         .await?,
@@ -4612,8 +4604,7 @@ async fn ingest_external_draft(
     } else {
         created = execute_draft_triage(
             &lease,
-            &s.int_http,
-            &s.cluster_token,
+            &s.transport,
             &created.draft_id,
             workspace_hint.as_deref(),
             false,

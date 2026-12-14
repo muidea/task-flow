@@ -10,6 +10,7 @@ pub struct AgentBootstrapOptions {
     pub node_name: Option<String>,
     pub listen_addr: Option<String>,
     pub advertise_endpoint: Option<String>,
+    pub connect_mode: Option<String>,
     pub zone: Option<String>,
     pub max_slots: Option<i32>,
     pub workspace_root: Option<String>,
@@ -45,6 +46,9 @@ impl AgentBootstrapOptions {
         }
         if self.advertise_endpoint.is_none() {
             self.advertise_endpoint = env_opt("TASKFLOW_ADVERTISE_ENDPOINT");
+        }
+        if self.connect_mode.is_none() {
+            self.connect_mode = env_opt("TASKFLOW_CONNECT_MODE");
         }
         if self.zone.is_none() {
             self.zone = env_opt("TASKFLOW_ZONE");
@@ -105,6 +109,7 @@ pub struct AgentRuntimeSpec {
     pub resolved_control_url: String,
     pub resolved_listen_addr: String,
     pub resolved_advertise_endpoint: String,
+    pub resolved_connect_mode: taskflow_proto::AgentConnectMode,
     pub update_state_dir: PathBuf,
 }
 
@@ -358,6 +363,7 @@ struct ResolvedConfigMaps {
     resolved_control_url: String,
     resolved_listen_addr: String,
     resolved_advertise_endpoint: String,
+    resolved_connect_mode: taskflow_proto::AgentConnectMode,
     update_state_dir: PathBuf,
     git_cfg: Map<String, Value>,
     sup_cfg: Map<String, Value>,
@@ -374,6 +380,20 @@ fn resolve_config_file_maps(
     let mut hb_cfg = component_map_from_toml(&comp_cfg.modules, "heartbeat-reporter")?;
     let mut rpc_cfg = component_map_from_toml(&comp_cfg.modules, "agent-rpc")?;
 
+    let resolved_connect_mode = match opts.connect_mode.as_deref() {
+        Some(raw) => taskflow_proto::AgentConnectMode::parse(raw).ok_or_else(|| {
+            format!("invalid --connect-mode '{raw}' (expected tunnel-only, auto, or direct)")
+        })?,
+        None => match str_from_map(&rpc_cfg, "connect_mode") {
+            Some(raw) => taskflow_proto::AgentConnectMode::parse(&raw).ok_or_else(|| {
+                format!("invalid [modules.agent-rpc] connect_mode '{raw}'")
+            })?,
+            None => taskflow_proto::AgentConnectMode::Auto,
+        },
+    };
+    let explicit_cli_tunnel_only = opts.connect_mode.is_some()
+        && resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly;
+
     let resolved_control_url = opts
         .control_url
         .as_deref()
@@ -385,23 +405,25 @@ fn resolve_config_file_maps(
             str_from_map(&sup_cfg, "control_url").map(|u| u.trim_end_matches('/').to_string())
         })
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-    let resolved_listen_addr = opts
-        .listen_addr
-        .clone()
-        .or_else(|| str_from_map(&rpc_cfg, "listen_addr"))
-        .unwrap_or_else(|| "0.0.0.0:8081".to_string());
+    let resolved_listen_addr = if let Some(ref addr) = opts.listen_addr {
+        addr.clone()
+    } else if explicit_cli_tunnel_only {
+        "127.0.0.1:0".to_string()
+    } else {
+        str_from_map(&rpc_cfg, "listen_addr").unwrap_or_else(|| {
+            if resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly {
+                "127.0.0.1:0".to_string()
+            } else {
+                "0.0.0.0:8081".to_string()
+            }
+        })
+    };
     let recompute_advertise = opts.advertise_endpoint.is_none()
         && (opts.listen_addr.is_some() || opts.control_url.is_some());
-    let resolved_advertise_endpoint = if let Some(ref ep) = opts.advertise_endpoint {
-        ep.trim_end_matches('/').to_string()
-    } else if recompute_advertise || str_from_map(&hb_cfg, "advertise_endpoint").is_none() {
-        let ip = probe_outbound_ipv4(&resolved_control_url);
-        let port = extract_port_from_addr(&resolved_listen_addr);
-        format!("http://{ip}:{port}")
-    } else {
-        str_from_map(&hb_cfg, "advertise_endpoint")
-            .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
-    };
+    let cfg_has_advertise = str_from_map(&hb_cfg, "advertise_endpoint").is_some();
+    let use_tunnel_endpoint = resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly
+        && opts.advertise_endpoint.is_none()
+        && (explicit_cli_tunnel_only || !cfg_has_advertise);
     let resolved_node_id = opts
         .node_id
         .as_deref()
@@ -409,8 +431,31 @@ fn resolve_config_file_maps(
         .or_else(|| str_from_map(&hb_cfg, "node_id"))
         .or_else(|| str_from_map(&sup_cfg, "node_id"))
         .unwrap_or_else(|| {
-            default_unique_node_id(&detect_hostname(), &resolved_advertise_endpoint)
+            let discriminator = if let Some(ref ep) = opts.advertise_endpoint {
+                ep.trim_end_matches('/').to_string()
+            } else if use_tunnel_endpoint {
+                "tunnel".to_string()
+            } else if !recompute_advertise && cfg_has_advertise {
+                str_from_map(&hb_cfg, "advertise_endpoint").unwrap_or_else(|| "direct".into())
+            } else {
+                let ip = probe_outbound_ipv4(&resolved_control_url);
+                let port = extract_port_from_addr(&resolved_listen_addr);
+                format!("http://{ip}:{port}")
+            };
+            default_unique_node_id(&detect_hostname(), &discriminator)
         });
+    let resolved_advertise_endpoint = if let Some(ref ep) = opts.advertise_endpoint {
+        ep.trim_end_matches('/').to_string()
+    } else if use_tunnel_endpoint {
+        taskflow_proto::tunnel_endpoint_for(&resolved_node_id)
+    } else if recompute_advertise || !cfg_has_advertise {
+        let ip = probe_outbound_ipv4(&resolved_control_url);
+        let port = extract_port_from_addr(&resolved_listen_addr);
+        format!("http://{ip}:{port}")
+    } else {
+        str_from_map(&hb_cfg, "advertise_endpoint")
+            .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
+    };
     let update_state_dir = str_from_map(&rpc_cfg, "update_state_dir")
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
@@ -435,18 +480,30 @@ fn resolve_config_file_maps(
             Value::String(resolved_control_url.clone()),
         );
     }
-    if opts.listen_addr.is_some() {
+    if opts.listen_addr.is_some()
+        || explicit_cli_tunnel_only
+        || str_from_map(&rpc_cfg, "listen_addr").is_none()
+    {
         rpc_cfg.insert(
             "listen_addr".into(),
             Value::String(resolved_listen_addr.clone()),
         );
     }
-    if opts.advertise_endpoint.is_some() || recompute_advertise {
+    if opts.advertise_endpoint.is_some() || recompute_advertise || use_tunnel_endpoint {
         hb_cfg.insert(
             "advertise_endpoint".into(),
             Value::String(resolved_advertise_endpoint.clone()),
         );
     }
+    rpc_cfg.insert(
+        "control_url".into(),
+        Value::String(resolved_control_url.clone()),
+    );
+    rpc_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
+    rpc_cfg.insert(
+        "connect_mode".into(),
+        Value::String(resolved_connect_mode.as_str().to_string()),
+    );
     if let Some(ref zone) = opts.zone {
         hb_cfg.insert("zone".into(), Value::String(zone.clone()));
     }
@@ -494,6 +551,7 @@ fn resolve_config_file_maps(
         resolved_control_url,
         resolved_listen_addr,
         resolved_advertise_endpoint,
+        resolved_connect_mode,
         update_state_dir,
         git_cfg,
         sup_cfg,
@@ -570,6 +628,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
             resolved_control_url: resolved.resolved_control_url,
             resolved_listen_addr: resolved.resolved_listen_addr,
             resolved_advertise_endpoint: resolved.resolved_advertise_endpoint,
+            resolved_connect_mode: resolved.resolved_connect_mode,
             update_state_dir: resolved.update_state_dir,
         });
     }
@@ -578,21 +637,48 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
     let control_url = opts.control_url.ok_or_else(|| {
         "neither --config nor --control-url (or TASKFLOW_CONTROL_URL) was provided, and default config/agent.toml was not found. Pass --control-url http://<CONTROL_IP>:8080 or --config <PATH>".to_string()
     })?;
+    let control_url = control_url.trim_end_matches('/').to_string();
+
+    let connect_mode = match opts.connect_mode.as_deref() {
+        Some(raw) => taskflow_proto::AgentConnectMode::parse(raw).ok_or_else(|| {
+            format!("invalid --connect-mode '{raw}' (expected tunnel-only, auto, or direct)")
+        })?,
+        None => taskflow_proto::AgentConnectMode::TunnelOnly,
+    };
 
     let hostname = detect_hostname();
     let wsl_distro = detect_wsl_distro();
-    let listen_addr = opts
-        .listen_addr
-        .unwrap_or_else(|| default_listen_addr_for_env(wsl_distro.is_some()).to_string());
+    let listen_addr = opts.listen_addr.unwrap_or_else(|| {
+        if connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly {
+            "127.0.0.1:0".to_string()
+        } else {
+            default_listen_addr_for_env(wsl_distro.is_some()).to_string()
+        }
+    });
     let listen_port = extract_port_from_addr(&listen_addr);
-    let advertise_endpoint = opts.advertise_endpoint.unwrap_or_else(|| {
+    let id_discriminator = if let Some(ref ep) = opts.advertise_endpoint {
+        ep.trim_end_matches('/').to_string()
+    } else if connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly {
+        "tunnel".to_string()
+    } else {
         let ip = probe_outbound_ipv4(&control_url);
         format!("http://{ip}:{listen_port}")
-    });
+    };
     let node_id = opts
         .node_id
         .map(|s| sanitize_node_id(&s))
-        .unwrap_or_else(|| default_unique_node_id(&hostname, &advertise_endpoint));
+        .unwrap_or_else(|| default_unique_node_id(&hostname, &id_discriminator));
+    let advertise_endpoint = opts
+        .advertise_endpoint
+        .map(|ep| ep.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| {
+            if connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly {
+                taskflow_proto::tunnel_endpoint_for(&node_id)
+            } else {
+                let ip = probe_outbound_ipv4(&control_url);
+                format!("http://{ip}:{listen_port}")
+            }
+        });
     let node_name = opts
         .node_name
         .unwrap_or_else(|| format_default_node_name(&hostname, wsl_distro.as_deref()));
@@ -651,6 +737,9 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
     let rpc_val = serde_json::json!({
         "listen_addr": listen_addr,
         "cluster_token": cluster_tok,
+        "control_url": control_url,
+        "node_id": node_id,
+        "connect_mode": connect_mode.as_str(),
     });
 
     let mut selection = ComponentSelection::new();
@@ -669,6 +758,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         resolved_control_url: control_url,
         resolved_listen_addr: listen_addr,
         resolved_advertise_endpoint: advertise_endpoint,
+        resolved_connect_mode: connect_mode,
         update_state_dir: PathBuf::from("./data/update-state"),
     })
 }
@@ -776,22 +866,121 @@ mod tests {
 
     #[test]
     fn zero_config_bootstrap_derives_expected_fields() {
-        let spec = build_agent_runtime_spec(AgentBootstrapOptions {
+        let default_spec = build_agent_runtime_spec(AgentBootstrapOptions {
             config_path: None,
-            control_url: Some("http://127.0.0.1:19080".into()),
+            control_url: Some("http://127.0.0.1:19080/".into()),
             node_id: Some("Dev Node 09".into()),
             node_name: Some("Dev Workstation".into()),
-            listen_addr: Some("0.0.0.0:19099".into()),
             zone: Some("lab-a".into()),
             max_slots: Some(6),
             ..Default::default()
         })
         .unwrap();
 
-        assert_eq!(spec.resolved_node_id, "dev-node-09");
-        assert_eq!(spec.resolved_control_url, "http://127.0.0.1:19080");
-        assert_eq!(spec.resolved_listen_addr, "0.0.0.0:19099");
-        assert_eq!(spec.resolved_advertise_endpoint, "http://127.0.0.1:19099");
+        assert_eq!(default_spec.resolved_node_id, "dev-node-09");
+        assert_eq!(default_spec.resolved_control_url, "http://127.0.0.1:19080");
+        assert_eq!(default_spec.resolved_listen_addr, "127.0.0.1:0");
+        assert_eq!(
+            default_spec.resolved_advertise_endpoint,
+            "tunnel://dev-node-09"
+        );
+        assert_eq!(
+            default_spec.resolved_connect_mode,
+            taskflow_proto::AgentConnectMode::TunnelOnly
+        );
+
+        let direct_spec = build_agent_runtime_spec(AgentBootstrapOptions {
+            config_path: None,
+            control_url: Some("http://127.0.0.1:19080".into()),
+            node_id: Some("Dev Node 09".into()),
+            node_name: Some("Dev Workstation".into()),
+            listen_addr: Some("0.0.0.0:19099".into()),
+            connect_mode: Some("direct".into()),
+            zone: Some("lab-a".into()),
+            max_slots: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(direct_spec.resolved_node_id, "dev-node-09");
+        assert_eq!(direct_spec.resolved_control_url, "http://127.0.0.1:19080");
+        assert_eq!(direct_spec.resolved_listen_addr, "0.0.0.0:19099");
+        assert_eq!(
+            direct_spec.resolved_advertise_endpoint,
+            "http://127.0.0.1:19099"
+        );
+        assert_eq!(
+            direct_spec.resolved_connect_mode,
+            taskflow_proto::AgentConnectMode::Direct
+        );
+    }
+
+    #[test]
+    fn config_file_without_connect_mode_defaults_to_auto_and_keeps_identity() {
+        let toml_text = r#"
+[application]
+name = "taskflow-agent"
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "./ws"
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = "legacy-node"
+control_url = "http://127.0.0.1:19080"
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = "legacy-node"
+control_url = "http://127.0.0.1:19080"
+advertise_endpoint = "http://192.168.1.50:8081"
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "0.0.0.0:8081"
+"#;
+        let comp_cfg = CompositionConfig::parse(toml_text).unwrap();
+        let resolved = resolve_config_file_maps(&comp_cfg, &AgentBootstrapOptions::default())
+            .expect("resolve legacy config");
+        assert_eq!(
+            resolved.resolved_connect_mode,
+            taskflow_proto::AgentConnectMode::Auto
+        );
+        assert_eq!(resolved.resolved_node_id, "legacy-node");
+        assert_eq!(resolved.resolved_listen_addr, "0.0.0.0:8081");
+        assert_eq!(
+            resolved.resolved_advertise_endpoint,
+            "http://192.168.1.50:8081"
+        );
+        assert_eq!(
+            str_from_map(&resolved.rpc_cfg, "connect_mode").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            str_from_map(&resolved.rpc_cfg, "node_id").as_deref(),
+            Some("legacy-node")
+        );
+        assert_eq!(
+            str_from_map(&resolved.rpc_cfg, "control_url").as_deref(),
+            Some("http://127.0.0.1:19080")
+        );
+
+        let tuned = resolve_config_file_maps(
+            &comp_cfg,
+            &AgentBootstrapOptions {
+                connect_mode: Some("tunnel-only".into()),
+                ..Default::default()
+            },
+        )
+        .expect("resolve tunnel-only override");
+        assert_eq!(
+            tuned.resolved_connect_mode,
+            taskflow_proto::AgentConnectMode::TunnelOnly
+        );
+        assert_eq!(tuned.resolved_node_id, "legacy-node");
+        assert_eq!(tuned.resolved_listen_addr, "127.0.0.1:0");
+        assert_eq!(tuned.resolved_advertise_endpoint, "tunnel://legacy-node");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::{
+    agent_tunnel::AgentTunnelHub,
     messages::{
         MigrationExecuteMsg, NodeHealthChangedEvent, WorkspaceDispatchNextMsg,
         WorkspaceFlushDeliveryMdMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceSchedulableEvent,
@@ -15,7 +16,8 @@ use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 use taskflow_proto::{
     ExecutionDriverMode, MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus,
-    UpdateRole, WorkerNodeView, WorkspaceListQuery, WorkspaceStatus,
+    UpdateRole, WorkerNode, WorkerNodeView, WorkspaceListQuery, WorkspaceStatus,
+    is_tunnel_endpoint,
     topics::{MIGRATION_EXECUTE, NODE_HEALTH_CHANGED, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::{TaskFlowRepo, node_satisfies_process_data_store};
@@ -54,6 +56,7 @@ pub fn auto_scheduler_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("auto-scheduler"));
     desc.requires = vec![ComponentRef::initiator("storage")];
     desc.optional = vec![
+        ComponentRef::initiator("agent-tunnel"),
         ComponentRef::module("node-registry"),
         ComponentRef::module("migration-orchestrator"),
         ComponentRef::module("state-ledger"),
@@ -78,6 +81,7 @@ impl ModuleFactory for AutoSchedulerFactory {
         Ok(Box::new(AutoSchedulerModule {
             config: cfg,
             repo_handle: None,
+            tunnel_handle: None,
             scan_timer: None,
         }))
     }
@@ -86,6 +90,7 @@ impl ModuleFactory for AutoSchedulerFactory {
 pub struct AutoSchedulerModule {
     config: AutoSchedulerConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
+    tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     scan_timer: Option<TimerHandle>,
 }
 
@@ -96,6 +101,10 @@ impl Lifecycle for AutoSchedulerModule {
             .services
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
         self.repo_handle = Some(repo);
+        self.tunnel_handle = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
+            .ok();
         Ok(())
     }
 
@@ -109,6 +118,7 @@ impl Lifecycle for AutoSchedulerModule {
 
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
+        self.tunnel_handle.take();
         Ok(())
     }
 }
@@ -128,6 +138,7 @@ impl Module for AutoSchedulerModule {
             handler: Box::new(AutoSchedulerHandler {
                 config: self.config.clone(),
                 repo_handle,
+                tunnel_handle: self.tunnel_handle.clone(),
                 timeout_cooldowns: HashMap::new(),
                 idle_dispatch_cooldowns: HashMap::new(),
             }),
@@ -343,8 +354,34 @@ impl Module for AutoSchedulerModule {
 struct AutoSchedulerHandler {
     config: AutoSchedulerConfig,
     repo_handle: ServiceHandle<TaskFlowRepo>,
+    tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     timeout_cooldowns: HashMap<String, DateTime<Utc>>,
     idle_dispatch_cooldowns: HashMap<String, DateTime<Utc>>,
+}
+
+impl AutoSchedulerHandler {
+    async fn is_node_schedulable_transport(&self, node: &WorkerNode) -> bool {
+        if !is_tunnel_endpoint(&node.endpoint) {
+            return true;
+        }
+        let Some(ref handle) = self.tunnel_handle else {
+            return false;
+        };
+        let Ok(hub) = handle.acquire() else {
+            return false;
+        };
+        hub.is_connected(&node.node_id).await
+    }
+
+    async fn connected_tunnel_set(&self) -> std::collections::HashSet<String> {
+        let Some(ref handle) = self.tunnel_handle else {
+            return Default::default();
+        };
+        let Ok(hub) = handle.acquire() else {
+            return Default::default();
+        };
+        hub.snapshot_infos().await.into_keys().collect()
+    }
 }
 
 const IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS: i64 = 5;
@@ -390,6 +427,7 @@ impl SerialHandler for AutoSchedulerHandler {
                     };
                     if node_view.node.admin_status != NodeAdminStatus::Online
                         || node_view.node.health_status != NodeHealthStatus::Healthy
+                        || !self.is_node_schedulable_transport(&node_view.node).await
                     {
                         return Ok(Arc::new(()));
                     }
@@ -449,11 +487,14 @@ impl SerialHandler for AutoSchedulerHandler {
                 };
 
                 if let Ok(nodes) = lease.list_nodes().await {
+                    let connected_tunnels = self.connected_tunnel_set().await;
                     let best = nodes
                         .into_iter()
                         .filter(|n| {
                             n.node.admin_status == NodeAdminStatus::Online
                                 && n.node.health_status == NodeHealthStatus::Healthy
+                                && (!is_tunnel_endpoint(&n.node.endpoint)
+                                    || connected_tunnels.contains(&n.node.node_id))
                                 && n.available_slots >= ws.required_slots as i32
                                 && n.disk_free_mb >= ws.disk_quota_mb as i64
                                 && node_satisfies_process_data_store(
@@ -538,6 +579,7 @@ impl SerialHandler for AutoSchedulerHandler {
                         .await
                     {
                         if let Ok(nodes) = lease.list_nodes().await {
+                            let connected_tunnels = self.connected_tunnel_set().await;
                             for ws in hosted {
                                 if matches!(
                                     ws.status,
@@ -582,6 +624,8 @@ impl SerialHandler for AutoSchedulerHandler {
                                         && n.node.node_id != ev.node_id
                                         && n.node.admin_status == NodeAdminStatus::Online
                                         && n.node.health_status == NodeHealthStatus::Healthy
+                                        && (!is_tunnel_endpoint(&n.node.endpoint)
+                                            || connected_tunnels.contains(&n.node.node_id))
                                         && n.available_slots >= ws.required_slots as i32
                                         && n.disk_free_mb >= ws.disk_quota_mb as i64
                                         && node_satisfies_process_data_store(

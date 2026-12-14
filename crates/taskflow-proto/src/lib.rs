@@ -10,6 +10,7 @@ pub mod resources;
 pub mod session_compact;
 pub mod subsessions;
 pub mod topics;
+pub mod tunnel;
 pub mod update;
 
 pub use agent::*;
@@ -21,4 +22,5 @@ pub use model::*;
 pub use resources::*;
 pub use session_compact::*;
 pub use subsessions::*;
+pub use tunnel::*;
 pub use update::*;

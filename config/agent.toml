@@ -39,6 +39,9 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "0.0.0.0:8081"
+# connect_mode: tunnel-only | auto | direct
+# Legacy config files without connect_mode default to "auto" (preserves local port + opens outbound reverse tunnel).
+# connect_mode = "tunnel-only"
 # cluster_token = ""
 
 [messaging]

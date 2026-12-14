@@ -1,4 +1,6 @@
 use crate::{
+    agent_transport::AgentTransport,
+    agent_tunnel::AgentTunnelHub,
     builtin_git::BuiltinGitService,
     messages::{
         MigrationExecuteMsg, MigrationGcMsg, WorkspaceHandoverMsg, decode_reply, extract_payload,
@@ -72,6 +74,7 @@ pub fn migration_orchestrator_descriptor() -> ComponentDescriptor {
         ComponentRef::module("node-registry"),
         ComponentRef::module("state-ledger"),
     ];
+    desc.optional = vec![ComponentRef::initiator("agent-tunnel")];
     desc.execution = ExecutionPolicy::Dynamic {
         max_lanes: NonZeroUsize::new(512).expect("non-zero"),
         idle_timeout: Duration::from_secs(600),
@@ -110,6 +113,7 @@ impl ModuleFactory for MigrationOrchestratorFactory {
             config: cfg,
             repo_handle: None,
             git_handle: None,
+            tunnel_handle: None,
             tasks: None,
             http: reqwest::Client::builder()
                 .no_proxy()
@@ -125,6 +129,7 @@ pub struct MigrationOrchestratorModule {
     config: MigrationOrchestratorConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
+    tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     tasks: Option<TaskScheduler>,
     http: reqwest::Client,
 }
@@ -140,6 +145,10 @@ impl Lifecycle for MigrationOrchestratorModule {
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")?;
         self.repo_handle = Some(repo);
         self.git_handle = Some(git);
+        self.tunnel_handle = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
+            .ok();
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -151,6 +160,7 @@ impl Lifecycle for MigrationOrchestratorModule {
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
         self.git_handle.take();
+        self.tunnel_handle.take();
         self.tasks.take();
         Ok(())
     }
@@ -173,7 +183,12 @@ impl Module for MigrationOrchestratorModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let http = self.http.clone();
+        let transport = AgentTransport::new(
+            self.tunnel_handle.clone(),
+            self.http.clone(),
+            self.http.clone(),
+            self.config.cluster_token.clone(),
+        );
         let cfg = self.config.clone();
         let target = ComponentRef::module("migration-orchestrator");
         Ok(Some(HandlerRegistration::Dynamic {
@@ -184,7 +199,7 @@ impl Module for MigrationOrchestratorModule {
                     repo_handle: repo_handle.clone(),
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
-                    http: http.clone(),
+                    transport: transport.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
@@ -202,7 +217,12 @@ impl Module for MigrationOrchestratorModule {
         let Some(git_handle) = self.git_handle.clone() else {
             return Ok(());
         };
-        let http = self.http.clone();
+        let transport = AgentTransport::new(
+            self.tunnel_handle.clone(),
+            self.http.clone(),
+            self.http.clone(),
+            self.config.cluster_token.clone(),
+        );
         let cfg = self.config.clone();
         let tasks_for_watch = ctx.tasks.clone();
 
@@ -301,7 +321,7 @@ impl Module for MigrationOrchestratorModule {
                                 &repo_handle,
                                 &git_handle,
                                 &tasks_for_watch,
-                                &http,
+                                &transport,
                                 &cfg,
                                 &ws,
                                 &active_ord,
@@ -336,7 +356,7 @@ struct MigrationOrchestratorHandler {
     repo_handle: ServiceHandle<TaskFlowRepo>,
     git_handle: ServiceHandle<BuiltinGitService>,
     tasks: TaskScheduler,
-    http: reqwest::Client,
+    transport: AgentTransport,
     config: MigrationOrchestratorConfig,
 }
 
@@ -362,7 +382,7 @@ impl SerialHandler for MigrationOrchestratorHandler {
                 let repo_handle = self.repo_handle.clone();
                 let git_handle = self.git_handle.clone();
                 let hub = ctx.event_hub.clone();
-                let http = self.http.clone();
+                let transport = self.transport.clone();
                 let cfg = self.config.clone();
                 let order_clone = order.clone();
                 let force_takeover = msg.req.force_takeover;
@@ -375,7 +395,7 @@ impl SerialHandler for MigrationOrchestratorHandler {
                         git_handle,
                         hub,
                         tasks,
-                        http,
+                        transport,
                         cfg,
                         order_clone,
                         force_takeover,
@@ -406,10 +426,10 @@ impl SerialHandler for MigrationOrchestratorHandler {
                 let gc = msg.0.clone();
                 let repo_handle = self.repo_handle.clone();
                 let git_handle = self.git_handle.clone();
-                let http = self.http.clone();
+                let transport = self.transport.clone();
                 let cfg = self.config.clone();
                 let _ = self.tasks.spawn(move |_cancel| async move {
-                    let _ = send_source_gc(&repo_handle, &git_handle, &http, &cfg, &gc).await;
+                    let _ = send_source_gc(&repo_handle, &git_handle, &transport, &cfg, &gc).await;
                     Ok(())
                 });
                 reply_result(Ok(serde_json::json!({ "scheduled": true })))
@@ -419,9 +439,11 @@ impl SerialHandler for MigrationOrchestratorHandler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_git_access(
     repo: &TaskFlowRepo,
     git_handle: &ServiceHandle<BuiltinGitService>,
+    transport: &AgentTransport,
     ws: &Workspace,
     node_id: &str,
     epoch: i64,
@@ -432,9 +454,12 @@ async fn resolve_git_access(
         GitRepoSource::BuiltinManaged { base_ref } => {
             if let Ok(gl) = git_handle.acquire() {
                 let _ = gl.ensure_repo(&ws.workspace_id).await;
+                let eff_adv = transport
+                    .resolve_control_base_for_node(config.control_advertise_url.as_deref(), node_id)
+                    .await;
                 let url = gl.resolve_git_repo_url(
                     &ws.workspace_id,
-                    config.control_advertise_url.as_deref(),
+                    eff_adv.as_deref(),
                     agent_endpoint,
                 );
                 let tok = gl
@@ -471,7 +496,7 @@ async fn run_migration_workflow(
     git_handle: ServiceHandle<BuiltinGitService>,
     hub: EventHub,
     tasks: TaskScheduler,
-    http: reqwest::Client,
+    transport: AgentTransport,
     config: MigrationOrchestratorConfig,
     order: MigrationOrder,
     force_takeover: bool,
@@ -511,6 +536,7 @@ async fn run_migration_workflow(
                     let (repo_url, _, tok) = resolve_git_access(
                         &lease,
                         &git_handle,
+                        &transport,
                         &ws_before,
                         target_id,
                         order.to_epoch,
@@ -561,10 +587,11 @@ async fn run_migration_workflow(
                         target_data_repos,
                     };
                     if let Err(err) = agent_post_json::<_, Value>(
-                        &http,
-                        &format!("{ep}/agent/v1/workspaces/prefetch"),
+                        &transport,
+                        target_id,
+                        ep,
+                        "/agent/v1/workspaces/prefetch",
                         &req,
-                        &config.cluster_token,
                         Duration::from_secs(390),
                     )
                     .await
@@ -625,6 +652,7 @@ async fn run_migration_workflow(
                         let (repo_url, _, tok) = resolve_git_access(
                             &lease,
                             &git_handle,
+                            &transport,
                             &ws_before,
                             src_id,
                             ws_before.current_epoch,
@@ -650,13 +678,11 @@ async fn run_migration_workflow(
                             process_data_store: resolved_pds,
                         };
                         match agent_post_json::<_, QuiesceWorkspaceResponse>(
-                            &http,
-                            &format!(
-                                "{ep}/agent/v1/workspaces/{}/quiesce",
-                                ws_before.workspace_id
-                            ),
+                            &transport,
+                            src_id,
+                            ep,
+                            &format!("/agent/v1/workspaces/{}/quiesce", ws_before.workspace_id),
                             &q_req,
-                            &config.cluster_token,
                             Duration::from_secs(config.quiesce_timeout_secs.saturating_add(30)),
                         )
                         .await
@@ -780,13 +806,14 @@ async fn run_migration_workflow(
                             enforce_sync_policy: true,
                         };
                         match agent_post_json::<_, PushDataRepoResponse>(
-                            &http,
+                            &transport,
+                            src_id,
+                            ep,
                             &format!(
-                                "{ep}/agent/v1/workspaces/{}/data-repo/push",
+                                "/agent/v1/workspaces/{}/data-repo/push",
                                 ws_before.workspace_id
                             ),
                             &push_req,
-                            &config.cluster_token,
                             Duration::from_secs(150),
                         )
                         .await
@@ -1144,7 +1171,7 @@ async fn run_migration_workflow(
             source_node_id: updated_order.source_node_id,
             from_epoch: updated_order.from_epoch,
         };
-        let _ = send_source_gc(&repo_handle, &git_handle, &http, &config, &gc).await;
+        let _ = send_source_gc(&repo_handle, &git_handle, &transport, &config, &gc).await;
         return;
     }
 
@@ -1155,7 +1182,7 @@ async fn run_migration_workflow(
         &repo_handle,
         &git_handle,
         &tasks,
-        &http,
+        &transport,
         &config,
         &ws_after,
         &updated_order,
@@ -1170,7 +1197,7 @@ async fn activate_on_target(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: &ServiceHandle<BuiltinGitService>,
     tasks: &TaskScheduler,
-    http: &reqwest::Client,
+    transport: &AgentTransport,
     config: &MigrationOrchestratorConfig,
     ws_after: &Workspace,
     updated_order: &MigrationOrder,
@@ -1228,6 +1255,7 @@ async fn activate_on_target(
     let (repo_url, base_ref, scoped_tok) = resolve_git_access(
         &lease,
         git_handle,
+        transport,
         ws_after,
         target_id,
         ws_after.current_epoch,
@@ -1235,6 +1263,9 @@ async fn activate_on_target(
         ep,
     )
     .await;
+    let resolved_ctrl_base = transport
+        .resolve_control_base_for_node(config.control_advertise_url.as_deref(), target_id)
+        .await;
     let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
         &lease,
         ws_after.process_data_store.as_ref(),
@@ -1400,12 +1431,7 @@ async fn activate_on_target(
             expected_data_repos: expected_data_repos.clone(),
             default_acp_model: ws_after.default_acp_model.clone(),
             default_acp_thought_level: ws_after.default_acp_thought_level.clone(),
-            orchestrator_api_url: config
-                .control_advertise_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-                .map(|u| u.trim_end_matches('/').to_string()),
+            orchestrator_api_url: resolved_ctrl_base,
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws_after.workspace_id)),
             context_manifest: ws_after.context_manifest.clone(),
             metadata_version: ws_after.metadata_version,
@@ -1428,10 +1454,11 @@ async fn activate_on_target(
     };
 
     match agent_post_json::<_, ActivateWorkspaceResponse>(
-        http,
-        &format!("{ep}/agent/v1/workspaces/activate"),
+        transport,
+        target_id,
+        ep,
+        "/agent/v1/workspaces/activate",
         &act_req,
-        &config.cluster_token,
         Duration::from_secs(390),
     )
     .await
@@ -1536,9 +1563,9 @@ async fn activate_on_target(
             } else if ws_after.resource_bundle_digest.is_some() {
                 if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
                     &lease,
-                    http,
-                    &config.cluster_token,
+                    transport,
                     ws_after,
+                    target_id,
                     ep,
                 )
                 .await
@@ -1624,7 +1651,7 @@ async fn activate_on_target(
                         source_node_id: updated_order.source_node_id.clone(),
                         from_epoch: updated_order.from_epoch,
                     };
-                    let _ = send_source_gc(repo_handle, git_handle, http, config, &gc).await;
+                    let _ = send_source_gc(repo_handle, git_handle, transport, config, &gc).await;
                 }
             } else {
                 let watchdog_repo = repo_handle.clone();
@@ -1708,7 +1735,7 @@ async fn activate_on_target(
 async fn send_source_gc(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: &ServiceHandle<BuiltinGitService>,
-    http: &reqwest::Client,
+    transport: &AgentTransport,
     config: &MigrationOrchestratorConfig,
     gc: &CompletedMigrationGc,
 ) -> TaskFlowResult<()> {
@@ -1744,10 +1771,11 @@ async fn send_source_gc(
         retain_secs: config.gc_retain_secs,
     };
     let _: Value = agent_post_json(
-        http,
-        &format!("{ep}/agent/v1/workspaces/gc"),
+        transport,
+        src_id,
+        ep,
+        "/agent/v1/workspaces/gc",
         &req,
-        &config.cluster_token,
         Duration::from_secs(30),
     )
     .await?;
@@ -1755,33 +1783,30 @@ async fn send_source_gc(
 }
 
 async fn agent_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
-    http: &reqwest::Client,
-    url: &str,
+    transport: &AgentTransport,
+    node_id: &str,
+    endpoint: &str,
+    path: &str,
     body: &Req,
-    cluster_token: &str,
     timeout: Duration,
 ) -> TaskFlowResult<Resp> {
-    let mut builder = http.post(url).timeout(timeout).json(body);
-    if !cluster_token.trim().is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
-    }
-    let res = builder
-        .send()
+    let res = transport
+        .post_json(node_id, endpoint, path, body, Some(timeout))
         .await
-        .map_err(|e| TaskFlowError::GitSyncFailed(format!("agent request {url} failed: {e}")))?;
+        .map_err(|e| TaskFlowError::GitSyncFailed(format!("agent request {path} on node {node_id} failed: {e}")))?;
     let status = res.status();
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(TaskFlowError::NotFound(format!(
-                "agent {url} returned {status}: {text}"
+                "agent {path} returned {status}: {text}"
             )));
         }
         return Err(TaskFlowError::GitSyncFailed(format!(
-            "agent {url} returned {status}: {text}"
+            "agent {path} returned {status}: {text}"
         )));
     }
     res.json::<Resp>()
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("invalid agent JSON from {url}: {e}")))
+        .map_err(|e| TaskFlowError::Internal(format!("invalid agent JSON from {path}: {e}")))
 }

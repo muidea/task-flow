@@ -36,9 +36,13 @@ struct Cli {
     #[arg(long)]
     listen_addr: Option<String>,
 
-    /// Reachable URL advertised to Control plane (default: auto-detected outbound IP + listen port, env: TASKFLOW_ADVERTISE_ENDPOINT)
+    /// Reachable URL advertised to Control plane (default: tunnel://<node_id> in tunnel-only mode, or auto-detected outbound IP + listen port, env: TASKFLOW_ADVERTISE_ENDPOINT)
     #[arg(long)]
     advertise_endpoint: Option<String>,
+
+    /// Connection mode: tunnel-only (default in zero-config), auto, or direct (env: TASKFLOW_CONNECT_MODE)
+    #[arg(long)]
+    connect_mode: Option<String>,
 
     /// Scheduling zone label (default: default, env: TASKFLOW_ZONE)
     #[arg(long)]
@@ -116,6 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         node_name: cli.node_name,
         listen_addr: cli.listen_addr,
         advertise_endpoint: cli.advertise_endpoint,
+        connect_mode: cli.connect_mode,
         zone: cli.zone,
         max_slots: cli.max_slots,
         workspace_root: cli.workspace_root,
@@ -195,6 +200,7 @@ async fn run_agent(
         control_url = %spec.resolved_control_url,
         listen_addr = %spec.resolved_listen_addr,
         advertise_endpoint = %spec.resolved_advertise_endpoint,
+        connect_mode = %spec.resolved_connect_mode.as_str(),
         hosting_mode = %hosting_mode.as_str(),
         version = env!("CARGO_PKG_VERSION"),
         plan = ?app.startup_plan(),

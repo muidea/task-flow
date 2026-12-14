@@ -4,9 +4,9 @@ use modorch::{
 };
 use std::{path::PathBuf, sync::Arc};
 use taskflow_control_mods::{
-    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
-    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
-    update_coordinator,
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory, update_coordinator,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use taskflow_updater::{
@@ -109,7 +109,14 @@ async fn run_control(
     let toml_text = std::fs::read_to_string(&config_path)?;
     let mut comp_cfg = CompositionConfig::parse(&toml_text)?;
     taskflow_control_mods::propagate_shared_control_config(&mut comp_cfg);
-    let selection = comp_cfg.selection()?;
+    let mut selection = comp_cfg.selection()?;
+    // Ensure legacy control.toml files automatically enable the v2.8 reverse tunnel initiator on upgrade.
+    if !comp_cfg.initiators.contains_key("agent-tunnel") {
+        selection.configure(
+            modorch::ComponentRef::initiator("agent-tunnel"),
+            Default::default(),
+        );
+    }
     let runtime_health = RuntimeHealthSlot::new(&comp_cfg.application.name);
     let restart_trigger = Arc::new(RestartTrigger::new());
 
@@ -120,6 +127,7 @@ async fn run_control(
     builder
         .register_initiator(StorageFactory)?
         .register_initiator(BuiltinGitFactory)?
+        .register_initiator(AgentTunnelFactory)?
         .register_module(NodeRegistryFactory)?
         .register_module(StateLedgerFactory)?
         .register_module(HostingProxyFactory)?

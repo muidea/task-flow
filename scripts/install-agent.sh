@@ -16,6 +16,10 @@ NODE_NAME=""
 LISTEN_PORT="8081"
 LISTEN_PORT_EXPLICIT=0
 ADVERTISE_ENDPOINT=""
+CONNECT_MODE=""
+CONNECT_MODE_EXPLICIT=0
+CLUSTER_TOKEN=""
+CLUSTER_TOKEN_EXPLICIT=0
 ZONE="default"
 MAX_SLOTS=""
 TAGS="Process,Git-Sync,linux"
@@ -53,7 +57,10 @@ Options:
   --node-id <ID>               Worker node ID (default: sanitized hostname)
   --node-name <NAME>           Display name (default: hostname)
   --listen-port <PORT>         Agent RPC port (default: 8081, or 8082 on WSL)
-  --advertise-endpoint <URL>   Reachable agent URL (auto-probed outbound IPv4 if omitted)
+  --advertise-endpoint <URL>   Reachable agent URL (default: tunnel://<node_id> in tunnel-only)
+  --connect-mode <MODE>        Connection mode: tunnel-only | auto | direct
+                               (default: tunnel-only for new install, auto on legacy upgrade)
+  --cluster-token <TOKEN>      Shared cluster authentication token (X-TaskFlow-Cluster-Token)
   --zone <ZONE>                Scheduling zone label (default: default)
   --max-slots <N>              Max concurrent task slots (default: CPU cores clamped 1..64)
   --tags <T1,T2,...>           Comma-separated capability tags (default: Process,Git-Sync,linux)
@@ -737,6 +744,8 @@ while [[ $# -gt 0 ]]; do
     --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; shift 2 ;;
     --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; LISTEN_PORT_EXPLICIT=1; shift 2 ;;
     --advertise-endpoint) require_arg "$1" "$#"; ADVERTISE_ENDPOINT="$2"; shift 2 ;;
+    --connect-mode) require_arg "$1" "$#"; CONNECT_MODE="$2"; CONNECT_MODE_EXPLICIT=1; shift 2 ;;
+    --cluster-token) require_arg "$1" "$#"; CLUSTER_TOKEN="$2"; CLUSTER_TOKEN_EXPLICIT=1; shift 2 ;;
     --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
     --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
     --tags) require_arg "$1" "$#"; TAGS="$2"; TAGS_EXPLICIT=1; shift 2 ;;
@@ -957,8 +966,6 @@ fi
 
 RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
 BARE_HOST_ID="$(normalize_node_id "${RAW_HOST}")"
-OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
-EXISTING_NODES_JSON="$(curl_control -sf --max-time 3 "${CONTROL_URL}/api/v1/nodes" 2>/dev/null || true)"
 
 # Stop any running agent instance before checking port availability so reinstall/upgrade keeps its bound port.
 if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet taskflow-agent.service 2>/dev/null; then
@@ -967,6 +974,38 @@ fi
 stop_pid_file "${DATA_DIR}/agent.pid"
 
 EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
+if [[ "${CONNECT_MODE_EXPLICIT}" -eq 0 ]]; then
+  if [[ -f "${EXISTING_CFG}" ]]; then
+    EXISTING_MODE="$(grep -E '^[[:space:]]*connect_mode[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+    if [[ -n "${EXISTING_MODE}" ]]; then
+      CONNECT_MODE="${EXISTING_MODE}"
+    else
+      CONNECT_MODE="auto"
+    fi
+  else
+    CONNECT_MODE="tunnel-only"
+  fi
+fi
+case "${CONNECT_MODE}" in
+  tunnel-only|auto|direct) ;;
+  *)
+    echo "ERROR: Invalid --connect-mode '${CONNECT_MODE}' (expected tunnel-only, auto, or direct)." >&2
+    exit 1
+    ;;
+esac
+
+if [[ "${CLUSTER_TOKEN_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
+  EXISTING_TOKEN="$(grep -E '^[[:space:]]*cluster_token[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+  if [[ -n "${EXISTING_TOKEN}" ]]; then
+    CLUSTER_TOKEN="${EXISTING_TOKEN}"
+  fi
+fi
+
+EXISTING_NODES_JSON=""
+if [[ "${CONNECT_MODE}" != "tunnel-only" || ( -z "${NODE_ID}" && -f "${EXISTING_CFG}" ) ]]; then
+  EXISTING_NODES_JSON="$(curl_control -sf --max-time 3 "${CONTROL_URL}/api/v1/nodes" 2>/dev/null || true)"
+fi
+
 EXISTING_NODE_ID=""
 if [[ -z "${NODE_ID}" && -f "${EXISTING_CFG}" ]]; then
   EXISTING_NODE_ID="$(grep -E '^[[:space:]]*node_id[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
@@ -989,78 +1028,88 @@ if [[ -n "${NODE_ID}" ]]; then
   SELF_NODE_ID="$(normalize_node_id "${NODE_ID}")"
 fi
 
-if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
-  EXISTING_PORT="$(grep -E '^[[:space:]]*listen_addr[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -nE 's/.*:([0-9]+)"[[:space:]]*$/\1/p' || true)"
-  if [[ -n "${EXISTING_PORT}" ]]; then
-    if [[ "${IS_WSL}" -eq 1 && "${EXISTING_PORT}" == "8081" ]]; then
-      echo "[install] Migrating existing WSL agent port from 8081 to 8082 to avoid colliding with Windows host."
-      LISTEN_PORT="8082"
+if [[ "${CONNECT_MODE}" == "tunnel-only" ]]; then
+  if [[ -z "${NODE_ID}" ]]; then
+    if [[ -n "${EXISTING_NODE_ID}" ]]; then
+      NODE_ID="${EXISTING_NODE_ID}"
     else
-      LISTEN_PORT="${EXISTING_PORT}"
+      NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "tunnel")"
     fi
+  else
+    NODE_ID="$(normalize_node_id "${NODE_ID}")"
   fi
-fi
+  LISTEN_ADDR="127.0.0.1:0"
+  if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
+    ADVERTISE_ENDPOINT="tunnel://${NODE_ID}"
+  else
+    ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
+  fi
+else
+  OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
 
-port_has_conflict() {
-  local p="$1"
-  if ! port_is_free "${p}" "${OUTBOUND_IP}"; then
-    return 0
-  fi
-  if [[ -z "${ADVERTISE_ENDPOINT}" ]] && control_endpoint_conflicts "${EXISTING_NODES_JSON}" "http://${OUTBOUND_IP}:${p}" "${SELF_NODE_ID}"; then
-    return 0
-  fi
-  return 1
-}
-
-if port_has_conflict "${LISTEN_PORT}"; then
-  if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 ]] || [[ "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
-    if [[ "${LISTEN_PORT_EXPLICIT}" -eq 1 && "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
-      echo "[install] WARNING: Explicit port 8081 on WSL conflicts with another service/Windows host agent; auto-selecting an available port."
-    fi
-    start_port=8081
-    if [[ "${IS_WSL}" -eq 1 ]]; then
-      start_port=8082
-    fi
-    found_port=0
-    for cand_port in $(seq "${start_port}" 8099); do
-      if ! port_has_conflict "${cand_port}"; then
-        echo "[install] Port ${LISTEN_PORT} conflicts locally or on Control; selected available port ${cand_port}."
-        LISTEN_PORT="${cand_port}"
-        found_port=1
-        break
+  if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
+    EXISTING_PORT="$(grep -E '^[[:space:]]*listen_addr[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -nE 's/.*:([0-9]+)"[[:space:]]*$/\1/p' || true)"
+    if [[ -n "${EXISTING_PORT}" && "${EXISTING_PORT}" =~ ^[1-9][0-9]*$ ]]; then
+      if [[ "${IS_WSL}" -eq 1 && "${EXISTING_PORT}" == "8081" ]]; then
+        echo "[install] Migrating existing WSL agent port from 8081 to 8082 to avoid colliding with Windows host."
+        LISTEN_PORT="8082"
+      else
+        LISTEN_PORT="${EXISTING_PORT}"
       fi
-    done
-    if [[ "${found_port}" -eq 0 ]]; then
-      echo "[install] WARNING: No free non-conflicting port found in ${start_port}..8099; continuing with port ${LISTEN_PORT}." >&2
     fi
   fi
-fi
 
-if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
-  ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
-else
-  ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
-fi
+  port_has_conflict() {
+    local p="$1"
+    if ! port_is_free "${p}" "${OUTBOUND_IP}"; then
+      return 0
+    fi
+    if [[ -z "${ADVERTISE_ENDPOINT}" ]] && control_endpoint_conflicts "${EXISTING_NODES_JSON}" "http://${OUTBOUND_IP}:${p}" "${SELF_NODE_ID}"; then
+      return 0
+    fi
+    return 1
+  }
 
-if [[ -z "${NODE_NAME}" ]]; then
-  if [[ "${IS_WSL}" -eq 1 ]]; then
-    if [[ -n "${WSL_DISTRO}" ]]; then
-      NODE_NAME="${RAW_HOST} (WSL ${WSL_DISTRO})"
+  if port_has_conflict "${LISTEN_PORT}"; then
+    if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 ]] || [[ "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
+      if [[ "${LISTEN_PORT_EXPLICIT}" -eq 1 && "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
+        echo "[install] WARNING: Explicit port 8081 on WSL conflicts with another service/Windows host agent; auto-selecting an available port."
+      fi
+      start_port=8081
+      if [[ "${IS_WSL}" -eq 1 ]]; then
+        start_port=8082
+      fi
+      found_port=0
+      for cand_port in $(seq "${start_port}" 8099); do
+        if ! port_has_conflict "${cand_port}"; then
+          echo "[install] Port ${LISTEN_PORT} conflicts locally or on Control; selected available port ${cand_port}."
+          LISTEN_PORT="${cand_port}"
+          found_port=1
+          break
+        fi
+      done
+      if [[ "${found_port}" -eq 0 ]]; then
+        echo "[install] WARNING: No free non-conflicting port found in ${start_port}..8099; continuing with port ${LISTEN_PORT}." >&2
+      fi
+    fi
+  fi
+
+  LISTEN_ADDR="0.0.0.0:${LISTEN_PORT}"
+  if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
+    ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
+  else
+    ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
+  fi
+
+  if [[ -z "${NODE_ID}" ]]; then
+    if [[ -n "${EXISTING_NODE_ID}" ]]; then
+      NODE_ID="${EXISTING_NODE_ID}"
     else
-      NODE_NAME="${RAW_HOST} (WSL)"
+      NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "${ADVERTISE_ENDPOINT}")"
     fi
   else
-    NODE_NAME="${RAW_HOST}"
+    NODE_ID="$(normalize_node_id "${NODE_ID}")"
   fi
-fi
-if [[ -z "${NODE_ID}" ]]; then
-  if [[ -n "${EXISTING_NODE_ID}" ]]; then
-    NODE_ID="${EXISTING_NODE_ID}"
-  else
-    NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "${ADVERTISE_ENDPOINT}")"
-  fi
-else
-  NODE_ID="$(normalize_node_id "${NODE_ID}")"
 fi
 
 if [[ -z "${MAX_SLOTS}" ]]; then
@@ -1104,6 +1153,13 @@ NODE_NAME_TOML="$(escape_toml "${NODE_NAME}")"
 CTRL_TOML="$(escape_toml "${CONTROL_URL}")"
 ADV_TOML="$(escape_toml "${ADVERTISE_ENDPOINT}")"
 ZONE_TOML="$(escape_toml "${ZONE}")"
+LISTEN_ADDR_TOML="$(escape_toml "${LISTEN_ADDR}")"
+CONNECT_MODE_TOML="$(escape_toml "${CONNECT_MODE}")"
+CLUSTER_TOKEN_LINE=""
+if [[ -n "${CLUSTER_TOKEN}" ]]; then
+  CLUSTER_TOKEN_TOML="$(escape_toml "${CLUSTER_TOKEN}")"
+  CLUSTER_TOKEN_LINE=$'\n'"cluster_token = \"${CLUSTER_TOKEN_TOML}\""
+fi
 
 cat > "${INSTALL_DIR}/config/agent.toml" <<EOF
 [application]
@@ -1123,7 +1179,7 @@ enabled = true
 [modules.session-supervisor.config]
 node_id = "${NODE_ID_TOML}"
 control_url = "${CTRL_TOML}"
-safepoint_interval_secs = 10
+safepoint_interval_secs = 10${CLUSTER_TOKEN_LINE}
 
 [modules.heartbeat-reporter]
 enabled = true
@@ -1138,14 +1194,17 @@ max_slots = ${MAX_SLOTS}
 control_url = "${CTRL_TOML}"
 interval_secs = 5
 auto_register = true
-workspace_root = "${WS_TOML}"
+workspace_root = "${WS_TOML}"${CLUSTER_TOKEN_LINE}
 
 [modules.agent-rpc]
 enabled = true
 
 [modules.agent-rpc.config]
-listen_addr = "0.0.0.0:${LISTEN_PORT}"
-update_state_dir = "${UPDATE_STATE_TOML}"
+listen_addr = "${LISTEN_ADDR_TOML}"
+connect_mode = "${CONNECT_MODE_TOML}"
+control_url = "${CTRL_TOML}"
+node_id = "${NODE_ID_TOML}"
+update_state_dir = "${UPDATE_STATE_TOML}"${CLUSTER_TOKEN_LINE}
 
 [messaging]
 default_queue_capacity = 128
