@@ -355,7 +355,10 @@ impl SerialHandler for NodeRegistryHandler {
                             let reachable = !ep.starts_with("sim://")
                                 && view.node.health_status != NodeHealthStatus::Unreachable
                                 && (!is_tunnel_endpoint(&ep)
-                                    || self.transport.is_tunnel_connected(&view.node.node_id).await);
+                                    || self
+                                        .transport
+                                        .is_tunnel_connected(&view.node.node_id)
+                                        .await);
                             let repo_handle = self.repo_handle.clone();
                             let git_handle = self.git_handle.clone();
                             let transport = self.transport.clone();
@@ -571,9 +574,7 @@ impl SerialHandler for NodeRegistryHandler {
                                 if let Ok(lease) = repo_handle.acquire() {
                                     let _ =
                                         crate::resource_sync::propagate_workspace_resource_updates(
-                                            &lease,
-                                            &transport,
-                                            &drift_ids,
+                                            &lease, &transport, &drift_ids,
                                         )
                                         .await;
                                 }
@@ -619,9 +620,7 @@ impl SerialHandler for NodeRegistryHandler {
                                     let mut guard = guard;
                                     if let Ok(lease) = repo_handle.acquire() {
                                         let ok = crate::control_http::push_workspace_metadata_sync(
-                                            &lease,
-                                            &transport,
-                                            &ws_id,
+                                            &lease, &transport, &ws_id,
                                         )
                                         .await;
                                         guard.succeeded = Some(ok);

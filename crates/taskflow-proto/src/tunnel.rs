@@ -380,13 +380,11 @@ pub fn normalize_tunnel_control_base_url(raw: &str) -> Option<String> {
         .map(|_| &trimmed["http://".len()..])
     {
         ("http://", after)
-    } else if let Some(after) = lower
-        .strip_prefix("https://")
-        .map(|_| &trimmed["https://".len()..])
-    {
-        ("https://", after)
     } else {
-        return None;
+        let after = lower
+            .strip_prefix("https://")
+            .map(|_| &trimmed["https://".len()..])?;
+        ("https://", after)
     };
 
     let without_qf = rest.split(['?', '#']).next().unwrap_or("");
@@ -484,7 +482,10 @@ mod tests {
                 stream_id: 1,
                 status: 200,
                 headers: vec![
-                    ("content-type".into(), "text/event-stream; charset=utf-8".into()),
+                    (
+                        "content-type".into(),
+                        "text/event-stream; charset=utf-8".into(),
+                    ),
                     ("x-taskflow-tail-truncated".into(), "true".into()),
                 ],
                 end_stream: false,
@@ -544,9 +545,18 @@ mod tests {
             Some("http://[::1]:19080".into())
         );
         assert_eq!(normalize_tunnel_control_base_url("ftp://host:21"), None);
-        assert_eq!(normalize_tunnel_control_base_url("http://user:pw@host:80"), None);
-        assert_eq!(normalize_tunnel_control_base_url("http://host:80\r\n"), None);
-        assert_eq!(normalize_tunnel_control_base_url("http://host name:80"), None);
+        assert_eq!(
+            normalize_tunnel_control_base_url("http://user:pw@host:80"),
+            None
+        );
+        assert_eq!(
+            normalize_tunnel_control_base_url("http://host:80\r\n"),
+            None
+        );
+        assert_eq!(
+            normalize_tunnel_control_base_url("http://host name:80"),
+            None
+        );
         assert_eq!(normalize_tunnel_control_base_url("http://"), None);
     }
 

@@ -1595,14 +1595,7 @@ async fn patch_draft(
             updated = lease.set_draft_triage_pending(&draft_id).await?;
             s.triage_coord.enqueue(draft_id, None, false);
         } else {
-            updated = execute_draft_triage(
-                &lease,
-                &s.transport,
-                &draft_id,
-                None,
-                false,
-            )
-            .await?;
+            updated = execute_draft_triage(&lease, &s.transport, &draft_id, None, false).await?;
         }
     }
     Ok(Json(updated))
@@ -1652,14 +1645,7 @@ async fn retriage_draft(
         s.triage_coord.enqueue(draft_id, None, force_overwrite);
         pending
     } else {
-        execute_draft_triage(
-            &lease,
-            &s.transport,
-            &draft_id,
-            None,
-            force_overwrite,
-        )
-        .await?
+        execute_draft_triage(&lease, &s.transport, &draft_id, None, force_overwrite).await?
     };
     Ok(Json(updated))
 }
@@ -1863,14 +1849,8 @@ async fn merge_drafts(
         if req.async_triage.unwrap_or(true) {
             s.triage_coord.enqueue(merged.draft_id.clone(), None, false);
         } else {
-            merged = execute_draft_triage(
-                &lease,
-                &s.transport,
-                &merged.draft_id,
-                None,
-                false,
-            )
-            .await?;
+            merged =
+                execute_draft_triage(&lease, &s.transport, &merged.draft_id, None, false).await?;
         }
     } else {
         merged = lease.mark_draft_triage_idle(&merged.draft_id).await?;
@@ -4240,12 +4220,7 @@ async fn post_test_triage(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     Ok(Json(
-        test_triage_settings(
-            &lease,
-            &s.transport,
-            candidate.map(|c| c.0),
-        )
-        .await?,
+        test_triage_settings(&lease, &s.transport, candidate.map(|c| c.0)).await?,
     ))
 }
 

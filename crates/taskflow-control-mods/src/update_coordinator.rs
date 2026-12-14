@@ -1087,8 +1087,7 @@ impl UpdateCoordinator {
         }
 
         let transport = self.transport();
-        if is_tunnel_endpoint(&view.node.endpoint)
-            && !transport.is_tunnel_connected(node_id).await
+        if is_tunnel_endpoint(&view.node.endpoint) && !transport.is_tunnel_connected(node_id).await
         {
             return Err(TaskFlowError::NodeNotSchedulable(format!(
                 "node {node_id} reverse tunnel is offline"

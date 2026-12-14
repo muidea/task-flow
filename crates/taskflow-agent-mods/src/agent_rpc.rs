@@ -42,22 +42,23 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    AgentConnectMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest,
+    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentConnectMode, AgentTriageRequest,
     AgentTriageResponse, AgentUpgradeRequest, AgentUpgradeResponse,
     AgentUploadChatAttachmentsRequest, AgentWorkspaceActionRequest, AgentWorkspaceActionResponse,
-    AgentWorkspaceGitStatusRequest, ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole,
-    DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
-    ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
-    HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
-    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
-    RuntimeSnapshotQuery, SyncDataRepoConfigRequest, SyncDataRepoConfigResponse,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest,
-    SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    TaskFlowError, TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    AgentWorkspaceGitStatusRequest, ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent,
+    DataRepoRole, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
+    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
+    GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
+    NamedDataRepoStatusSummary, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
+    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, RunWorkspaceGuardsRequest,
+    RunWorkspaceGuardsResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
+    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
+    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole,
+    UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
+    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
+    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
     WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
@@ -312,11 +313,14 @@ impl Module for AgentRpcModule {
             format!("http://{local_addr}/healthz")
         };
         let state_dir = PathBuf::from(&self.config.update_state_dir);
-        let health_url_file = state_dir.join("active-health-url.txt");
-        if let Some(parent) = health_url_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if self.ephemeral_listen_port || self.config.update_state_dir != default_update_state_dir()
+        {
+            let health_url_file = state_dir.join("active-health-url.txt");
+            if let Some(parent) = health_url_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&health_url_file, format!("{local_health_url}\n"));
         }
-        let _ = std::fs::write(&health_url_file, format!("{local_health_url}\n"));
 
         let connect_mode = AgentConnectMode::parse(&self.config.connect_mode).ok_or_else(|| {
             FrameworkError::InvalidConfig(format!(

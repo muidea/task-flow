@@ -1112,6 +1112,18 @@ else
   fi
 fi
 
+if [[ -z "${NODE_NAME}" ]]; then
+  if [[ "${IS_WSL}" -eq 1 ]]; then
+    if [[ -n "${WSL_DISTRO}" ]]; then
+      NODE_NAME="${RAW_HOST} (WSL ${WSL_DISTRO})"
+    else
+      NODE_NAME="${RAW_HOST} (WSL)"
+    fi
+  else
+    NODE_NAME="${RAW_HOST}"
+  fi
+fi
+
 if [[ -z "${MAX_SLOTS}" ]]; then
   CORES="$(nproc 2>/dev/null || echo 4)"
   if (( CORES < 1 )); then CORES=1; fi

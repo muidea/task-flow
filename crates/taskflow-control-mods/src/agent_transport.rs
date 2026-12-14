@@ -98,9 +98,9 @@ impl AgentHttpResponse {
                 }
             }
             AgentResponseBody::Reqwest(resp) => {
-                let mapped = resp.bytes_stream().map(|res| {
-                    res.map_err(|e| std::io::Error::other(format_reqwest_error(&e)))
-                });
+                let mapped = resp
+                    .bytes_stream()
+                    .map(|res| res.map_err(|e| std::io::Error::other(format_reqwest_error(&e))));
                 Box::pin(mapped)
             }
             AgentResponseBody::Tunnel(s) => Box::pin(s),
@@ -277,6 +277,7 @@ impl AgentTransport {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_request(
         &self,
         node_id: &str,

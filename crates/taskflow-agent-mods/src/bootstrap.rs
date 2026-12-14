@@ -385,9 +385,8 @@ fn resolve_config_file_maps(
             format!("invalid --connect-mode '{raw}' (expected tunnel-only, auto, or direct)")
         })?,
         None => match str_from_map(&rpc_cfg, "connect_mode") {
-            Some(raw) => taskflow_proto::AgentConnectMode::parse(&raw).ok_or_else(|| {
-                format!("invalid [modules.agent-rpc] connect_mode '{raw}'")
-            })?,
+            Some(raw) => taskflow_proto::AgentConnectMode::parse(&raw)
+                .ok_or_else(|| format!("invalid [modules.agent-rpc] connect_mode '{raw}'"))?,
             None => taskflow_proto::AgentConnectMode::Auto,
         },
     };

@@ -735,9 +735,7 @@ pub fn run_complete_update_watchdog(args: &[String]) -> Result<(), String> {
     let start_res = start_target(mode, &exe, &dir, &child_args, service_name.as_deref());
     let healthy = if start_res.is_ok() {
         match (&health_url, &health_url_file) {
-            (Some(url), _) if !url.trim().is_empty() => {
-                poll_healthz(url, Duration::from_secs(25))
-            }
+            (Some(url), _) if !url.trim().is_empty() => poll_healthz(url, Duration::from_secs(25)),
             (_, Some(path)) => poll_healthz_from_file(path, Duration::from_secs(25)),
             _ => true,
         }

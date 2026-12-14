@@ -18,7 +18,9 @@ pub mod state_ledger;
 pub mod subsession_lifecycle;
 pub mod update_coordinator;
 
-pub use agent_transport::{AgentHttpResponse, AgentTransport, AgentTransportError, format_reqwest_error};
+pub use agent_transport::{
+    AgentHttpResponse, AgentTransport, AgentTransportError, format_reqwest_error,
+};
 pub use agent_tunnel::{AgentTunnelFactory, AgentTunnelHub, TunnelInfo};
 pub use auto_scheduler::AutoSchedulerFactory;
 pub use builtin_git::{BuiltinGitConfig, BuiltinGitFactory, BuiltinGitService};

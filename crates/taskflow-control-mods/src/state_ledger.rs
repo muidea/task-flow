@@ -22,10 +22,10 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     DraftDispatchMode, DraftStatus, ExecuteWorkspaceItemRequest, GitRepoSource,
-    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
-    TaskItemAction, TaskItemStatus, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec,
-    WorkspaceStatus, is_tunnel_endpoint,
+    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus,
+    TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
+    is_tunnel_endpoint,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -630,7 +630,8 @@ impl SerialHandler for StateLedgerHandler {
                                     {
                                         let _ = prev_cancel.send(true);
                                     }
-                                    let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
+                                    let action_path =
+                                        format!("/agent/v1/workspaces/{ws_id}/action");
                                     match self
                                         .transport
                                         .post_json(node_id, &ep, &action_path, &rpc_req, None)
@@ -707,9 +708,8 @@ impl SerialHandler for StateLedgerHandler {
                                         Ok(resp) => {
                                             let st = resp.status();
                                             let body = resp.text().await.unwrap_or_default();
-                                            let err_msg = format!(
-                                                "{ep}{action_path} returned {st}: {body}"
-                                            );
+                                            let err_msg =
+                                                format!("{ep}{action_path} returned {st}: {body}");
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
@@ -935,7 +935,8 @@ impl SerialHandler for StateLedgerHandler {
                                                 Ok(resp) if resp.status().is_success() => None,
                                                 Ok(resp) => {
                                                     let st = resp.status();
-                                                    let body = resp.text().await.unwrap_or_default();
+                                                    let body =
+                                                        resp.text().await.unwrap_or_default();
                                                     Some(format!(
                                                         "{ep}{action_path} returned {st}: {body}"
                                                     ))
@@ -1888,13 +1889,8 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         &node.node.endpoint,
     )
     .await;
-    sync_pending_workspace_resources_if_needed(
-        repo_handle,
-        transport,
-        &ws,
-        &node.node.endpoint,
-    )
-    .await;
+    sync_pending_workspace_resources_if_needed(repo_handle, transport, &ws, &node.node.endpoint)
+        .await;
     let Ok(fresh_ws) = lease.get_workspace(workspace_id).await else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
@@ -2239,11 +2235,7 @@ async fn persist_activate_workspace_response(
         }
     } else if ws.resource_bundle_digest.is_some() {
         if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
-            lease,
-            transport,
-            ws,
-            node_id,
-            ep,
+            lease, transport, ws, node_id, ep,
         )
         .await
         {
@@ -2410,14 +2402,7 @@ async fn reattach_workspace_idle_on_agent(
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
                 persist_activate_workspace_response(
-                    &lease,
-                    transport,
-                    node_id,
-                    &ep,
-                    &ws,
-                    &act_req,
-                    &act_resp,
-                    None,
+                    &lease, transport, node_id, &ep, &ws, &act_req, &act_resp, None,
                 )
                 .await;
             }

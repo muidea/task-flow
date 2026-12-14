@@ -617,9 +617,8 @@ async fn handle_control_frame(
         TunnelFrame::ResetStream { stream_id, .. } => {
             abort_and_remove_stream(streams, stream_id).await;
         }
-        TunnelFrame::Hello { .. }
-        | TunnelFrame::HelloAck { .. }
-        | TunnelFrame::RespHead { .. } => {}
+        TunnelFrame::Hello { .. } | TunnelFrame::HelloAck { .. } | TunnelFrame::RespHead { .. } => {
+        }
     }
 }
 
@@ -707,12 +706,7 @@ async fn execute_local_stream(
                 if avail > 0 {
                     let claim = avail.min(want);
                     if send_window
-                        .compare_exchange(
-                            avail,
-                            avail - claim,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
+                        .compare_exchange(avail, avail - claim, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
                         break claim;

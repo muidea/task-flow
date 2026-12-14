@@ -577,7 +577,11 @@ impl HostingProxyService {
         }
 
         let path = format!("/agent/v1/workspaces/{workspace_id}/input");
-        let resp = match self.transport.post_json(node_id, ep, &path, &cmd, None).await {
+        let resp = match self
+            .transport
+            .post_json(node_id, ep, &path, &cmd, None)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 if let Some(ref pi) = restored_interaction {

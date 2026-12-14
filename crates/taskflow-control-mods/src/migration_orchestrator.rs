@@ -457,11 +457,8 @@ async fn resolve_git_access(
                 let eff_adv = transport
                     .resolve_control_base_for_node(config.control_advertise_url.as_deref(), node_id)
                     .await;
-                let url = gl.resolve_git_repo_url(
-                    &ws.workspace_id,
-                    eff_adv.as_deref(),
-                    agent_endpoint,
-                );
+                let url =
+                    gl.resolve_git_repo_url(&ws.workspace_id, eff_adv.as_deref(), agent_endpoint);
                 let tok = gl
                     .issue_scoped_token(&ws.workspace_id, node_id, epoch, None)
                     .await;
@@ -1562,11 +1559,7 @@ async fn activate_on_target(
                 }
             } else if ws_after.resource_bundle_digest.is_some() {
                 if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
-                    &lease,
-                    transport,
-                    ws_after,
-                    target_id,
-                    ep,
+                    &lease, transport, ws_after, target_id, ep,
                 )
                 .await
                 {
@@ -1793,7 +1786,11 @@ async fn agent_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwne
     let res = transport
         .post_json(node_id, endpoint, path, body, Some(timeout))
         .await
-        .map_err(|e| TaskFlowError::GitSyncFailed(format!("agent request {path} on node {node_id} failed: {e}")))?;
+        .map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!(
+                "agent request {path} on node {node_id} failed: {e}"
+            ))
+        })?;
     let status = res.status();
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();

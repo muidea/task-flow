@@ -113,8 +113,10 @@ enum CtrlOutMsg {
     Close(String),
 }
 
+type RespHeadResult = Result<(StatusCode, HeaderMap, bool), String>;
+
 struct StreamEntry {
-    head_tx: Option<oneshot::Sender<Result<(StatusCode, HeaderMap, bool), String>>>,
+    head_tx: Option<oneshot::Sender<RespHeadResult>>,
     body_tx: Option<mpsc::UnboundedSender<Result<Bytes, std::io::Error>>>,
     buffered_bytes: Arc<AtomicUsize>,
     max_buffered_bytes: usize,
@@ -617,12 +619,7 @@ impl AgentTunnelHub {
         }
     }
 
-    pub async fn accept_websocket(
-        self,
-        ws: WebSocket,
-        node_id: String,
-        host_hint: Option<String>,
-    ) {
+    pub async fn accept_websocket(self, ws: WebSocket, node_id: String, host_hint: Option<String>) {
         if self.inner.shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -1015,7 +1012,10 @@ mod tests {
 
         let _ = ws1.close(None).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let info = hub.tunnel_info("node-1").await.expect("ws2 must stay registered");
+        let info = hub
+            .tunnel_info("node-1")
+            .await
+            .expect("ws2 must stay registered");
         assert_eq!(info.session_id, sid2);
 
         // Echo a streaming response on ws2

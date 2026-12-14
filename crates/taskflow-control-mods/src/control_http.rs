@@ -876,10 +876,7 @@ fn build_router(state: HttpState) -> Router {
             "/internal/v1/nodes/{node_id}/heartbeat",
             post(post_heartbeat),
         )
-        .route(
-            "/internal/v1/nodes/{node_id}/tunnel",
-            get(ws_agent_tunnel),
-        )
+        .route("/internal/v1/nodes/{node_id}/tunnel", get(ws_agent_tunnel))
         .route(
             "/internal/v1/workspaces/{ws_id}/recovery-context",
             get(get_recovery_context),
@@ -1020,9 +1017,10 @@ async fn ws_agent_tunnel(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(node_id): Path<String>,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Result<Response, AppHttpError> {
     check_cluster_auth(&s, &headers)?;
+    let ws = ws.map_err(|e| TaskFlowError::InvalidRequest(e.to_string()))?;
     let hub = s
         .transport
         .hub_handle()
@@ -8328,8 +8326,7 @@ async fn post_normalize_workspace_data_repo_branch(
         && let Ok(node) = lease.get_node(nid).await
         && node.node.admin_status != NodeAdminStatus::Offline
         && node.node.health_status == NodeHealthStatus::Healthy
-        && (!is_tunnel_endpoint(&node.node.endpoint)
-            || s.transport.is_tunnel_connected(nid).await)
+        && (!is_tunnel_endpoint(&node.node.endpoint) || s.transport.is_tunnel_connected(nid).await)
     {
         let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
             &lease,
@@ -9811,11 +9808,8 @@ async fn get_recovery_context(
         GitRepoSource::BuiltinManaged { base_ref } => {
             if let Ok(gl) = s.git_handle.acquire() {
                 let _ = gl.ensure_repo(&ws.workspace_id).await;
-                let url = gl.resolve_git_repo_url(
-                    &ws.workspace_id,
-                    effective_adv.as_deref(),
-                    &agent_ep,
-                );
+                let url =
+                    gl.resolve_git_repo_url(&ws.workspace_id, effective_adv.as_deref(), &agent_ep);
                 let tok = if is_assigned_requester {
                     let token_node = q
                         .node_id
