@@ -18,10 +18,12 @@ use std::{
 };
 use taskflow_agent_mods::{
     AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
+    agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop},
 };
 use taskflow_control_mods::{
-    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
-    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
 };
 use taskflow_proto::{
     CreateCredentialRequest, CreateDraftIngestTokenRequest, CreateDraftIngestTokenResponse,
@@ -30,11 +32,13 @@ use taskflow_proto::{
     DraftDomain, DraftEntry, DraftKind, DraftTriageMode, DraftTriageSettings, GitRepoSource,
     IngestAttachmentPayload, IngestDraftRequest, IngestDraftResponse, InteractionTimeoutPolicy,
     MergeDraftsRequest, MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MigrationPhase,
-    ResourceCredentialSlot, SharedResourceSpec, TaskPriority, UpdateDraftTriageSettingsRequest,
-    WorkerNodeView, WorkspaceDetailResponse, WorkspaceRetentionPolicy, WorkspaceStatus,
+    NodeAdminStatus, NodeHealthStatus, ResourceCredentialSlot, SharedResourceSpec, TaskPriority,
+    UpdateDraftTriageSettingsRequest, WorkerNodeView, WorkspaceDetailResponse,
+    WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 fn toml_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -104,6 +108,9 @@ repos_dir = "{}"
 keep_recent_epochs = 2
 default_token_ttl_secs = 3600
 
+[initiators.agent-tunnel]
+enabled = true
+
 [modules.node-registry]
 enabled = true
 [modules.node-registry.config]
@@ -169,6 +176,8 @@ grace_period_secs = 15
         .unwrap()
         .register_initiator(BuiltinGitFactory)
         .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
         .register_module(NodeRegistryFactory)
         .unwrap()
         .register_module(StateLedgerFactory)
@@ -208,14 +217,9 @@ async fn start_agent(
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
-    for attempt in 0..8 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let endpoint = format!("http://127.0.0.1:{port}");
-
-        let toml_text = format!(
-            r#"
+    let endpoint = format!("tunnel://{node_id}");
+    let toml_text = format!(
+        r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -252,7 +256,9 @@ workspace_root = "{}"
 [modules.agent-rpc]
 enabled = true
 [modules.agent-rpc.config]
-listen_addr = "127.0.0.1:{port}"
+listen_addr = "127.0.0.1:0"
+control_url = "{control_url}"
+node_id = "{node_id}"
 {cls_line}
 
 [messaging]
@@ -263,47 +269,33 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 10
 "#,
-            toml_path(workspace_root),
-            toml_path(scratch_root),
-            toml_path(workspace_root),
-        );
+        toml_path(workspace_root),
+        toml_path(scratch_root),
+        toml_path(workspace_root),
+    );
 
-        let comp = CompositionConfig::parse(&toml_text).unwrap();
-        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-        builder
-            .register_initiator(GitWorkspaceFactory)
-            .unwrap()
-            .register_module(SessionSupervisorFactory)
-            .unwrap()
-            .register_module(HeartbeatReporterFactory)
-            .unwrap()
-            .register_module(AgentRpcFactory::default())
-            .unwrap();
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(AgentRpcFactory::default())
+        .unwrap();
 
-        match builder
-            .selection(comp.selection().unwrap())
-            .resolve_dependencies(DependencyResolution::RequireSelected)
-            .task_limits(512, 128)
-            .build()
-            .unwrap()
-            .start()
-            .await
-        {
-            Ok(handle) => return (handle, endpoint),
-            Err(err) => {
-                let msg = format!("{err:?}");
-                let is_addr_in_use = msg.contains("Address already in use")
-                    || msg.contains("os error 98")
-                    || msg.contains("os error 10048")
-                    || msg.contains("Only one usage of each socket address");
-                if is_addr_in_use && attempt + 1 < 8 {
-                    continue;
-                }
-                panic!("start_agent({node_id}) failed on attempt {attempt}: {err:?}");
-            }
-        }
-    }
-    unreachable!("start_agent retry loop exhausted")
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap_or_else(|err| panic!("start_agent({node_id}) failed: {err:?}"));
+    (handle, endpoint)
 }
 
 async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_id: &str) {
@@ -314,13 +306,88 @@ async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_i
             .send()
             .await
             && let Ok(nodes) = resp.json::<Vec<WorkerNodeView>>().await
-            && nodes.iter().any(|n| n.node.node_id == node_id)
+            && nodes.iter().any(|n| {
+                n.node.node_id == node_id
+                    && n.node.admin_status == NodeAdminStatus::Online
+                    && n.node.health_status == NodeHealthStatus::Healthy
+                    && n.tunnel_connected
+            })
         {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("node {node_id} did not register in time");
+    panic!("node {node_id} did not register and connect tunnel in time");
+}
+
+struct MockTunnelGuard {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MockTunnelGuard {
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+}
+
+impl Drop for MockTunnelGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn spawn_mock_agent_tunnel_loop(
+    ctrl_url: &str,
+    node_id: &str,
+    cluster_token: &str,
+    router: Router,
+) -> MockTunnelGuard {
+    let cancel = CancellationToken::new();
+    let cfg = AgentTunnelClientConfig {
+        control_url: ctrl_url.to_string(),
+        node_id: node_id.to_string(),
+        cluster_token: cluster_token.to_string(),
+        agent_version: "0.2.0-test".to_string(),
+    };
+    let cancel_child = cancel.clone();
+    let task = tokio::spawn(async move {
+        run_tunnel_client_loop(cfg, router, cancel_child).await;
+    });
+    MockTunnelGuard {
+        cancel,
+        task: Some(task),
+    }
+}
+
+async fn wait_for_tunnel_connected(
+    client: &reqwest::Client,
+    ctrl: &str,
+    token: &str,
+    node_id: &str,
+) {
+    for _ in 0..100 {
+        if let Ok(resp) = client
+            .get(format!("{ctrl}/api/v1/nodes"))
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(nodes) = resp.json::<Vec<WorkerNodeView>>().await
+            && nodes
+                .iter()
+                .any(|n| n.node.node_id == node_id && n.tunnel_connected)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("mock node {node_id} did not connect reverse tunnel in time");
 }
 
 async fn wait_migration_succeeded(
@@ -6347,11 +6414,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             }),
         );
 
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    let mock_server_h = tokio::spawn(async move {
-        let _ = axum::serve(mock_listener, mock_router).await;
-    });
+    let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, "node-mock-rpc", cls, mock_router);
 
     client
         .post(format!("{ctrl_url}/internal/v1/nodes"))
@@ -6359,7 +6422,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&CreateNodeRequest {
             node_id: Some("node-mock-rpc".into()),
             name: "node-mock-rpc".into(),
-            endpoint: format!("http://{mock_addr}"),
+            endpoint: "tunnel://node-mock-rpc".into(),
             zone: "AZ-Mock".into(),
             capability_tags: vec!["acp:mock-acp".into(), "acp:agy".into()],
             max_slots: 4,
@@ -6553,7 +6616,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     mock_hb_stop.store(true, Ordering::Relaxed);
     let _ = mock_hb_h.await;
-    mock_server_h.abort();
+    mock_tunnel.shutdown().await;
 
     // ------------------------------------------------------------------
     // Scenario B: Busy target preflight rejects ACP_TURN with 409 BEFORE
@@ -11887,11 +11950,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
                 },
             ),
         );
-    let agent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let agent_addr = agent_listener.local_addr().unwrap();
-    let agent_srv = tokio::spawn(async move {
-        let _ = axum::serve(agent_listener, mock_agent).await;
-    });
+    let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, "mock-node-mv", cls, mock_agent);
 
     client
         .post(format!("{ctrl_url}/internal/v1/nodes"))
@@ -11899,7 +11958,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         .json(&CreateNodeRequest {
             node_id: Some("mock-node-mv".into()),
             name: "Mock MV Node".into(),
-            endpoint: format!("http://{agent_addr}"),
+            endpoint: "tunnel://mock-node-mv".into(),
             zone: "local".into(),
             capability_tags: vec![],
             max_slots: 2,
@@ -11912,6 +11971,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
         .unwrap()
         .error_for_status()
         .unwrap();
+    wait_for_tunnel_connected(&client, &ctrl_url, adm, "mock-node-mv").await;
 
     let ws_mv: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
@@ -12106,7 +12166,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
 
-    agent_srv.abort();
+    mock_tunnel.shutdown().await;
     shutdown_app(ctrl_h).await;
 
     // Part B: Real Agent + clean committed $DATA change + LLM_API auto_review receives base_sha & diff_stat_summary!
@@ -13051,11 +13111,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                 },
             ),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let agent_addr = listener.local_addr().unwrap();
-    let agent_srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, mock_agent).await;
-    });
+    let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, "mock-node-ctx", cls, mock_agent);
 
     client
         .post(format!("{ctrl_url}/internal/v1/nodes"))
@@ -13063,7 +13119,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
         .json(&CreateNodeRequest {
             node_id: Some("mock-node-ctx".into()),
             name: "Mock Ctx Node".into(),
-            endpoint: format!("http://{agent_addr}"),
+            endpoint: "tunnel://mock-node-ctx".into(),
             zone: "local".into(),
             capability_tags: vec![],
             max_slots: 2,
@@ -13197,7 +13253,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
 
     mock_hb_stop.store(true, Ordering::Relaxed);
     let _ = mock_hb_h.await;
-    agent_srv.abort();
+    mock_tunnel.shutdown().await;
     shutdown_app(ctrl_h).await;
 }
 

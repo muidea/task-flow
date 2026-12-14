@@ -2,17 +2,24 @@
 
 use futures_util::StreamExt;
 use modorch::{
-    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions, ShutdownReceipt,
-    config::CompositionConfig,
+    ApplicationBuilder, ApplicationHandle, ComponentConfig, ComponentDescriptor, ComponentRef,
+    DependencyResolution, ExecutionPolicy, FailurePolicy, FrameworkResult, HandlerRegistration,
+    Lifecycle, Module, ModuleFactory, ServiceHandle, SetupContext, ShutdownContext,
+    ShutdownOptions, ShutdownReceipt, config::CompositionConfig, prelude::async_trait,
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use taskflow_agent_mods::{
     AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
 };
 use taskflow_control_mods::{
-    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
-    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
+    AgentTunnelFactory, AgentTunnelHub, AutoSchedulerFactory, BuiltinGitFactory,
+    ControlHttpFactory, HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory,
+    RuntimeHealthSlot, StateLedgerFactory,
 };
 use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, ContextInspectorResponse, CreateTaskItemRequest,
@@ -44,6 +51,99 @@ fn no_proxy_client() -> reqwest::Client {
         .unwrap()
 }
 
+struct TunnelSpyFactory(Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>);
+
+fn tunnel_spy_descriptor() -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::module("tunnel-spy"));
+    desc.requires = vec![ComponentRef::initiator("agent-tunnel")];
+    desc.execution = ExecutionPolicy::Concurrent {
+        max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
+    };
+    desc.failure = FailurePolicy::FailFast;
+    desc
+}
+
+impl ModuleFactory for TunnelSpyFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        tunnel_spy_descriptor()
+    }
+
+    fn validate_config(&self, _config: &ComponentConfig) -> FrameworkResult<()> {
+        Ok(())
+    }
+
+    fn create(&self, _config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        Ok(Box::new(TunnelSpyModule {
+            slot: self.0.clone(),
+        }))
+    }
+}
+
+struct TunnelSpyModule {
+    slot: Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
+}
+
+#[async_trait]
+impl Lifecycle for TunnelSpyModule {
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        let hub = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
+        let _ = self.slot.set(hub);
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        Ok(())
+    }
+}
+
+impl Module for TunnelSpyModule {
+    fn descriptor(&self) -> ComponentDescriptor {
+        tunnel_spy_descriptor()
+    }
+
+    fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+        Ok(None)
+    }
+}
+
+async fn tunnel_send_agent(
+    hub_slot: &OnceLock<ServiceHandle<AgentTunnelHub>>,
+    node_id: &str,
+    method: &str,
+    path: &str,
+    cluster_token: Option<&str>,
+    json_body: Option<Value>,
+) -> (axum::http::StatusCode, Vec<u8>) {
+    let hub = {
+        let lease = hub_slot.get().unwrap().acquire().unwrap();
+        (*lease).clone()
+    };
+    let sess = hub.get_session(node_id).await.unwrap();
+    let mut headers = Vec::new();
+    if let Some(tok) = cluster_token {
+        headers.push(("x-taskflow-cluster-token".to_string(), tok.to_string()));
+    }
+    let body = if let Some(val) = json_body {
+        headers.push(("content-type".to_string(), "application/json".to_string()));
+        axum::body::Bytes::from(serde_json::to_vec(&val).unwrap())
+    } else {
+        axum::body::Bytes::new()
+    };
+    let resp = sess
+        .send_request(method, path, headers, body, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    if let Some(mut stream) = resp.body {
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+    }
+    (resp.status, out)
+}
+
 async fn start_control(
     root: &Path,
     admin_token: Option<&str>,
@@ -52,12 +152,39 @@ async fn start_control(
     start_control_on_addr(root, admin_token, cluster_token, "127.0.0.1:0").await
 }
 
+async fn start_control_with_hub(
+    root: &Path,
+    admin_token: Option<&str>,
+    cluster_token: Option<&str>,
+) -> (
+    ApplicationHandle,
+    String,
+    Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
+) {
+    start_control_on_addr_with_hub(root, admin_token, cluster_token, "127.0.0.1:0").await
+}
+
 async fn start_control_on_addr(
     root: &Path,
     admin_token: Option<&str>,
     cluster_token: Option<&str>,
     listen_addr: &str,
 ) -> (ApplicationHandle, String) {
+    let (handle, url, _hub) =
+        start_control_on_addr_with_hub(root, admin_token, cluster_token, listen_addr).await;
+    (handle, url)
+}
+
+async fn start_control_on_addr_with_hub(
+    root: &Path,
+    admin_token: Option<&str>,
+    cluster_token: Option<&str>,
+    listen_addr: &str,
+) -> (
+    ApplicationHandle,
+    String,
+    Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
+) {
     let db_path = root.join("control.db");
     let git_dir = root.join("git-repos");
     let upd_cache = root.join("updates/cache");
@@ -91,6 +218,12 @@ enabled = true
 repos_dir = "{}"
 keep_recent_epochs = 2
 default_token_ttl_secs = 3600
+
+[initiators.agent-tunnel]
+enabled = true
+
+[modules.tunnel-spy]
+enabled = true
 
 [modules.node-registry]
 enabled = true
@@ -149,12 +282,17 @@ grace_period_secs = 15
     let runtime_health = RuntimeHealthSlot::new("taskflow-control-e2e");
     let http_factory = ControlHttpFactory::new(runtime_health.clone());
     let bound = http_factory.bound_addr.clone();
+    let tunnel_slot = Arc::new(OnceLock::new());
 
     let mut builder = ApplicationBuilder::new("taskflow-control-e2e");
     builder
         .register_initiator(StorageFactory)
         .unwrap()
         .register_initiator(BuiltinGitFactory)
+        .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
+        .register_module(TunnelSpyFactory(tunnel_slot.clone()))
         .unwrap()
         .register_module(NodeRegistryFactory)
         .unwrap()
@@ -180,7 +318,7 @@ grace_period_secs = 15
         .unwrap();
     runtime_health.attach(handle.clone());
     let addr = bound.lock().unwrap().unwrap();
-    (handle, format!("http://{addr}"))
+    (handle, format!("http://{addr}"), tunnel_slot)
 }
 
 async fn start_agent(
@@ -239,14 +377,9 @@ async fn start_agent_with_options(
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
-    for attempt in 0..8 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let endpoint = format!("http://127.0.0.1:{port}");
-
-        let toml_text = format!(
-            r#"
+    let endpoint = format!("tunnel://{node_id}");
+    let toml_text = format!(
+        r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -285,7 +418,9 @@ workspace_root = "{}"
 [modules.agent-rpc]
 enabled = true
 [modules.agent-rpc.config]
-listen_addr = "127.0.0.1:{port}"
+listen_addr = "127.0.0.1:0"
+control_url = "{control_url}"
+node_id = "{node_id}"
 {cls_line}
 
 [messaging]
@@ -296,53 +431,37 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 15
 "#,
-            toml_path(workspace_root),
-            toml_path(scratch_root),
-            toml_path(workspace_root),
-        );
+        toml_path(workspace_root),
+        toml_path(scratch_root),
+        toml_path(workspace_root),
+    );
 
-        let comp = CompositionConfig::parse(&toml_text).unwrap();
-        let rpc_factory = AgentRpcFactory::default();
-        let bound = rpc_factory.bound_addr.clone();
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let rpc_factory = AgentRpcFactory::default();
+    let bound = rpc_factory.bound_addr.clone();
 
-        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-        builder
-            .register_initiator(GitWorkspaceFactory)
-            .unwrap()
-            .register_module(SessionSupervisorFactory)
-            .unwrap()
-            .register_module(HeartbeatReporterFactory)
-            .unwrap()
-            .register_module(rpc_factory)
-            .unwrap();
+    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(rpc_factory)
+        .unwrap();
 
-        match builder
-            .selection(comp.selection().unwrap())
-            .resolve_dependencies(DependencyResolution::RequireSelected)
-            .task_limits(256, 64)
-            .build()
-            .unwrap()
-            .start()
-            .await
-        {
-            Ok(handle) => {
-                let addr = bound.lock().unwrap().unwrap();
-                return (handle, format!("http://{addr}"));
-            }
-            Err(err) => {
-                let msg = format!("{err:?}");
-                let is_addr_in_use = msg.contains("Address already in use")
-                    || msg.contains("os error 98")
-                    || msg.contains("os error 10048")
-                    || msg.contains("Only one usage of each socket address");
-                if is_addr_in_use && attempt + 1 < 8 {
-                    continue;
-                }
-                panic!("start_agent_with_options({node_id}) failed on attempt {attempt}: {err:?}");
-            }
-        }
-    }
-    unreachable!("start_agent_with_options retry loop exhausted")
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(256, 64)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap_or_else(|err| panic!("start_agent_with_options({node_id}) failed: {err:?}"));
+    let addr = bound.lock().unwrap().unwrap();
+    (handle, format!("http://{addr}"))
 }
 
 async fn wait_nodes_healthy(
@@ -351,7 +470,7 @@ async fn wait_nodes_healthy(
     bearer: Option<&str>,
     expected_ids: &[&str],
 ) {
-    for _ in 0..50 {
+    for _ in 0..100 {
         let mut req = client.get(format!("{control_url}/api/v1/nodes"));
         if let Some(tok) = bearer {
             req = req.bearer_auth(tok);
@@ -364,6 +483,7 @@ async fn wait_nodes_healthy(
                             n.node.node_id == *id
                                 && n.node.admin_status == NodeAdminStatus::Online
                                 && n.node.health_status == NodeHealthStatus::Healthy
+                                && n.tunnel_connected
                         })
                     });
                     if all_ready {
@@ -374,7 +494,7 @@ async fn wait_nodes_healthy(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    panic!("nodes {expected_ids:?} did not become ONLINE/HEALTHY in time");
+    panic!("nodes {expected_ids:?} did not become ONLINE/HEALTHY with tunnel connected in time");
 }
 
 async fn wait_migration_succeeded(
@@ -1198,8 +1318,8 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
     let admin_tok = "adm-secret-token";
     let cluster_tok = "cls-secret-token";
 
-    let (ctrl_handle, ctrl_url) =
-        start_control(&ctrl_dir, Some(admin_tok), Some(cluster_tok)).await;
+    let (ctrl_handle, ctrl_url, hub_slot) =
+        start_control_with_hub(&ctrl_dir, Some(admin_tok), Some(cluster_tok)).await;
     let (agent_a, url_a) =
         start_agent("node-a", &ws_a, &scratch_a, &ctrl_url, Some(cluster_tok)).await;
     let (agent_b, _url_b) =
@@ -1241,12 +1361,34 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
     );
     assert_eq!(
         client
+            .get(format!("{url_a}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
             .get(format!("{url_a}/agent/v1/workspaces/WS-NONEXIST/runtime"))
             .send()
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::UNAUTHORIZED
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        tunnel_send_agent(
+            &hub_slot,
+            "node-a",
+            "GET",
+            "/agent/v1/workspaces/WS-NONEXIST/runtime",
+            None,
+            None,
+        )
+        .await
+        .0,
+        axum::http::StatusCode::UNAUTHORIZED
     );
 
     // 2) Create & dispatch long-running cross-platform Workspace to node-a.
@@ -2685,8 +2827,9 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
     let client = no_proxy_client();
     let admin_tok = "e2e-admin-tok";
 
-    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, Some(admin_tok), None).await;
-    let (agent_a, url_a) = start_agent("node-a", &ws_a, &scratch_a, &ctrl_url, None).await;
+    let (ctrl_handle, ctrl_url, hub_slot) =
+        start_control_with_hub(&ctrl_dir, Some(admin_tok), None).await;
+    let (agent_a, _url_a) = start_agent("node-a", &ws_a, &scratch_a, &ctrl_url, None).await;
     let (agent_b, _url_b) = start_agent("node-b", &ws_b, &scratch_b, &ctrl_url, None).await;
     wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a", "node-b"]).await;
 
@@ -3206,16 +3349,11 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
 
     // Wait until heartbeat fencing removes ws_resume from node-a memory (runtime returns 404).
     let mut fenced_off_agent = false;
+    let runtime_path = format!("/agent/v1/workspaces/{}/runtime", ws_resume.workspace_id);
     for _ in 0..50 {
-        let rt_probe = client
-            .get(format!(
-                "{url_a}/agent/v1/workspaces/{}/runtime",
-                ws_resume.workspace_id
-            ))
-            .send()
-            .await
-            .unwrap();
-        if rt_probe.status() == reqwest::StatusCode::NOT_FOUND {
+        let (rt_status, _) =
+            tunnel_send_agent(&hub_slot, "node-a", "GET", &runtime_path, None, None).await;
+        if rt_status == axum::http::StatusCode::NOT_FOUND {
             fenced_off_agent = true;
             break;
         }
@@ -4383,6 +4521,100 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
 
+    let mut tunnel_dropped = false;
+    for _ in 0..50 {
+        if let Ok(resp) = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(nodes) = resp.json::<Vec<WorkerNodeView>>().await
+            && nodes
+                .iter()
+                .any(|n| n.node.node_id == "node-a" && !n.tunnel_connected)
+        {
+            tunnel_dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        tunnel_dropped,
+        "node-a reverse tunnel must report disconnected after agent_a shutdown"
+    );
+
+    let offline_turn_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SHOULD_REJECT_OFFLINE_TUNNEL".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-fail-offline-1".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        offline_turn_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "POST /turns when bound node reverse tunnel is offline must fail fast with 400 ERR_NODE_NOT_SCHEDULABLE"
+    );
+    let offline_body = offline_turn_resp.text().await.unwrap_or_default();
+    assert!(
+        offline_body.contains("reverse tunnel is offline"),
+        "expected 'reverse tunnel is offline' in body: {offline_body}"
+    );
+    let detail_offline: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_offline.workspace.status, WorkspaceStatus::Paused);
+
+    let mock_cancel = tokio_util::sync::CancellationToken::new();
+    let mock_cancel_child = mock_cancel.clone();
+    let mock_cfg = taskflow_agent_mods::agent_tunnel_client::AgentTunnelClientConfig {
+        control_url: ctrl_url.clone(),
+        node_id: "node-a".into(),
+        cluster_token: String::new(),
+        agent_version: "0.2.0-mock".into(),
+    };
+    let mock_router = axum::Router::new().route(
+        "/agent/v1/workspaces/{ws_id}/action",
+        axum::routing::post(|| async {
+            (
+                axum::http::StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({
+                    "code": "ERR_CONFLICT",
+                    "message": "simulated resume conflict"
+                })),
+            )
+        }),
+    );
+    let mock_tunnel_task = tokio::spawn(async move {
+        taskflow_agent_mods::agent_tunnel_client::run_tunnel_client_loop(
+            mock_cfg,
+            mock_router,
+            mock_cancel_child,
+        )
+        .await;
+    });
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
     let fail_turn_resp = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/turns",
@@ -4427,6 +4659,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .is_some_and(|e| !e.is_empty()),
         "workspace last_error must be populated on failed Resume"
     );
+
+    mock_cancel.cancel();
+    let _ = mock_tunnel_task.await;
 
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
@@ -4517,7 +4752,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     let admin_tok = "warm-e2e-admin";
     let cls_tok = "warm-e2e-cluster";
-    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), Some(cls_tok)).await;
+    let (ctrl_handle, ctrl_url, hub_slot) =
+        start_control_with_hub(&ctrl_root, Some(admin_tok), Some(cls_tok)).await;
     let (agent_a, _url_a) = start_agent_with_acp(
         "node-a",
         &ws_a,
@@ -4799,7 +5035,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     // 4) Start a new agent_a2 on same directory and verify immediate Scheme B warm reattach without /activate
     //    for both ws1 (IDLE) and ws_blk (BLOCKED).
-    let (agent_a2, url_a2) = start_agent_with_acp(
+    let (agent_a2, _url_a2) = start_agent_with_acp(
         "node-a",
         &ws_a,
         &scratch_a,
@@ -4811,42 +5047,42 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     .await;
     wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
 
-    let rt_resp = client
-        .get(format!(
-            "{url_a2}/agent/v1/workspaces/{}/runtime",
-            ws1.workspace_id
-        ))
-        .header("X-TaskFlow-Cluster-Token", cls_tok)
-        .send()
-        .await
-        .unwrap();
+    let (rt_status, rt_bytes) = tunnel_send_agent(
+        &hub_slot,
+        "node-a",
+        "GET",
+        &format!("/agent/v1/workspaces/{}/runtime", ws1.workspace_id),
+        Some(cls_tok),
+        None,
+    )
+    .await;
     assert_eq!(
-        rt_resp.status(),
-        reqwest::StatusCode::OK,
+        rt_status,
+        axum::http::StatusCode::OK,
         "warm reattach should register ws1 immediately on startup without Control /activate"
     );
-    let snap: HostedWorkspaceSnapshot = rt_resp.json().await.unwrap();
+    let snap: HostedWorkspaceSnapshot = serde_json::from_slice(&rt_bytes).unwrap();
     assert_eq!(snap.workspace_status, WorkspaceStatus::Idle);
     assert!(
         !snap.sessions.is_empty(),
         "warm reattach snapshot should include persisted session summaries"
     );
 
-    let rt_blk_resp = client
-        .get(format!(
-            "{url_a2}/agent/v1/workspaces/{}/runtime",
-            ws_blk.workspace_id
-        ))
-        .header("X-TaskFlow-Cluster-Token", cls_tok)
-        .send()
-        .await
-        .unwrap();
+    let (rt_blk_status, rt_blk_bytes) = tunnel_send_agent(
+        &hub_slot,
+        "node-a",
+        "GET",
+        &format!("/agent/v1/workspaces/{}/runtime", ws_blk.workspace_id),
+        Some(cls_tok),
+        None,
+    )
+    .await;
     assert_eq!(
-        rt_blk_resp.status(),
-        reqwest::StatusCode::OK,
+        rt_blk_status,
+        axum::http::StatusCode::OK,
         "warm reattach should register ws_blk immediately on startup without Control /activate"
     );
-    let snap_blk: HostedWorkspaceSnapshot = rt_blk_resp.json().await.unwrap();
+    let snap_blk: HostedWorkspaceSnapshot = serde_json::from_slice(&rt_blk_bytes).unwrap();
     assert_eq!(snap_blk.workspace_status, WorkspaceStatus::Blocked);
 
     // 4b) Verify Control blocks /turns, workspace Resume, item Resume, and /input with 409 ERR_NODE_BUSY
@@ -5170,34 +5406,36 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(upd_a_busy.busy_task_count, 1);
     assert!(upd_a_busy.block_reason.is_some());
 
-    let upg_busy_resp = client
-        .post(format!("{url_a2}/agent/v1/upgrade"))
-        .header("X-TaskFlow-Cluster-Token", cls_tok)
-        .json(&AgentUpgradeRequest {
-            job_id: "UPD-BUSY-TEST".into(),
-            target_version: "99.0.0".into(),
-            package_url: "http://127.0.0.1:9/pkg".into(),
-            sha256: "00".repeat(32),
-            expected_size_bytes: 0,
-        })
-        .send()
-        .await
-        .unwrap();
-    let upg_busy_status = upg_busy_resp.status();
-    let upg_busy_text = upg_busy_resp.text().await.unwrap();
-    if upg_busy_status != reqwest::StatusCode::CONFLICT {
-        let rt_ws2 = client
-            .get(format!(
-                "{url_a2}/agent/v1/workspaces/{}/runtime",
-                ws2.workspace_id
-            ))
-            .header("X-TaskFlow-Cluster-Token", cls_tok)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+    let (upg_busy_status, upg_busy_bytes) = tunnel_send_agent(
+        &hub_slot,
+        "node-a",
+        "POST",
+        "/agent/v1/upgrade",
+        Some(cls_tok),
+        Some(
+            serde_json::to_value(&AgentUpgradeRequest {
+                job_id: "UPD-BUSY-TEST".into(),
+                target_version: "99.0.0".into(),
+                package_url: "http://127.0.0.1:9/pkg".into(),
+                sha256: "00".repeat(32),
+                expected_size_bytes: 0,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    let upg_busy_text = String::from_utf8_lossy(&upg_busy_bytes).into_owned();
+    if upg_busy_status != axum::http::StatusCode::CONFLICT {
+        let (_, rt_ws2_bytes) = tunnel_send_agent(
+            &hub_slot,
+            "node-a",
+            "GET",
+            &format!("/agent/v1/workspaces/{}/runtime", ws2.workspace_id),
+            Some(cls_tok),
+            None,
+        )
+        .await;
+        let rt_ws2 = String::from_utf8_lossy(&rt_ws2_bytes).into_owned();
         let ctrl_ws2 = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
             .bearer_auth(admin_tok)
@@ -5271,7 +5509,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         String::from_utf8_lossy(&commit_out.stderr)
     );
 
-    let (agent_a3, url_a3) = start_agent_with_acp(
+    let (agent_a3, _url_a3) = start_agent_with_acp(
         "node-a",
         &ws_a,
         &scratch_a,
@@ -5296,18 +5534,18 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         "runtime_state.json must be removed after HEAD mismatch discard"
     );
 
-    let rt_after_mismatch = client
-        .get(format!(
-            "{url_a3}/agent/v1/workspaces/{}/runtime",
-            ws1.workspace_id
-        ))
-        .header("X-TaskFlow-Cluster-Token", cls_tok)
-        .send()
-        .await
-        .unwrap();
+    let (rt_after_mismatch_status, _) = tunnel_send_agent(
+        &hub_slot,
+        "node-a",
+        "GET",
+        &format!("/agent/v1/workspaces/{}/runtime", ws1.workspace_id),
+        Some(cls_tok),
+        None,
+    )
+    .await;
     assert_eq!(
-        rt_after_mismatch.status(),
-        reqwest::StatusCode::NOT_FOUND,
+        rt_after_mismatch_status,
+        axum::http::StatusCode::NOT_FOUND,
         "HEAD mismatch must discard warm reattach and fall back to Scheme A lazy reactivation"
     );
 
@@ -5410,7 +5648,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         String::from_utf8_lossy(&commit_out2.stderr)
     );
 
-    let (agent_a4, url_a4) = start_agent_with_acp(
+    let (agent_a4, _url_a4) = start_agent_with_acp(
         "node-a",
         &ws_a,
         &scratch_a,
@@ -5435,18 +5673,18 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         "runtime_state.json must be removed after second HEAD mismatch discard"
     );
 
-    let rt_before_stream = client
-        .get(format!(
-            "{url_a4}/agent/v1/workspaces/{}/runtime",
-            ws1.workspace_id
-        ))
-        .header("X-TaskFlow-Cluster-Token", cls_tok)
-        .send()
-        .await
-        .unwrap();
+    let (rt_before_stream_status, _) = tunnel_send_agent(
+        &hub_slot,
+        "node-a",
+        "GET",
+        &format!("/agent/v1/workspaces/{}/runtime", ws1.workspace_id),
+        Some(cls_tok),
+        None,
+    )
+    .await;
     assert_eq!(
-        rt_before_stream.status(),
-        reqwest::StatusCode::NOT_FOUND,
+        rt_before_stream_status,
+        axum::http::StatusCode::NOT_FOUND,
         "ws1 should not be hosted on agent_a4 before opening SSE stream"
     );
 
@@ -5475,18 +5713,18 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     );
     drop(stream_resp);
 
-    let rt_after_stream = client
-        .get(format!(
-            "{url_a4}/agent/v1/workspaces/{}/runtime",
-            ws1.workspace_id
-        ))
-        .header("X-TaskFlow-Cluster-Token", cls_tok)
-        .send()
-        .await
-        .unwrap();
+    let (rt_after_stream_status, _) = tunnel_send_agent(
+        &hub_slot,
+        "node-a",
+        "GET",
+        &format!("/agent/v1/workspaces/{}/runtime", ws1.workspace_id),
+        Some(cls_tok),
+        None,
+    )
+    .await;
     assert_eq!(
-        rt_after_stream.status(),
-        reqwest::StatusCode::OK,
+        rt_after_stream_status,
+        axum::http::StatusCode::OK,
         "ws1 must be hosted on agent_a4 immediately after lazy stream reattach"
     );
     assert!(

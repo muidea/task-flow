@@ -1375,26 +1375,14 @@
         <!-- Tab A: Auto Install & Zero-Config CLI -->
         <div id="onboard-auto-panel" class="space-y-3">
           <div class="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 leading-relaxed">
-            默认采用 <strong>Outbound 反向隧道</strong>（<code class="font-mono">tunnel-only</code>，零入站监听端口，适合 NAT / WSL2 / 防火墙内节点）；Agent 启动后主动连接 Control 并自愈重注册。
+            采用 <strong>Outbound 反向隧道</strong>（零入站监听端口，适合 NAT / WSL2 / 防火墙内节点）；Agent 启动后主动连接 Control 并自愈重注册。
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
+            <div class="sm:col-span-2">
               <label class="block font-medium mb-1">Control 服务地址</label>
               <input id="ob-control-url" type="text" placeholder="http://192.168.10.10:19080" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
               <div id="ob-localhost-hint" class="hidden text-[11px] text-amber-700 mt-1">提示：当前为本机回环地址；若在其他机器接入节点，请替换为控制机局域网 IP。</div>
-            </div>
-            <div>
-              <label class="block font-medium mb-1">连接模式</label>
-              <select id="ob-connect-mode" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
-                <option value="tunnel-only" selected>反向隧道（推荐，零入站端口，适合 NAT / WSL2）</option>
-                <option value="auto">混合模式（优先反向隧道，保留直连端口）</option>
-                <option value="direct">仅直连（旧模式，Control 主动访问 Agent 端口）</option>
-              </select>
-            </div>
-            <div id="ob-port-group" class="hidden">
-              <label class="block font-medium mb-1">Agent 监听端口</label>
-              <input id="ob-port" type="number" min="1" max="65535" value="8081" disabled class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
             </div>
             <div>
               <label class="block font-medium mb-1">节点 ID（可选，留空自动按主机名生成）</label>
@@ -1445,7 +1433,7 @@
           </div>
 
           <div id="ob-wsl-hint" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
-            <strong>WSL2 提示</strong>：反向隧道模式下无需占用宿主机或 WSL 入站端口（自动生成 <code class="font-mono">-wsl-&lt;hash&gt;</code> 节点 ID）；直连或混合模式下自动探测端口冲突，未开启 systemd 时自动降级后台启动；Control 地址优先填写 Windows 宿主机局域网 IP。
+            <strong>WSL2 提示</strong>：Outbound 反向隧道模式下无需占用宿主机或 WSL 对外入站端口（自动生成 <code class="font-mono">-wsl-&lt;hash&gt;</code> 节点 ID），未开启 systemd 时自动降级后台启动；Control 地址优先填写 Windows 宿主机局域网 IP。
           </div>
 
           <pre id="ob-cmd-preview" class="bg-slate-900 text-slate-100 p-3.5 rounded-xl font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all"></pre>
@@ -1514,7 +1502,7 @@
           </div>
           <div>
             <label class="block font-medium mb-1">节点服务地址 *</label>
-            <input name="endpoint" required placeholder="http://127.0.0.1:8082" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            <input name="endpoint" required placeholder="tunnel://node-02" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
           </div>
           <div class="grid grid-cols-2 gap-3">
             <div>

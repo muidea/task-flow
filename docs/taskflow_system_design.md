@@ -87,7 +87,7 @@
 | `git-workspace` | `Module` | 无上游依赖 | `Dynamic { max_lanes: 128, idle_timeout: 300s }` / `Restart` | 按 `LaneKey(task_id)` 串行管理本地工作目录 `/var/lib/taskflow/workspaces/{task_id}` 的 `git fetch`、`commit & push`、`checkout` 及 `TaskScheduler` 延迟 GC 定时任务 |
 | `session-supervisor` | `Module` | `requires: ["git-workspace"]` | `Dynamic { max_lanes: 128, idle_timeout: 600s }` / `StopDependents` | 监管长会话子进程/容器生命周期；**深度利用 `Lifecycle::quiesce` 钩子**：节点停机维护时自动向所有托管会话发送检查点信号，完成 `.taskflow/state.json` 刷盘与最终帧 `git push` 后再进入 `teardown` |
 | `heartbeat-reporter` | `Initiator` | `requires: ["session-supervisor"]` | `Serial` / `Restart` | 在 `activate_ingress` 注册周期定时任务采集 `sysinfo` 指标与运行实例令牌上报控制面；收到 `fencing_kill_list` 时通过 `EventHub` 通知 `session-supervisor` 立即强杀过期纪元进程 |
-| `agent-rpc` | `Initiator` | `requires: ["git-workspace", "session-supervisor"]` | `Concurrent { max_in_flight: 64 }` / `FailFast` | 暴露 `/agent/v1/...` 内部指令接口，接收控制面下发的预拉取、停机冻结、新纪元检出激活与目录清理指令 |
+| `agent-rpc` | `Initiator` | `requires: ["git-workspace", "session-supervisor"]` | `Concurrent { max_in_flight: 64 }` / `FailFast` | 经主动出站 WebSocket 反向隧道（`/internal/v1/nodes/{node_id}/tunnel`）暴露全量 `/agent/v1/...` 内部指令接口；本机随机回环端口 `127.0.0.1:0` 仅保留 `GET /healthz` 供原地升级看门狗自检 |
 
 ### 2.4 一致性与防脑裂核心设计原则
 
@@ -283,7 +283,7 @@ impl ModuleFactory for StateLedgerFactory {
 | :--- | :--- | :--- | :--- | :--- |
 | `node_id` | `VARCHAR(32)` | 是 | 无 | 主键（如 `node-01`） |
 | `name` | `VARCHAR(128)` | 是 | 无 | 执行节点可读名称 |
-| `endpoint` | `VARCHAR(128)` | 是 | 无 | `taskflow-agent` 控制通信地址（如 `http://10.16.1.101:8081`） |
+| `endpoint` | `VARCHAR(128)` | 是 | 无 | `taskflow-agent` 通信端点标识（统一为 `tunnel://<node_id>`；测试模拟节点为 `sim://`） |
 | `zone` | `VARCHAR(64)` | 是 | `'AZ-Default'` | 所属机房或可用区标识 |
 | `capability_tags_json` | `TEXT` | 是 | `'[]'` | 节点软硬件标签列表（如 `["GPU", "CUDA-12", "Docker"]`） |
 | `max_slots` | `INTEGER` | 是 | `8` | 最大可分配并发任务槽位数 |

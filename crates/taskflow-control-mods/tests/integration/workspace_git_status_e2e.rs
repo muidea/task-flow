@@ -10,15 +10,16 @@ use taskflow_agent_mods::{
     AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
 };
 use taskflow_control_mods::{
-    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
-    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
 };
 use taskflow_proto::{
     CreateWorkspaceRequest, DataRepoSyncPolicy, GitRemoteSyncState, GitRepoSource, GitStatusSource,
-    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MigrationPhase, ProcessDataStoreConfig,
-    PushDataRepoResponse, PutWorkspaceFileContentRequest, TaskPriority, WorkerNodeView, Workspace,
-    WorkspaceFileScope, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
-    WorkspaceRetentionPolicy,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus,
+    NodeHealthStatus, ProcessDataStoreConfig, PushDataRepoResponse, PutWorkspaceFileContentRequest,
+    TaskPriority, WorkerNodeView, Workspace, WorkspaceFileScope, WorkspaceFileTreeResponse,
+    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -90,6 +91,9 @@ repos_dir = "{}"
 keep_recent_epochs = 2
 default_token_ttl_secs = 3600
 
+[initiators.agent-tunnel]
+enabled = true
+
 [modules.node-registry]
 enabled = true
 [modules.node-registry.config]
@@ -154,6 +158,8 @@ grace_period_secs = 10
         .unwrap()
         .register_initiator(BuiltinGitFactory)
         .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
         .register_module(NodeRegistryFactory)
         .unwrap()
         .register_module(StateLedgerFactory)
@@ -192,14 +198,9 @@ async fn start_agent(
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
-    for attempt in 0..8 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let endpoint = format!("http://127.0.0.1:{port}");
-
-        let toml_text = format!(
-            r#"
+    let endpoint = format!("tunnel://{node_id}");
+    let toml_text = format!(
+        r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -235,7 +236,9 @@ workspace_root = "{}"
 [modules.agent-rpc]
 enabled = true
 [modules.agent-rpc.config]
-listen_addr = "127.0.0.1:{port}"
+listen_addr = "127.0.0.1:0"
+control_url = "{control_url}"
+node_id = "{node_id}"
 {cls_line}
 
 [messaging]
@@ -246,40 +249,33 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 10
 "#,
-            toml_path(workspace_root),
-            toml_path(scratch_root),
-            toml_path(workspace_root),
-        );
+        toml_path(workspace_root),
+        toml_path(scratch_root),
+        toml_path(workspace_root),
+    );
 
-        let comp = CompositionConfig::parse(&toml_text).unwrap();
-        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-        builder
-            .register_initiator(GitWorkspaceFactory)
-            .unwrap()
-            .register_module(SessionSupervisorFactory)
-            .unwrap()
-            .register_module(HeartbeatReporterFactory)
-            .unwrap()
-            .register_module(AgentRpcFactory::default())
-            .unwrap();
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(AgentRpcFactory::default())
+        .unwrap();
 
-        match builder
-            .selection(comp.selection().unwrap())
-            .resolve_dependencies(DependencyResolution::RequireSelected)
-            .task_limits(512, 128)
-            .build()
-            .unwrap()
-            .start()
-            .await
-        {
-            Ok(h) => return (h, endpoint),
-            Err(e) if attempt < 7 => {
-                tracing::warn!(attempt, error = %e, "retrying agent start on ephemeral port");
-            }
-            Err(e) => panic!("failed starting agent {node_id}: {e}"),
-        }
-    }
-    unreachable!()
+    let h = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap_or_else(|e| panic!("failed starting agent {node_id}: {e}"));
+    (h, endpoint)
 }
 
 async fn wait_node_healthy(client: &reqwest::Client, control_url: &str, node_id: &str) {
@@ -289,15 +285,19 @@ async fn wait_node_healthy(client: &reqwest::Client, control_url: &str, node_id:
             .send()
             .await
             && let Ok(nodes) = resp.json::<Vec<WorkerNodeView>>().await
-            && nodes
-                .iter()
-                .any(|n| n.node.node_id == node_id && n.node.last_heartbeat_at.is_some())
+            && nodes.iter().any(|n| {
+                n.node.node_id == node_id
+                    && n.node.admin_status == NodeAdminStatus::Online
+                    && n.node.health_status == NodeHealthStatus::Healthy
+                    && n.tunnel_connected
+                    && n.node.last_heartbeat_at.is_some()
+            })
         {
             return;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    panic!("node {node_id} did not become healthy in time");
+    panic!("node {node_id} did not become healthy with tunnel connected in time");
 }
 
 async fn wait_migration_done(

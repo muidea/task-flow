@@ -11,7 +11,7 @@ use taskflow_proto::{
     GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus, NodeHealthStatus, SharedResourceSpec,
     TaskFlowError, TaskFlowResult, TaskItem, TaskPriority, TestDraftTriageSettingsResponse,
     UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace, WorkspaceListQuery,
-    filter_p2_info_open_items, is_tunnel_endpoint,
+    filter_p2_info_open_items,
 };
 use taskflow_storage::{DraftTriageUpdate, TaskFlowRepo};
 use taskflow_updater::resolve_outbound_proxy;
@@ -2111,7 +2111,7 @@ async fn select_acp_triage_node(
             && n.node.health_status == NodeHealthStatus::Healthy
             && !ep.is_empty()
             && !ep.starts_with("sim://")
-            && (!is_tunnel_endpoint(ep) || transport.is_tunnel_connected(&n.node.node_id).await)
+            && transport.is_tunnel_connected(&n.node.node_id).await
         {
             eligible.push(n.clone());
         }
@@ -2184,7 +2184,6 @@ async fn invoke_acp_agent_triage(
     let resp = transport
         .post_json(
             &node.node.node_id,
-            &node.node.endpoint,
             "/agent/v1/triage/run",
             &body,
             Some(Duration::from_secs(50)),
@@ -2648,7 +2647,6 @@ pub async fn test_triage_settings(
             match transport
                 .post_json(
                     &node.node.node_id,
-                    &node.node.endpoint,
                     "/agent/v1/triage/run",
                     &probe,
                     Some(Duration::from_secs(50)),
@@ -4110,7 +4108,7 @@ mod tests {
         .unwrap();
 
         let _unused = BTreeMap::<String, String>::new();
-        let transport = AgentTransport::direct_only(reqwest::Client::new(), String::new());
+        let transport = AgentTransport::disconnected(String::new());
         let out = execute_draft_triage(&repo, &transport, &draft.draft_id, None, false)
             .await
             .unwrap();

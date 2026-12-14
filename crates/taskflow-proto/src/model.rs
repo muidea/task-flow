@@ -1968,9 +1968,8 @@ pub struct WorkerNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum NodeConnectionMode {
-    #[default]
-    Direct,
     Tunnel,
+    #[default]
     TunnelOffline,
     Sim,
 }
@@ -1978,38 +1977,9 @@ pub enum NodeConnectionMode {
 impl NodeConnectionMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Direct => "DIRECT",
             Self::Tunnel => "TUNNEL",
             Self::TunnelOffline => "TUNNEL_OFFLINE",
             Self::Sim => "SIM",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AgentConnectMode {
-    #[default]
-    TunnelOnly,
-    Auto,
-    Direct,
-}
-
-impl AgentConnectMode {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "tunnel-only" | "tunnel_only" | "tunnel" => Some(Self::TunnelOnly),
-            "auto" => Some(Self::Auto),
-            "direct" => Some(Self::Direct),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::TunnelOnly => "tunnel-only",
-            Self::Auto => "auto",
-            Self::Direct => "direct",
         }
     }
 }

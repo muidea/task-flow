@@ -11,7 +11,10 @@ use modorch::{
 use serde_json::json;
 use std::{
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use taskflow_agent_mods::{
@@ -253,42 +256,29 @@ async fn start_tunnel_agent(
     control_url: &str,
     cluster_token: Option<&str>,
 ) -> (ApplicationHandle, String) {
-    start_agent_mode(
+    start_tunnel_agent_with_raw_config(
         node_id,
         workspace_root,
         scratch_root,
         control_url,
         cluster_token,
-        "tunnel-only",
+        &format!("tunnel://{node_id}"),
+        "127.0.0.1:0",
+        "",
     )
     .await
 }
 
-async fn start_direct_agent(
+#[allow(clippy::too_many_arguments)]
+async fn start_tunnel_agent_with_raw_config(
     node_id: &str,
     workspace_root: &Path,
     scratch_root: &Path,
     control_url: &str,
     cluster_token: Option<&str>,
-) -> (ApplicationHandle, String) {
-    start_agent_mode(
-        node_id,
-        workspace_root,
-        scratch_root,
-        control_url,
-        cluster_token,
-        "direct",
-    )
-    .await
-}
-
-async fn start_agent_mode(
-    node_id: &str,
-    workspace_root: &Path,
-    scratch_root: &Path,
-    control_url: &str,
-    cluster_token: Option<&str>,
-    connect_mode: &str,
+    advertise_endpoint: &str,
+    listen_addr: &str,
+    extra_rpc_line: &str,
 ) -> (ApplicationHandle, String) {
     let cls_line = cluster_token
         .map(|t| format!("cluster_token = \"{t}\"\n"))
@@ -296,21 +286,8 @@ async fn start_agent_mode(
     let upd_state_dir = scratch_root.join("update-state");
     std::fs::create_dir_all(&upd_state_dir).unwrap();
 
-    for attempt in 0..8 {
-        let (listen_addr, advertise_endpoint) = if connect_mode == "tunnel-only" {
-            ("127.0.0.1:0".to_string(), format!("tunnel://{node_id}"))
-        } else {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = probe.local_addr().unwrap().port();
-            drop(probe);
-            (
-                format!("127.0.0.1:{port}"),
-                format!("http://127.0.0.1:{port}"),
-            )
-        };
-
-        let toml_text = format!(
-            r#"
+    let toml_text = format!(
+        r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -348,7 +325,7 @@ workspace_root = "{}"
 enabled = true
 [modules.agent-rpc.config]
 listen_addr = "{listen_addr}"
-connect_mode = "{connect_mode}"
+{extra_rpc_line}
 control_url = "{control_url}"
 node_id = "{node_id}"
 update_state_dir = "{}"
@@ -362,54 +339,38 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 15
 "#,
-            toml_path(workspace_root),
-            toml_path(scratch_root),
-            toml_path(workspace_root),
-            toml_path(&upd_state_dir),
-        );
+        toml_path(workspace_root),
+        toml_path(scratch_root),
+        toml_path(workspace_root),
+        toml_path(&upd_state_dir),
+    );
 
-        let comp = CompositionConfig::parse(&toml_text).unwrap();
-        let rpc_factory = AgentRpcFactory::default();
-        let bound = rpc_factory.bound_addr.clone();
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let rpc_factory = AgentRpcFactory::default();
+    let bound = rpc_factory.bound_addr.clone();
 
-        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-        builder
-            .register_initiator(GitWorkspaceFactory)
-            .unwrap()
-            .register_module(SessionSupervisorFactory)
-            .unwrap()
-            .register_module(HeartbeatReporterFactory)
-            .unwrap()
-            .register_module(rpc_factory)
-            .unwrap();
+    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(rpc_factory)
+        .unwrap();
 
-        match builder
-            .selection(comp.selection().unwrap())
-            .resolve_dependencies(DependencyResolution::RequireSelected)
-            .task_limits(256, 64)
-            .build()
-            .unwrap()
-            .start()
-            .await
-        {
-            Ok(handle) => {
-                let addr = bound.lock().unwrap().unwrap();
-                return (handle, format!("http://{addr}"));
-            }
-            Err(err) => {
-                let msg = format!("{err:?}");
-                let is_addr_in_use = msg.contains("Address already in use")
-                    || msg.contains("os error 98")
-                    || msg.contains("os error 10048")
-                    || msg.contains("Only one usage of each socket address");
-                if is_addr_in_use && connect_mode != "tunnel-only" && attempt + 1 < 8 {
-                    continue;
-                }
-                panic!("start_agent_mode({node_id}, {connect_mode}) failed: {err:?}");
-            }
-        }
-    }
-    unreachable!("start_agent_mode retry loop exhausted")
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(256, 64)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap_or_else(|err| panic!("start_tunnel_agent({node_id}) failed: {err:?}"));
+    let addr = bound.lock().unwrap().unwrap();
+    (handle, format!("http://{addr}"))
 }
 
 async fn wait_node_state(
@@ -1237,61 +1198,155 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn v28_mixed_direct_and_tunnel_cluster_coexistence() {
+async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_fallback() {
     let tmp = TempDir::new().unwrap();
     let ctrl_dir = tmp.path().join("control");
-    let ws_dir_dir = tmp.path().join("ws-direct");
-    let scratch_dir_dir = tmp.path().join("scratch-direct");
-    let ws_tun_dir = tmp.path().join("ws-tunnel");
-    let scratch_tun_dir = tmp.path().join("scratch-tunnel");
+    let ws_a_dir = tmp.path().join("ws-tun-a");
+    let scratch_a_dir = tmp.path().join("scratch-tun-a");
+    let ws_b_dir = tmp.path().join("ws-tun-b");
+    let scratch_b_dir = tmp.path().join("scratch-tun-b");
     for d in [
         &ctrl_dir,
-        &ws_dir_dir,
-        &scratch_dir_dir,
-        &ws_tun_dir,
-        &scratch_tun_dir,
+        &ws_a_dir,
+        &scratch_a_dir,
+        &ws_b_dir,
+        &scratch_b_dir,
     ] {
         std::fs::create_dir_all(d).unwrap();
     }
 
     let (ctrl_handle, ctrl_url, _hub_slot) = start_v28_control(&ctrl_dir, Some("tok-mix")).await;
-    let (agent_direct, direct_url) = start_direct_agent(
-        "node-direct",
-        &ws_dir_dir,
-        &scratch_dir_dir,
+    let (agent_a, loopback_a) = start_tunnel_agent(
+        "node-tun-a",
+        &ws_a_dir,
+        &scratch_a_dir,
         &ctrl_url,
         Some("tok-mix"),
     )
     .await;
-    let (agent_tunnel, _tun_loopback) = start_tunnel_agent(
-        "node-tun",
-        &ws_tun_dir,
-        &scratch_tun_dir,
+    // Also exercise legacy TOML config keys (connect_mode="direct", non-loopback listen_addr,
+    // http:// advertise_endpoint): runtime must warn and coerce to 127.0.0.1:0 + tunnel://node-tun-b.
+    let (agent_b, loopback_b) = start_tunnel_agent_with_raw_config(
+        "node-tun-b",
+        &ws_b_dir,
+        &scratch_b_dir,
         &ctrl_url,
         Some("tok-mix"),
+        "http://10.0.0.9:18081",
+        "0.0.0.0:18081",
+        "connect_mode = \"direct\"",
     )
     .await;
+
+    assert!(loopback_a.starts_with("http://127.0.0.1:"));
+    assert!(loopback_b.starts_with("http://127.0.0.1:"));
+    assert_ne!(
+        loopback_b, "http://127.0.0.1:18081",
+        "legacy non-loopback listen_addr must be coerced to ephemeral 127.0.0.1:0"
+    );
 
     let client = no_proxy_client();
-    let dir_view = wait_node_state(
-        &client,
-        &ctrl_url,
-        "node-direct",
-        NodeConnectionMode::Direct,
-        false,
-    )
-    .await;
-    assert_eq!(dir_view.node.endpoint, direct_url);
+    // 2A invariant: loopback TCP serves ONLY GET /healthz (200) and rejects /agent/v1/* (404).
+    for local_url in [&loopback_a, &loopback_b] {
+        let hz = client
+            .get(format!("{local_url}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), reqwest::StatusCode::OK);
+        let rpc_probe = client
+            .get(format!("{local_url}/agent/v1/workspaces"))
+            .header("X-TaskFlow-Cluster-Token", "tok-mix")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rpc_probe.status(), reqwest::StatusCode::NOT_FOUND);
+    }
 
-    let tun_view = wait_node_state(
+    let view_a = wait_node_state(
         &client,
         &ctrl_url,
-        "node-tun",
+        "node-tun-a",
         NodeConnectionMode::Tunnel,
         true,
     )
     .await;
-    assert_eq!(tun_view.node.endpoint, "tunnel://node-tun");
+    assert_eq!(view_a.node.endpoint, "tunnel://node-tun-a");
+
+    let view_b = wait_node_state(
+        &client,
+        &ctrl_url,
+        "node-tun-b",
+        NodeConnectionMode::Tunnel,
+        true,
+    )
+    .await;
+    assert_eq!(view_b.node.endpoint, "tunnel://node-tun-b");
+
+    // 1A invariant: legacy http:// node row stays TUNNEL_OFFLINE and Control never dials it over HTTP.
+    let dummy_hits = Arc::new(AtomicUsize::new(0));
+    let dummy_hits_srv = dummy_hits.clone();
+    let dummy_app = axum::Router::new().fallback(move || {
+        let hits = dummy_hits_srv.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::OK
+        }
+    });
+    let dummy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dummy_addr = dummy_listener.local_addr().unwrap();
+    let dummy_srv = tokio::spawn(async move {
+        let _ = axum::serve(dummy_listener, dummy_app).await;
+    });
+
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", "tok-mix")
+        .json(&json!({
+            "node_id": "node-legacy-http",
+            "name": "Legacy HTTP Row",
+            "endpoint": format!("http://{dummy_addr}"),
+            "zone": "AZ-Test",
+            "capability_tags": ["Process"],
+            "max_slots": 2,
+            "disk_total_mb": 10000,
+            "disk_used_mb": 100
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/nodes/node-legacy-http/heartbeat"
+        ))
+        .header("X-TaskFlow-Cluster-Token", "tok-mix")
+        .json(&taskflow_proto::NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 1.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 100,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let legacy_view = wait_node_state(
+        &client,
+        &ctrl_url,
+        "node-legacy-http",
+        NodeConnectionMode::TunnelOffline,
+        false,
+    )
+    .await;
+    assert_eq!(legacy_view.node.endpoint, format!("http://{dummy_addr}"));
+    assert!(!legacy_view.tunnel_connected);
 
     let ov: OverviewResponse = client
         .get(format!("{ctrl_url}/api/v1/overview"))
@@ -1303,32 +1358,78 @@ async fn v28_mixed_direct_and_tunnel_cluster_coexistence() {
         .unwrap();
     assert_eq!(ov.schedulable_nodes, 2);
 
-    let (ws_d, _, _) = create_process_workspace(
+    // Explicitly try dispatching a workspace to the legacy http:// node -> must be rejected without HTTP dial.
+    let (ws_rej, _, _) =
+        create_process_workspace(&client, &ctrl_url, "Reject Legacy Http", "echo never").await;
+    let rej_mig = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_rej.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-legacy-http".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "v28-e2e".into(),
+            reason: "verify no http fallback".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    if rej_mig.status().is_success() {
+        let ord: MigrationOrder = rej_mig.json().await.unwrap();
+        for _ in 0..40 {
+            let cur: MigrationOrder = client
+                .get(format!("{ctrl_url}/api/v1/migrations/{}", ord.order_id))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if matches!(
+                cur.phase,
+                MigrationPhase::Failed | MigrationPhase::RolledBack | MigrationPhase::Succeeded
+            ) {
+                assert_ne!(cur.phase, MigrationPhase::Succeeded);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(
+        dummy_hits.load(Ordering::SeqCst),
+        0,
+        "Control must never fall back to HTTP direct requests on legacy http:// node rows"
+    );
+    dummy_srv.abort();
+
+    let (ws_a, _, _) = create_process_workspace(
         &client,
         &ctrl_url,
-        "Mixed Direct",
-        "printf 'DIRECT_OK\\n' && sleep 30",
+        "Tunnel A",
+        "printf 'TUN_A_OK\\n' && sleep 30",
     )
     .await;
-    let (ws_t, _, _) = create_process_workspace(
+    let (ws_b, _, _) = create_process_workspace(
         &client,
         &ctrl_url,
-        "Mixed Tunnel",
-        "printf 'TUNNEL_OK\\n' && sleep 30",
+        "Tunnel B",
+        "printf 'TUN_B_OK\\n' && sleep 30",
     )
     .await;
 
-    dispatch_to_node_and_wait(&client, &ctrl_url, &ws_d.workspace_id, "node-direct").await;
-    dispatch_to_node_and_wait(&client, &ctrl_url, &ws_t.workspace_id, "node-tun").await;
+    dispatch_to_node_and_wait(&client, &ctrl_url, &ws_a.workspace_id, "node-tun-a").await;
+    dispatch_to_node_and_wait(&client, &ctrl_url, &ws_b.workspace_id, "node-tun-b").await;
 
-    wait_runtime_marker(&client, &ctrl_url, &ws_d.workspace_id, "DIRECT_OK").await;
-    wait_runtime_marker(&client, &ctrl_url, &ws_t.workspace_id, "TUNNEL_OK").await;
+    wait_runtime_marker(&client, &ctrl_url, &ws_a.workspace_id, "TUN_A_OK").await;
+    wait_runtime_marker(&client, &ctrl_url, &ws_b.workspace_id, "TUN_B_OK").await;
 
-    agent_direct
+    agent_a
         .shutdown_checked(ShutdownOptions::default())
         .await
         .unwrap();
-    agent_tunnel
+    agent_b
         .shutdown_checked(ShutdownOptions::default())
         .await
         .unwrap();

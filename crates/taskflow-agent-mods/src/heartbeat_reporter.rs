@@ -58,7 +58,7 @@ fn default_node_name() -> String {
     "Compute Node 01".to_string()
 }
 fn default_advertise_endpoint() -> String {
-    "http://127.0.0.1:8081".to_string()
+    String::new()
 }
 fn default_zone() -> String {
     "AZ-Compute-A".to_string()
@@ -177,6 +177,24 @@ impl Lifecycle for HeartbeatReporterModule {
             &ComponentRef::initiator("git-workspace"),
             "git-workspace",
         )?;
+        let clean_node_id = self.config.node_id.trim().to_string();
+        if clean_node_id.is_empty() {
+            return Err(FrameworkError::InvalidConfig(
+                "heartbeat-reporter requires non-empty node_id".into(),
+            ));
+        }
+        let expected_ep = taskflow_proto::tunnel_endpoint_for(&clean_node_id);
+        let raw_ep = self.config.advertise_endpoint.trim();
+        if raw_ep.is_empty() {
+            self.config.advertise_endpoint = expected_ep;
+        } else if raw_ep != expected_ep {
+            tracing::warn!(
+                old_advertise_endpoint = %raw_ep,
+                coerced_advertise_endpoint = %expected_ep,
+                "non-tunnel [modules.heartbeat-reporter].advertise_endpoint ignored in tunnel-only mode; coercing to tunnel://<node_id>"
+            );
+            self.config.advertise_endpoint = expected_ep;
+        }
         self.git_handle = Some(git);
         Ok(())
     }

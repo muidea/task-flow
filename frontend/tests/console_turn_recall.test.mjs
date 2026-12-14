@@ -437,7 +437,7 @@ function createTurnRecallHarness(apiOverrides = {}) {
     };
     app.state.allWorkspaces = [ws];
     app.state.workspaces = [ws];
-    app.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY' }];
+    app.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY', tunnel_connected: true }];
     app.state.nodesLoaded = true;
     app.state.liveConsole = {
       ...app.state.liveConsole,

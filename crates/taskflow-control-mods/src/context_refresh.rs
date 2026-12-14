@@ -537,7 +537,6 @@ pub(crate) async fn preview_workspace_context_refresh(
         match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
             s,
             &n.node.node_id,
-            &n.node.endpoint,
             &url_path,
             &query,
             true,
@@ -581,7 +580,6 @@ pub(crate) async fn preview_workspace_context_refresh(
             fetch_agent_json_with_fallback::<HostedWorkspaceSnapshot>(
                 s,
                 &n.node.node_id,
-                &n.node.endpoint,
                 &runtime_path,
                 &runtime_query,
                 true,
@@ -670,7 +668,6 @@ pub(crate) async fn preview_workspace_context_refresh(
                     fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                         s,
                         &n.node.node_id,
-                        &n.node.endpoint,
                         &url_path,
                         &r_query,
                         true,
@@ -710,7 +707,6 @@ pub(crate) async fn preview_workspace_context_refresh(
                         fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                             s,
                             &n.node.node_id,
-                            &n.node.endpoint,
                             &url_path,
                             &docs_query,
                             true,
@@ -765,7 +761,6 @@ pub(crate) async fn preview_workspace_context_refresh(
                 fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                     s,
                     &n.node.node_id,
-                    &n.node.endpoint,
                     &url_path,
                     &root_query,
                     true,
@@ -804,7 +799,6 @@ pub(crate) async fn preview_workspace_context_refresh(
                     fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                         s,
                         &n.node.node_id,
-                        &n.node.endpoint,
                         &url_path,
                         &docs_query,
                         true,
@@ -1908,10 +1902,9 @@ pub(crate) async fn apply_workspace_context_refresh(
         && node.node.health_status == NodeHealthStatus::Healthy
         && !node.node.endpoint.trim().is_empty()
         && !node.node.endpoint.starts_with("sim://")
-        && (!taskflow_proto::is_tunnel_endpoint(&node.node.endpoint)
-            || s.transport.is_tunnel_connected(node_id).await)
+        && s.transport.is_tunnel_connected(node_id).await
     {
-        Some((node_id.clone(), node.node.endpoint))
+        Some(node_id.clone())
     } else {
         None
     };
@@ -1930,12 +1923,11 @@ pub(crate) async fn apply_workspace_context_refresh(
         }
     };
     let (agent_sync_status, checkpoint_triggered, reanchor_scheduled, pruned_delivery_count) =
-        if let Some((ref target_node_id, ref ep)) = online_node_target {
+        if let Some(ref target_node_id) = online_node_target {
             let (sync_resp_opt, synced_gov_rev) =
                 crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
                     &s.transport,
                     target_node_id,
-                    ep,
                     &updated,
                     req.force_reanchor,
                     req.rebuild_t2_memory,

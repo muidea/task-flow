@@ -222,9 +222,12 @@ function createV28TunnelHarness() {
   return { hooks: sandbox.__v28Hooks, domById };
 }
 
-test('HTML onboard panel defaults to tunnel-only with zero inline event handlers', () => {
-  assert.match(indexHtmlRaw, /<select id="ob-connect-mode"[\s\S]*?<option value="tunnel-only" selected>/);
-  assert.match(indexHtmlRaw, /<div id="ob-port-group" class="hidden">/);
+test('HTML onboard panel is strict tunnel-only with zero legacy mode/port controls and zero inline handlers', () => {
+  assert.doesNotMatch(indexHtmlRaw, /id="ob-connect-mode"/);
+  assert.doesNotMatch(indexHtmlRaw, /id="ob-port-group"/);
+  assert.doesNotMatch(indexHtmlRaw, /id="ob-port"/);
+  assert.match(indexHtmlRaw, /Outbound 反向隧道/);
+  assert.match(indexHtmlRaw, /placeholder="tunnel:\/\/node-02"/);
   assert.doesNotMatch(
     indexHtmlRaw,
     /\son(click|change|input|submit|keydown|keyup|mouseover|focus|blur)\s*=/i
@@ -234,12 +237,11 @@ test('HTML onboard panel defaults to tunnel-only with zero inline event handlers
     /\son(click|change|input|submit|keydown|keyup|mouseover|focus|blur)\s*=/i
   );
 
-  const { hooks, domById } = createV28TunnelHarness();
-  assert.equal(domById.get('ob-connect-mode').value, 'tunnel-only');
-  assert.equal(domById.get('ob-port-group').classList.contains('hidden'), true);
-  assert.equal(domById.get('ob-port').disabled, true);
+  const { hooks } = createV28TunnelHarness();
+  assert.equal(hooks.CONNECTION_MODE_META.DIRECT, undefined);
   assert.ok(hooks.CONNECTION_MODE_META.TUNNEL);
   assert.ok(hooks.CONNECTION_MODE_META.TUNNEL_OFFLINE);
+  assert.ok(hooks.CONNECTION_MODE_META.SIM);
 });
 
 test('renderTopology displays connection mode badges and disables upgrade when TUNNEL_OFFLINE', () => {
@@ -308,13 +310,13 @@ test('renderTopology displays connection mode badges and disables upgrade when T
       host_info: { supports_idle_inplace_upgrade: true },
     },
     {
-      node_id: 'node-direct',
-      name: 'Direct Node',
+      node_id: 'node-legacy-http',
+      name: 'Legacy HTTP Row',
       endpoint: 'http://192.168.11.186:8081',
       zone: 'default',
       admin_status: 'ONLINE',
       health_status: 'HEALTHY',
-      connection_mode: 'DIRECT',
+      connection_mode: 'TUNNEL_OFFLINE',
       tunnel_connected: false,
       last_heartbeat_at: '2026-12-14T10:01:00Z',
       used_slots: 0,
@@ -332,7 +334,7 @@ test('renderTopology displays connection mode badges and disables upgrade when T
   const gridHtml = domById.get('nodes-grid').innerHTML;
   assert.match(gridHtml, /反向隧道/);
   assert.match(gridHtml, /隧道断开/);
-  assert.match(gridHtml, /直连/);
+  assert.doesNotMatch(gridHtml, /直连/);
   assert.match(gridHtml, /<button disabled type="button" title="反向隧道未连接，暂无法下发升级指令"[^>]*>\s*隧道未连接\s*<\/button>/);
   assert.doesNotMatch(gridHtml, /data-action="drain-node" data-id="node-tunnel-off"/);
   assert.match(gridHtml, /data-action="upgrade-node" data-id="node-tunnel-on"/);
@@ -399,60 +401,51 @@ test('renderHostDrawer renders connection mode badge and tunnel connection times
   assert.match(offlineHtml, /隧道未连接/);
 });
 
-test('updateOnboardCommandPreview adapts port visibility and flags across tunnel-only, auto, direct, and CLI', () => {
+test('updateOnboardCommandPreview emits tunnel-only flags across Windows, Linux, WSL, and CLI', () => {
   const { hooks, domById } = createV28TunnelHarness();
   const ctrlEl = domById.get('ob-control-url');
-  const modeEl = domById.get('ob-connect-mode');
-  const portGroupEl = domById.get('ob-port-group');
-  const portEl = domById.get('ob-port');
   const deployEl = domById.get('ob-deploy-source');
   const previewEl = domById.get('ob-cmd-preview');
 
   ctrlEl.value = 'http://192.168.11.186:19080';
   hooks.state.osCmdMode = 'windows';
-  modeEl.value = 'tunnel-only';
   deployEl.value = 'intranet';
   hooks.updateOnboardCommandPreview();
-  assert.equal(portGroupEl.classList.contains('hidden'), true);
-  assert.equal(portEl.disabled, true);
-  assert.doesNotMatch(previewEl.textContent, /-ListenPort/);
-  assert.doesNotMatch(previewEl.textContent, /-ConnectMode/);
-
-  modeEl.value = 'auto';
-  portEl.value = '8095';
-  hooks.updateOnboardCommandPreview();
-  assert.equal(portGroupEl.classList.contains('hidden'), false);
-  assert.equal(portEl.disabled, false);
-  assert.match(previewEl.textContent, /-ConnectMode "auto"/);
-  assert.match(previewEl.textContent, /-ListenPort 8095/);
+  assert.match(previewEl.textContent, /-ControlUrl "http:\/\/192\.168\.11\.186:19080"/);
+  assert.doesNotMatch(previewEl.textContent, /-ListenPort|-ConnectMode/);
 
   hooks.state.osCmdMode = 'linux';
-  modeEl.value = 'direct';
   hooks.updateOnboardCommandPreview();
-  assert.match(previewEl.textContent, /--connect-mode "direct"/);
-  assert.match(previewEl.textContent, /--listen-port 8095/);
+  assert.match(previewEl.textContent, /--control-url "http:\/\/192\.168\.11\.186:19080"/);
+  assert.doesNotMatch(previewEl.textContent, /--connect-mode|--listen-port|--listen-addr/);
+
+  hooks.state.osCmdMode = 'wsl';
+  hooks.updateOnboardCommandPreview();
+  assert.equal(domById.get('ob-wsl-hint').classList.contains('hidden'), false);
+  assert.doesNotMatch(previewEl.textContent, /--connect-mode|--listen-port|--listen-addr/);
 
   deployEl.value = 'cli';
-  modeEl.value = 'tunnel-only';
   hooks.updateOnboardCommandPreview();
-  assert.doesNotMatch(previewEl.textContent, /--listen-addr/);
-  assert.doesNotMatch(previewEl.textContent, /--connect-mode/);
+  assert.match(previewEl.textContent, /--control-url "http:\/\/192\.168\.11\.186:19080"/);
+  assert.doesNotMatch(previewEl.textContent, /--listen-addr|--connect-mode/);
 
-  modeEl.value = 'direct';
+  hooks.state.osCmdMode = 'windows';
   hooks.updateOnboardCommandPreview();
-  assert.match(previewEl.textContent, /--connect-mode "direct"/);
-  assert.match(previewEl.textContent, /--listen-addr "0\.0\.0\.0:8095"/);
+  assert.match(previewEl.textContent, /taskflow-agent\.exe/);
+  assert.doesNotMatch(previewEl.textContent, /--listen-addr|--connect-mode/);
 });
 
-test('v28 hardening enforces TUNNEL_OFFLINE priority, selector/attach/PTY exclusion, alerts, SIM drawer, and WSL 8082 default', () => {
+test('v28 hardening enforces TUNNEL_OFFLINE fallback for legacy rows, selector/attach/PTY exclusion, alerts, SIM drawer, and CLI flags', () => {
   const { hooks, domById } = createV28TunnelHarness();
 
-  // 1. resolveNodeConnectionMode fallback priority matches backend enrich_node_view
+  // 1. resolveNodeConnectionMode fallback priority matches strict tunnel-only backend enrich_node_view
   assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'sim://demo', tunnel_connected: true }), 'SIM');
   assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'http://10.0.0.2:8081', tunnel_connected: true }), 'TUNNEL');
   assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'tunnel://n1', tunnel_connected: false }), 'TUNNEL_OFFLINE');
-  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'http://10.0.0.2:8081', tunnel_connected: false }), 'DIRECT');
+  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'http://10.0.0.2:8081', tunnel_connected: false }), 'TUNNEL_OFFLINE');
+  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'http://10.0.0.2:8081', connection_mode: 'DIRECT', tunnel_connected: false }), 'TUNNEL_OFFLINE');
   assert.equal(hooks.isNodeTunnelOffline({ endpoint: 'tunnel://n1', tunnel_connected: false }), true);
+  assert.equal(hooks.isNodeTunnelOffline({ endpoint: 'http://10.0.0.2:8081', tunnel_connected: false }), true);
   assert.equal(hooks.isNodeTunnelOffline({ endpoint: 'tunnel://n1', tunnel_connected: true }), false);
 
   const tunOffNode = {
@@ -552,11 +545,9 @@ test('v28 hardening enforces TUNNEL_OFFLINE priority, selector/attach/PTY exclus
   hooks.renderHostDrawer('node-sim');
   assert.match(domById.get('host-drawer-body').innerHTML, /模拟节点（无隧道）/);
 
-  // 5. WSL empty port defaults to 8082
+  // 5. WSL CLI omits legacy --listen-addr and --connect-mode
   hooks.state.osCmdMode = 'wsl';
   domById.get('ob-deploy-source').value = 'cli';
-  domById.get('ob-connect-mode').value = 'direct';
-  domById.get('ob-port').value = '';
   hooks.updateOnboardCommandPreview();
-  assert.match(domById.get('ob-cmd-preview').textContent, /--listen-addr "0\.0\.0\.0:8082"/);
+  assert.doesNotMatch(domById.get('ob-cmd-preview').textContent, /--listen-addr|--connect-mode/);
 });

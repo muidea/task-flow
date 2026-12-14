@@ -385,7 +385,7 @@ test('ws-action deduplicates in-flight clicks, retries once on 409 version misma
     getWorkspaces: async () => ({ workspaces: [{ ...wsServer }] }),
   });
 
-  hooks.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY' }];
+  hooks.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY', tunnel_connected: true }];
   // Intentionally seed stale version 2 in local cache while server is at version 3
   hooks.state.allWorkspaces = [{ ...wsServer, version: 2 }];
   hooks.state.workspaces = [{ ...wsServer, version: 2 }];
@@ -457,7 +457,7 @@ test('submitAcpWorkspaceTurn survives transient post-submit detail failure and i
   };
   hooks.state.allWorkspaces = [ws];
   hooks.state.workspaces = [ws];
-  hooks.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY' }];
+  hooks.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY', tunnel_connected: true }];
   hooks.state.liveConsole.open = true;
   hooks.state.liveConsole.wsId = 'WS-DUP';
   hooks.state.liveConsole.wsStatus = 'BLOCKED';

@@ -67,7 +67,6 @@ const HEALTH_META = {
 
 const CONNECTION_MODE_META = {
   TUNNEL: { label: '反向隧道', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  DIRECT: { label: '直连', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
   TUNNEL_OFFLINE: { label: '隧道断开', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
   SIM: { label: '模拟', cls: 'bg-purple-50 text-purple-700 border-purple-200' },
 };
@@ -78,8 +77,7 @@ function resolveNodeConnectionMode(node) {
   const ep = String(node?.endpoint || '').trim().toLowerCase();
   if (ep.startsWith('sim://')) return 'SIM';
   if (node?.tunnel_connected) return 'TUNNEL';
-  if (ep.startsWith('tunnel://')) return 'TUNNEL_OFFLINE';
-  return 'DIRECT';
+  return 'TUNNEL_OFFLINE';
 }
 
 function isNodeTunnelOffline(node) {
@@ -3932,13 +3930,6 @@ function updateOnboardCommandPreview() {
   const ctrlInput = document.getElementById('ob-control-url');
   const rawControlUrl = (ctrlInput?.value || '').trim().replace(/\/+$/, '');
   const controlUrl = sanitizeCliValue(rawControlUrl || defaultControlOrigin());
-  const connectMode = document.getElementById('ob-connect-mode')?.value || 'tunnel-only';
-  const isTunnelOnly = connectMode === 'tunnel-only';
-  const portGroupEl = document.getElementById('ob-port-group');
-  if (portGroupEl) portGroupEl.classList.toggle('hidden', isTunnelOnly);
-  const portEl = document.getElementById('ob-port');
-  if (portEl) portEl.disabled = isTunnelOnly;
-  const port = portEl?.value.trim() || (state.osCmdMode === 'wsl' ? '8082' : '8081');
   const nodeId = sanitizeCliValue(document.getElementById('ob-node-id')?.value.trim() || '');
   const nodeName = sanitizeCliValue(document.getElementById('ob-node-name')?.value.trim() || '');
   const zone = sanitizeCliValue(document.getElementById('ob-zone')?.value.trim() || 'default');
@@ -3969,8 +3960,6 @@ function updateOnboardCommandPreview() {
     const parts = [
       exe,
       `  --control-url "${controlUrl}"`,
-      isTunnelOnly ? null : `  --connect-mode "${connectMode}"`,
-      isTunnelOnly ? null : `  --listen-addr "0.0.0.0:${port}"`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,
@@ -3989,9 +3978,7 @@ function updateOnboardCommandPreview() {
       head,
       `  -ControlUrl "${controlUrl}"`,
       deploySource === 'intranet' ? '  -FromControl' : null,
-      isTunnelOnly ? null : `  -ConnectMode "${connectMode}"`,
       dataDir ? `  -DataDir "${dataDir}"` : null,
-      isTunnelOnly || port === '8081' ? null : `  -ListenPort ${port}`,
       nodeId ? `  -NodeId "${nodeId}"` : null,
       nodeName ? `  -NodeName "${nodeName}"` : null,
       zone ? `  -Zone "${zone}"` : null,
@@ -4009,14 +3996,11 @@ function updateOnboardCommandPreview() {
       head = `curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | ${sudoPrefix}bash -s --`;
     }
     const modeFlag = runMode === 'service' ? '  --systemd' : (runMode === 'background' ? '  --start' : null);
-    const omitDefaultPort = (state.osCmdMode === 'linux' && port === '8081') || (state.osCmdMode === 'wsl' && port === '8082');
     const parts = [
       head,
       `  --control-url "${controlUrl}"`,
       deploySource === 'intranet' ? '  --from-control' : null,
-      isTunnelOnly ? null : `  --connect-mode "${connectMode}"`,
       dataDir ? `  --data-dir "${dataDir}"` : null,
-      isTunnelOnly || omitDefaultPort ? null : `  --listen-port ${port}`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,
@@ -14877,7 +14861,7 @@ function renderTopology() {
     const adm = ADMIN_META[n.admin_status] || { label: n.admin_status, cls: 'bg-slate-100' };
     const hlth = HEALTH_META[n.health_status] || { label: n.health_status, cls: 'bg-slate-100' };
     const connMode = resolveNodeConnectionMode(n);
-    const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.DIRECT;
+    const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.TUNNEL_OFFLINE;
     const hi = n.host_info || {};
     const disks = Array.isArray(hi.disks) ? hi.disks : [];
     const wsDisk = disks.find(d => d.is_workspace) || disks[0] || null;
@@ -15054,14 +15038,12 @@ function renderHostDrawer(nodeId) {
   const adm = ADMIN_META[node.admin_status] || { label: node.admin_status, cls: 'bg-slate-100' };
   const hlth = HEALTH_META[node.health_status] || { label: node.health_status, cls: 'bg-slate-100' };
   const connMode = resolveNodeConnectionMode(node);
-  const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.DIRECT;
+  const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.TUNNEL_OFFLINE;
   const tunnelStatusHtml = connMode === 'TUNNEL'
     ? `<span class="text-emerald-700 font-semibold">已连接</span>${node.tunnel_connected_at ? ` · <span class="badge-mono text-slate-600">${formatTimeHtml(node.tunnel_connected_at)}</span>` : ''}`
-    : connMode === 'TUNNEL_OFFLINE'
-      ? '<span class="text-rose-600 font-semibold">隧道未连接</span>'
-      : connMode === 'SIM'
-        ? '<span class="text-purple-700 font-semibold">模拟节点（无隧道）</span>'
-        : '<span class="text-slate-500">直连 / 未启用隧道</span>';
+    : connMode === 'SIM'
+      ? '<span class="text-purple-700 font-semibold">模拟节点（无隧道）</span>'
+      : '<span class="text-rose-600 font-semibold">隧道未连接</span>';
 
   document.getElementById('host-drawer-title').textContent = `${node.name} (${node.node_id})`;
   const stBadge = document.getElementById('host-drawer-status');
@@ -17729,14 +17711,6 @@ document.getElementById('un-copy-btn')?.addEventListener('click', () => {
 document.querySelectorAll('.os-mode-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     state.osCmdMode = btn.dataset.osMode;
-    const portEl = document.getElementById('ob-port');
-    if (portEl) {
-      if (state.osCmdMode === 'wsl' && portEl.value.trim() === '8081') {
-        portEl.value = '8082';
-      } else if (state.osCmdMode !== 'wsl' && portEl.value.trim() === '8082') {
-        portEl.value = '8081';
-      }
-    }
     document.querySelectorAll('.os-mode-btn').forEach(b => {
       const active = b === btn;
       b.className = active
@@ -17747,7 +17721,7 @@ document.querySelectorAll('.os-mode-btn').forEach(btn => {
   });
 });
 
-['ob-control-url', 'ob-connect-mode', 'ob-port', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-data-dir', 'ob-deploy-source', 'ob-run-mode'].forEach(id => {
+['ob-control-url', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-data-dir', 'ob-deploy-source', 'ob-run-mode'].forEach(id => {
   const el = document.getElementById(id);
   el?.addEventListener('input', updateOnboardCommandPreview);
   el?.addEventListener('change', updateOnboardCommandPreview);

@@ -85,7 +85,7 @@ if (-not $ctrlReady) {
     exit 1
 }
 
-Write-Host 'Starting taskflow-agent node-a (19081) and node-b (19082)...'
+Write-Host 'Starting taskflow-agent node-a and node-b (tunnel-only)...'
 $agentA = Start-ServiceProc -Name 'agent-node-a' -Exe $AgentExe -ConfigRel 'config\agent-node-a.toml'
 $agentB = Start-ServiceProc -Name 'agent-node-b' -Exe $AgentExe -ConfigRel 'config\agent-node-b.toml'
 
@@ -97,8 +97,8 @@ for ($i = 0; $i -lt 80; $i++) {
         $byId = @{}
         foreach ($n in $nodes) { $byId[$n.node_id] = $n }
         if ($byId.ContainsKey('node-a') -and $byId.ContainsKey('node-b') -and
-            $byId['node-a'].admin_status -eq 'ONLINE' -and $byId['node-a'].health_status -eq 'HEALTHY' -and
-            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY') {
+            $byId['node-a'].admin_status -eq 'ONLINE' -and $byId['node-a'].health_status -eq 'HEALTHY' -and $byId['node-a'].tunnel_connected -eq $true -and
+            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY' -and $byId['node-b'].tunnel_connected -eq $true) {
             $nodesReady = $true
             break
         }
@@ -117,7 +117,7 @@ Write-Host ' TaskFlow Windows Cluster Started'
 Write-Host '================================================================='
 Write-Host ' Web Console   : http://127.0.0.1:19080/'
 Write-Host ' Control API   : http://127.0.0.1:19080/api/v1/overview'
-Write-Host ' Nodes         : node-a (19081), node-b (19082) [ONLINE/HEALTHY]'
+Write-Host ' Nodes         : node-a (tunnel://node-a), node-b (tunnel://node-b) [ONLINE/HEALTHY/TUNNEL]'
 Write-Host " Demo Git Repo : $DemoRepo"
 Write-Host " Demo Worker   : powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'demo-worker.ps1')`""
 Write-Host ' Stop Command  : powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-cluster.ps1'

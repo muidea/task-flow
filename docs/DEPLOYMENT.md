@@ -20,22 +20,22 @@
 ### 1.2 标准部署拓扑与端口规划
 
 ```text
-                    HTTP :8080 (Web UI + /api/v1/* + /install/agent.*)
-  [管理员 / 调度端] ──────────────────────────────────▶ [taskflow-control]
-                                                             │  ▲
-                         HTTP /agent/v1/* (Quiesce/Activate) │  │ 心跳 / 状态上报 / 内网拉包
-                                                             ▼  │ (/internal/v1/*)
-                                               ┌────────────────┴────────────────┐
-                                               │                                 │
-                                        [taskflow-agent A]                [taskflow-agent B]
-                                         (:8081, node-a)                   (:8082, node-b)
-                                               │                                 │
-                                               └──────────────▶ [中心 Git 仓库] ◀┘
-                                                    refs/heads/task/{id}/epoch-{n}
+                      HTTP / WebSocket :8080 (Web UI + /api/v1/* + /install/agent.*)
+  [管理员 / 调度端] ──────────────────────────────────────────▶ [taskflow-control]
+                                                                      ▲  │
+                           WS 反向隧道 /internal/v1/nodes/*/tunnel    │  │ 心跳 / 状态上报 / 内网拉包
+                         （出站建连承载 /agent/v1/* + SSE + 升级指令） │  ▼ (/internal/v1/*)
+                                                        ┌─────────────┴─────────────┐
+                                                        │                           │
+                                                 [taskflow-agent A]          [taskflow-agent B]
+                                               (tunnel://node-a, 无入站)   (tunnel://node-b, 无入站)
+                                                        │                           │
+                                                        └───────────▶ [中心 Git 仓库] ◀───────────┘
+                                                             refs/heads/task/{id}/epoch-{n}
 ```
 
 - `taskflow-control` 默认监听 `0.0.0.0:8080`（演示验证包使用 `19080` 避免冲突）。
-- `taskflow-agent` 默认监听 `0.0.0.0:8081`（多机部署各节点可用同一端口；同机多实例请分别指定 `--listen-port`）。
+- `taskflow-agent` 统一通过主动出站 WebSocket 反向隧道（`/internal/v1/nodes/{node_id}/tunnel`）接入控制面并宣告虚拟端点 `tunnel://<node_id>`；本机仅绑定回环临时端口 `127.0.0.1:0` 且仅提供 `GET /healthz` 供升级看门狗自检，无需任何节点入站端口。
 
 ### 1.3 程序目录与用户 Home 数据目录分离原则
 
@@ -155,21 +155,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-control.ps
 curl -fsSL "http://<CONTROL_IP>:8080/install/agent.sh" | \
   sudo bash -s -- --control-url "http://<CONTROL_IP>:8080" --from-control --systemd
 
-# 2. 联网一键部署（自动优先尝试 Control，不可达时回退 GitHub Releases；自动探测出口 IP、主机名与 CPU 核数）
+# 2. 联网一键部署（自动优先尝试 Control，不可达时回退 GitHub Releases；自动采集主机名与 CPU 核数并建立出站反向隧道）
 curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | \
   sudo bash -s -- --control-url "http://<CONTROL_IP>:8080" --systemd
 
-# 3. 普通用户后台运行（自定义节点 ID、可用区、监听端口与独立数据盘）
+# 3. 普通用户后台运行（自定义节点 ID、可用区与独立数据盘）
 curl -fsSL "http://<CONTROL_IP>:8080/install/agent.sh" | \
   bash -s -- --control-url "http://<CONTROL_IP>:8080" --from-control \
   --data-dir /data/taskflow/agent --node-id gpu-worker-01 --zone gpu-pool \
-  --listen-port 8081 --max-slots 8 --start
+  --max-slots 8 --start
 
 # 4. 离线解压包内本地执行
 sudo ./scripts/install-agent.sh --control-url "http://<CONTROL_IP>:8080" --systemd
 
 # 5. 免配置直接前台启动（适合临时节点或调试）
-./taskflow-agent --control-url "http://<CONTROL_IP>:8080" --listen-addr 0.0.0.0:8081
+./taskflow-agent --control-url "http://<CONTROL_IP>:8080"
 ```
 
 ### 3.2 Windows 一键部署 (PowerShell)
@@ -185,10 +185,10 @@ sudo ./scripts/install-agent.sh --control-url "http://<CONTROL_IP>:8080" --syste
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-agent.ps1))) `
   -ControlUrl "http://<CONTROL_IP>:8080" -AutoStart
 
-# 3. 自定义数据盘路径、节点 ID 与端口
+# 3. 自定义数据盘路径、节点 ID 与可用区
 & ([scriptblock]::Create((irm "http://<CONTROL_IP>:8080/install/agent.ps1"))) `
   -ControlUrl "http://<CONTROL_IP>:8080" -FromControl -DataDir "D:\taskflow-data\agent" `
-  -NodeId win-worker-01 -Zone windows-pool -ListenPort 8081 -AsService
+  -NodeId win-worker-01 -Zone windows-pool -AsService
 
 # 4. 离线解压包内本地执行
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 `
@@ -211,8 +211,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 | `--user <USER>` | — | `${SUDO_USER:-$(id -un)}` | Linux 服务与数据目录属主（复用该用户 `~/.ssh` 与 `~/.gitconfig`） |
 | `--node-id <ID>` | `-NodeId <ID>` | 自动生成 `<hostname>[-wsl]-<hash>` | 节点唯一 ID（全集群唯一；留空自动带实例指纹后缀，支持主机名重复；重装自动沿用既有 `agent.toml` 中的 `node_id`） |
 | `--node-name <NAME>` | `-NodeName <NAME>` | 本机主机名（WSL 自动带 `(WSL <Distro>)`） | Web 控制台节点展示名称（允许不同节点展示相同名称） |
-| `--listen-port <PORT>` | `-ListenPort <PORT>` | `8081`（WSL 默认 `8082`） | Agent RPC 监听端口（端口冲突时自动避让） |
-| `--advertise-endpoint <URL>` | `-AdvertiseEndpoint <URL>` | 自动探测连通 Control 的出口 IPv4 | Control 回访本节点的地址（跨 NAT/代理环境可手动覆盖） |
+| `--cluster-token <TOKEN>` | `-ClusterToken <TOKEN>` | 沿用既有配置或留空 | 集群内部接入认证 Token（控制面启用 `cluster_token` 时在反向隧道 WS 握手与 `/internal/*` 请求中自动携带） |
 | `--zone <ZONE>` | `-Zone <ZONE>` | `default` | 节点调度可用区标签 |
 | `--max-slots <N>` | `-MaxSlots <N>` | CPU 核数（限制在 `1..64`） | 节点最大并发任务槽位数 |
 | `--tags <T1,T2,...>` | — | `Process,Git-Sync,linux`（Win 内置含 `windows`） | 逗号分隔能力标签，用于调度亲和匹配 |
@@ -258,7 +257,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 2. **WSL2 一键部署适配**：
    - 在 WSL2（如 Ubuntu 24.04）直接运行 `install-agent.sh` 即可（支持 `--from-control` 内网装机与 GitHub 联网装机）。
    - **systemd 自动降级**：若当前 WSL 未在 `/etc/wsl.conf` 开启 `[boot] systemd=true`，即使命令携带 `--systemd`，脚本也会自动提示并平滑切换为普通用户后台进程启动。
-   - **端口、Endpoint 与遗留 ID 冲突自动避让**：WSL 默认使用 `8082`（不再与 Windows 宿主机默认 `8081` 争抢），同时安装脚本会结合本地监听/回环探测与 Control `/api/v1/nodes` 检查，自动绕开已被 Windows Agent 占用的端口或 Endpoint；若旧版 `agent.toml` 残留无后缀主机名或与 Windows 节点重名的 `node_id`，WSL 重装会自动迁移生成唯一 `-wsl-<6位指纹>`，确保 NAT / Mirrored 两种 WSL2 网络模式下均可无缝共存。
+   - **零入站端口与遗留 ID 自动避让**：所有 Agent 仅主动向 Control 发起出站 WebSocket 反向隧道并固定绑听 `127.0.0.1:0`（仅对本机升级看门狗提供 `/healthz`），不再开放入站 RPC 端口，因此与 Windows 宿主机 Agent 或同机多实例无端口争抢；若旧版 `agent.toml` 残留无后缀主机名或与 Windows 节点重名的 `node_id`，WSL 重装会自动迁移生成唯一 `-wsl-<6位指纹>`，且加载旧版 `http://` 配置时自动告警收敛为 `tunnel://<node_id>`，确保 NAT / Mirrored 两种 WSL2 网络模式下均可无缝共存。
    - **网络互通提示**：WSL2 默认 NAT 模式下，`127.0.0.1` 指向 WSL 自身而非 Windows 宿主机；若 Control 部署在 Windows 宿主机上，`--control-url` 请填写 **Windows 宿主机局域网 IP**（或当前默认网关 IP，可通过 `ip route show default` 查看）。
    - **OS 与能力标签识别**：自动为节点追加 `wsl` 标签，并在主机名后缀、系统名称及宿主机磁盘列表中自动过滤 WSL2 只读驱动挂载（如 `9p`、`/usr/lib/wsl/*`）。
 
@@ -387,11 +386,11 @@ python scripts/package-windows.py --binary-dir target/release --validation  # Wi
 | `[modules.session-supervisor.config]` | `safepoint_interval_secs` | `10` | 定期安全点刷新周期（下限保护 `>= 2` 秒） |
 | `[modules.session-supervisor.config]` | `max_local_retries` | `2` | 子进程非零退出时本机原地最大自动重试次数 |
 | `[modules.session-supervisor.config]` | `gc_retain_secs` | `1800` | 任务 `FinalComplete` 后旧工作区延迟清理时间（秒） |
-| `[modules.heartbeat-reporter.config]` | `advertise_endpoint` | 自动探测出口 IPv4 + 端口 | 控制面回访本节点的 RPC 地址 |
+| `[modules.heartbeat-reporter.config]` | `advertise_endpoint` | `"tunnel://<node_id>"` | 节点反向隧道虚拟标识（运行期若加载历史 `http://` 配置，将输出告警并自动收敛为 `tunnel://<node_id>`） |
 | `[modules.heartbeat-reporter.config]` | `zone` / `capability_tags` / `max_slots` | `"default"` / 平台标签 / CPU 核数 | 节点可用区、亲和标签与最大并发槽位 |
 | `[modules.heartbeat-reporter.config]` | `interval_secs` / `auto_register` | `5` / `true` | 心跳上报周期与启动/404 自愈重注册开关 |
 | `[modules.heartbeat-reporter.config]` | `workspace_root` | `<DATA_DIR>/workspaces/<node_id>` | 用于采集所在分区磁盘总量与已用空间上报给控制面 |
-| `[modules.agent-rpc.config]` | `listen_addr` | `"0.0.0.0:8081"` | Agent RPC 监听地址 |
+| `[modules.agent-rpc.config]` | `listen_addr` | `"127.0.0.1:0"` | Agent 本地随机回环监听地址（仅提供 `GET /healthz` 供升级看门狗自检；全部 `/agent/v1/*` 路由经反向隧道透传） |
 | `[modules.agent-rpc.config]` | `update_state_dir` | `<DATA_DIR>/updates/state` | 在线更新暂存、旧版二进制备份与回滚校验目录 |
 
 ### 6.3 关键环境变量与 Nginx 反代参考
@@ -409,6 +408,10 @@ server {
 
     location / {
         proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -506,7 +509,7 @@ TaskFlow 内置**控制面代理拉取、SHA256 校验与多托管安全重启**
 
 | 现象 / 错误 | 常见原因 | 处理建议 |
 | --- | --- | --- |
-| `Address already in use` | 控制面或 Agent 监听端口被占用 | 通过 `--listen-port` / `-ListenPort` 更换端口，或检查是否已有旧实例运行 |
+| `Address already in use` | 控制面监听端口（如 `8080`）被占用 | 通过 `taskflow-control` 的 `--listen-port` / `-ListenPort` 更换端口，或检查是否已有旧实例运行 |
 | 内网 `curl` 访问 Control 超时或报 502 | Shell 中存在 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量 | 加 `--noproxy '*'`（安装脚本与 Rust 内部客户端访问控制面和本机回环时已自动绕过代理） |
 | PowerShell 报错 `PSSecurityException` | Windows 默认禁止直接运行未签名 `.ps1` | 在线一键请使用 `& ([scriptblock]::Create((irm ...))) ...`；本地包脚本请加 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` |
 | GitHub 下载版本报 404 | 仓库当前仅发布了预发布版（如 `v0.2.0-rc.1`）或版本号拼写有误 | 安装脚本默认会自动回退至最新非草稿预发布版；也可显式传 `--version v0.2.0-rc.1` / `-Version v0.2.0-rc.1` |

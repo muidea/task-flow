@@ -4,8 +4,7 @@ use std::sync::Arc;
 use taskflow_proto::{
     GitRepoSource, GovernanceSyncWorkspaceResult, NodeAdminStatus, NodeHealthStatus,
     ProcessDataStoreConfig, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    TaskFlowError, TaskFlowResult, Workspace, WorkspaceStatus, is_tunnel_endpoint,
-    parse_credential_ref_id,
+    TaskFlowError, TaskFlowResult, Workspace, WorkspaceStatus, parse_credential_ref_id,
 };
 use taskflow_storage::TaskFlowRepo;
 use tokio::sync::Semaphore;
@@ -36,7 +35,7 @@ pub async fn sync_workspace_resources_to_node(
     };
     let path = format!("/agent/v1/workspaces/{}/resources/sync", ws.workspace_id);
     let resp = transport
-        .post_json(node_id, ep, &path, &req, None)
+        .post_json(node_id, &path, &req, None)
         .await
         .map_err(|e| e.into_taskflow_error("agent resources/sync request failed"))?;
     let status = resp.status();
@@ -132,7 +131,7 @@ pub async fn propagate_workspace_resource_updates(
             && !ep.starts_with("sim://")
             && node_view.node.admin_status != NodeAdminStatus::Offline
             && node_view.node.health_status != NodeHealthStatus::Unreachable
-            && (!is_tunnel_endpoint(ep) || transport.is_tunnel_connected(node_id).await);
+            && transport.is_tunnel_connected(node_id).await;
         if !reachable {
             pending += 1;
             continue;
@@ -209,7 +208,6 @@ pub async fn broadcast_governance_policy_updates(
                     detail: Some(format!("node {} not found", node_id)),
                 };
             };
-            let ep = node_view.node.endpoint.trim();
             if !transport.is_node_live_reachable(&node_view.node).await {
                 return GovernanceSyncWorkspaceResult {
                     workspace_id: ws_id,
@@ -232,7 +230,6 @@ pub async fn broadcast_governance_policy_updates(
                 crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
                     &transport,
                     node_id,
-                    ep,
                     &ws,
                     false,
                     false,

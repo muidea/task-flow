@@ -88,10 +88,10 @@ pub fn hosting_proxy_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("hosting-proxy"));
     desc.requires = vec![
         ComponentRef::initiator("storage"),
+        ComponentRef::initiator("agent-tunnel"),
         ComponentRef::module("node-registry"),
         ComponentRef::module("state-ledger"),
     ];
-    desc.optional = vec![ComponentRef::initiator("agent-tunnel")];
     desc.execution = ExecutionPolicy::Concurrent {
         max_in_flight: std::num::NonZeroUsize::new(128).expect("non-zero"),
     };
@@ -149,8 +149,7 @@ impl Lifecycle for HostingProxyModule {
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
         let tunnel = ctx
             .services
-            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
-            .ok();
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
         let svc = HostingProxyService::new(self.config.clone(), tunnel)
             .map_err(FrameworkError::InvalidConfig)?;
         self.repo_handle = Some(repo);
@@ -277,22 +276,12 @@ pub struct HostingProxyService {
 impl HostingProxyService {
     pub fn new(
         config: HostingProxyConfig,
-        tunnel_hub: Option<ServiceHandle<AgentTunnelHub>>,
+        tunnel_hub: ServiceHandle<AgentTunnelHub>,
     ) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let stream_http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
         let cluster_token = config.cluster_token.clone();
         Ok(Self {
             config,
-            transport: AgentTransport::new(tunnel_hub, http, stream_http, cluster_token),
+            transport: AgentTransport::new(tunnel_hub, cluster_token),
             tickets: RwLock::new(HashMap::new()),
         })
     }
@@ -363,7 +352,6 @@ impl HostingProxyService {
                             .transport
                             .get(
                                 node_id,
-                                ep,
                                 &format!("/agent/v1/workspaces/{workspace_id}/runtime"),
                                 &[("tail_lines", &tail_s)],
                                 None,
@@ -436,13 +424,7 @@ impl HostingProxyService {
 
         let upstream = self
             .transport
-            .get_stream(
-                node_id,
-                ep,
-                &path,
-                &[("since_seq", &since_s)],
-                &extra_headers,
-            )
+            .get_stream(node_id, &path, &[("since_seq", &since_s)], &extra_headers)
             .await
             .map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!(
@@ -590,11 +572,7 @@ impl HostingProxyService {
         }
 
         let path = format!("/agent/v1/workspaces/{workspace_id}/input");
-        let resp = match self
-            .transport
-            .post_json(node_id, ep, &path, &cmd, None)
-            .await
-        {
+        let resp = match self.transport.post_json(node_id, &path, &cmd, None).await {
             Ok(r) => r,
             Err(e) => {
                 if let Some(ref pi) = restored_interaction {

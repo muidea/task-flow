@@ -14,11 +14,7 @@ PROXY_URL=""
 NODE_ID=""
 NODE_NAME=""
 NODE_NAME_EXPLICIT=0
-LISTEN_PORT="8081"
-LISTEN_PORT_EXPLICIT=0
 ADVERTISE_ENDPOINT=""
-CONNECT_MODE=""
-CONNECT_MODE_EXPLICIT=0
 CLUSTER_TOKEN=""
 CLUSTER_TOKEN_EXPLICIT=0
 ZONE="default"
@@ -33,7 +29,6 @@ WSL_DISTRO="${WSL_DISTRO_NAME:-}"
 
 if [[ -n "${WSL_DISTRO}" ]] || grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease /proc/version 2>/dev/null; then
   IS_WSL=1
-  LISTEN_PORT="8082"
   TAGS="Process,Git-Sync,linux,wsl"
 fi
 
@@ -55,12 +50,8 @@ Options:
   --github-repo <OWNER/REPO>   GitHub repository for releases (default: muidea/task-flow)
   --from-control               Require downloading taskflow-agent binary directly from Control
   --proxy <URL>                HTTP/HTTPS proxy for GitHub API & binary download only
-  --node-id <ID>               Worker node ID (default: sanitized hostname)
+  --node-id <ID>               Worker node ID (default: unique hostname-derived ID)
   --node-name <NAME>           Display name (default: hostname)
-  --listen-port <PORT>         Agent RPC port (default: 8081, or 8082 on WSL)
-  --advertise-endpoint <URL>   Reachable agent URL (default: tunnel://<node_id> in tunnel-only)
-  --connect-mode <MODE>        Connection mode: tunnel-only | auto | direct
-                               (default: tunnel-only for new install, auto on legacy upgrade)
   --cluster-token <TOKEN>      Shared cluster authentication token (X-TaskFlow-Cluster-Token)
   --zone <ZONE>                Scheduling zone label (default: default)
   --max-slots <N>              Max concurrent task slots (default: CPU cores clamped 1..64)
@@ -600,86 +591,8 @@ download_from_control() {
   echo "[install] Verified Control package SHA256: ${sha_hdr}"
 }
 
-probe_ip() {
-  local ctrl="$1"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "${ctrl}" <<'PYEOF'
-import socket, sys, urllib.parse
-u = urllib.parse.urlparse(sys.argv[1])
-host = u.hostname or "127.0.0.1"
-port = u.port or (443 if u.scheme == "https" else 80)
-if host in ("localhost", "127.0.0.1", "::1"):
-    print("127.0.0.1")
-    raise SystemExit(0)
-try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect((host, port))
-    ip = s.getsockname()[0]
-    s.close()
-    print(ip or "127.0.0.1")
-except Exception:
-    print("127.0.0.1")
-PYEOF
-    return
-  fi
-  if command -v ip >/dev/null 2>&1; then
-    local host
-    host="$(printf '%s' "${ctrl}" | sed -E 's|^https?://||; s|[:/].*$||')"
-    if [[ -n "${host}" && "${host}" != "localhost" && "${host}" != "127.0.0.1" ]]; then
-      local src
-      src="$(ip route get "${host}" 2>/dev/null | sed -nE 's/.*src ([0-9.]+).*/\1/p' | head -n1 || true)"
-      if [[ -n "${src}" ]]; then
-        printf '%s\n' "${src}"
-        return
-      fi
-    fi
-  fi
-  echo "127.0.0.1"
-}
-
 has_systemd() {
   [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 && systemctl list-units --type=service >/dev/null 2>&1
-}
-
-port_is_free() {
-  local p="$1"
-  local probe_host="${2:-}"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "${p}" "${probe_host}" <<'PYEOF'
-import socket, sys
-port = int(sys.argv[1])
-probe_host = sys.argv[2].strip() if len(sys.argv) > 2 else ""
-hosts = ["127.0.0.1"]
-if probe_host and probe_host not in ("127.0.0.1", "localhost", "::1"):
-    hosts.append(probe_host)
-for h in hosts:
-    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    c.settimeout(0.2)
-    try:
-        if c.connect_ex((h, port)) == 0:
-            sys.exit(1)
-    except OSError:
-        pass
-    finally:
-        c.close()
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    s.bind(("0.0.0.0", port))
-    s.listen(1)
-    sys.exit(0)
-except OSError:
-    sys.exit(1)
-finally:
-    s.close()
-PYEOF
-    return $?
-  elif command -v ss >/dev/null 2>&1; then
-    if ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; then
-      return 1
-    fi
-    return 0
-  fi
-  return 0
 }
 
 control_node_os_family() {
@@ -702,30 +615,6 @@ for n in nodes:
         if os_fam:
             print(os_fam)
         break
-PYEOF
-}
-
-control_endpoint_conflicts() {
-  local nodes_json="$1"
-  local ep="$2"
-  local self_id="${3:-}"
-  if [[ -z "${nodes_json}" || -z "${ep}" ]] || ! command -v python3 >/dev/null 2>&1; then
-    return 1
-  fi
-  python3 - "${nodes_json}" "${ep}" "${self_id}" <<'PYEOF' 2>/dev/null
-import json, sys
-try:
-    nodes = json.loads(sys.argv[1])
-except Exception:
-    sys.exit(1)
-target_ep = sys.argv[2].rstrip("/")
-self_id = sys.argv[3].strip()
-for n in nodes:
-    ep = str(n.get("endpoint") or "").rstrip("/")
-    nid = str(n.get("node_id") or "")
-    if ep == target_ep and (not self_id or nid != self_id):
-        sys.exit(0)
-sys.exit(1)
 PYEOF
 }
 
@@ -789,9 +678,6 @@ while [[ $# -gt 0 ]]; do
     --proxy) require_arg "$1" "$#"; PROXY_URL="$2"; shift 2 ;;
     --node-id) require_arg "$1" "$#"; NODE_ID="$2"; shift 2 ;;
     --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; NODE_NAME_EXPLICIT=1; shift 2 ;;
-    --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; LISTEN_PORT_EXPLICIT=1; shift 2 ;;
-    --advertise-endpoint) require_arg "$1" "$#"; ADVERTISE_ENDPOINT="$2"; shift 2 ;;
-    --connect-mode) require_arg "$1" "$#"; CONNECT_MODE="$2"; CONNECT_MODE_EXPLICIT=1; shift 2 ;;
     --cluster-token) require_arg "$1" "$#"; CLUSTER_TOKEN="$2"; CLUSTER_TOKEN_EXPLICIT=1; shift 2 ;;
     --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
     --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
@@ -871,31 +757,6 @@ fi
 CONTROL_URL="${CONTROL_URL%/}"
 
 EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
-if [[ "${CONNECT_MODE_EXPLICIT}" -eq 1 ]]; then
-  CONNECT_MODE="$(printf '%s' "${CONNECT_MODE}" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
-  case "${CONNECT_MODE}" in
-    tunnel-only|auto|direct) ;;
-    *)
-      echo "ERROR: Invalid --connect-mode '${CONNECT_MODE}' (expected tunnel-only, auto, or direct)." >&2
-      exit 1
-      ;;
-  esac
-elif [[ -f "${EXISTING_CFG}" ]]; then
-  EXISTING_MODE="$(read_toml_string_key "${EXISTING_CFG}" "connect_mode" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
-  if [[ -n "${EXISTING_MODE}" ]]; then
-    case "${EXISTING_MODE}" in
-      tunnel-only|auto|direct) CONNECT_MODE="${EXISTING_MODE}" ;;
-      *)
-        echo "ERROR: Invalid existing connect_mode '${EXISTING_MODE}' in ${EXISTING_CFG} (expected tunnel-only, auto, or direct)." >&2
-        exit 1
-        ;;
-    esac
-  else
-    CONNECT_MODE="auto"
-  fi
-else
-  CONNECT_MODE="tunnel-only"
-fi
 
 PROXY_RESOLVED=0
 EFFECTIVE_PROXY=""
@@ -1041,7 +902,7 @@ fi
 RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
 BARE_HOST_ID="$(normalize_node_id "${RAW_HOST}")"
 
-# Stop any running agent instance before checking port availability so reinstall/upgrade keeps its bound port.
+# Stop any running agent instance before replacing binary and configuration.
 if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet taskflow-agent.service 2>/dev/null; then
   systemctl stop taskflow-agent.service >/dev/null 2>&1 || true
 fi
@@ -1055,7 +916,7 @@ if [[ "${CLUSTER_TOKEN_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
 fi
 
 EXISTING_NODES_JSON=""
-if [[ "${CONNECT_MODE}" != "tunnel-only" || ( -z "${NODE_ID}" && -f "${EXISTING_CFG}" ) ]]; then
+if [[ -z "${NODE_ID}" && -f "${EXISTING_CFG}" ]]; then
   EXISTING_NODES_JSON="$(curl_control -sf --max-time 3 "${CONTROL_URL}/api/v1/nodes" 2>/dev/null || true)"
 fi
 
@@ -1076,94 +937,17 @@ if [[ -z "${NODE_ID}" && -f "${EXISTING_CFG}" ]]; then
   fi
 fi
 
-SELF_NODE_ID="${EXISTING_NODE_ID}"
-if [[ -n "${NODE_ID}" ]]; then
-  SELF_NODE_ID="$(normalize_node_id "${NODE_ID}")"
-fi
-
-if [[ "${CONNECT_MODE}" == "tunnel-only" ]]; then
-  if [[ -z "${NODE_ID}" ]]; then
-    if [[ -n "${EXISTING_NODE_ID}" ]]; then
-      NODE_ID="${EXISTING_NODE_ID}"
-    else
-      NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "tunnel")"
-    fi
+if [[ -z "${NODE_ID}" ]]; then
+  if [[ -n "${EXISTING_NODE_ID}" ]]; then
+    NODE_ID="${EXISTING_NODE_ID}"
   else
-    NODE_ID="$(normalize_node_id "${NODE_ID}")"
-  fi
-  LISTEN_ADDR="127.0.0.1:0"
-  if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
-    ADVERTISE_ENDPOINT="tunnel://${NODE_ID}"
-  else
-    ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
+    NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "tunnel")"
   fi
 else
-  OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
-
-  if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
-    EXISTING_PORT="$(grep -E '^[[:space:]]*listen_addr[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -nE 's/.*:([0-9]+)"[[:space:]]*$/\1/p' || true)"
-    if [[ -n "${EXISTING_PORT}" && "${EXISTING_PORT}" =~ ^[1-9][0-9]*$ ]]; then
-      if [[ "${IS_WSL}" -eq 1 && "${EXISTING_PORT}" == "8081" ]]; then
-        echo "[install] Migrating existing WSL agent port from 8081 to 8082 to avoid colliding with Windows host."
-        LISTEN_PORT="8082"
-      else
-        LISTEN_PORT="${EXISTING_PORT}"
-      fi
-    fi
-  fi
-
-  port_has_conflict() {
-    local p="$1"
-    if ! port_is_free "${p}" "${OUTBOUND_IP}"; then
-      return 0
-    fi
-    if [[ -z "${ADVERTISE_ENDPOINT}" ]] && control_endpoint_conflicts "${EXISTING_NODES_JSON}" "http://${OUTBOUND_IP}:${p}" "${SELF_NODE_ID}"; then
-      return 0
-    fi
-    return 1
-  }
-
-  if port_has_conflict "${LISTEN_PORT}"; then
-    if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 ]] || [[ "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
-      if [[ "${LISTEN_PORT_EXPLICIT}" -eq 1 && "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
-        echo "[install] WARNING: Explicit port 8081 on WSL conflicts with another service/Windows host agent; auto-selecting an available port."
-      fi
-      start_port=8081
-      if [[ "${IS_WSL}" -eq 1 ]]; then
-        start_port=8082
-      fi
-      found_port=0
-      for cand_port in $(seq "${start_port}" 8099); do
-        if ! port_has_conflict "${cand_port}"; then
-          echo "[install] Port ${LISTEN_PORT} conflicts locally or on Control; selected available port ${cand_port}."
-          LISTEN_PORT="${cand_port}"
-          found_port=1
-          break
-        fi
-      done
-      if [[ "${found_port}" -eq 0 ]]; then
-        echo "[install] WARNING: No free non-conflicting port found in ${start_port}..8099; continuing with port ${LISTEN_PORT}." >&2
-      fi
-    fi
-  fi
-
-  LISTEN_ADDR="0.0.0.0:${LISTEN_PORT}"
-  if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
-    ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
-  else
-    ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
-  fi
-
-  if [[ -z "${NODE_ID}" ]]; then
-    if [[ -n "${EXISTING_NODE_ID}" ]]; then
-      NODE_ID="${EXISTING_NODE_ID}"
-    else
-      NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "${ADVERTISE_ENDPOINT}")"
-    fi
-  else
-    NODE_ID="$(normalize_node_id "${NODE_ID}")"
-  fi
+  NODE_ID="$(normalize_node_id "${NODE_ID}")"
 fi
+LISTEN_ADDR="127.0.0.1:0"
+ADVERTISE_ENDPOINT="tunnel://${NODE_ID}"
 
 if [[ "${NODE_NAME_EXPLICIT}" -eq 0 && -z "${NODE_NAME}" && -f "${EXISTING_CFG}" ]]; then
   EXISTING_NODE_NAME="$(read_toml_string_key "${EXISTING_CFG}" "node_name")"
@@ -1226,7 +1010,6 @@ CTRL_TOML="$(escape_toml "${CONTROL_URL}")"
 ADV_TOML="$(escape_toml "${ADVERTISE_ENDPOINT}")"
 ZONE_TOML="$(escape_toml "${ZONE}")"
 LISTEN_ADDR_TOML="$(escape_toml "${LISTEN_ADDR}")"
-CONNECT_MODE_TOML="$(escape_toml "${CONNECT_MODE}")"
 CLUSTER_TOKEN_LINE=""
 if [[ -n "${CLUSTER_TOKEN}" ]]; then
   CLUSTER_TOKEN_TOML="$(escape_toml "${CLUSTER_TOKEN}")"
@@ -1273,7 +1056,6 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "${LISTEN_ADDR_TOML}"
-connect_mode = "${CONNECT_MODE_TOML}"
 control_url = "${CTRL_TOML}"
 node_id = "${NODE_ID_TOML}"
 update_state_dir = "${UPDATE_STATE_TOML}"${CLUSTER_TOKEN_LINE}
@@ -1366,17 +1148,15 @@ if [[ "${ENABLE_SYSTEMD}" -eq 1 || "${START_NOW}" -eq 1 ]]; then
     if [[ -n "${nodes_json}" ]]; then
       if command -v python3 >/dev/null 2>&1; then
         rc=0
-        python3 - "${nodes_json}" "${NODE_ID}" "${CONNECT_MODE}" <<'PYEOF' >/dev/null 2>&1 || rc=$?
+        python3 - "${nodes_json}" "${NODE_ID}" <<'PYEOF' >/dev/null 2>&1 || rc=$?
 import json, sys
 nodes = json.loads(sys.argv[1])
-target, mode = sys.argv[2], sys.argv[3]
+target = sys.argv[2]
 node = next((n for n in nodes if n.get("node_id") == target), None)
 if not node or node.get("admin_status") != "ONLINE" or node.get("health_status") != "HEALTHY":
     sys.exit(1)
-if mode == "tunnel-only":
-    tun_ok = bool(node.get("tunnel_connected")) or str(node.get("connection_mode", "")).upper() == "TUNNEL"
-    sys.exit(0 if tun_ok else 2)
-sys.exit(0)
+tun_ok = bool(node.get("tunnel_connected")) or str(node.get("connection_mode", "")).upper() == "TUNNEL"
+sys.exit(0 if tun_ok else 2)
 PYEOF
         if [[ "${rc}" -eq 0 ]]; then
           confirmed=1
@@ -1386,7 +1166,7 @@ PYEOF
         fi
       elif grep -Fq "\"node_id\":\"${NODE_ID}\"" <<< "${nodes_json}"; then
         heartbeat_seen=1
-        if [[ "${CONNECT_MODE}" != "tunnel-only" ]] || grep -Fq '"tunnel_connected":true' <<< "${nodes_json}" || grep -Fq '"connection_mode":"TUNNEL"' <<< "${nodes_json}"; then
+        if grep -Fq '"tunnel_connected":true' <<< "${nodes_json}" || grep -Fq '"connection_mode":"TUNNEL"' <<< "${nodes_json}"; then
           confirmed=1
           break
         fi
@@ -1395,12 +1175,8 @@ PYEOF
     sleep 0.5
   done
   if [[ "${confirmed}" -eq 1 ]]; then
-    if [[ "${CONNECT_MODE}" == "tunnel-only" ]]; then
-      echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY with reverse tunnel connected on Control (${CONTROL_URL})."
-    else
-      echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY on Control (${CONTROL_URL})."
-    fi
-  elif [[ "${heartbeat_seen}" -eq 1 && "${CONNECT_MODE}" == "tunnel-only" ]]; then
+    echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY with reverse tunnel connected on Control (${CONTROL_URL})."
+  elif [[ "${heartbeat_seen}" -eq 1 ]]; then
     echo "[install] WARNING: Node '${NODE_ID}' registered ONLINE/HEALTHY via heartbeat, but reverse tunnel is not yet connected to ${CONTROL_URL} (check WebSocket path, reverse proxy, or cluster_token in ${DATA_DIR}/logs/agent.log)."
   else
     print_wsl_loopback_hint

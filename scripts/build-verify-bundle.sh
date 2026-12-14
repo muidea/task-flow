@@ -123,7 +123,7 @@ enabled = true
 [modules.heartbeat-reporter.config]
 node_id = "node-a"
 node_name = "Verify Node A"
-advertise_endpoint = "http://127.0.0.1:19081"
+advertise_endpoint = "tunnel://node-a"
 zone = "AZ-Compute-A"
 capability_tags = ["Process", "Git-Sync", "CPU-8"]
 max_slots = 8
@@ -136,7 +136,9 @@ workspace_root = "./data/workspaces/node-a"
 enabled = true
 
 [modules.agent-rpc.config]
-listen_addr = "0.0.0.0:19081"
+listen_addr = "127.0.0.1:0"
+control_url = "http://127.0.0.1:19080"
+node_id = "node-a"
 
 [messaging]
 default_queue_capacity = 128
@@ -173,7 +175,7 @@ enabled = true
 [modules.heartbeat-reporter.config]
 node_id = "node-b"
 node_name = "Verify Node B"
-advertise_endpoint = "http://127.0.0.1:19082"
+advertise_endpoint = "tunnel://node-b"
 zone = "AZ-Compute-B"
 capability_tags = ["Process", "Git-Sync", "CPU-8"]
 max_slots = 8
@@ -186,7 +188,9 @@ workspace_root = "./data/workspaces/node-b"
 enabled = true
 
 [modules.agent-rpc.config]
-listen_addr = "0.0.0.0:19082"
+listen_addr = "127.0.0.1:0"
+control_url = "http://127.0.0.1:19080"
+node_id = "node-b"
 
 [messaging]
 default_queue_capacity = 128
@@ -316,14 +320,14 @@ if [[ "${control_ready}" -ne 1 ]]; then
   exit 1
 fi
 
-echo "Starting taskflow-agent node-a (0.0.0.0:19081)..."
+echo "Starting taskflow-agent node-a (tunnel-only)..."
 RUST_LOG="${RUST_LOG:-info,taskflow_agent=info,modorch=info}" \
   "${ROOT_DIR}/bin/taskflow-agent" --config config/agent-node-a.toml \
   >"${ROOT_DIR}/data/logs/agent-node-a.log" 2>&1 &
 AGENT_A_PID=$!
 echo "${AGENT_A_PID}" > "${ROOT_DIR}/data/pids/agent-node-a.pid"
 
-echo "Starting taskflow-agent node-b (0.0.0.0:19082)..."
+echo "Starting taskflow-agent node-b (tunnel-only)..."
 RUST_LOG="${RUST_LOG:-info,taskflow_agent=info,modorch=info}" \
   "${ROOT_DIR}/bin/taskflow-agent" --config config/agent-node-b.toml \
   >"${ROOT_DIR}/data/logs/agent-node-b.log" 2>&1 &
@@ -344,6 +348,7 @@ ok = all(
     nid in by_id
     and by_id[nid]["admin_status"] == "ONLINE"
     and by_id[nid]["health_status"] == "HEALTHY"
+    and by_id[nid].get("tunnel_connected") is True
     for nid in ("node-a", "node-b")
 )
 sys.exit(0 if ok else 1)
@@ -369,7 +374,7 @@ echo " TaskFlow v2.0 Verification Cluster Started"
 echo "================================================================="
 echo " Web Console   : http://127.0.0.1:19080/"
 echo " Control API   : http://127.0.0.1:19080/api/v1/overview"
-echo " Nodes         : node-a (19081), node-b (19082) [ONLINE/HEALTHY]"
+echo " Nodes         : node-a (tunnel://node-a), node-b (tunnel://node-b) [ONLINE/HEALTHY/TUNNEL]"
 echo " Demo Git Repo : ${DEMO_REPO}"
 echo " Logs          : ${ROOT_DIR}/data/logs/{control,agent-node-a,agent-node-b}.log"
 echo "-----------------------------------------------------------------"
@@ -504,6 +509,7 @@ by_id = {n["node_id"]: n for n in nodes}
 for nid in ("node-a", "node-b"):
     assert by_id[nid]["admin_status"] == "ONLINE", by_id[nid]
     assert by_id[nid]["health_status"] == "HEALTHY", by_id[nid]
+    assert by_id[nid].get("tunnel_connected") is True, by_id[nid]
     hi = by_id[nid].get("host_info") or {}
     assert hi.get("os_family"), by_id[nid]
     assert int(hi.get("cpu_cores") or 0) >= 1, by_id[nid]
@@ -824,7 +830,7 @@ cat > "${PKG_DIR}/README_VERIFY.md" <<'EOF'
 __PKG_NAME__/
 ├── bin/
 │   ├── taskflow-control          # 控制面守护进程 (监听 0.0.0.0:19080，已编译内嵌离线 Web UI)
-│   └── taskflow-agent            # 计算节点代理 (node-a: 19081, node-b: 19082)
+│   └── taskflow-agent            # 计算节点代理 (tunnel://node-a, tunnel://node-b)
 ├── config/
 │   ├── control.toml              # SQLite ./data/taskflow.db + HTTP :19080 (enable_ui = true)
 │   ├── agent-node-a.toml         # 节点 A 配置 (node-a)
@@ -847,7 +853,7 @@ __PKG_NAME__/
 
 - Linux x86_64 (glibc 环境)
 - 常见系统工具：`bash`、`curl`、`git`、`python3`、`sha256sum`
-- 本地可用端口：`19080`、`19081`、`19082`
+- 本地可用端口：`19080`（Agent 通过出站反向隧道连入 Control，不再监听对外业务端口）
 
 ## 快速验证步骤
 

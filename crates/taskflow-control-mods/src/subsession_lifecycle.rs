@@ -356,8 +356,7 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
             && !ep.starts_with("sim://")
             && nv.node.admin_status != NodeAdminStatus::Offline
             && nv.node.health_status != NodeHealthStatus::Unreachable
-            && (!taskflow_proto::is_tunnel_endpoint(&ep)
-                || transport.is_tunnel_connected(node_id).await)
+            && transport.is_tunnel_connected(node_id).await
         {
             online_target = Some((node_id.clone(), ep));
         }
@@ -381,7 +380,7 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
         };
         let input_path = format!("/agent/v1/workspaces/{}/input", ws.workspace_id);
         let resp = transport
-            .post_json(&target_node_id, &ep, &input_path, &cmd, None)
+            .post_json(&target_node_id, &input_path, &cmd, None)
             .await
             .map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!(
@@ -1037,9 +1036,10 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     };
     let ep = node_view.node.endpoint.trim().trim_end_matches('/');
     if ep.is_empty()
+        || ep.starts_with("sim://")
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
-        || (taskflow_proto::is_tunnel_endpoint(ep) && !transport.is_tunnel_connected(node_id).await)
+        || !transport.is_tunnel_connected(node_id).await
     {
         return Ok(ReclaimWorkspaceSubsessionsResponse {
             workspace_id: msg.workspace_id,
@@ -1323,9 +1323,7 @@ async fn dispatch_prepared_main_turn(
             },
         };
         let input_path = format!("/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
-        let input_res = transport
-            .post_json(node_id, ep, &input_path, &cmd, None)
-            .await;
+        let input_res = transport.post_json(node_id, &input_path, &cmd, None).await;
 
         let need_exec_fallback = match input_res {
             Ok(resp) if resp.status().is_success() => false,
@@ -1390,7 +1388,7 @@ async fn dispatch_prepared_main_turn(
                 item: exec_item,
             };
             match transport
-                .post_json(node_id, ep, &exec_path, &exec_req, None)
+                .post_json(node_id, &exec_path, &exec_req, None)
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {}
@@ -1411,7 +1409,6 @@ async fn dispatch_prepared_main_turn(
                         node_id,
                         ws_latest.current_epoch,
                         effective_adv.as_deref(),
-                        ep,
                     )
                     .await;
                     reactivate_fenced_workspace(
@@ -2466,10 +2463,10 @@ async fn trigger_main_review_for_managed_subsessions(
     };
     let ep = node_view.node.endpoint.trim().trim_end_matches('/');
     if ep.is_empty()
+        || ep.starts_with("sim://")
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
-        || (taskflow_proto::is_tunnel_endpoint(ep)
-            && !transport.is_tunnel_connected(&node_id).await)
+        || !transport.is_tunnel_connected(&node_id).await
     {
         return;
     }

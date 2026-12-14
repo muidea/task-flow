@@ -42,23 +42,22 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentConnectMode, AgentTriageRequest,
-    AgentTriageResponse, AgentUpgradeRequest, AgentUpgradeResponse,
-    AgentUploadChatAttachmentsRequest, AgentWorkspaceActionRequest, AgentWorkspaceActionResponse,
-    AgentWorkspaceGitStatusRequest, ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent,
-    DataRepoRole, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
-    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
-    GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
-    NamedDataRepoStatusSummary, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
-    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse,
-    RefreshDataRepoRequest, RefreshDataRepoResponse, RunWorkspaceGuardsRequest,
-    RunWorkspaceGuardsResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
-    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
-    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole,
-    UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
-    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
-    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
+    AgentUpgradeRequest, AgentUpgradeResponse, AgentUploadChatAttachmentsRequest,
+    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest,
+    ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole,
+    DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
+    ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
+    HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
+    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
+    RefreshDataRepoResponse, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
+    RuntimeSnapshotQuery, SyncDataRepoConfigRequest, SyncDataRepoConfigResponse,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest,
+    SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    TaskFlowError, TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
     WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
@@ -91,20 +90,14 @@ pub struct AgentRpcConfig {
     pub control_url: String,
     #[serde(default)]
     pub node_id: String,
-    #[serde(default = "default_connect_mode")]
-    pub connect_mode: String,
 }
 
 fn default_listen_addr() -> String {
-    "0.0.0.0:8081".to_string()
+    "127.0.0.1:0".to_string()
 }
 
 fn default_update_state_dir() -> String {
     "./data/update-state".to_string()
-}
-
-fn default_connect_mode() -> String {
-    AgentConnectMode::Direct.as_str().to_string()
 }
 
 impl Default for AgentRpcConfig {
@@ -116,7 +109,6 @@ impl Default for AgentRpcConfig {
             cluster_token: String::new(),
             control_url: String::new(),
             node_id: String::new(),
-            connect_mode: default_connect_mode(),
         }
     }
 }
@@ -191,12 +183,6 @@ impl ModuleFactory for AgentRpcFactory {
         cfg.listen_addr.parse::<SocketAddr>().map_err(|e| {
             FrameworkError::InvalidConfig(format!("invalid listen_addr {}: {e}", cfg.listen_addr))
         })?;
-        if AgentConnectMode::parse(&cfg.connect_mode).is_none() {
-            return Err(FrameworkError::InvalidConfig(format!(
-                "invalid connect_mode '{}': expected tunnel-only, auto, or direct",
-                cfg.connect_mode
-            )));
-        }
         Ok(())
     }
 
@@ -248,11 +234,21 @@ impl Lifecycle for AgentRpcModule {
             "git-workspace",
         )?;
         self.git_handle = Some(git);
-        let addr: SocketAddr = self
+        let addr: SocketAddr = match self
             .config
             .listen_addr
-            .parse()
-            .map_err(|e| FrameworkError::InvalidConfig(format!("bad listen_addr: {e}")))?;
+            .parse::<SocketAddr>()
+            .map_err(|e| FrameworkError::InvalidConfig(format!("bad listen_addr: {e}")))?
+        {
+            parsed if parsed.ip().is_loopback() => parsed,
+            non_loopback => {
+                tracing::warn!(
+                    old_listen_addr = %non_loopback,
+                    "non-loopback [modules.agent-rpc].listen_addr ignored in tunnel-only mode; binding 127.0.0.1:0"
+                );
+                SocketAddr::from(([127, 0, 0, 1], 0))
+            }
+        };
         self.ephemeral_listen_port = addr.port() == 0;
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()
@@ -323,12 +319,6 @@ impl Module for AgentRpcModule {
             || self.config.update_state_dir != default_update_state_dir()
             || state_dir.join("pending-verify.json").exists();
 
-        let connect_mode = AgentConnectMode::parse(&self.config.connect_mode).ok_or_else(|| {
-            FrameworkError::InvalidConfig(format!(
-                "invalid connect_mode '{}'",
-                self.config.connect_mode
-            ))
-        })?;
         let control_url = self
             .config
             .control_url
@@ -336,9 +326,32 @@ impl Module for AgentRpcModule {
             .trim_end_matches('/')
             .to_string();
         let node_id = self.config.node_id.trim().to_string();
+        if control_url.is_empty() || node_id.is_empty() {
+            return Err(FrameworkError::InvalidConfig(
+                "agent-rpc requires non-empty control_url and node_id in tunnel-only mode".into(),
+            ));
+        }
         let external = ctx.event_hub.external();
 
-        let router = Router::new()
+        let rpc_state = AgentRpcState {
+            external,
+            git_handle: self.git_handle.clone().ok_or_else(|| {
+                FrameworkError::InvalidConfig("agent-rpc git_handle missing".into())
+            })?,
+            hosting_mode: self.hosting_mode,
+            service_name: self.service_name.clone(),
+            restart_trigger: self.restart_trigger.clone(),
+            update_state_dir: PathBuf::from(&self.config.update_state_dir),
+            update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
+                .then(|| self.config.update_http_proxy.trim().to_string()),
+            local_health_url: local_health_url.clone(),
+            ephemeral_listen_port: self.ephemeral_listen_port,
+            control_url: control_url.clone(),
+            cluster_token: self.config.cluster_token.trim().to_string(),
+            upgrade_in_progress: Arc::new(AtomicBool::new(false)),
+        };
+
+        let tunnel_router = Router::new()
             .route("/healthz", get(healthz))
             .route("/agent/v1/workspaces/prefetch", post(post_prefetch))
             .route("/agent/v1/workspaces/activate", post(post_activate))
@@ -414,55 +427,32 @@ impl Module for AgentRpcModule {
             )
             .route("/agent/v1/triage/run", post(post_triage_run))
             .route("/agent/v1/upgrade", post(post_upgrade))
-            .with_state(AgentRpcState {
-                external,
-                git_handle: self.git_handle.clone().ok_or_else(|| {
-                    FrameworkError::InvalidConfig("agent-rpc git_handle missing".into())
-                })?,
-                hosting_mode: self.hosting_mode,
-                service_name: self.service_name.clone(),
-                restart_trigger: self.restart_trigger.clone(),
-                update_state_dir: PathBuf::from(&self.config.update_state_dir),
-                update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
-                    .then(|| self.config.update_http_proxy.trim().to_string()),
-                local_health_url: local_health_url.clone(),
-                ephemeral_listen_port: self.ephemeral_listen_port,
-                control_url: control_url.clone(),
-                cluster_token: self.config.cluster_token.trim().to_string(),
-                upgrade_in_progress: Arc::new(AtomicBool::new(false)),
-            });
+            .with_state(rpc_state.clone());
 
-        if matches!(
-            connect_mode,
-            AgentConnectMode::TunnelOnly | AgentConnectMode::Auto
-        ) && !control_url.is_empty()
-            && !node_id.is_empty()
-        {
-            let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
-                control_url: control_url.clone(),
-                node_id: node_id.clone(),
-                cluster_token: self.config.cluster_token.trim().to_string(),
-                agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            };
-            let tunnel_router = router.clone();
-            self.tunnel_task = Some(ctx.tasks.spawn(move |cancel| async move {
-                crate::agent_tunnel_client::run_tunnel_client_loop(
-                    tunnel_cfg,
-                    tunnel_router,
-                    cancel,
-                )
+        let health_router = Router::new()
+            .route("/healthz", get(healthz))
+            .with_state(rpc_state);
+
+        let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
+            control_url: control_url.clone(),
+            node_id: node_id.clone(),
+            cluster_token: self.config.cluster_token.trim().to_string(),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        self.tunnel_task = Some(ctx.tasks.spawn(move |cancel| async move {
+            crate::agent_tunnel_client::run_tunnel_client_loop(tunnel_cfg, tunnel_router, cancel)
                 .await;
-                Ok(())
-            })?);
-        }
+            Ok(())
+        })?);
 
         tracing::info!(
             addr = %local_addr,
-            connect_mode = %connect_mode.as_str(),
-            "agent-rpc listening"
+            control_url = %control_url,
+            node_id = %node_id,
+            "agent loopback /healthz and outbound reverse tunnel active"
         );
         self.server_task = Some(ctx.tasks.spawn(move |cancel| async move {
-            axum::serve(listener, router)
+            axum::serve(listener, health_router)
                 .with_graceful_shutdown(async move {
                     cancel.cancelled().await;
                 })

@@ -10,9 +10,6 @@ param(
     [string]$Proxy = '',
     [string]$NodeId = '',
     [string]$NodeName = '',
-    [int]$ListenPort = 8081,
-    [string]$AdvertiseEndpoint = '',
-    [string]$ConnectMode = '',
     [string]$ClusterToken = '',
     [string]$Zone = 'default',
     [int]$MaxSlots = 0,
@@ -23,43 +20,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$listenPortExplicit = $PSBoundParameters.ContainsKey('ListenPort')
 $clusterTokenExplicit = $PSBoundParameters.ContainsKey('ClusterToken')
 $nodeNameExplicit = $PSBoundParameters.ContainsKey('NodeName')
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-
-function Test-PortFree([int]$Port, [string]$ProbeHost) {
-    $hosts = @('127.0.0.1')
-    if (-not [string]::IsNullOrWhiteSpace($ProbeHost) -and $ProbeHost -notin @('127.0.0.1', 'localhost', '::1')) {
-        $hosts += $ProbeHost
-    }
-    foreach ($h in $hosts) {
-        $client = [System.Net.Sockets.TcpClient]::new()
-        try {
-            $ar = $client.BeginConnect($h, $Port, $null, $null)
-            if ($ar.AsyncWaitHandle.WaitOne(200, $false)) {
-                $client.EndConnect($ar)
-                return $false
-            }
-        } catch {
-        } finally {
-            try { $client.Close() } catch {}
-        }
-    }
-    $listener = $null
-    try {
-        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, $Port)
-        $listener.Start()
-        $listener.Stop()
-        return $true
-    } catch {
-        return $false
-    } finally {
-        if ($listener) {
-            try { $listener.Stop() } catch {}
-        }
-    }
-}
 
 function Test-IsAdmin {
     return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -598,25 +561,6 @@ if ([string]::IsNullOrWhiteSpace($ControlUrl)) {
 }
 $ControlUrl = $ControlUrl.TrimEnd('/')
 
-$resolvedConnectMode = $ConnectMode.Trim().ToLowerInvariant()
-if (-not [string]::IsNullOrWhiteSpace($resolvedConnectMode)) {
-    if ($resolvedConnectMode -notin @('tunnel-only', 'auto', 'direct')) {
-        throw "Invalid -ConnectMode '$resolvedConnectMode' (expected tunnel-only, auto, or direct)."
-    }
-} elseif (Test-Path $tomlPath) {
-    $existingMode = (Read-TomlStringValue $tomlPath 'connect_mode').Trim().ToLowerInvariant()
-    if (-not [string]::IsNullOrWhiteSpace($existingMode)) {
-        if ($existingMode -notin @('tunnel-only', 'auto', 'direct')) {
-            throw "Invalid existing connect_mode '$existingMode' in '$tomlPath' (expected tunnel-only, auto, or direct)."
-        }
-        $resolvedConnectMode = $existingMode
-    } else {
-        $resolvedConnectMode = 'auto'
-    }
-} else {
-    $resolvedConnectMode = 'tunnel-only'
-}
-
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if (-not $gitCmd) {
     throw 'Git for Windows is required on PATH before installing taskflow-agent.'
@@ -780,7 +724,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($NodeName)) { $NodeName = $rawHost }
 
     $existingNodes = @()
-    if ($resolvedConnectMode -ne 'tunnel-only' -or ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath))) {
+    if ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath)) {
         try {
             $nodesRaw = Invoke-DirectGetText "$ControlUrl/api/v1/nodes" 3000
             if (-not [string]::IsNullOrWhiteSpace($nodesRaw)) {
@@ -807,105 +751,17 @@ try {
         }
     }
 
-    $selfNodeId = if (-not [string]::IsNullOrWhiteSpace($NodeId)) { Normalize-NodeId $NodeId } else { $existingNodeId }
-
     $listenAddr = '127.0.0.1:0'
-    if ($resolvedConnectMode -eq 'tunnel-only') {
-        if ([string]::IsNullOrWhiteSpace($NodeId)) {
-            if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
-                $NodeId = $existingNodeId
-            } else {
-                $NodeId = Get-UniqueNodeId $rawHost 'tunnel'
-            }
+    if ([string]::IsNullOrWhiteSpace($NodeId)) {
+        if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
+            $NodeId = $existingNodeId
         } else {
-            $NodeId = Normalize-NodeId $NodeId
-        }
-        if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
-            $AdvertiseEndpoint = "tunnel://$NodeId"
-        } else {
-            $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
+            $NodeId = Get-UniqueNodeId $rawHost 'tunnel'
         }
     } else {
-        $outboundIp = '127.0.0.1'
-        try {
-            $uri = [Uri]$ControlUrl
-            $ctrlHost = $uri.Host
-            $ctrlPort = if ($uri.Port -gt 0) { $uri.Port } elseif ($uri.Scheme -eq 'https') { 443 } else { 80 }
-            if ($ctrlHost -notin @('localhost', '127.0.0.1', '::1')) {
-                $udp = [System.Net.Sockets.UdpClient]::new()
-                $udp.Connect($ctrlHost, $ctrlPort)
-                $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
-                $udp.Close()
-                if ($ep -and $ep.Address) {
-                    $outboundIp = $ep.Address.IPAddressToString
-                }
-            }
-        } catch {
-            $outboundIp = '127.0.0.1'
-        }
-
-        if (-not $listenPortExplicit -and (Test-Path $tomlPath)) {
-            $pm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*listen_addr\s*=\s*"[^"]*:([0-9]+)"' | Select-Object -First 1
-            if ($pm -and $pm.Matches.Count -gt 0) {
-                $parsedPort = 0
-                if ([int]::TryParse($pm.Matches[0].Groups[1].Value, [ref]$parsedPort) -and $parsedPort -gt 0) {
-                    $ListenPort = $parsedPort
-                }
-            }
-        }
-
-        $testPortConflicts = {
-            param([int]$CandPort)
-            if (-not (Test-PortFree $CandPort $outboundIp)) { return $true }
-            if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
-                $candEp = "http://${outboundIp}:${CandPort}"
-                foreach ($n in $existingNodes) {
-                    $nEp = ([string]$n.endpoint).TrimEnd('/')
-                    if ($nEp -eq $candEp -and ([string]::IsNullOrWhiteSpace($selfNodeId) -or $n.node_id -ne $selfNodeId)) {
-                        return $true
-                    }
-                }
-            }
-            return $false
-        }
-
-        if (& $testPortConflicts $ListenPort) {
-            if (-not $listenPortExplicit -or $ListenPort -eq 8081) {
-                if ($listenPortExplicit -and $ListenPort -eq 8081) {
-                    Write-Host "[install] WARNING: Explicit port 8081 conflicts with another service/node; auto-selecting an available port."
-                }
-                $foundPort = $false
-                foreach ($candPort in 8081..8099) {
-                    if (-not (& $testPortConflicts $candPort)) {
-                        Write-Host "[install] Port $ListenPort conflicts locally or on Control; selected available port $candPort."
-                        $ListenPort = $candPort
-                        $foundPort = $true
-                        break
-                    }
-                }
-                if (-not $foundPort) {
-                    Write-Host "[install] WARNING: No free non-conflicting port found in 8081..8099; continuing with port $ListenPort."
-                }
-            }
-        }
-
-        $listenAddr = "0.0.0.0:$ListenPort"
-        if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
-            $AdvertiseEndpoint = "http://${outboundIp}:${ListenPort}"
-        } else {
-            $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
-        }
-
-        if ([string]::IsNullOrWhiteSpace($NodeId)) {
-            if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
-                $NodeId = $existingNodeId
-            } else {
-                $NodeId = Get-UniqueNodeId $rawHost $AdvertiseEndpoint
-            }
-        } else {
-            $NodeId = Normalize-NodeId $NodeId
-        }
+        $NodeId = Normalize-NodeId $NodeId
     }
+    $AdvertiseEndpoint = "tunnel://$NodeId"
 
     $wsDir = Join-Path $resolvedDataDir "workspaces\$NodeId"
     $logDir = Join-Path $resolvedDataDir 'logs'
@@ -931,7 +787,6 @@ try {
     $advToml = Escape-TomlStr $AdvertiseEndpoint
     $zoneToml = Escape-TomlStr $Zone
     $listenAddrToml = Escape-TomlStr $listenAddr
-    $connectModeToml = Escape-TomlStr $resolvedConnectMode
     $clusterTokenLine = ''
     if (-not [string]::IsNullOrWhiteSpace($ClusterToken)) {
         $clusterTokenToml = Escape-TomlStr $ClusterToken
@@ -978,7 +833,6 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "$listenAddrToml"
-connect_mode = "$connectModeToml"
 control_url = "$ctrlToml"
 node_id = "$nodeIdToml"
 update_state_dir = "$updateStateToml"$clusterTokenLine
@@ -1065,10 +919,6 @@ grace_period_secs = 30
                 foreach ($n in @($nodes)) {
                     if ($n.node_id -eq $NodeId -and $n.admin_status -eq 'ONLINE' -and $n.health_status -eq 'HEALTHY') {
                         $heartbeatSeen = $true
-                        if ($resolvedConnectMode -ne 'tunnel-only') {
-                            $confirmed = $true
-                            break
-                        }
                         $connModeStr = ([string]$n.connection_mode).ToUpperInvariant()
                         if ($n.tunnel_connected -eq $true -or $connModeStr -eq 'TUNNEL') {
                             $confirmed = $true
@@ -1081,12 +931,8 @@ grace_period_secs = 30
             Start-Sleep -Milliseconds 500
         }
         if ($confirmed) {
-            if ($resolvedConnectMode -eq 'tunnel-only') {
-                Write-Host "[install] Node '$NodeId' confirmed ONLINE/HEALTHY with reverse tunnel connected on $ControlUrl."
-            } else {
-                Write-Host "[install] Node '$NodeId' confirmed ONLINE/HEALTHY on $ControlUrl."
-            }
-        } elseif ($heartbeatSeen -and $resolvedConnectMode -eq 'tunnel-only') {
+            Write-Host "[install] Node '$NodeId' confirmed ONLINE/HEALTHY with reverse tunnel connected on $ControlUrl."
+        } elseif ($heartbeatSeen) {
             Write-Warning "Node '$NodeId' registered ONLINE/HEALTHY via heartbeat, but reverse tunnel is not yet connected to $ControlUrl (check WebSocket path, proxy, or ClusterToken in $logDir)."
         } else {
             Write-Warning "Node '$NodeId' did not yet confirm on $ControlUrl/api/v1/nodes; check logs in $logDir."

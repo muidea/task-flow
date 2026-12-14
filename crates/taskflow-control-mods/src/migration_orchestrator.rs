@@ -71,10 +71,10 @@ pub fn migration_orchestrator_descriptor() -> ComponentDescriptor {
     desc.requires = vec![
         ComponentRef::initiator("storage"),
         ComponentRef::initiator("builtin-git"),
+        ComponentRef::initiator("agent-tunnel"),
         ComponentRef::module("node-registry"),
         ComponentRef::module("state-ledger"),
     ];
-    desc.optional = vec![ComponentRef::initiator("agent-tunnel")];
     desc.execution = ExecutionPolicy::Dynamic {
         max_lanes: NonZeroUsize::new(512).expect("non-zero"),
         idle_timeout: Duration::from_secs(600),
@@ -115,12 +115,6 @@ impl ModuleFactory for MigrationOrchestratorFactory {
             git_handle: None,
             tunnel_handle: None,
             tasks: None,
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(60))
-                .build()
-                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         }))
     }
 }
@@ -131,7 +125,6 @@ pub struct MigrationOrchestratorModule {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     tasks: Option<TaskScheduler>,
-    http: reqwest::Client,
 }
 
 #[async_trait]
@@ -143,12 +136,12 @@ impl Lifecycle for MigrationOrchestratorModule {
         let git = ctx
             .services
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")?;
+        let tunnel = ctx
+            .services
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
         self.repo_handle = Some(repo);
         self.git_handle = Some(git);
-        self.tunnel_handle = ctx
-            .services
-            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
-            .ok();
+        self.tunnel_handle = Some(tunnel);
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -183,12 +176,10 @@ impl Module for MigrationOrchestratorModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let transport = AgentTransport::new(
-            self.tunnel_handle.clone(),
-            self.http.clone(),
-            self.http.clone(),
-            self.config.cluster_token.clone(),
-        );
+        let tunnel_handle = self.tunnel_handle.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("agent-tunnel handle missing".into())
+        })?;
+        let transport = AgentTransport::new(tunnel_handle, self.config.cluster_token.clone());
         let cfg = self.config.clone();
         let target = ComponentRef::module("migration-orchestrator");
         Ok(Some(HandlerRegistration::Dynamic {
@@ -217,12 +208,10 @@ impl Module for MigrationOrchestratorModule {
         let Some(git_handle) = self.git_handle.clone() else {
             return Ok(());
         };
-        let transport = AgentTransport::new(
-            self.tunnel_handle.clone(),
-            self.http.clone(),
-            self.http.clone(),
-            self.config.cluster_token.clone(),
-        );
+        let Some(tunnel_handle) = self.tunnel_handle.clone() else {
+            return Ok(());
+        };
+        let transport = AgentTransport::new(tunnel_handle, self.config.cluster_token.clone());
         let cfg = self.config.clone();
         let tasks_for_watch = ctx.tasks.clone();
 
@@ -463,7 +452,6 @@ async fn resolve_git_access(
     node_id: &str,
     epoch: i64,
     config: &MigrationOrchestratorConfig,
-    agent_endpoint: &str,
 ) -> (String, String, Option<String>) {
     match &ws.git_source {
         GitRepoSource::BuiltinManaged { base_ref } => {
@@ -472,8 +460,7 @@ async fn resolve_git_access(
                 let eff_adv = transport
                     .resolve_control_base_for_node(config.control_advertise_url.as_deref(), node_id)
                     .await;
-                let url =
-                    gl.resolve_git_repo_url(&ws.workspace_id, eff_adv.as_deref(), agent_endpoint);
+                let url = gl.resolve_git_repo_url(&ws.workspace_id, eff_adv.as_deref());
                 let tok = gl
                     .issue_scoped_token(&ws.workspace_id, node_id, epoch, None)
                     .await;
@@ -553,7 +540,6 @@ async fn run_migration_workflow(
                         target_id,
                         order.to_epoch,
                         &config,
-                        ep,
                     )
                     .await;
                     let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
@@ -601,7 +587,6 @@ async fn run_migration_workflow(
                     if let Err(err) = agent_post_json::<_, Value>(
                         &transport,
                         target_id,
-                        ep,
                         "/agent/v1/workspaces/prefetch",
                         &req,
                         Duration::from_secs(390),
@@ -653,7 +638,8 @@ async fn run_migration_workflow(
                 if let Ok(src_node) = lease.get_node(src_id).await {
                     let ep = src_node.node.endpoint.trim_end_matches('/');
                     let reachable = !ep.starts_with("sim://")
-                        && src_node.node.health_status != NodeHealthStatus::Unreachable;
+                        && src_node.node.health_status != NodeHealthStatus::Unreachable
+                        && transport.is_tunnel_connected(src_id).await;
                     let has_runtime = !matches!(
                         prev_status,
                         WorkspaceStatus::Unbound
@@ -669,7 +655,6 @@ async fn run_migration_workflow(
                             src_id,
                             ws_before.current_epoch,
                             &config,
-                            ep,
                         )
                         .await;
                         let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
@@ -692,7 +677,6 @@ async fn run_migration_workflow(
                         match agent_post_json::<_, QuiesceWorkspaceResponse>(
                             &transport,
                             src_id,
-                            ep,
                             &format!("/agent/v1/workspaces/{}/quiesce", ws_before.workspace_id),
                             &q_req,
                             Duration::from_secs(config.quiesce_timeout_secs.saturating_add(30)),
@@ -820,7 +804,6 @@ async fn run_migration_workflow(
                         match agent_post_json::<_, PushDataRepoResponse>(
                             &transport,
                             src_id,
-                            ep,
                             &format!(
                                 "/agent/v1/workspaces/{}/data-repo/push",
                                 ws_before.workspace_id
@@ -1272,7 +1255,6 @@ async fn activate_on_target(
         target_id,
         ws_after.current_epoch,
         config,
-        ep,
     )
     .await;
     let resolved_ctrl_base = transport
@@ -1468,7 +1450,6 @@ async fn activate_on_target(
     match agent_post_json::<_, ActivateWorkspaceResponse>(
         transport,
         target_id,
-        ep,
         "/agent/v1/workspaces/activate",
         &act_req,
         Duration::from_secs(390),
@@ -1781,7 +1762,6 @@ async fn send_source_gc(
     let _: Value = agent_post_json(
         transport,
         src_id,
-        ep,
         "/agent/v1/workspaces/gc",
         &req,
         Duration::from_secs(30),
@@ -1793,13 +1773,12 @@ async fn send_source_gc(
 async fn agent_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
     transport: &AgentTransport,
     node_id: &str,
-    endpoint: &str,
     path: &str,
     body: &Req,
     timeout: Duration,
 ) -> TaskFlowResult<Resp> {
     let res = transport
-        .post_json(node_id, endpoint, path, body, Some(timeout))
+        .post_json(node_id, path, body, Some(timeout))
         .await
         .map_err(|e| {
             TaskFlowError::GitSyncFailed(format!(

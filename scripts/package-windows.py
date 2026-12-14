@@ -72,7 +72,7 @@ grace_period_secs = 30
 """
 
 
-def render_agent_toml(node_id: str, node_name: str, port: int, zone: str) -> bytes:
+def render_agent_toml(node_id: str, node_name: str, zone: str) -> bytes:
     text = f"""[application]
 name = "taskflow-agent"
 
@@ -98,7 +98,7 @@ enabled = true
 [modules.heartbeat-reporter.config]
 node_id = "{node_id}"
 node_name = "{node_name}"
-advertise_endpoint = "http://127.0.0.1:{port}"
+advertise_endpoint = "tunnel://{node_id}"
 zone = "{zone}"
 capability_tags = ["Process", "Git-Sync", "CPU-8"]
 max_slots = 8
@@ -111,7 +111,9 @@ workspace_root = "./data/workspaces/{node_id}"
 enabled = true
 
 [modules.agent-rpc.config]
-listen_addr = "0.0.0.0:{port}"
+listen_addr = "127.0.0.1:0"
+control_url = "http://127.0.0.1:19080"
+node_id = "{node_id}"
 
 [messaging]
 default_queue_capacity = 128
@@ -230,10 +232,10 @@ def main() -> None:
         "README.md": readme_data,
         "config/control.toml": WINDOWS_CONTROL_TOML.encode("utf-8"),
         "config/agent-node-a.toml": render_agent_toml(
-            "node-a", "Compute Node A", 19081, "AZ-Compute-A"
+            "node-a", "Compute Node A", "AZ-Compute-A"
         ),
         "config/agent-node-b.toml": render_agent_toml(
-            "node-b", "Compute Node B", 19082, "AZ-Compute-B"
+            "node-b", "Compute Node B", "AZ-Compute-B"
         ),
     }
 

@@ -23,6 +23,7 @@ use std::{
 };
 use taskflow_agent_mods::{
     AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
+    agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop},
 };
 use taskflow_control_mods::{
     AgentTunnelFactory, AgentTunnelHub, AutoSchedulerFactory, BuiltinGitFactory,
@@ -40,6 +41,7 @@ use taskflow_proto::{
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 fn toml_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -248,8 +250,36 @@ struct MockAgentState {
     fail_exec: Arc<AtomicBool>,
 }
 
-async fn spawn_mock_agent_http() -> (String, MockAgentState, tokio::task::JoinHandle<()>) {
+struct MockTunnelGuard {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MockTunnelGuard {
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+}
+
+impl Drop for MockTunnelGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn spawn_mock_agent_tunnel(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    node_id: &str,
+) -> (MockAgentState, MockTunnelGuard) {
     let state = MockAgentState::default();
+    let rt_node_id = node_id.to_string();
 
     async fn handle_activate(
         Json(req): Json<ActivateWorkspaceRequest>,
@@ -317,29 +347,32 @@ async fn spawn_mock_agent_http() -> (String, MockAgentState, tokio::task::JoinHa
         (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
     }
 
-    async fn handle_runtime(AxumPath(ws_id): AxumPath<String>) -> Json<HostedWorkspaceSnapshot> {
-        Json(HostedWorkspaceSnapshot {
-            workspace_id: ws_id,
-            node_id: "node-mock-direct".to_string(),
-            epoch: 1,
-            workspace_status: WorkspaceStatus::Idle,
-            local_context_revision: 1,
-            active_task_id: None,
-            active_item_id: None,
-            active_stage_name: None,
-            live_progress_pct: 0,
-            driver_mode: Some(ExecutionDriverMode::AcpAgent),
-            child_pid: None,
-            oldest_buffered_seq: 0,
-            latest_output_seq: 0,
-            recent_output_tail: Vec::new(),
-            pending_interaction: None,
-            items_runtime_summary: Default::default(),
-            sessions: Vec::new(),
-            shared_facts_pending: None,
-            last_activity_at: "2026-12-14T10:00:00Z".to_string(),
-        })
-    }
+    let handle_runtime = move |AxumPath(ws_id): AxumPath<String>| {
+        let nid = rt_node_id.clone();
+        async move {
+            Json(HostedWorkspaceSnapshot {
+                workspace_id: ws_id,
+                node_id: nid,
+                epoch: 1,
+                workspace_status: WorkspaceStatus::Idle,
+                local_context_revision: 1,
+                active_task_id: None,
+                active_item_id: None,
+                active_stage_name: None,
+                live_progress_pct: 0,
+                driver_mode: Some(ExecutionDriverMode::AcpAgent),
+                child_pid: None,
+                oldest_buffered_seq: 0,
+                latest_output_seq: 0,
+                recent_output_tail: Vec::new(),
+                pending_interaction: None,
+                items_runtime_summary: Default::default(),
+                sessions: Vec::new(),
+                shared_facts_pending: None,
+                last_activity_at: "2026-12-14T10:00:00Z".to_string(),
+            })
+        }
+    };
 
     let app = Router::new()
         .route("/agent/v1/workspaces/activate", post(handle_activate))
@@ -351,12 +384,78 @@ async fn spawn_mock_agent_http() -> (String, MockAgentState, tokio::task::JoinHa
         .route("/agent/v1/workspaces/{ws_id}/runtime", get(handle_runtime))
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    client
+        .post(format!("{ctrl_url}/api/v1/nodes"))
+        .json(&json!({
+            "node_id": node_id,
+            "name": "Mock Tunnel",
+            "endpoint": format!("tunnel://{node_id}"),
+            "zone": "AZ-1",
+            "capability_tags": ["Process"],
+            "max_slots": 4,
+            "disk_total_mb": 50000,
+            "disk_used_mb": 1000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes/{node_id}/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let cfg = AgentTunnelClientConfig {
+        control_url: ctrl_url.to_string(),
+        node_id: node_id.to_string(),
+        cluster_token: String::new(),
+        agent_version: "0.2.0-test".to_string(),
+    };
+    let cancel_child = cancel.clone();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        run_tunnel_client_loop(cfg, app, cancel_child).await;
     });
-    (format!("http://{addr}"), state, task)
+
+    for _ in 0..80 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.iter().any(|n| {
+            n.node.node_id == node_id
+                && n.connection_mode == NodeConnectionMode::Tunnel
+                && n.tunnel_connected
+                && n.node.health_status == NodeHealthStatus::Healthy
+        }) {
+            return (
+                state,
+                MockTunnelGuard {
+                    cancel,
+                    task: Some(task),
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("mock tunnel agent {node_id} did not connect tunnel in time");
 }
 
 async fn start_tunnel_agent(
@@ -404,7 +503,6 @@ workspace_root = "{}"
 enabled = true
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
-connect_mode = "tunnel-only"
 control_url = "{control_url}"
 node_id = "{node_id}"
 update_state_dir = "{}"
@@ -492,43 +590,9 @@ async fn e2e_blocked_start_failure_rolls_back_to_blocked_not_paused_and_tunnel_p
     let (ctrl, ctrl_url, tunnel_slot) = start_control(&tmp.path().join("ctrl")).await;
     let client = no_proxy_client();
 
-    // 1. Register mock direct HTTP agent whose /action can fail on demand.
-    let (mock_ep, mock_state, mock_srv) = spawn_mock_agent_http().await;
-    client
-        .post(format!("{ctrl_url}/api/v1/nodes"))
-        .json(&json!({
-            "node_id": "node-mock-direct",
-            "name": "Mock Direct",
-            "endpoint": mock_ep,
-            "zone": "AZ-1",
-            "capability_tags": ["Process"],
-            "max_slots": 4,
-            "disk_total_mb": 50000,
-            "disk_used_mb": 1000
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    client
-        .post(format!(
-            "{ctrl_url}/internal/v1/nodes/node-mock-direct/heartbeat"
-        ))
-        .json(&NodeHeartbeatRequest {
-            report_seq: 1,
-            cpu_usage_pct: 5.0,
-            mem_usage_pct: 10.0,
-            disk_total_mb: 50000,
-            disk_used_mb: 1000,
-            hosted_workspaces: Vec::new(),
-            host_info: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    // 1. Register mock tunnel agent whose /action can fail on demand.
+    let (mock_state, mock_srv) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-mock-direct").await;
 
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
@@ -856,7 +920,7 @@ async fn e2e_blocked_start_failure_rolls_back_to_blocked_not_paused_and_tunnel_p
         "offline tunnel preflight must reject before mutating workspace DB version"
     );
 
-    mock_srv.abort();
+    mock_srv.shutdown().await;
     let _ = ctrl.shutdown_checked(ShutdownOptions::default()).await;
 }
 
@@ -865,43 +929,8 @@ async fn e2e_start_with_no_auto_dispatchable_item_converges_to_idle_not_phantom_
     let tmp = TempDir::new().unwrap();
     let (ctrl, ctrl_url, _) = start_control(&tmp.path().join("ctrl")).await;
     let client = no_proxy_client();
-    let (mock_ep, _mock_state, mock_srv) = spawn_mock_agent_http().await;
-
-    client
-        .post(format!("{ctrl_url}/api/v1/nodes"))
-        .json(&json!({
-            "node_id": "node-mock-direct",
-            "name": "Mock Direct",
-            "endpoint": mock_ep,
-            "zone": "AZ-1",
-            "capability_tags": ["Process"],
-            "max_slots": 4,
-            "disk_total_mb": 50000,
-            "disk_used_mb": 1000
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    client
-        .post(format!(
-            "{ctrl_url}/internal/v1/nodes/node-mock-direct/heartbeat"
-        ))
-        .json(&NodeHeartbeatRequest {
-            report_seq: 1,
-            cpu_usage_pct: 5.0,
-            mem_usage_pct: 10.0,
-            disk_total_mb: 50000,
-            disk_used_mb: 1000,
-            hosted_workspaces: Vec::new(),
-            host_info: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let (_mock_state, mock_srv) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-mock-direct").await;
 
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
@@ -1080,6 +1109,6 @@ async fn e2e_start_with_no_auto_dispatchable_item_converges_to_idle_not_phantom_
         "BLOCKED -> START with no auto-dispatchable item must converge to IDLE, not phantom ACTIVE"
     );
 
-    mock_srv.abort();
+    mock_srv.shutdown().await;
     let _ = ctrl.shutdown_checked(ShutdownOptions::default()).await;
 }

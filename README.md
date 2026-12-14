@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/ins
 
 ### 2. 一键部署 Agent 计算节点
 
-Control 启动后，在任意计算节点执行以下任一命令即可完成安装、自动探测出口 IP 并上线注册：
+Control 启动后，在任意计算节点执行以下任一命令即可完成安装并主动建立出站 WebSocket 反向隧道上线注册：
 
 #### Linux
 
@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/ins
   sudo bash -s -- --control-url "http://<CONTROL_IP>:8080" --systemd
 ```
 
-> **WSL2 与多机重名支持**：在 **WSL2** 中可直接执行上述 Linux 命令（建议填入 Control 的局域网 IP）；脚本会自动识别 WSL、附加 `wsl` 标签并在未启用 systemd 时自动降级后台运行，若 `8081` 已被 Windows 占用会自动挑选 `8082..8099`。未显式传 `--node-id` 时，默认会结合主机名与机器指纹/地址自动生成 `<hostname>[-wsl]-<6位指纹>`，支持多节点（含同机 Windows + WSL2 或克隆虚机）主机名重复共存。
+> **WSL2 与多机重名支持**：在 **WSL2** 中可直接执行上述 Linux 命令（建议填入 Control 的局域网 IP）；脚本会自动识别 WSL、附加 `wsl` 标签并在未启用 systemd 时自动降级后台运行。所有 Agent 均通过出站 WebSocket 反向隧道接入控制面（零入站开放端口，仅在本机 `127.0.0.1:0` 监听 `GET /healthz` 用于原地升级自检）。未显式传 `--node-id` 时，默认会结合主机名与机器指纹自动生成 `<hostname>[-wsl]-<6位指纹>`，支持多节点（含同机 Windows + WSL2 或克隆虚机）主机名重复共存。
 
 #### Windows (PowerShell)
 
@@ -80,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/ins
   -ControlUrl "http://<CONTROL_IP>:8080" -AsService
 ```
 
-> 控制面右上角点击 **「`+ 接入节点`」** 可直接在页面中填写端口、区域、自定义 `--data-dir` 并复制对应的一键部署命令。
+> 控制面右上角点击 **「`+ 接入节点`」** 可直接在页面中填写区域、可用区或自定义 `--data-dir` 并复制对应的一键部署命令（默认通过出站反向隧道接入，无需配置 Agent 入站端口）。
 
 ---
 

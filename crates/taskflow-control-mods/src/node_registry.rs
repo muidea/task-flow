@@ -12,7 +12,7 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use taskflow_proto::{
     GitRepoSource, NodeAdminStatus, NodeHealthStatus, QuiesceWorkspaceRequest,
-    QuiesceWorkspaceResponse, WorkspaceStatus, is_tunnel_endpoint,
+    QuiesceWorkspaceResponse, WorkspaceStatus,
     topics::{
         CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, MIGRATION_GC,
         NODE_HEALTH_CHANGED,
@@ -58,11 +58,11 @@ impl Default for NodeRegistryConfig {
 
 pub fn node_registry_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("node-registry"));
-    desc.requires = vec![ComponentRef::initiator("storage")];
-    desc.optional = vec![
-        ComponentRef::initiator("builtin-git"),
+    desc.requires = vec![
+        ComponentRef::initiator("storage"),
         ComponentRef::initiator("agent-tunnel"),
     ];
+    desc.optional = vec![ComponentRef::initiator("builtin-git")];
     desc.execution = ExecutionPolicy::Partitioned {
         shards: NonZeroUsize::new(16).expect("non-zero"),
     };
@@ -110,11 +110,6 @@ impl ModuleFactory for NodeRegistryFactory {
             tunnel_handle: None,
             tasks: None,
             sweep_timer: None,
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         }))
     }
 }
@@ -126,7 +121,6 @@ pub struct NodeRegistryModule {
     tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     tasks: Option<TaskScheduler>,
     sweep_timer: Option<TimerHandle>,
-    http: reqwest::Client,
 }
 
 #[async_trait]
@@ -140,10 +134,10 @@ impl Lifecycle for NodeRegistryModule {
             .services
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")
             .ok();
-        self.tunnel_handle = ctx
+        let tunnel = ctx
             .services
-            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
-            .ok();
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
+        self.tunnel_handle = Some(tunnel);
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -234,12 +228,10 @@ impl Module for NodeRegistryModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let transport = AgentTransport::new(
-            self.tunnel_handle.clone(),
-            self.http.clone(),
-            self.http.clone(),
-            self.config.cluster_token.clone(),
-        );
+        let tunnel_handle = self.tunnel_handle.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("agent-tunnel handle missing".into())
+        })?;
+        let transport = AgentTransport::new(tunnel_handle, self.config.cluster_token.clone());
         let cfg = self.config.clone();
         let git_handle = self.git_handle.clone();
         let metadata_sync_tracker = Arc::new(std::sync::Mutex::new(MetadataSyncTracker::default()));
@@ -351,14 +343,10 @@ impl SerialHandler for NodeRegistryHandler {
                         if view.node.admin_status == NodeAdminStatus::Offline
                             && !active_workspaces.is_empty()
                         {
-                            let ep = view.node.endpoint.trim_end_matches('/').to_string();
+                            let ep = view.node.endpoint.trim_end_matches('/');
                             let reachable = !ep.starts_with("sim://")
                                 && view.node.health_status != NodeHealthStatus::Unreachable
-                                && (!is_tunnel_endpoint(&ep)
-                                    || self
-                                        .transport
-                                        .is_tunnel_connected(&view.node.node_id)
-                                        .await);
+                                && self.transport.is_tunnel_connected(&view.node.node_id).await;
                             let repo_handle = self.repo_handle.clone();
                             let git_handle = self.git_handle.clone();
                             let transport = self.transport.clone();
@@ -383,7 +371,6 @@ impl SerialHandler for NodeRegistryHandler {
                                                         let url = gl.resolve_git_repo_url(
                                                             &ws.workspace_id,
                                                             eff_ctrl_base.as_deref(),
-                                                            &ep,
                                                         );
                                                         let tok = gl
                                                             .issue_scoped_token(
@@ -438,7 +425,7 @@ impl SerialHandler for NodeRegistryHandler {
                                             ws.workspace_id
                                         );
                                         match transport
-                                            .post_json(&offline_node_id, &ep, &path, &q_req, None)
+                                            .post_json(&offline_node_id, &path, &q_req, None)
                                             .await
                                         {
                                             Ok(resp) if resp.status().is_success() => {

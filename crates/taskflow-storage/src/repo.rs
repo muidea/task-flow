@@ -23,10 +23,9 @@ use taskflow_proto::{
     TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnHarvestRecord,
     UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace,
     WorkspaceAction, WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery,
-    WorkspaceRetentionPolicy, WorkspaceStatus, is_tunnel_endpoint,
-    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
-    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
-    validate_repo_id, validate_seed_files_batch,
+    WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_repo_mount_path,
+    normalize_and_validate_work_dir, sanitize_git_url_for_display, sanitize_session_key,
+    validate_process_data_store_config, validate_repo_id, validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -751,10 +750,8 @@ fn build_worker_node_view(
     let disk_free_mb = (node.disk_total_mb - node.disk_used_mb).max(0);
     let connection_mode = if node.endpoint.trim().starts_with("sim://") {
         NodeConnectionMode::Sim
-    } else if is_tunnel_endpoint(&node.endpoint) {
-        NodeConnectionMode::TunnelOffline
     } else {
-        NodeConnectionMode::Direct
+        NodeConnectionMode::TunnelOffline
     };
     WorkerNodeView {
         node,

@@ -13,7 +13,7 @@ use taskflow_proto::{
     BatchNodeUpdateResponse, HostingMode, NodeAdminStatus, NodeHealthStatus, NodeUpdateOverview,
     PatchNodeRequest, PlatformArtifacts, ReleaseManifest, SkippedNodeUpdate, TaskFlowError,
     TaskFlowResult, TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateJob,
-    UpdateJobStatus, UpdateRole, UpdateStatusResponse, is_tunnel_endpoint,
+    UpdateJobStatus, UpdateRole, UpdateStatusResponse,
 };
 use taskflow_storage::TaskFlowRepo;
 use taskflow_updater::{
@@ -112,78 +112,11 @@ fn validate_path_segment(label: &str, raw: &str) -> TaskFlowResult<()> {
     Ok(())
 }
 
-fn is_loopback_or_unspecified(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "::"
-    )
-}
-
-fn split_http_url(url: &str) -> (&str, String, Option<u16>) {
-    let trimmed = url.trim().trim_end_matches('/');
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some((s, r)) => (s, r),
-        None => ("http", trimmed),
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        if let Some((h, r)) = bracketed.split_once(']') {
-            let port = r.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            return (scheme, h.to_string(), port);
-        }
-    }
-    if let Some((h, p_str)) = authority.rsplit_once(':') {
-        if let Ok(port) = p_str.parse::<u16>() {
-            return (scheme, h.to_string(), Some(port));
-        }
-    }
-    (scheme, authority.to_string(), None)
-}
-
-fn resolve_agent_package_base_url(
-    configured: Option<&str>,
-    req_base: &str,
-    agent_endpoint: &str,
-) -> String {
+fn resolve_agent_package_base_url(configured: Option<&str>, req_base: &str) -> String {
     if let Some(url) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         return url.trim_end_matches('/').to_string();
     }
-    let clean_req = req_base.trim().trim_end_matches('/');
-    if is_tunnel_endpoint(agent_endpoint) {
-        return clean_req.to_string();
-    }
-    let (req_scheme, req_host, req_port) = split_http_url(clean_req);
-    let (_ag_scheme, ag_host, ag_port) = split_http_url(agent_endpoint);
-
-    if is_loopback_or_unspecified(&req_host)
-        && !ag_host.is_empty()
-        && !is_loopback_or_unspecified(&ag_host)
-    {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            let target_port = ag_port.unwrap_or(8081);
-            if sock.connect((ag_host.as_str(), target_port)).is_ok() {
-                if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
-                    let ip = v4.ip();
-                    if !ip.is_loopback() && !ip.is_unspecified() {
-                        return match req_port {
-                            Some(p) => format!("{req_scheme}://{ip}:{p}"),
-                            None => format!("{req_scheme}://{ip}"),
-                        };
-                    }
-                }
-            }
-        }
-    }
-    clean_req.to_string()
+    req_base.trim().trim_end_matches('/').to_string()
 }
 
 #[derive(Clone)]
@@ -192,8 +125,9 @@ pub struct UpdateCoordinator {
     pub hosting_mode: HostingMode,
     pub service_name: Option<String>,
     pub restart_trigger: Arc<RestartTrigger>,
-    int_http: reqwest::Client,
     tunnel_hub: Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
+    #[cfg(test)]
+    test_tunnel_hub: Arc<OnceLock<Arc<AgentTunnelHub>>>,
 }
 
 impl UpdateCoordinator {
@@ -215,19 +149,14 @@ impl UpdateCoordinator {
                 .map_err(|e| format!("invalid update_http_proxy {proxy_raw}: {e}"))?;
         }
 
-        let int_http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("build internal update HTTP client failed: {e}"))?;
-
         Ok(Self {
             config,
             hosting_mode,
             service_name,
             restart_trigger,
-            int_http,
             tunnel_hub: Arc::new(OnceLock::new()),
+            #[cfg(test)]
+            test_tunnel_hub: Arc::new(OnceLock::new()),
         })
     }
 
@@ -235,13 +164,20 @@ impl UpdateCoordinator {
         let _ = self.tunnel_hub.set(hub);
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_test_hub(&self, hub: Arc<AgentTunnelHub>) {
+        let _ = self.test_tunnel_hub.set(hub);
+    }
+
     fn transport(&self) -> AgentTransport {
-        AgentTransport::new(
-            self.tunnel_hub.get().cloned(),
-            self.int_http.clone(),
-            self.int_http.clone(),
-            self.config.cluster_token.clone(),
-        )
+        #[cfg(test)]
+        if let Some(hub) = self.test_tunnel_hub.get() {
+            return AgentTransport::for_test_hub(hub.clone(), self.config.cluster_token.clone());
+        }
+        if let Some(hub) = self.tunnel_hub.get() {
+            return AgentTransport::new(hub.clone(), self.config.cluster_token.clone());
+        }
+        AgentTransport::disconnected(self.config.cluster_token.clone())
     }
 
     async fn ext_http_for(&self, target_url: &str) -> TaskFlowResult<reqwest::Client> {
@@ -518,9 +454,7 @@ impl UpdateCoordinator {
             } else if n.endpoint.starts_with("sim://") {
                 can_upgrade = false;
                 block_reason = Some("模拟节点不支持在线升级".to_string());
-            } else if is_tunnel_endpoint(&n.endpoint)
-                && !transport.is_tunnel_connected(&n.node_id).await
-            {
+            } else if !transport.is_tunnel_connected(&n.node_id).await {
                 can_upgrade = false;
                 block_reason = Some("反向隧道未连接，暂无法下发升级指令".to_string());
             } else if view.busy_workspace_count > 0 {
@@ -1055,8 +989,7 @@ impl UpdateCoordinator {
             )));
         }
         let transport = self.transport();
-        if is_tunnel_endpoint(&view.node.endpoint) && !transport.is_tunnel_connected(node_id).await
-        {
+        if !transport.is_tunnel_connected(node_id).await {
             return Err(TaskFlowError::NodeNotSchedulable(format!(
                 "node {node_id} reverse tunnel is offline"
             )));
@@ -1171,11 +1104,7 @@ impl UpdateCoordinator {
         let effective_adv = transport
             .resolve_control_base_for_node(self.config.control_advertise_url.as_deref(), node_id)
             .await;
-        let base = resolve_agent_package_base_url(
-            effective_adv.as_deref(),
-            control_base_url,
-            &view.node.endpoint,
-        );
+        let base = resolve_agent_package_base_url(effective_adv.as_deref(), control_base_url);
         let pkg_url = format!(
             "{base}/internal/v1/updates/packages/{}/{}/agent",
             manifest.version, platform
@@ -1190,7 +1119,6 @@ impl UpdateCoordinator {
         let rpc_res = transport
             .post_json(
                 node_id,
-                &view.node.endpoint,
                 "/agent/v1/upgrade",
                 &upgrade_req,
                 Some(Duration::from_secs(240)),
@@ -1431,27 +1359,15 @@ mod tests {
     #[test]
     fn resolve_agent_package_base_url_respects_override_and_loopback() {
         assert_eq!(
-            resolve_agent_package_base_url(
-                Some("http://10.20.0.5:8080/"),
-                "http://127.0.0.1:8080",
-                "http://10.20.0.99:8081"
-            ),
+            resolve_agent_package_base_url(Some("http://10.20.0.5:8080/"), "http://127.0.0.1:8080",),
             "http://10.20.0.5:8080"
         );
         assert_eq!(
-            resolve_agent_package_base_url(
-                None,
-                "http://192.168.1.10:8080",
-                "http://192.168.1.11:8081"
-            ),
+            resolve_agent_package_base_url(None, "http://192.168.1.10:8080/"),
             "http://192.168.1.10:8080"
         );
         assert_eq!(
-            resolve_agent_package_base_url(
-                None,
-                "http://127.0.0.1:19080",
-                "http://127.0.0.1:19081"
-            ),
+            resolve_agent_package_base_url(None, "http://127.0.0.1:19080"),
             "http://127.0.0.1:19080"
         );
     }
@@ -1692,11 +1608,15 @@ mod tests {
             Arc::new(RestartTrigger::new()),
         )
         .unwrap();
+        let test_hub = Arc::new(AgentTunnelHub::new());
+        test_hub.register_dummy_connected_for_test("n-legacy").await;
+        test_hub.register_dummy_connected_for_test("n-modern").await;
+        coord.attach_test_hub(test_hub);
 
-        let mk_node = |id: &str, port: u16, supports: bool| CreateNodeRequest {
+        let mk_node = |id: &str, supports: bool| CreateNodeRequest {
             node_id: Some(id.to_string()),
             name: id.to_string(),
-            endpoint: format!("http://127.0.0.1:{port}"),
+            endpoint: format!("tunnel://{id}"),
             zone: "AZ-1".into(),
             capability_tags: vec![],
             max_slots: 4,
@@ -1711,12 +1631,8 @@ mod tests {
             }),
         };
 
-        repo.upsert_node(mk_node("n-legacy", 9111, false))
-            .await
-            .unwrap();
-        repo.upsert_node(mk_node("n-modern", 9112, true))
-            .await
-            .unwrap();
+        repo.upsert_node(mk_node("n-legacy", false)).await.unwrap();
+        repo.upsert_node(mk_node("n-modern", true)).await.unwrap();
 
         for (ws_id, nid) in [("WS-LEG", "n-legacy"), ("WS-MOD", "n-modern")] {
             let (ws, _) = repo

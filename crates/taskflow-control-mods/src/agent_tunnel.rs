@@ -652,6 +652,62 @@ impl AgentTunnelHub {
         }
     }
 
+    #[cfg(test)]
+    pub async fn register_dummy_connected_for_test(&self, node_id: &str) {
+        let clean_node_id = node_id.trim().to_string();
+        if clean_node_id.is_empty() {
+            return;
+        }
+        let session_id = self.inner.next_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (data_tx, mut data_rx) = mpsc::channel(TUNNEL_DATA_QUEUE_CAP);
+        let session = Arc::new(TunnelSessionHandle {
+            info: TunnelInfo {
+                session_id,
+                node_id: clean_node_id.clone(),
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                control_base_url: None,
+                connected_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            },
+            max_concurrent_streams: TUNNEL_MAX_CONCURRENT_STREAMS as usize,
+            peer_initial_window: TUNNEL_INITIAL_STREAM_WINDOW as usize,
+            local_initial_window: TUNNEL_INITIAL_STREAM_WINDOW as usize,
+            closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
+            next_stream_id: AtomicU32::new(1),
+            ctrl_tx,
+            data_tx,
+            streams: Mutex::new(HashMap::new()),
+        });
+        let session_hold = session.clone();
+        tokio::spawn(async move {
+            let notified = session_hold.close_notify.notified();
+            tokio::pin!(notified);
+            loop {
+                tokio::select! {
+                    _ = &mut notified => break,
+                    msg = ctrl_rx.recv() => {
+                        if msg.is_none() {
+                            break;
+                        }
+                    }
+                    msg = data_rx.recv() => {
+                        if msg.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let old_session = {
+            let mut map = self.inner.sessions.write().await;
+            map.insert(clean_node_id, session)
+        };
+        if let Some(old) = old_session {
+            old.close_all("replaced by dummy test session");
+        }
+    }
+
     pub async fn get_session(&self, node_id: &str) -> Option<Arc<TunnelSessionHandle>> {
         let map = self.inner.sessions.read().await;
         map.get(node_id).filter(|s| !s.is_closed()).cloned()

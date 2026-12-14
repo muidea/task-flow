@@ -192,7 +192,7 @@ test('evaluateNodeOnlineForAttach and getConsoleAttachCapability rely on admin_s
   const { state } = app;
 
   // WorkerNodeView does NOT expose node.status
-  const onlineNode = { node_id: 'node-a', admin_status: 'ONLINE', health_status: 'HEALTHY' };
+  const onlineNode = { node_id: 'node-a', admin_status: 'ONLINE', health_status: 'HEALTHY', tunnel_connected: true };
   const onlineRes = app.evaluateNodeOnlineForAttach(onlineNode, 'node-a', true);
   assert.equal(onlineRes.ok, true);
   assert.equal(onlineRes.reason, '');

@@ -10,8 +10,9 @@ use taskflow_agent_mods::{
     AgentRpcFactory, GitWorkspaceFactory, HeartbeatReporterFactory, SessionSupervisorFactory,
 };
 use taskflow_control_mods::{
-    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
-    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
 };
 use taskflow_proto::{
     CreateCredentialRequest, CreateDraftRequest, CreateGovernanceProfileRequest,
@@ -22,12 +23,13 @@ use taskflow_proto::{
     GovernanceProfileCategory, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
     GovernanceProfileSpec, GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope,
     GuardEnforcementMode, GuardRunStatus, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MigrationPhase, PreviewEffectiveGovernanceRequest,
-    PreviewEffectiveGovernanceResponse, PromoteGovernanceLessonRequest,
-    PromoteGovernanceLessonResponse, PromoteGovernanceLessonSection,
-    PutWorkspaceGovernanceBindingsRequest, PutWorkspaceGovernanceBindingsResponse,
-    ResourceBindingTarget, RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsResponse, TaskItem,
-    TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest, UpdateDraftTriageSettingsRequest,
+    MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
+    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
+    PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
+    PromoteGovernanceLessonSection, PutWorkspaceGovernanceBindingsRequest,
+    PutWorkspaceGovernanceBindingsResponse, ResourceBindingTarget, RunWorkspaceGuardsApiRequest,
+    RunWorkspaceGuardsResponse, TaskItem, TaskItemStatus, TaskPriority,
+    ToggleGovernanceProfileRequest, UpdateDraftTriageSettingsRequest,
     UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView, Workspace,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
     WorkspaceResourceBindingInput, WorkspaceRetentionPolicy,
@@ -98,6 +100,9 @@ repos_dir = "{}"
 keep_recent_epochs = 2
 default_token_ttl_secs = 3600
 
+[initiators.agent-tunnel]
+enabled = true
+
 [modules.node-registry]
 enabled = true
 [modules.node-registry.config]
@@ -163,6 +168,8 @@ grace_period_secs = 15
         .unwrap()
         .register_initiator(BuiltinGitFactory)
         .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
         .register_module(NodeRegistryFactory)
         .unwrap()
         .register_module(StateLedgerFactory)
@@ -202,14 +209,9 @@ async fn start_agent(
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
-    for attempt in 0..8 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let endpoint = format!("http://127.0.0.1:{port}");
-
-        let toml_text = format!(
-            r#"
+    let endpoint = format!("tunnel://{node_id}");
+    let toml_text = format!(
+        r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -246,7 +248,9 @@ workspace_root = "{}"
 [modules.agent-rpc]
 enabled = true
 [modules.agent-rpc.config]
-listen_addr = "127.0.0.1:{port}"
+listen_addr = "127.0.0.1:0"
+control_url = "{control_url}"
+node_id = "{node_id}"
 {cls_line}
 
 [messaging]
@@ -257,47 +261,33 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 10
 "#,
-            toml_path(workspace_root),
-            toml_path(scratch_root),
-            toml_path(workspace_root),
-        );
+        toml_path(workspace_root),
+        toml_path(scratch_root),
+        toml_path(workspace_root),
+    );
 
-        let comp = CompositionConfig::parse(&toml_text).unwrap();
-        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-        builder
-            .register_initiator(GitWorkspaceFactory)
-            .unwrap()
-            .register_module(SessionSupervisorFactory)
-            .unwrap()
-            .register_module(HeartbeatReporterFactory)
-            .unwrap()
-            .register_module(AgentRpcFactory::default())
-            .unwrap();
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(AgentRpcFactory::default())
+        .unwrap();
 
-        match builder
-            .selection(comp.selection().unwrap())
-            .resolve_dependencies(DependencyResolution::RequireSelected)
-            .task_limits(512, 128)
-            .build()
-            .unwrap()
-            .start()
-            .await
-        {
-            Ok(handle) => return (handle, endpoint),
-            Err(err) => {
-                let msg = format!("{err:?}");
-                let is_addr_in_use = msg.contains("Address already in use")
-                    || msg.contains("os error 98")
-                    || msg.contains("os error 10048")
-                    || msg.contains("Only one usage of each socket address");
-                if is_addr_in_use && attempt + 1 < 8 {
-                    continue;
-                }
-                panic!("start_agent({node_id}) failed on attempt {attempt}: {err:?}");
-            }
-        }
-    }
-    unreachable!("start_agent retry loop exhausted")
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap_or_else(|err| panic!("start_agent({node_id}) failed: {err:?}"));
+    (handle, endpoint)
 }
 
 async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_id: &str) {
@@ -308,13 +298,18 @@ async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_i
             .send()
             .await
             && let Ok(nodes) = resp.json::<Vec<WorkerNodeView>>().await
-            && nodes.iter().any(|n| n.node.node_id == node_id)
+            && nodes.iter().any(|n| {
+                n.node.node_id == node_id
+                    && n.node.admin_status == NodeAdminStatus::Online
+                    && n.node.health_status == NodeHealthStatus::Healthy
+                    && n.tunnel_connected
+            })
         {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("node {node_id} did not register in time");
+    panic!("node {node_id} did not register and connect tunnel in time");
 }
 
 async fn wait_migration_succeeded(

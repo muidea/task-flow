@@ -25,7 +25,6 @@ enabled = true
 [modules.heartbeat-reporter.config]
 node_id = "node-01"
 node_name = "Compute Node 01"
-advertise_endpoint = "http://127.0.0.1:8081"
 zone = "AZ-Compute-A"
 capability_tags = ["Process", "Git-Sync", "CPU-8"]
 max_slots = 8
@@ -39,10 +38,8 @@ workspace_root = "./data/workspaces/node-01"
 enabled = true
 
 [modules.agent-rpc.config]
-listen_addr = "0.0.0.0:8081"
-# connect_mode: tunnel-only | auto | direct
-# Legacy config files without connect_mode default to "auto" (preserves local port + opens outbound reverse tunnel).
-# connect_mode = "tunnel-only"
+control_url = "http://127.0.0.1:8080"
+node_id = "node-01"
 # cluster_token = ""
 
 [messaging]

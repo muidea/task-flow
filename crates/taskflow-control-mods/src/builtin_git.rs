@@ -354,7 +354,6 @@ impl BuiltinGitService {
         &self,
         workspace_id: &str,
         configured_advertise_url: Option<&str>,
-        agent_endpoint: &str,
     ) -> String {
         let clean_ws = Self::validate_workspace_id(workspace_id).unwrap_or(workspace_id);
         let base = if let Some(url) = configured_advertise_url
@@ -364,20 +363,7 @@ impl BuiltinGitService {
             url.trim_end_matches('/').to_string()
         } else {
             let port = self.default_http_port.load(Ordering::SeqCst);
-            let ip = if taskflow_proto::is_tunnel_endpoint(agent_endpoint) {
-                "127.0.0.1".to_string()
-            } else {
-                let ag_host = extract_host_from_url(agent_endpoint);
-                if ag_host.is_empty()
-                    || ag_host == "127.0.0.1"
-                    || ag_host.eq_ignore_ascii_case("localhost")
-                {
-                    "127.0.0.1".to_string()
-                } else {
-                    probe_local_ip_toward(&ag_host).unwrap_or_else(|| "127.0.0.1".to_string())
-                }
-            };
-            format!("http://{ip}:{port}")
+            format!("http://127.0.0.1:{port}")
         };
         format!("{base}/git/{clean_ws}.git")
     }
@@ -3990,41 +3976,6 @@ fn compute_in_memory_context_digest(files: &BTreeMap<String, Vec<u8>>) -> String
         hasher.update(bytes);
     }
     hex_encode(&hasher.finalize())
-}
-
-fn extract_host_from_url(url: &str) -> String {
-    let without_scheme = url
-        .trim()
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or_else(|| url.trim());
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        if let Some((host, _)) = bracketed.split_once(']') {
-            return host.to_string();
-        }
-    }
-    authority
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority)
-        .to_string()
-}
-
-fn probe_local_ip_toward(target_host: &str) -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect((target_host, 8081)).ok()?;
-    if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
-        let ip = v4.ip();
-        if !ip.is_unspecified() {
-            return Some(ip.to_string());
-        }
-    }
-    None
 }
 
 fn ok_git_response(content_type: &str, body: Vec<u8>) -> Response {

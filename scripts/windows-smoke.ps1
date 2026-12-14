@@ -28,8 +28,6 @@ function Get-FreePort {
 
 try {
     $ctrlPort = Get-FreePort
-    $nodeAPort = Get-FreePort
-    $nodeBPort = Get-FreePort
     $ctrlUrl = "http://127.0.0.1:$ctrlPort"
 
     $gitReposDir = Join-Path $work 'git-repos'
@@ -95,7 +93,7 @@ grace_period_secs = 15
     $ctrlCfgPath = Join-Path $work 'control.toml'
     [System.IO.File]::WriteAllText($ctrlCfgPath, $ctrlCfg, $utf8NoBom)
 
-    function Write-AgentCfg([string]$NodeId, [int]$Port) {
+    function Write-AgentCfg([string]$NodeId) {
         $cfg = @"
 [application]
 name = "taskflow-agent"
@@ -119,7 +117,7 @@ enabled = true
 [modules.heartbeat-reporter.config]
 node_id = "$NodeId"
 node_name = "Smoke $NodeId"
-advertise_endpoint = "http://127.0.0.1:$Port"
+advertise_endpoint = "tunnel://$NodeId"
 zone = "AZ-Win"
 capability_tags = ["Process", "Git-Sync"]
 max_slots = 8
@@ -131,7 +129,9 @@ workspace_root = "$workFwd/ws-$NodeId"
 [modules.agent-rpc]
 enabled = true
 [modules.agent-rpc.config]
-listen_addr = "127.0.0.1:$Port"
+listen_addr = "127.0.0.1:0"
+control_url = "$ctrlUrl"
+node_id = "$NodeId"
 
 [messaging]
 default_queue_capacity = 128
@@ -146,8 +146,8 @@ grace_period_secs = 15
         return $path
     }
 
-    $agentACfgPath = Write-AgentCfg -NodeId 'node-a' -Port $nodeAPort
-    $agentBCfgPath = Write-AgentCfg -NodeId 'node-b' -Port $nodeBPort
+    $agentACfgPath = Write-AgentCfg -NodeId 'node-a'
+    $agentBCfgPath = Write-AgentCfg -NodeId 'node-b'
 
     $ctrlOut = Join-Path $work 'control.out.log'
     $ctrlErr = Join-Path $work 'control.err.log'
@@ -198,8 +198,8 @@ grace_period_secs = 15
         $byId = @{}
         foreach ($n in $nodes) { $byId[$n.node_id] = $n }
         if ($byId.ContainsKey('node-a') -and $byId.ContainsKey('node-b') -and
-            $byId['node-a'].admin_status -eq 'ONLINE' -and $byId['node-a'].health_status -eq 'HEALTHY' -and
-            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY' -and
+            $byId['node-a'].admin_status -eq 'ONLINE' -and $byId['node-a'].health_status -eq 'HEALTHY' -and $byId['node-a'].tunnel_connected -eq $true -and
+            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY' -and $byId['node-b'].tunnel_connected -eq $true -and
             $byId['node-a'].host_info.os_family -eq 'windows' -and $byId['node-a'].host_info.cpu_cores -ge 1 -and
             -not [string]::IsNullOrWhiteSpace($byId['node-a'].host_info.agent_version)) {
             $nodesOk = $true

@@ -25,7 +25,6 @@ use taskflow_proto::{
     MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus,
     TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
-    is_tunnel_endpoint,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -53,11 +52,11 @@ pub struct StateLedgerConfig {
 
 pub fn state_ledger_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("state-ledger"));
-    desc.requires = vec![ComponentRef::initiator("storage")];
-    desc.optional = vec![
-        ComponentRef::initiator("builtin-git"),
+    desc.requires = vec![
+        ComponentRef::initiator("storage"),
         ComponentRef::initiator("agent-tunnel"),
     ];
+    desc.optional = vec![ComponentRef::initiator("builtin-git")];
     desc.execution = ExecutionPolicy::Dynamic {
         max_lanes: NonZeroUsize::new(2048).expect("non-zero"),
         idle_timeout: Duration::from_secs(300),
@@ -89,11 +88,6 @@ impl ModuleFactory for StateLedgerFactory {
             pending_pause_cancels: Arc::new(Mutex::new(HashMap::new())),
             inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             dispatch_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         }))
     }
 }
@@ -110,7 +104,6 @@ pub struct StateLedgerModule {
     pending_pause_cancels: PendingPauseCancelMap,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     dispatch_locks: WorkspaceDispatchLocks,
-    http: reqwest::Client,
 }
 
 #[async_trait]
@@ -124,10 +117,10 @@ impl Lifecycle for StateLedgerModule {
             .services
             .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")
             .ok();
-        self.tunnel_handle = ctx
+        let tunnel = ctx
             .services
-            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")
-            .ok();
+            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
+        self.tunnel_handle = Some(tunnel);
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -159,12 +152,10 @@ impl Module for StateLedgerModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let transport = AgentTransport::new(
-            self.tunnel_handle.clone(),
-            self.http.clone(),
-            self.http.clone(),
-            self.config.cluster_token.clone(),
-        );
+        let tunnel_handle = self.tunnel_handle.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("agent-tunnel handle missing".into())
+        })?;
+        let transport = AgentTransport::new(tunnel_handle, self.config.cluster_token.clone());
         let git_handle = self.git_handle.clone();
         let deferred_dispatches = self.deferred_dispatches.clone();
         let pending_pause_cancels = self.pending_pause_cancels.clone();
@@ -688,7 +679,6 @@ impl SerialHandler for StateLedgerHandler {
                                         node_id,
                                         updated.current_epoch,
                                         effective_adv.as_deref(),
-                                        &ep,
                                     )
                                     .await;
                                 let scoped_tok = crate::resource_sync::resolve_external_git_token(
@@ -739,7 +729,7 @@ impl SerialHandler for StateLedgerHandler {
                                         format!("/agent/v1/workspaces/{ws_id}/action");
                                     match self
                                         .transport
-                                        .post_json(node_id, &ep, &action_path, &rpc_req, None)
+                                        .post_json(node_id, &action_path, &rpc_req, None)
                                         .await
                                     {
                                         Ok(resp) if resp.status().is_success() => {
@@ -915,7 +905,7 @@ impl SerialHandler for StateLedgerHandler {
                                     }
                                     let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
                                     match transport
-                                        .post_json(&target_node_id, &ep, &action_path, &rpc_req, None)
+                                        .post_json(&target_node_id, &action_path, &rpc_req, None)
                                         .await
                                     {
                                         Ok(resp) if resp.status().is_success() => {}
@@ -1044,7 +1034,6 @@ impl SerialHandler for StateLedgerHandler {
                                                 .transport
                                                 .post_json(
                                                     node_id,
-                                                    &ep,
                                                     &action_path,
                                                     &rpc_req,
                                                     Some(Duration::from_secs(12)),
@@ -1782,17 +1771,12 @@ pub(crate) async fn resolve_git_activation_source_async(
     node_id: &str,
     epoch: i64,
     control_advertise_url: Option<&str>,
-    agent_endpoint: &str,
 ) -> (String, String, Option<String>) {
     match git_source {
         GitRepoSource::BuiltinManaged { base_ref } => {
             if let Some(gh) = git_handle {
                 if let Ok(gl) = gh.acquire() {
-                    let url = gl.resolve_git_repo_url(
-                        workspace_id,
-                        control_advertise_url,
-                        agent_endpoint,
-                    );
+                    let url = gl.resolve_git_repo_url(workspace_id, control_advertise_url);
                     let tok = gl
                         .issue_scoped_token(workspace_id, node_id, epoch, None)
                         .await;
@@ -1831,7 +1815,7 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
     let Some(ref node_id) = ws.assigned_node_id else {
         return;
     };
-    if is_tunnel_endpoint(ep) && !transport.is_tunnel_connected(node_id).await {
+    if !transport.is_tunnel_connected(node_id).await {
         return;
     }
     let Some(gh) = git_handle else {
@@ -1843,7 +1827,7 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
     let effective_adv = transport
         .resolve_control_base_for_node(control_advertise_url, node_id)
         .await;
-    let repo_url = gl.resolve_git_repo_url(&ws.workspace_id, effective_adv.as_deref(), ep);
+    let repo_url = gl.resolve_git_repo_url(&ws.workspace_id, effective_adv.as_deref());
     let scoped_tok = gl
         .issue_scoped_token(&ws.workspace_id, node_id, ws.current_epoch, Some(300))
         .await;
@@ -1861,7 +1845,7 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
     };
     let sync_path = format!("/agent/v1/workspaces/{}/sync-files", ws.workspace_id);
     match transport
-        .post_json(node_id, ep, &sync_path, &sync_req, None)
+        .post_json(node_id, &sync_path, &sync_req, None)
         .await
     {
         Ok(resp) if resp.status().is_success() => {
@@ -1904,7 +1888,7 @@ pub(crate) async fn sync_pending_workspace_resources_if_needed(
     let Some(ref node_id) = ws.assigned_node_id else {
         return;
     };
-    if is_tunnel_endpoint(ep) && !transport.is_tunnel_connected(node_id).await {
+    if !transport.is_tunnel_connected(node_id).await {
         return;
     }
     if ws.resource_bundle_digest == ws.node_synced_resource_digest {
@@ -2111,13 +2095,7 @@ async fn dispatch_next_runnable_item_unlocked(
     };
     let exec_path = format!("/agent/v1/workspaces/{workspace_id}/items/execute");
     match transport
-        .post_json(
-            node_id,
-            &ep,
-            &exec_path,
-            &req,
-            Some(Duration::from_secs(30)),
-        )
+        .post_json(node_id, &exec_path, &req, Some(Duration::from_secs(30)))
         .await
     {
         Ok(resp) if resp.status().is_success() => {
@@ -2151,7 +2129,6 @@ async fn dispatch_next_runnable_item_unlocked(
                 node_id,
                 fresh_ws.current_epoch,
                 effective_adv.as_deref(),
-                &ep,
             )
             .await;
             reactivate_fenced_workspace(
@@ -2494,7 +2471,6 @@ async fn reattach_workspace_idle_on_agent(
         node_id,
         ws.current_epoch,
         effective_adv.as_deref(),
-        &ep,
     )
     .await;
     let act_req = build_activate_workspace_request(
@@ -2512,7 +2488,6 @@ async fn reattach_workspace_idle_on_agent(
     match transport
         .post_json(
             node_id,
-            &ep,
             "/agent/v1/workspaces/activate",
             &act_req,
             Some(Duration::from_secs(60)),
@@ -2645,7 +2620,6 @@ async fn reactivate_fenced_workspace_with_rollback(
     match transport
         .post_json(
             expected_node_id,
-            ep,
             act_path,
             &act_req,
             Some(Duration::from_secs(390)),
