@@ -939,12 +939,14 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .unwrap()
         .parent()
         .unwrap();
-    let pass_out = tokio::process::Command::new("sh")
-        .args(["-c", &csp_rule.command])
-        .current_dir(repo_root)
-        .output()
-        .await
-        .unwrap();
+    let pass_out = taskflow_agent_mods::pty_driver::build_tokio_shell_command(
+        &csp_rule.command,
+        repo_root,
+        &std::collections::BTreeMap::new(),
+    )
+    .output()
+    .await
+    .unwrap();
     assert!(
         pass_out.status.success(),
         "fe-csp-inline-scan should pass on clean repo, stderr={}",
@@ -958,12 +960,14 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         "<button onclick=\"alert(1)\">bad</button>",
     )
     .unwrap();
-    let fail_out = tokio::process::Command::new("sh")
-        .args(["-c", &csp_rule.command])
-        .current_dir(bad_dir.path())
-        .output()
-        .await
-        .unwrap();
+    let fail_out = taskflow_agent_mods::pty_driver::build_tokio_shell_command(
+        &csp_rule.command,
+        bad_dir.path(),
+        &std::collections::BTreeMap::new(),
+    )
+    .output()
+    .await
+    .unwrap();
     assert!(
         !fail_out.status.success(),
         "fe-csp-inline-scan must fail on synthetic inline onclick attribute"
@@ -1075,12 +1079,16 @@ for line in sys.stdin:
 "#;
     std::fs::write(&mock_script, script_code).unwrap();
 
+    #[cfg(windows)]
+    let py_cmd = "python";
+    #[cfg(not(windows))]
+    let py_cmd = "python3";
     let profiles_toml = format!(
         r#"
 [[modules.session-supervisor.config.agent_profiles]]
 id = "mock-acp"
 name = "Mock Gov ACP"
-command = "python3"
+command = "{py_cmd}"
 args = ["-u", "{}"]
 default_permission_mode = "AUTO_IN_WORKSPACE"
 "#,
@@ -1131,7 +1139,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     file_globs: vec!["artifacts/**".into()],
                     cwd_scope: GuardCwdScope::Workspace,
                     repo_selector: None,
-                    command: "sh -c 'test -f artifacts/sentinel.ok'".into(),
+                    command: {
+                        #[cfg(windows)]
+                        {
+                            "python -c \"import os,sys; sys.exit(0 if os.path.isfile('artifacts/sentinel.ok') else 1)\""
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            "sh -c 'test -f artifacts/sentinel.ok'"
+                        }
+                    }
+                    .into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
                     timeout_secs: 30,
@@ -1174,9 +1192,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     file_globs: vec![],
                     cwd_scope: GuardCwdScope::Workspace,
                     repo_selector: None,
-                    command:
-                        "sh -c 'echo missing required token=gov_secret_xyz_123_secret; exit 1'"
-                            .into(),
+                    command: {
+                        #[cfg(windows)]
+                        {
+                            "echo missing required token=gov_secret_xyz_123_secret & exit /b 1"
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            "sh -c 'echo missing required token=gov_secret_xyz_123_secret; exit 1'"
+                        }
+                    }
+                    .into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
                     timeout_secs: 30,
@@ -1625,7 +1651,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     file_globs: vec![],
                     cwd_scope: GuardCwdScope::Workspace,
                     repo_selector: None,
-                    command: "sh -c 'exit 0'".into(),
+                    command: "exit 0".into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
                     timeout_secs: 30,

@@ -961,9 +961,14 @@ pub fn build_tokio_shell_command(
 ) -> Command {
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command_line]);
-        c
+        use std::os::windows::process::CommandExt;
+        let comspec = std::env::var_os("COMSPEC")
+            .or_else(|| std::env::var_os("ComSpec"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+        let mut std_cmd = std::process::Command::new(comspec);
+        std_cmd.raw_arg(format!("/S /C \"{command_line}\""));
+        Command::from(std_cmd)
     };
     #[cfg(not(windows))]
     let mut cmd = {

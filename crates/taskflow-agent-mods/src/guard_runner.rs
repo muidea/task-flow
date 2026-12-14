@@ -875,11 +875,15 @@ mod tests {
         };
 
         // Emits > 4096 bytes + secret + verifies repo_id and scrubbed TASKFLOW_DATA_DIR is untouched or ok.
+        #[cfg(windows)]
+        let cmd_str = "python -c \"print('tok=super_secret_token_xyz ' * 300)\"";
+        #[cfg(not(windows))]
+        let cmd_str = "python3 -c \"print('tok=super_secret_token_xyz ' * 300)\"";
         let mut rule = mk_rule(
             "api-check",
             vec!["src/*.rs"],
             GuardCwdScope::DataRepo,
-            "python3 -c 'print(\"tok=super_secret_token_xyz \" * 300)'",
+            cmd_str,
             GuardEnforcementMode::Required,
         );
         rule.repo_selector = Some("*".to_string());
@@ -930,11 +934,15 @@ mod tests {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
+        #[cfg(windows)]
+        let cmd_str = "python -c \"import time; print('x'*5000, flush=True); time.sleep(10)\"";
+        #[cfg(not(windows))]
+        let cmd_str = "python3 -c \"import time; print('x'*5000, flush=True); time.sleep(10)\"";
         let mut rule = mk_rule(
             "slow-guard",
             vec![],
             GuardCwdScope::Workspace,
-            "python3 -c 'import time; print(\"x\"*5000, flush=True); time.sleep(10)'",
+            cmd_str,
             GuardEnforcementMode::Required,
         );
         rule.timeout_secs = 1;
@@ -1066,11 +1074,15 @@ mod tests {
         unsafe {
             std::env::set_var("TASKFLOW_CLUSTER_TOKEN", "sentinel_cluster_secret_123");
         }
+        #[cfg(windows)]
+        let env_check_cmd = "python -c \"import os,sys; sys.exit(1 if 'TASKFLOW_CLUSTER_TOKEN' in os.environ else 0)\"";
+        #[cfg(not(windows))]
+        let env_check_cmd = "python3 -c \"import os,sys; sys.exit(1 if 'TASKFLOW_CLUSTER_TOKEN' in os.environ else 0)\"";
         let pol_env = mk_policy(vec![mk_rule(
             "env-check",
             vec![],
             GuardCwdScope::Workspace,
-            "python3 -c \"import os,sys; sys.exit(1 if 'TASKFLOW_CLUSTER_TOKEN' in os.environ else 0)\"",
+            env_check_cmd,
             GuardEnforcementMode::Required,
         )]);
         let res_env = run_governance_guards(GuardExecutionContext {
@@ -1096,12 +1108,16 @@ mod tests {
 
         // 5. Cancellation terminates child promptly and aborts remaining rules.
         let (tx, rx) = tokio::sync::watch::channel(false);
+        #[cfg(windows)]
+        let slow_cmd = "python -c \"import time; time.sleep(10)\"";
+        #[cfg(not(windows))]
+        let slow_cmd = "sleep 10";
         let pol_cancel = mk_policy(vec![
             mk_rule(
                 "slow-1",
                 vec![],
                 GuardCwdScope::Workspace,
-                "sleep 10",
+                slow_cmd,
                 GuardEnforcementMode::Required,
             ),
             mk_rule(
