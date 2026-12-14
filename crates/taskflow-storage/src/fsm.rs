@@ -29,6 +29,7 @@ pub fn can_transition_task_item_status(
             TaskItemStatus::Skipped => next == TaskItemStatus::Skipped,
             TaskItemStatus::Completed => next == TaskItemStatus::Completed,
             TaskItemStatus::Failed => next == TaskItemStatus::Failed,
+            TaskItemStatus::Paused => next == TaskItemStatus::Paused,
             TaskItemStatus::SessionIdle => matches!(
                 next,
                 TaskItemStatus::SessionIdle
@@ -41,8 +42,7 @@ pub fn can_transition_task_item_status(
             TaskItemStatus::Pending
             | TaskItemStatus::Ready
             | TaskItemStatus::Running
-            | TaskItemStatus::AwaitingInput
-            | TaskItemStatus::Paused => matches!(
+            | TaskItemStatus::AwaitingInput => matches!(
                 next,
                 TaskItemStatus::Running
                     | TaskItemStatus::AwaitingInput
@@ -57,6 +57,7 @@ pub fn can_transition_task_item_status(
             TaskItemStatus::Skipped => next == TaskItemStatus::Skipped,
             TaskItemStatus::Completed => next == TaskItemStatus::Completed,
             TaskItemStatus::Failed => next == TaskItemStatus::Failed,
+            TaskItemStatus::Paused => next == TaskItemStatus::Paused,
             TaskItemStatus::SessionIdle => matches!(
                 next,
                 TaskItemStatus::SessionIdle
@@ -67,8 +68,7 @@ pub fn can_transition_task_item_status(
             TaskItemStatus::Pending
             | TaskItemStatus::Ready
             | TaskItemStatus::Running
-            | TaskItemStatus::AwaitingInput
-            | TaskItemStatus::Paused => matches!(
+            | TaskItemStatus::AwaitingInput => matches!(
                 next,
                 TaskItemStatus::Running
                     | TaskItemStatus::AwaitingInput
@@ -208,6 +208,45 @@ mod tests {
             TaskItemStatus::SessionIdle,
             TaskItemStatus::Running,
             ItemTransitionSource::RuntimeReport
+        ));
+    }
+
+    #[test]
+    fn runtime_report_and_state_commit_protect_paused_state() {
+        for source in [
+            ItemTransitionSource::RuntimeReport,
+            ItemTransitionSource::StateCommit,
+        ] {
+            assert!(can_transition_task_item_status(
+                TaskItemStatus::Paused,
+                TaskItemStatus::Paused,
+                source
+            ));
+            for forbidden in [
+                TaskItemStatus::Pending,
+                TaskItemStatus::Ready,
+                TaskItemStatus::Running,
+                TaskItemStatus::AwaitingInput,
+                TaskItemStatus::SessionIdle,
+                TaskItemStatus::Completed,
+                TaskItemStatus::Failed,
+                TaskItemStatus::Skipped,
+            ] {
+                assert!(
+                    !can_transition_task_item_status(TaskItemStatus::Paused, forbidden, source),
+                    "PAUSED -> {forbidden:?} must be rejected for {source:?}"
+                );
+            }
+        }
+        assert!(can_transition_task_item_status(
+            TaskItemStatus::Paused,
+            TaskItemStatus::Ready,
+            ItemTransitionSource::ControlAction
+        ));
+        assert!(can_transition_task_item_status(
+            TaskItemStatus::Paused,
+            TaskItemStatus::Skipped,
+            ItemTransitionSource::ControlAction
         ));
     }
 

@@ -1053,6 +1053,43 @@ print("IPC item finished cleanly", flush=True)
     }
     assert!(got_prop_prompt, "did not observe INT-PROP-1");
 
+    // Fail-closed guard: mismatched ApproveProposal interaction_id must return 409 Conflict
+    // without mutating pending_interaction or unblocking the workspace.
+    let wrong_prop_ans = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "prop-wrong".to_string(),
+            payload: WorkspaceInputPayload::ApproveProposal {
+                interaction_id: "INT-PROP-WRONG".to_string(),
+                approved_proposal_keys: vec!["verify-step".to_string()],
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_prop_ans.status(), reqwest::StatusCode::CONFLICT);
+    let detail_after_wrong: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_after_wrong.items.len(), 1);
+    assert_eq!(
+        detail_after_wrong
+            .workspace
+            .pending_interaction
+            .as_ref()
+            .map(|p| p.interaction_id.as_str()),
+        Some("INT-PROP-1")
+    );
+
     let prop_ans = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/input",
@@ -1070,6 +1107,8 @@ print("IPC item finished cleanly", flush=True)
         .await
         .unwrap();
     assert_eq!(prop_ans.status(), reqwest::StatusCode::OK);
+    let prop_ack: taskflow_proto::WorkspaceInputAck = prop_ans.json().await.unwrap();
+    assert_eq!(prop_ack.created_item_ids.len(), 1);
 
     // Poll until Workspace completes BOTH the original IPC item AND the proposed follow-up item!
     let mut completed_detail: Option<taskflow_proto::WorkspaceDetailResponse> = None;

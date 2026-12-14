@@ -3410,6 +3410,7 @@ async fn spawn_item_into_runtime(
     // Report TaskItemStatus::Running non-blockingly so Control UI & REST reflect active item
     // immediately without risking a state-ledger lane deadlock.
     {
+        let report_rt = rt.clone();
         let report_http = http.clone();
         let report_cfg = config.clone();
         let report_ws_id = ws_id.clone();
@@ -3417,6 +3418,19 @@ async fn spawn_item_into_runtime(
         let report_tid = task.task_id.clone();
         let report_iid = item.item_id.clone();
         let _ = tasks.spawn(move |_app_cancel| async move {
+            {
+                let g = report_rt.lock().await;
+                if g.epoch != epoch
+                    || g.instance_token != report_tok
+                    || g.fenced
+                    || g.quiescing
+                    || g.status != WorkspaceStatus::Active
+                    || g.active_item.as_ref().map(|i| i.item_id.as_str())
+                        != Some(report_iid.as_str())
+                {
+                    return Ok(());
+                }
+            }
             let _ = post_workspace_status_report(
                 &report_http,
                 &report_cfg,
@@ -4222,60 +4236,104 @@ async fn handle_ipc_inbound(
             prompt_message,
             proposed_items,
         } => {
-            let mut g = rt.lock().await;
-            let redactor = g.ring.lock().unwrap().redactor();
-            let prompt_message = redactor.redact_str(&prompt_message);
-            let now = Utc::now();
-            let policy = g.default_input_timeout.clone();
-            let deadline_at = compute_deadline_at(now, &policy);
-            let msg_text = if prompt_message.trim().is_empty() {
-                format!("Approve {} proposed TaskItem(s)?", proposed_items.len())
-            } else {
-                prompt_message
-            };
-            let interaction = PendingInteraction {
-                interaction_id: interaction_id.clone(),
-                workspace_id: ws_id.to_string(),
-                task_id: task_id.to_string(),
-                item_id: item_id.to_string(),
-                prompt_message: msg_text,
-                prompt_kind: InteractionPromptKind::ApproveProposedItems {
-                    proposed_items: proposed_items.clone(),
-                },
-                timeout_policy: policy,
-                requested_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                deadline_at,
-            };
-            g.status = WorkspaceStatus::AwaitingInput;
-            g.pending_interaction = Some(interaction.clone());
-            let pct_now = g.live_progress_pct;
-            g.items_runtime_summary.insert(
-                item_id.to_string(),
-                (TaskItemStatus::AwaitingInput, pct_now),
-            );
-            g.ring
-                .lock()
-                .unwrap()
-                .broadcast_control_event(ConsoleStreamEvent::ProposedItems {
+            let (interaction, epoch, tok) = {
+                let g = rt.lock().await;
+                if g.fenced || g.quiescing {
+                    return;
+                }
+                let redactor = g.ring.lock().unwrap().redactor();
+                let prompt_message = redactor.redact_str(&prompt_message);
+                let now = Utc::now();
+                let policy = g.default_input_timeout.clone();
+                let deadline_at = compute_deadline_at(now, &policy);
+                let msg_text = if prompt_message.trim().is_empty() {
+                    format!("Approve {} proposed TaskItem(s)?", proposed_items.len())
+                } else {
+                    prompt_message
+                };
+                let interaction = PendingInteraction {
+                    interaction_id,
                     workspace_id: ws_id.to_string(),
-                    interaction: interaction.clone(),
-                });
-            let epoch = g.epoch;
-            let tok = g.instance_token.clone();
-            let _ = g.next_runtime_seq();
-            drop(g);
+                    task_id: task_id.to_string(),
+                    item_id: item_id.to_string(),
+                    prompt_message: msg_text,
+                    prompt_kind: InteractionPromptKind::ApproveProposedItems { proposed_items },
+                    timeout_policy: policy,
+                    requested_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    deadline_at,
+                };
+                (interaction, g.epoch, g.instance_token.clone())
+            };
 
-            let _ = post_submit_proposals(
-                http,
-                config,
-                ws_id,
-                SubmitProposalsRequest {
-                    epoch,
-                    instance_token: tok,
-                    interaction,
-                },
-            )
-            .await;
+            let submit_req = SubmitProposalsRequest {
+                epoch,
+                instance_token: tok.clone(),
+                interaction: interaction.clone(),
+            };
+            let mut submit_res =
+                post_submit_proposals(http, config, ws_id, submit_req.clone()).await;
+            if let Err(ref err) = submit_res {
+                let non_retryable = matches!(
+                    err,
+                    TaskFlowError::EpochFenced(_) | TaskFlowError::Conflict(_)
+                ) || {
+                    let s = err.to_string();
+                    s.contains("409")
+                        || s.contains("ERR_EPOCH_FENCED")
+                        || s.contains("ERR_CONFLICT")
+                };
+                if non_retryable {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        item_id = %item_id,
+                        error = %err,
+                        "control rejected ProposeItems without retry"
+                    );
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                submit_res = post_submit_proposals(http, config, ws_id, submit_req).await;
+            }
+            if let Err(err) = submit_res {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    item_id = %item_id,
+                    error = %err,
+                    "failed to persist ProposeItems on control; withholding runtime exposure"
+                );
+                return;
+            }
+
+            let committed = {
+                let mut g = rt.lock().await;
+                if g.epoch != epoch
+                    || g.instance_token != tok
+                    || g.fenced
+                    || g.quiescing
+                    || g.active_item.as_ref().map(|i| i.item_id.as_str()) != Some(item_id)
+                {
+                    false
+                } else {
+                    g.status = WorkspaceStatus::AwaitingInput;
+                    g.pending_interaction = Some(interaction.clone());
+                    let pct_now = g.live_progress_pct;
+                    g.items_runtime_summary.insert(
+                        item_id.to_string(),
+                        (TaskItemStatus::AwaitingInput, pct_now),
+                    );
+                    g.ring.lock().unwrap().broadcast_control_event(
+                        ConsoleStreamEvent::ProposedItems {
+                            workspace_id: ws_id.to_string(),
+                            interaction,
+                        },
+                    );
+                    let _ = g.next_item_runtime_seq(item_id);
+                    true
+                }
+            };
+            if committed {
+                let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
+            }
         }
         IpcInboundMessage::IdleCheckpoint { stage, cursor } => {
             let mut g = rt.lock().await;

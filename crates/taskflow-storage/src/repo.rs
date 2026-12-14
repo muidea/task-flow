@@ -3210,6 +3210,10 @@ impl TaskFlowRepo {
                         tx.commit().await.map_err(db_err)?;
                         return Ok((self.get_workspace(workspace_id).await?, false));
                     }
+                    if cur_st.is_terminal() || cur_st == TaskItemStatus::Paused {
+                        tx.commit().await.map_err(db_err)?;
+                        return Ok((self.get_workspace(workspace_id).await?, false));
+                    }
                     skip_item_status_overwrite = true;
                 }
                 if !skip_item_status_overwrite {
@@ -3236,6 +3240,21 @@ impl TaskFlowRepo {
                     .map_err(db_err)?;
                 }
             } else if let Some(pct) = req.item_progress_pct {
+                let cur_item_st: Option<(String,)> = sqlx::query_as(
+                    "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                )
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if let Some((st_str,)) = cur_item_st
+                    && let Some(cur_st) = TaskItemStatus::parse(&st_str)
+                    && (cur_st.is_terminal() || cur_st == TaskItemStatus::Paused)
+                {
+                    tx.commit().await.map_err(db_err)?;
+                    return Ok((self.get_workspace(workspace_id).await?, false));
+                }
                 sqlx::query(
                     "UPDATE task_items SET progress_pct = ?, updated_at = ? WHERE item_id = ? AND workspace_id = ?",
                 )
@@ -3370,19 +3389,52 @@ impl TaskFlowRepo {
         interaction: &PendingInteraction,
     ) -> TaskFlowResult<Workspace> {
         let mut tx = self.begin_write().await?;
-        let row: Option<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT current_epoch, instance_token FROM workspaces WHERE workspace_id = ?",
+        let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT current_epoch, instance_token, status FROM workspaces WHERE workspace_id = ?",
         )
         .bind(workspace_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let (cur_epoch, cur_token) = row.ok_or_else(|| {
+        let (cur_epoch, cur_token, cur_ws_status) = row.ok_or_else(|| {
             TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
         })?;
         if cur_epoch != epoch || cur_token.as_deref() != Some(instance_token) {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {workspace_id} stale epoch/token on submit_proposals"
+            )));
+        }
+        if matches!(
+            cur_ws_status.as_str(),
+            "PAUSED" | "COMPLETED" | "MIGRATING" | "UNBOUND"
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is {cur_ws_status}; cannot accept proposals"
+            )));
+        }
+        let item_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(&interaction.item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let (item_status_str,) = item_row.ok_or_else(|| {
+            TaskFlowError::Conflict(format!(
+                "proposal item {} not found in workspace {workspace_id}",
+                interaction.item_id
+            ))
+        })?;
+        let item_status = TaskItemStatus::parse(&item_status_str).ok_or_else(|| {
+            TaskFlowError::Conflict(format!(
+                "proposal item {} has unknown status {item_status_str}",
+                interaction.item_id
+            ))
+        })?;
+        if item_status == TaskItemStatus::Paused || item_status.is_terminal() {
+            return Err(TaskFlowError::Conflict(format!(
+                "proposal item {} is {:?}; cannot accept proposals",
+                interaction.item_id, item_status
             )));
         }
 
@@ -4082,6 +4134,32 @@ impl TaskFlowRepo {
             )
             .await?;
         Ok(items)
+    }
+
+    pub async fn lookup_proposed_items_idempotency(
+        &self,
+        workspace_id: &str,
+        idempotency_key: &str,
+    ) -> TaskFlowResult<Option<Vec<String>>> {
+        let key = idempotency_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let scoped_key = format!("prop:{workspace_id}:{key}");
+        let existing: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT result_json FROM idempotency_keys WHERE request_id = ?")
+                .bind(&scoped_key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        let Some((result_json,)) = existing else {
+            return Ok(None);
+        };
+        let cached_ids: Vec<String> = result_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        Ok(Some(cached_ids))
     }
 
     pub async fn accept_proposed_items_idempotent(

@@ -521,32 +521,45 @@ impl HostingProxyService {
             ref approved_proposal_keys,
         } = cmd.payload
         {
-            if let Some(ref pi) = ws.pending_interaction {
-                if pi.interaction_id == *interaction_id {
-                    if let InteractionPromptKind::ApproveProposedItems { ref proposed_items } =
-                        pi.prompt_kind
-                    {
-                        let (created, deduplicated) = repo
-                            .accept_proposed_items_idempotent(
-                                workspace_id,
-                                &pi.task_id,
-                                Some(&cmd.idempotency_key),
-                                proposed_items,
-                                approved_proposal_keys,
-                            )
-                            .await?;
-                        created_item_ids = created.into_iter().map(|i| i.item_id).collect();
-                        if deduplicated {
-                            return Ok(WorkspaceInputAck {
-                                accepted: true,
-                                deduplicated: true,
-                                epoch: ws.current_epoch,
-                                created_item_ids,
-                            });
-                        }
-                        restored_interaction = Some(pi.clone());
-                    }
+            if let Some(ref pi) = ws.pending_interaction
+                && pi.interaction_id == *interaction_id
+                && let InteractionPromptKind::ApproveProposedItems { ref proposed_items } =
+                    pi.prompt_kind
+            {
+                let (created, deduplicated) = repo
+                    .accept_proposed_items_idempotent(
+                        workspace_id,
+                        &pi.task_id,
+                        Some(&cmd.idempotency_key),
+                        proposed_items,
+                        approved_proposal_keys,
+                    )
+                    .await?;
+                created_item_ids = created.into_iter().map(|i| i.item_id).collect();
+                if deduplicated {
+                    return Ok(WorkspaceInputAck {
+                        accepted: true,
+                        deduplicated: true,
+                        epoch: ws.current_epoch,
+                        created_item_ids,
+                    });
                 }
+                restored_interaction = Some(pi.clone());
+            } else {
+                if let Some(cached_ids) = repo
+                    .lookup_proposed_items_idempotency(workspace_id, &cmd.idempotency_key)
+                    .await?
+                {
+                    return Ok(WorkspaceInputAck {
+                        accepted: true,
+                        deduplicated: true,
+                        epoch: ws.current_epoch,
+                        created_item_ids: cached_ids,
+                    });
+                }
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} has no matching pending proposal interaction {interaction_id}"
+                )));
             }
         }
 

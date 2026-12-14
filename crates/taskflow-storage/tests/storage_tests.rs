@@ -16017,3 +16017,364 @@ async fn heartbeat_heals_phantom_active_when_no_running_items() {
     let healed = repo.get_workspace(&ws.workspace_id).await.unwrap();
     assert_eq!(healed.status, WorkspaceStatus::Idle);
 }
+
+#[tokio::test]
+async fn delayed_runtime_reports_cannot_revive_paused_item_and_proposals_enforce_guards() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pause-fence".into()),
+        name: "Pause Fence Node".into(),
+        endpoint: "http://127.0.0.1:9211".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let (ws_created, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PAUSE-FENCE".into()),
+                name: "Pause Fence".into(),
+                owner_group: "qa".into(),
+                common_goal: "test delayed report fencing and proposal guards".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: true,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws_created.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pause-fence".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_active, _) = repo
+        .atomic_handover_epoch(
+            &ws_created.workspace_id,
+            &order.order_id,
+            Some("n-pause-fence"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws_active.instance_token.clone().unwrap();
+
+    let t = repo
+        .create_work_task(
+            &ws_active.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "PTY Switch Task".into(),
+                goal_description: "pause fence".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws_active.workspace_id,
+            &t.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-PTY-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Interactive PTY".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "on_demand_pty": true })),
+                exec_command: "bash -i".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    repo.report_workspace_status(
+        &ws_active.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_active.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(t.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let paused_item = repo
+        .apply_task_item_action(&item.item_id, TaskItemAction::Pause, Some("switch to ACP"))
+        .await
+        .unwrap();
+    assert_eq!(paused_item.status, TaskItemStatus::Paused);
+    let ws_after_pause = repo.get_workspace(&ws_active.workspace_id).await.unwrap();
+    assert_eq!(ws_after_pause.status, WorkspaceStatus::Idle);
+    assert_eq!(ws_after_pause.active_item_id, None);
+
+    let dummy_proposal = ProposedTaskItem {
+        proposal_key: "verify-step".into(),
+        target_task_id: None,
+        name: "Post Verify".into(),
+        exec_command: "echo ok".into(),
+        driver_mode: ExecutionDriverMode::PtyConsole,
+        driver_config: None,
+        depends_on: vec![],
+        reason: "verify".into(),
+        resumable: false,
+        cross_platform: true,
+    };
+    let paused_interaction = PendingInteraction {
+        interaction_id: "INT-STALE-PAUSE".into(),
+        workspace_id: ws_active.workspace_id.clone(),
+        task_id: t.task_id.clone(),
+        item_id: item.item_id.clone(),
+        prompt_message: "stale prompt".into(),
+        prompt_kind: InteractionPromptKind::ApproveProposedItems {
+            proposed_items: vec![dummy_proposal.clone()],
+        },
+        timeout_policy: InteractionTimeoutPolicy::KeepWaiting,
+        requested_at: "2026-12-14T12:00:00Z".into(),
+        deadline_at: None,
+    };
+
+    // 1. Delayed Running report
+    let (ws_1, applied_1) = repo
+        .report_workspace_status_checked(
+            &ws_active.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_active.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(t.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(15),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 1,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied_1);
+    assert_eq!(ws_1.status, WorkspaceStatus::Idle);
+    assert_eq!(ws_1.active_item_id, None);
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+
+    // 2. Delayed AwaitingInput report
+    let (ws_2, applied_2) = repo
+        .report_workspace_status_checked(
+            &ws_active.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_active.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::AwaitingInput),
+                active_task_id: Some(t.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::AwaitingInput),
+                item_progress_pct: Some(20),
+                pending_interaction: Some(paused_interaction.clone()),
+                clear_pending_interaction: false,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 2,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied_2);
+    assert_eq!(ws_2.status, WorkspaceStatus::Idle);
+    assert_eq!(ws_2.active_item_id, None);
+    assert!(ws_2.pending_interaction.is_none());
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+
+    // 3. Delayed progress-only report (item_status: None, item_progress_pct: Some(50))
+    let (ws_3, applied_3) = repo
+        .report_workspace_status_checked(
+            &ws_active.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_active.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(t.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: None,
+                item_progress_pct: Some(50),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 3,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied_3);
+    assert_eq!(ws_3.status, WorkspaceStatus::Idle);
+    assert_eq!(ws_3.active_item_id, None);
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Paused
+    );
+
+    // Delayed submit_proposals against the paused item must return Conflict
+    let paused_prop_err = repo
+        .submit_proposals(
+            &ws_active.workspace_id,
+            ws_active.current_epoch,
+            &tok,
+            &paused_interaction,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(paused_prop_err, TaskFlowError::Conflict(_)));
+
+    // Verify accept_proposed_items_idempotent + lookup_proposed_items_idempotency
+    let item2 = repo
+        .create_task_item(
+            &ws_active.workspace_id,
+            &t.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-IPC-2".into()),
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "Active IPC".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
+                exec_command: "python3 worker.py".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws_active.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_active.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(t.task_id.clone()),
+            active_item_id: Some(item2.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 4,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let live_interaction = PendingInteraction {
+        interaction_id: "INT-LIVE-PROP".into(),
+        workspace_id: ws_active.workspace_id.clone(),
+        task_id: t.task_id.clone(),
+        item_id: item2.item_id.clone(),
+        prompt_message: "Approve follow-up".into(),
+        prompt_kind: InteractionPromptKind::ApproveProposedItems {
+            proposed_items: vec![dummy_proposal.clone()],
+        },
+        timeout_policy: InteractionTimeoutPolicy::KeepWaiting,
+        requested_at: "2026-12-14T12:00:05Z".into(),
+        deadline_at: None,
+    };
+    let ws_await = repo
+        .submit_proposals(
+            &ws_active.workspace_id,
+            ws_active.current_epoch,
+            &tok,
+            &live_interaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_await.status, WorkspaceStatus::AwaitingInput);
+
+    let (created, deduplicated) = repo
+        .accept_proposed_items_idempotent(
+            &ws_active.workspace_id,
+            &t.task_id,
+            Some("prop-key-1"),
+            &[dummy_proposal],
+            &["verify-step".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(!deduplicated);
+    assert_eq!(created.len(), 1);
+    let expected_ids: Vec<String> = created.into_iter().map(|i| i.item_id).collect();
+    assert_eq!(
+        repo.lookup_proposed_items_idempotency(&ws_active.workspace_id, "prop-key-1")
+            .await
+            .unwrap(),
+        Some(expected_ids)
+    );
+    assert_eq!(
+        repo.lookup_proposed_items_idempotency(&ws_active.workspace_id, "unknown-key")
+            .await
+            .unwrap(),
+        None
+    );
+}
