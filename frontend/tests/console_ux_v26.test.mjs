@@ -278,6 +278,11 @@ function createConsoleUxHarness(apiOverrides = {}) {
         deriveAcpExecutionStatus,
         applyAcpModelEffortPayload,
         applyFetchedConsoleState,
+        reconcileConsoleDetailItemsWithSnapshot,
+        renderConsoleOutput,
+        switchConsoleToAcpMode,
+        getActiveConsolePtyItem,
+        isOnDemandPtyItem,
         scheduleConsoleReconnect,
         teardownWorkspaceFilesView,
         completeActiveAcpSession,
@@ -299,6 +304,11 @@ function createConsoleUxHarness(apiOverrides = {}) {
     toasts,
     createEl,
     dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
+    dispatchDocClick: async target => {
+      const arr = docListeners.get('click') || [];
+      const evt = { preventDefault() {}, target };
+      for (const fn of arr) await fn(evt);
+    },
     setQsaOverride: (sel, fn) => qsaOverrides.set(sel, fn),
     flushTimers: () => {
       const entries = Array.from(pendingTimers.entries());
@@ -1326,4 +1336,193 @@ test('P1/P2 remediation: effort snapshot preservation, clock DOM safety, dirty c
   assert.equal(domById.get('harvest-audit-modal').classList.contains('hidden'), false);
   dispatchDocEvent({ type: 'keydown', key: 'Escape' });
   assert.equal(domById.get('harvest-audit-modal').classList.contains('hidden'), true);
+});
+
+test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, confirms DAG stop, toggles PTY controls, and guards stale snapshot', async () => {
+  const actionCalls = [];
+  let wsDetailState = null;
+  let runtimeSnapState = null;
+  const { app, domById, dispatchDocClick, toasts } = createConsoleUxHarness({
+    postTaskItemAction: async (itemId, payload) => {
+      actionCalls.push({ itemId, payload });
+      if (wsDetailState) {
+        const it = wsDetailState.items.find(x => x.item_id === itemId);
+        if (it) it.status = 'PAUSED';
+        wsDetailState.workspace.status = 'IDLE';
+        wsDetailState.workspace.active_item_id = null;
+      }
+      if (runtimeSnapState) {
+        runtimeSnapState.workspace_status = 'IDLE';
+        runtimeSnapState.active_item_id = null;
+        delete runtimeSnapState.items_runtime_summary[itemId];
+      }
+      return { item_id: itemId, status: 'PAUSED' };
+    },
+    getWorkspaceDetail: async () => structuredClone(wsDetailState),
+    getWorkspaceRuntime: async () => structuredClone(runtimeSnapState),
+    getWorkspaceSessionHistory: async () => ({ events: [] }),
+    issueStreamTicket: async () => ({ ticket: 'tkt-1' }),
+    buildStreamUrl: () => 'http://127.0.0.1/stream',
+  });
+
+  const makeLivePtyConsole = ({ itemName, driverConfig, initialChannel }) => {
+    const ptyItem = {
+      item_id: 'ITM-PTY-1',
+      driver_mode: 'PTY_CONSOLE',
+      driver_config: driverConfig,
+      name: itemName,
+      status: 'RUNNING',
+    };
+    const origWs = {
+      workspace_id: 'WS-PTY-1',
+      name: 'PTY Switch WS',
+      status: 'ACTIVE',
+      assigned_node_id: 'node-1',
+      current_epoch: 2,
+      active_item_id: 'ITM-PTY-1',
+    };
+    wsDetailState = {
+      workspace: structuredClone(origWs),
+      tasks: [],
+      items: [ptyItem],
+    };
+    runtimeSnapState = {
+      node_id: 'node-1',
+      workspace_status: 'ACTIVE',
+      epoch: 2,
+      active_item_id: 'ITM-PTY-1',
+      driver_mode: 'PTY_CONSOLE',
+      items_runtime_summary: { 'ITM-PTY-1': ['RUNNING', 0] },
+      sessions: [{ session_key: 'main', status: 'IDLE' }],
+      recent_output_tail: [],
+    };
+    app.state.allWorkspaces = [origWs];
+    app.state.workspaces = [origWs];
+    app.state.liveConsole = {
+      open: true,
+      wsId: 'WS-PTY-1',
+      wsStatus: 'ACTIVE',
+      interactive: true,
+      epoch: 2,
+      activeItemId: 'ITM-PTY-1',
+      driverMode: 'PTY_CONSOLE',
+      channel: initialChannel,
+      sessionKey: 'main',
+      agentProfile: 'agy',
+      permissionMode: 'AUTO_IN_WORKSPACE',
+      sessionKeys: ['main'],
+      turnsBySession: { main: { turns: {}, turnOrder: [], seenSeqs: new Set(), events: [] } },
+      executions: [],
+      chunks: [],
+      rawEvents: [],
+      queuedPrompts: [],
+      pendingAttachments: [],
+      detail: structuredClone(wsDetailState),
+      snapshot: structuredClone(runtimeSnapState),
+      sse: { close() {} },
+      ssePhase: 'connected',
+      sseTone: 'emerald',
+      sseLabel: 'SSE 实时连接中',
+    };
+    app.renderConsoleOutput();
+    return origWs;
+  };
+
+  // Scenario 1: Active on-demand PTY in PTY view -> click #wc-more-switch-acp stops PTY, refreshes snapshot/detail immutably, and leaves ACP ready to send
+  actionCalls.length = 0;
+  const origWs1 = makeLivePtyConsole({
+    itemName: '按需终端: bash -i',
+    driverConfig: { on_demand_pty: true },
+    initialChannel: 'pty',
+  });
+  assert.equal(domById.get('wc-pty-stop-btn').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-pty-quick-launch-btn').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-input').disabled, false);
+
+  await domById.get('wc-more-switch-acp').dispatchEvent({ type: 'click' });
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].itemId, 'ITM-PTY-1');
+  assert.equal(actionCalls[0].payload.action, 'PAUSE');
+  assert.equal(app.state.liveConsole.channel, 'acp');
+  const stAfter1 = app.deriveAcpExecutionStatus();
+  assert.equal(stAfter1.isBusy, false);
+  assert.equal(stAfter1.code, 'session_idle');
+  assert.equal(domById.get('wc-composer-submit').textContent, '发送');
+  assert.equal(domById.get('wc-acp-status-bar').classList.contains('hidden'), true);
+  assert.equal(app.state.allWorkspaces[0].status, 'IDLE');
+  assert.equal(origWs1.status, 'ACTIVE', 'syncWorkspaceRecordImmutably must not mutate prior workspace ref');
+
+  // Scenario 2: Already on ACP view while on-demand PTY occupies workspace -> banner renders 回到 PTY 终端 + 结束终端 (NO broken wc-interrupt-turn), clicking wc-stop-other-item releases workspace
+  actionCalls.length = 0;
+  makeLivePtyConsole({
+    itemName: '按需终端: bash -i',
+    driverConfig: { on_demand_pty: true },
+    initialChannel: 'acp',
+  });
+  const bar = domById.get('wc-acp-status-bar');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('data-action="wc-switch-pty-view"'));
+  assert.ok(bar.innerHTML.includes('回到 PTY 终端'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-stop-other-item"'));
+  assert.ok(bar.innerHTML.includes('结束终端'));
+  assert.equal(bar.innerHTML.includes('data-action="wc-interrupt-turn"'), false);
+  assert.equal(domById.get('wc-stop-turn-btn').classList.contains('hidden'), true);
+
+  const stopTarget = {
+    dataset: { action: 'wc-stop-other-item', itemId: 'ITM-PTY-1' },
+    closest: sel => (sel === '[data-action]' ? stopTarget : null),
+  };
+  await dispatchDocClick(stopTarget);
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].payload.action, 'PAUSE');
+  const stAfter2 = app.deriveAcpExecutionStatus();
+  assert.equal(stAfter2.isBusy, false);
+  assert.equal(stAfter2.code, 'session_idle');
+  assert.equal(domById.get('wc-composer-submit').textContent, '发送');
+
+  // Scenario 3: Planned DAG PTY step -> switch to ACP does NOT silently stop it; clicking wc-stop-other-item opens #confirm-modal first
+  actionCalls.length = 0;
+  makeLivePtyConsole({
+    itemName: '构建部署',
+    driverConfig: null,
+    initialChannel: 'pty',
+  });
+  assert.equal(app.isOnDemandPtyItem(wsDetailState.items[0]), false);
+  await domById.get('wc-more-switch-acp').dispatchEvent({ type: 'click' });
+  assert.equal(actionCalls.length, 0);
+  assert.equal(app.state.liveConsole.channel, 'acp');
+  assert.ok(bar.innerHTML.includes('停止任务'));
+  assert.ok(bar.innerHTML.includes('回到 PTY 终端'));
+  assert.ok(toasts.some(m => String(m).includes('仍在运行')));
+
+  await dispatchDocClick(stopTarget);
+  assert.equal(actionCalls.length, 0, 'DAG item stop must require confirmation');
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+  await domById.get('confirm-modal-ok').dispatchEvent({ type: 'click' });
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].payload.action, 'PAUSE');
+  assert.equal(domById.get('wc-composer-submit').textContent, '发送');
+
+  // Scenario 4: IDLE hosted workspace on PTY view shows 启动终端 and hides 结束终端, disabling PTY composer
+  app.state.liveConsole.channel = 'pty';
+  app.renderWorkspaceConsoleControls();
+  assert.equal(domById.get('wc-pty-quick-launch-btn').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-pty-stop-btn').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-input').disabled, true);
+  assert.equal(domById.get('wc-composer-submit').disabled, true);
+
+  // Scenario 5: Mixed-version snapshot guard never reverts PAUSED PTY back to RUNNING when snap.workspace_status === 'IDLE'
+  const detailMixed = {
+    workspace: { workspace_id: 'WS-PTY-1', status: 'IDLE', active_item_id: null },
+    items: [{ item_id: 'ITM-PTY-1', driver_mode: 'PTY_CONSOLE', status: 'PAUSED' }],
+  };
+  const snapMixed = {
+    workspace_status: 'IDLE',
+    active_item_id: null,
+    sessions: [],
+    items_runtime_summary: { 'ITM-PTY-1': ['RUNNING', 0] },
+  };
+  const patchedMixed = app.reconcileConsoleDetailItemsWithSnapshot(app.state.liveConsole, detailMixed, snapMixed);
+  assert.equal(patchedMixed, false);
+  assert.equal(detailMixed.items[0].status, 'PAUSED');
 });

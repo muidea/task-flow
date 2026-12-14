@@ -823,6 +823,11 @@ impl SerialHandler for StateLedgerHandler {
                 };
                 let was_active_item = ws_before.as_ref().and_then(|w| w.active_item_id.as_deref())
                     == Some(msg.item_id.as_str());
+                let was_blocking_item = item_before
+                    .as_ref()
+                    .is_some_and(|it| it.is_blocking_serial_dispatch());
+                let should_stop_agent_run = (was_active_item || was_blocking_item)
+                    && matches!(msg.req.action, TaskItemAction::Pause | TaskItemAction::Skip);
 
                 if matches!(
                     msg.req.action,
@@ -855,12 +860,7 @@ impl SerialHandler for StateLedgerHandler {
                     .await;
                 if let Ok(ref item) = res {
                     if let Ok(ws) = lease.get_workspace(&item.workspace_id).await {
-                        if was_active_item
-                            && matches!(
-                                msg.req.action,
-                                TaskItemAction::Pause | TaskItemAction::Skip
-                            )
-                        {
+                        if should_stop_agent_run {
                             if let Some(ref node_id) = ws.assigned_node_id {
                                 if let Ok(node_view) = lease.get_node(node_id).await {
                                     let ep =
@@ -869,105 +869,89 @@ impl SerialHandler for StateLedgerHandler {
                                         && node_view.node.health_status
                                             != NodeHealthStatus::Unreachable
                                     {
-                                        let (repo_url, _, raw_tok) =
-                                            resolve_git_activation_source_async(
-                                                self.git_handle.as_ref(),
-                                                &ws.git_source,
-                                                &ws.workspace_id,
-                                                node_id,
-                                                ws.current_epoch,
-                                                self.config.control_advertise_url.as_deref(),
-                                                &ep,
+                                        let _dispatch_guard = acquire_workspace_dispatch_lock(
+                                            &self.dispatch_locks,
+                                            &ws.workspace_id,
+                                        )
+                                        .await;
+                                        if let Ok(cur_ws) =
+                                            lease.get_workspace(&ws.workspace_id).await
+                                            && matches!(
+                                                cur_ws.status,
+                                                WorkspaceStatus::Active
+                                                    | WorkspaceStatus::AwaitingInput
+                                                    | WorkspaceStatus::Idle
+                                                    | WorkspaceStatus::Blocked
+                                                    | WorkspaceStatus::Completed
                                             )
-                                            .await;
-                                        let scoped_tok =
-                                            crate::resource_sync::resolve_external_git_token(
-                                                &lease,
-                                                &ws.git_source,
-                                                raw_tok,
-                                            )
-                                            .await;
-                                        let resolved_pds =
-                                            crate::resource_sync::resolve_workspace_pds_for_agent(
-                                                &lease,
-                                                ws.process_data_store.as_ref(),
-                                            )
-                                            .await;
-                                        let rpc_req = AgentWorkspaceActionRequest {
-                                            epoch: ws.current_epoch,
-                                            instance_token: ws
-                                                .instance_token
-                                                .clone()
-                                                .unwrap_or_default(),
-                                            action: WorkspaceAction::Pause,
-                                            retention_policy: Some(ws.retention_policy.clone()),
-                                            git_repo_url: (!repo_url.is_empty())
-                                                .then_some(repo_url),
-                                            scoped_git_token: scoped_tok,
-                                            process_data_store: resolved_pds,
-                                            action_version: None,
-                                            keep_workspace_active: true,
-                                        };
-                                        let http = self.http.clone();
-                                        let repo_handle = self.repo_handle.clone();
-                                        let git_handle = self.git_handle.clone();
-                                        let dispatch_locks = self.dispatch_locks.clone();
-                                        let cluster_token = self.config.cluster_token.clone();
-                                        let advertise_url =
-                                            self.config.control_advertise_url.clone();
-                                        let ws_id = ws.workspace_id.clone();
-                                        let is_skip = msg.req.action == TaskItemAction::Skip;
-                                        let _ = self.tasks.spawn(move |_cancel| async move {
-                                            {
-                                                let _dispatch_guard =
-                                                    acquire_workspace_dispatch_lock(
-                                                        &dispatch_locks,
-                                                        &ws_id,
-                                                    )
-                                                    .await;
-                                            }
-                                            if let Ok(lease) = repo_handle.acquire()
-                                                && let Ok(cur_ws) =
-                                                    lease.get_workspace(&ws_id).await
-                                                && (!matches!(
-                                                    cur_ws.status,
-                                                    WorkspaceStatus::Active
-                                                        | WorkspaceStatus::AwaitingInput
-                                                        | WorkspaceStatus::Idle
-                                                        | WorkspaceStatus::Blocked
-                                                ) || cur_ws.current_epoch != rpc_req.epoch
-                                                    || cur_ws.instance_token.as_deref()
-                                                        != Some(rpc_req.instance_token.as_str()))
-                                            {
-                                                return Ok(());
-                                            }
-                                            let url =
-                                                format!("{ep}/agent/v1/workspaces/{ws_id}/action");
-                                            let mut b = http.post(&url).json(&rpc_req);
-                                            if !cluster_token.trim().is_empty() {
+                                            && cur_ws.assigned_node_id.as_deref()
+                                                == Some(node_id.as_str())
+                                            && cur_ws.current_epoch == ws.current_epoch
+                                            && cur_ws.instance_token == ws.instance_token
+                                        {
+                                            let rpc_req = AgentWorkspaceActionRequest {
+                                                epoch: cur_ws.current_epoch,
+                                                instance_token: cur_ws
+                                                    .instance_token
+                                                    .clone()
+                                                    .unwrap_or_default(),
+                                                action: WorkspaceAction::Pause,
+                                                retention_policy: None,
+                                                git_repo_url: None,
+                                                scoped_git_token: None,
+                                                process_data_store: None,
+                                                action_version: None,
+                                                keep_workspace_active: true,
+                                            };
+                                            let url = format!(
+                                                "{ep}/agent/v1/workspaces/{}/action",
+                                                cur_ws.workspace_id
+                                            );
+                                            let mut b = self
+                                                .http
+                                                .post(&url)
+                                                .timeout(Duration::from_secs(12))
+                                                .json(&rpc_req);
+                                            if !self.config.cluster_token.trim().is_empty() {
                                                 b = b.header(
                                                     "X-TaskFlow-Cluster-Token",
-                                                    cluster_token.trim(),
+                                                    self.config.cluster_token.trim(),
                                                 );
                                             }
-                                            let _ = send_ok(b, &url).await;
-                                            if is_skip {
-                                                let _ = dispatch_next_runnable_item(
-                                                    &repo_handle,
-                                                    git_handle.as_ref(),
-                                                    &dispatch_locks,
-                                                    &http,
-                                                    &cluster_token,
-                                                    advertise_url.as_deref(),
-                                                    &ws_id,
-                                                    None,
-                                                )
-                                                .await;
+                                            if let Err(err) = send_ok(b, &url).await {
+                                                tracing::warn!(
+                                                    workspace_id = %cur_ws.workspace_id,
+                                                    item_id = %item.item_id,
+                                                    error = %err,
+                                                    "synchronous agent item-stop RPC failed after DB item pause/skip"
+                                                );
                                             }
-                                            Ok(())
-                                        });
+                                        }
                                     }
                                 }
+                            }
+                            if msg.req.action == TaskItemAction::Skip {
+                                let repo_handle = self.repo_handle.clone();
+                                let git_handle = self.git_handle.clone();
+                                let dispatch_locks = self.dispatch_locks.clone();
+                                let http = self.http.clone();
+                                let cluster_token = self.config.cluster_token.clone();
+                                let advertise_url = self.config.control_advertise_url.clone();
+                                let ws_id = ws.workspace_id.clone();
+                                let _ = self.tasks.spawn(move |_cancel| async move {
+                                    let _ = dispatch_next_runnable_item(
+                                        &repo_handle,
+                                        git_handle.as_ref(),
+                                        &dispatch_locks,
+                                        &http,
+                                        &cluster_token,
+                                        advertise_url.as_deref(),
+                                        &ws_id,
+                                        None,
+                                    )
+                                    .await;
+                                    Ok(())
+                                });
                             }
                         } else if matches!(
                             msg.req.action,

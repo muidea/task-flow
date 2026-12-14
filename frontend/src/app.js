@@ -249,6 +249,7 @@ const state = {
     _pendingFlushUploadPromise: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
+    _stoppingOtherItem: false,
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -7457,7 +7458,7 @@ async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
     return;
   }
   if (st.code === 'busy_other_item') {
-    toast('当前工作区正在运行非 ACP 任务项，暂不支持从对话栏直接中断', true);
+    toast('当前工作区正在运行非 ACP 任务项，请在下方状态栏点击「结束终端」或「停止任务」后再发起 ACP 对话', true);
     return;
   }
   if (!ensureLiveConsoleInteractive()) return;
@@ -9545,6 +9546,9 @@ function deriveAcpExecutionStatus() {
       tone: 'amber',
       pulsing: true,
       itemId: activeOtherItem.item_id,
+      driverMode: activeOtherItem.driver_mode,
+      itemName: activeOtherItem.name || activeOtherItem.item_id,
+      isOnDemandPty: isOnDemandPtyItem(activeOtherItem),
       runningSessionKey: lc.sessionKey,
       turnIndex: lastIdx || 0,
       runningToolsCount: 0,
@@ -9796,6 +9800,63 @@ function computeConsoleWorkspaceSyncSig(ws) {
   ].join('|');
 }
 
+function isOnDemandPtyItem(item) {
+  return Boolean(
+    item &&
+      item.driver_mode === 'PTY_CONSOLE' &&
+      (item.driver_config?.on_demand_pty === true ||
+        String(item.name || '').trim().startsWith('按需终端:'))
+  );
+}
+
+function getActiveConsolePtyItem(lc = state.liveConsole) {
+  const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
+  return (
+    items.find(
+      it =>
+        (it.driver_mode === 'PTY_CONSOLE' || it.driver_mode === 'STRUCTURED_IPC') &&
+        ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
+    ) || null
+  );
+}
+
+function resolveActivePtyTargetItemId(lc = state.liveConsole) {
+  const activePty = getActiveConsolePtyItem(lc);
+  if (activePty?.item_id) return activePty.item_id;
+  const fallbackId = lc?.activeItemId || null;
+  if (!fallbackId) return null;
+  const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
+  const matched = items.find(it => it.item_id === fallbackId);
+  if (matched) {
+    return (matched.driver_mode === 'PTY_CONSOLE' || matched.driver_mode === 'STRUCTURED_IPC') &&
+      ['RUNNING', 'AWAITING_INPUT'].includes(matched.status)
+      ? matched.item_id
+      : null;
+  }
+  return lc.driverMode === 'PTY_CONSOLE' ||
+    lc.driverMode === 'STRUCTURED_IPC' ||
+    items.length === 0
+    ? fallbackId
+    : null;
+}
+
+function syncWorkspaceRecordImmutably(wsObj) {
+  if (!wsObj?.workspace_id) return;
+  const id = wsObj.workspace_id;
+  if (Array.isArray(state.allWorkspaces)) {
+    const idx = state.allWorkspaces.findIndex(w => w?.workspace_id === id);
+    if (idx >= 0) {
+      state.allWorkspaces = state.allWorkspaces.map((w, i) => (i === idx ? { ...w, ...wsObj } : w));
+    }
+  }
+  if (Array.isArray(state.workspaces)) {
+    const idx = state.workspaces.findIndex(w => w?.workspace_id === id);
+    if (idx >= 0) {
+      state.workspaces = state.workspaces.map((w, i) => (i === idx ? { ...w, ...wsObj } : w));
+    }
+  }
+}
+
 function patchConsoleItemStatusInMemory(lc, itemId, nextStatus) {
   if (!lc || !itemId || !nextStatus || !Array.isArray(lc.detail?.items)) return false;
   const upper = String(nextStatus).toUpperCase();
@@ -9825,6 +9886,9 @@ function reconcileConsoleDetailItemsWithSnapshot(lc, detail, snap) {
         rtStatus
       )
     ) {
+      if (snapSaysIdle && ['RUNNING', 'AWAITING_INPUT'].includes(rtStatus)) {
+        return;
+      }
       it.status = rtStatus;
       patched = true;
     } else if (
@@ -9848,6 +9912,7 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     lc.detail = detail;
     lc._lastDetailFetchedAt = Date.now();
     if (detail.workspace) {
+      syncWorkspaceRecordImmutably(detail.workspace);
       lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
     }
   }
@@ -9934,6 +9999,19 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     lc.epoch = snap.epoch || lc.epoch;
     lc.activeItemId = snap.active_item_id || lc.activeItemId;
     lc.pendingInteraction = snap.pending_interaction || null;
+  }
+  const detailHasAnyActiveItem = Boolean(
+    Array.isArray(detail?.items) &&
+      detail.items.some(it => ['RUNNING', 'AWAITING_INPUT'].includes(it.status))
+  );
+  if (
+    detail?.workspace &&
+    !detail.workspace.active_item_id &&
+    (!snap || (!snap.active_item_id && snapSaysIdle)) &&
+    ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(detail.workspace.status) &&
+    !detailHasAnyActiveItem
+  ) {
+    lc.activeItemId = null;
   }
 
   if (detailStaleRunning) {
@@ -10868,12 +10946,19 @@ function renderAcpStatusIndicators() {
         st.code === 'busy_other_session' && st.runningSessionKey
           ? `<button type="button" data-action="wc-switch-running-session" data-session="${esc(st.runningSessionKey)}" class="px-2 py-0.5 rounded-md border border-sky-300 bg-white hover:bg-sky-100 text-sky-900 font-semibold">切到 ${esc(st.runningSessionKey)}</button>`
           : '';
-      const stopBarBtn =
-        st.isBusy && st.code !== 'migrating' && lc.interactive
-          ? lc._urgentInterrupting
-            ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">中断中...</button>`
-            : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
+      const switchPtyBtn =
+        st.code === 'busy_other_item' &&
+        (st.driverMode === 'PTY_CONSOLE' || st.driverMode === 'STRUCTURED_IPC')
+          ? `<button type="button" data-action="wc-switch-pty-view" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 font-semibold">回到 PTY 终端</button>`
           : '';
+      const stopBarBtn =
+        st.code === 'busy_other_item' && st.itemId
+          ? `<button type="button" data-action="wc-stop-other-item" data-item-id="${esc(st.itemId)}" ${lc._stoppingOtherItem ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${lc._stoppingOtherItem ? '停止中...' : st.isOnDemandPty ? '结束终端' : '停止任务'}</button>`
+          : st.isBusy && st.code !== 'migrating' && lc.interactive
+            ? lc._urgentInterrupting
+              ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">中断中...</button>`
+              : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
+            : '';
       const refreshBtn = `<button type="button" data-action="wc-refresh-status" ${lc._statusRefreshing ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">${lc._statusRefreshing ? '刷新中...' : '刷新状态'}</button>`;
 
       const headline =
@@ -10898,6 +10983,7 @@ function renderAcpStatusIndicators() {
           <span class="truncate opacity-85">${esc(summaryDetail)}</span>
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          ${switchPtyBtn}
           ${switchSessBtn}
           ${reconnectBtn}
           ${refreshBtn}
@@ -10983,9 +11069,17 @@ function renderWorkspaceConsoleControls() {
   acpCtrl?.classList.toggle('hidden', lc.channel === 'pty');
   ptyCtrl?.classList.toggle('hidden', lc.channel !== 'pty');
 
+  const hasActivePty = Boolean(resolveActivePtyTargetItemId(lc));
+
   const quickLaunchBtn = document.getElementById('wc-pty-quick-launch-btn');
   if (quickLaunchBtn) {
-    quickLaunchBtn.classList.toggle('hidden', !(lc.channel === 'pty' && !lc.interactive));
+    quickLaunchBtn.classList.toggle('hidden', !(lc.channel === 'pty' && !hasActivePty));
+  }
+  const ptyStopBtn = document.getElementById('wc-pty-stop-btn');
+  if (ptyStopBtn) {
+    ptyStopBtn.classList.toggle('hidden', !(lc.channel === 'pty' && hasActivePty));
+    ptyStopBtn.disabled = Boolean(lc._stoppingOtherItem);
+    ptyStopBtn.textContent = lc._stoppingOtherItem ? '结束中...' : '结束终端';
   }
 
   const sessSel = document.getElementById('wc-session-select');
@@ -11150,13 +11244,14 @@ function renderWorkspaceConsoleControls() {
   const submitBtn = document.getElementById('wc-composer-submit');
   const stopBtn = document.getElementById('wc-stop-turn-btn');
   if (lc.channel === 'pty') {
+    const ptyReady = Boolean(lc.interactive && hasActivePty);
     if (prefixEl) {
       prefixEl.textContent = 'PTY >';
       prefixEl.className = 'badge-mono text-slate-600 font-bold shrink-0';
     }
     if (inpEl) {
-      inpEl.disabled = !lc.interactive;
-      inpEl.placeholder = lc.interactive
+      inpEl.disabled = !ptyReady;
+      inpEl.placeholder = ptyReady
         ? '输入文本按 Enter 发送至终端标准输入（Shift+Enter 换行，↑/↓ 复用历史输入）...'
         : '当前无运行中的 PTY 终端，可点击上方「启动终端」或在「更多」中按需开启';
     }
@@ -11165,7 +11260,7 @@ function renderWorkspaceConsoleControls() {
       attachBtn.classList.add('hidden');
     }
     if (submitBtn) {
-      submitBtn.disabled = !lc.interactive;
+      submitBtn.disabled = !ptyReady;
       submitBtn.textContent = '发送';
     }
     stopBtn?.classList.add('hidden');
@@ -13258,6 +13353,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _pendingFlushUploadPromise: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
+    _stoppingOtherItem: false,
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -13475,6 +13571,7 @@ function closeLiveConsole() {
   state.liveConsole.open = false;
   state.liveConsole.fullscreen = false;
   state.liveConsole._urgentInterrupting = false;
+  state.liveConsole._stoppingOtherItem = false;
   state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
   state.liveConsole.wsId = null;
   switchTab('workspaces');
@@ -13892,6 +13989,7 @@ async function launchOnDemandPtyShell(commandText) {
     const item = await api.createTaskItem(wsId, taskId, {
       name: `按需终端: ${cmd.slice(0, 32)}`,
       driver_mode: 'PTY_CONSOLE',
+      driver_config: { on_demand_pty: true },
       exec_command: cmd,
       resumable: true,
     });
@@ -13910,6 +14008,115 @@ async function launchOnDemandPtyShell(commandText) {
     toast(`已启动托管终端 (${cmd})`);
   } catch (err) {
     toast(`启动托管终端失败: ${err.message}`, true);
+  }
+}
+
+async function stopOccupyingOtherItemForAcp(itemId, { switchChannel = false, toastMsg = '' } = {}) {
+  const lc = state.liveConsole;
+  if (!lc?.open || !lc.wsId || !itemId || lc._stoppingOtherItem) return;
+  const wsId = lc.wsId;
+  lc._stoppingOtherItem = true;
+  renderWorkspaceConsoleControls();
+  try {
+    await api.postTaskItemAction(itemId, {
+      action: 'PAUSE',
+      reason: switchChannel
+        ? 'switch console from PTY to ACP'
+        : 'stop occupying non-ACP item from console',
+    });
+    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    if (switchChannel) {
+      state.liveConsole.channel = 'acp';
+    }
+    const [detailRes, snapRes] = await Promise.allSettled([
+      typeof api.getWorkspaceDetail === 'function' ? api.getWorkspaceDetail(wsId) : Promise.resolve(null),
+      typeof api.getWorkspaceRuntime === 'function' ? api.getWorkspaceRuntime(wsId, 200) : Promise.resolve(null),
+    ]);
+    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
+    const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
+    if (detail || snap) {
+      applyFetchedConsoleState(wsId, detail, snap);
+    }
+    if (
+      state.liveConsole.channel === 'acp' &&
+      !state.liveConsole.turnsBySession?.[state.liveConsole.sessionKey]?.turnOrder?.length
+    ) {
+      await loadSessionHistoryIntoConsole(wsId, state.liveConsole.sessionKey);
+    }
+    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    reconcileActiveAcpRuntimeState();
+    syncLiveConsoleInteractiveState();
+    renderConsoleOutput();
+    if (state.liveConsole.interactive && !state.liveConsole.sse) {
+      await connectConsoleSse();
+    }
+    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    if (state.liveConsole.channel === 'acp') {
+      drainQueuedAcpPromptIfReady();
+      document.getElementById('wc-composer-input')?.focus();
+    }
+    toast(toastMsg || (switchChannel ? '已结束终端并切换至 ACP 对话' : '已停止占用任务，工作区已就绪'));
+  } catch (err) {
+    if (switchChannel && state.liveConsole.open && state.liveConsole.wsId === wsId) {
+      state.liveConsole.channel = 'acp';
+      renderConsoleOutput();
+    }
+    toast(`停止终端/任务失败: ${err.message}`, true);
+  } finally {
+    if (state.liveConsole.wsId === wsId) {
+      state.liveConsole._stoppingOtherItem = false;
+      renderWorkspaceConsoleControls();
+    }
+  }
+}
+
+async function requestStopOtherConsoleItem(itemId, opts = {}) {
+  const lc = state.liveConsole;
+  const targetId = itemId || deriveAcpExecutionStatus().itemId;
+  if (!lc?.open || !targetId) return;
+  const item = (lc.detail?.items || []).find(it => it.item_id === targetId) || null;
+  if (isOnDemandPtyItem(item)) {
+    await stopOccupyingOtherItemForAcp(targetId, opts);
+    return;
+  }
+  openConfirm({
+    title: '确认停止运行中任务项',
+    sub: item?.name || targetId,
+    message: '停止该非 ACP 任务项后将立即释放工作区，之后即可发起 ACP 对话。',
+    target: targetId,
+    confirmText: '确认停止',
+    danger: true,
+    onConfirm: () => stopOccupyingOtherItemForAcp(targetId, opts),
+  });
+}
+
+async function switchConsoleToAcpMode() {
+  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+  const lc = state.liveConsole;
+  if (!lc?.open) return;
+  const wsId = lc.wsId;
+  const activePty = getActiveConsolePtyItem(lc);
+  if (activePty && isOnDemandPtyItem(activePty)) {
+    await stopOccupyingOtherItemForAcp(activePty.item_id, {
+      switchChannel: true,
+      toastMsg: '已结束按需终端并切换至 ACP 对话',
+    });
+    return;
+  }
+  lc.channel = 'acp';
+  if (wsId && !lc.turnsBySession?.[lc.sessionKey]?.turnOrder?.length) {
+    await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
+  }
+  if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+  reconcileActiveAcpRuntimeState();
+  renderConsoleOutput();
+  if (activePty) {
+    toast(
+      `任务项「${activePty.name || activePty.item_id}」仍在运行，可在下方状态栏点击「停止任务」释放工作区或切回 PTY 终端`
+    );
+  } else {
+    document.getElementById('wc-composer-input')?.focus();
   }
 }
 
@@ -16861,10 +17068,8 @@ document.getElementById('wc-more-switch-pty')?.addEventListener('click', () => {
   renderWorkspaceConsoleControls();
   renderConsoleOutput();
 });
-document.getElementById('wc-more-switch-acp')?.addEventListener('click', () => {
-  setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
-  state.liveConsole.channel = 'acp';
-  renderConsoleOutput();
+document.getElementById('wc-more-switch-acp')?.addEventListener('click', async () => {
+  await switchConsoleToAcpMode();
 });
 document.getElementById('wc-more-reconnect')?.addEventListener('click', async () => {
   setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
@@ -16900,8 +17105,13 @@ document.getElementById('wc-more-release-host')?.addEventListener('click', async
 });
 document.getElementById('wc-pty-ctrlc-btn')?.addEventListener('click', async () => {
   if (!ensureLiveConsoleInteractive()) return;
+  const targetItemId = resolveActivePtyTargetItemId(state.liveConsole);
+  if (!targetItemId) {
+    toast('当前没有运行中的 PTY 执行项', true);
+    return;
+  }
   try {
-    await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: targetItemId });
     toast('已发送 Ctrl+C 中断信号');
   } catch (err) {
     toast(err.message, true);
@@ -16909,14 +17119,15 @@ document.getElementById('wc-pty-ctrlc-btn')?.addEventListener('click', async () 
 });
 document.getElementById('wc-pty-ctrld-btn')?.addEventListener('click', async () => {
   if (!ensureLiveConsoleInteractive()) return;
-  if (!state.liveConsole.activeItemId) {
+  const targetItemId = resolveActivePtyTargetItemId(state.liveConsole);
+  if (!targetItemId) {
     toast('当前没有运行中的 PTY 执行项', true);
     return;
   }
   try {
     await sendConsoleCommand({
       action: 'RAW_STDIN',
-      item_id: state.liveConsole.activeItemId,
+      item_id: targetItemId,
       input_text: '\u0004',
       append_newline: false,
       close_stdin_eof: true,
@@ -16925,6 +17136,17 @@ document.getElementById('wc-pty-ctrld-btn')?.addEventListener('click', async () 
   } catch (err) {
     toast(err.message, true);
   }
+});
+document.getElementById('wc-pty-stop-btn')?.addEventListener('click', async () => {
+  const activePty = getActiveConsolePtyItem(state.liveConsole);
+  if (!activePty) {
+    toast('当前没有运行中的托管终端', true);
+    return;
+  }
+  await requestStopOtherConsoleItem(activePty.item_id, {
+    switchChannel: false,
+    toastMsg: '已结束托管终端，工作区已空闲',
+  });
 });
 document.getElementById('wc-pty-clear-btn')?.addEventListener('click', () => {
   state.liveConsole.chunks = [];
@@ -16941,8 +17163,12 @@ document.getElementById('wc-pty-quick-launch-btn')?.addEventListener('click', as
   await launchOnDemandPtyShell(resolveDefaultPtyCommand(w));
 });
 document.getElementById('wc-stop-turn-btn')?.addEventListener('click', async () => {
-  if (!ensureLiveConsoleInteractive()) return;
   const st = deriveAcpExecutionStatus();
+  if (st.code === 'busy_other_item') {
+    await requestStopOtherConsoleItem(st.itemId);
+    return;
+  }
+  if (!ensureLiveConsoleInteractive()) return;
   const targetItemId = st.itemId || state.liveConsole.activeItemId;
   try {
     await sendConsoleCommand({ action: 'INTERRUPT', item_id: targetItemId });
@@ -17093,14 +17319,15 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
     if (!txt.trim() && pendingAtts.length === 0 && state.liveConsole.channel !== 'pty') return;
     if (state.liveConsole.channel === 'pty') {
       if (!ensureLiveConsoleInteractive()) return;
-      if (!state.liveConsole.activeItemId) {
+      const targetItemId = resolveActivePtyTargetItemId(state.liveConsole);
+      if (!targetItemId) {
         toast('当前没有运行中的 PTY 执行项', true);
         return;
       }
       try {
         await sendConsoleCommand({
           action: 'RAW_STDIN',
-          item_id: state.liveConsole.activeItemId,
+          item_id: targetItemId,
           input_text: txt,
           append_newline: true,
           close_stdin_eof: false,
@@ -17746,9 +17973,20 @@ document.addEventListener('click', async e => {
     } else if (action === 'wc-confirm-start-pty') {
       const cmd = document.getElementById('wc-pty-launch-cmd')?.value || resolveDefaultPtyCommand(getConsoleWorkspace());
       await launchOnDemandPtyShell(cmd);
+    } else if (action === 'wc-switch-pty-view') {
+      cancelPendingAcpSubmit({ restore: true, silent: false });
+      state.liveConsole.channel = 'pty';
+      renderWorkspaceConsoleControls();
+      renderConsoleOutput();
+    } else if (action === 'wc-stop-other-item') {
+      await requestStopOtherConsoleItem(btn.dataset.itemId || '');
     } else if (action === 'wc-interrupt-turn') {
-      if (!ensureLiveConsoleInteractive()) return;
       const st = deriveAcpExecutionStatus();
+      if (st.code === 'busy_other_item') {
+        await requestStopOtherConsoleItem(st.itemId);
+        return;
+      }
+      if (!ensureLiveConsoleInteractive()) return;
       await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || state.liveConsole.activeItemId });
       toast('已发送中断信号');
     } else if (action === 'wc-reconnect-sse') {

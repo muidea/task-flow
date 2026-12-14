@@ -8719,3 +8719,390 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_pty_pause_to_acp_turn_switch_without_conflict() {
+    use taskflow_proto::{
+        SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemAction,
+        TaskItemActionRequest,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let ws_a = tmp.path().join("ws-a");
+    let scratch_a = tmp.path().join("scratch-a");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&scratch_a).unwrap();
+
+    let mock_script = tmp.path().join("mock_acp_pty_switch.py");
+    std::fs::write(
+        &mock_script,
+        r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+seq = 0
+for raw in iter(sys.stdin.readline, ""):
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-pty", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        seq += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"pty-acp-sess-{seq}"}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        prompt_items = params.get("prompt", [])
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ECHO:{text}"}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+
+    let script_toml_path = toml_path(&mock_script);
+    #[cfg(windows)]
+    let py_bin = "python";
+    #[cfg(not(windows))]
+    let py_bin = "python3";
+    let profiles_a = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Agent"
+command = "{py_bin}"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#
+    );
+
+    let admin_tok = "e2e-pty-switch-admin";
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), None).await;
+    let (agent_a, _url_a) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        None,
+        false,
+        &profiles_a,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "PTY to ACP Switch E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "Verify pausing running PTY immediately enables ACP turns".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: Some("node-a".into()),
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ready_idle = false;
+    for _ in 0..150 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Idle
+            && !d.migrations.is_empty()
+            && d.migrations
+                .iter()
+                .all(|m| m.phase == MigrationPhase::Succeeded)
+        {
+            ready_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready_idle, "workspace must become IDLE");
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "On-demand PTY".into(),
+            goal_description: "Run interactive PTY shell".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    #[cfg(windows)]
+    let pty_cmd = "ping -n 30 127.0.0.1".to_string();
+    #[cfg(not(windows))]
+    let pty_cmd = "sh -c \"trap '' INT; sleep 30\"".to_string();
+
+    let pty_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "按需终端: bash -i".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "on_demand_pty": true })),
+            exec_command: pty_cmd,
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let start_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Start,
+            expected_version: None,
+            reason: Some("launch on-demand PTY".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(start_resp.status().is_success());
+
+    let mut pty_running = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.items
+            .iter()
+            .any(|i| i.item_id == pty_item.item_id && i.status == TaskItemStatus::Running)
+        {
+            pty_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(pty_running, "PTY item must become RUNNING");
+
+    // Submitting an ACP turn while PTY is active must return 409 Conflict.
+    let busy_turn_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SHOULD_BE_409".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("pty-busy-turn".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_turn_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Pause the active PTY item synchronously stops the PTY process on Agent and converges Control + Agent to IDLE.
+    let pause_item_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            pty_item.item_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Pause,
+            reason: Some("switch to ACP".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_item_resp.status(), reqwest::StatusCode::OK);
+    let paused_item: TaskItem = pause_item_resp.json().await.unwrap();
+    assert_eq!(paused_item.status, TaskItemStatus::Paused);
+
+    // Immediately verify (zero sleep!) both Control detail and Agent runtime snapshot are cleanly IDLE.
+    let det_after: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_after.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(det_after.workspace.active_item_id, None);
+    assert_eq!(
+        det_after
+            .items
+            .iter()
+            .find(|i| i.item_id == pty_item.item_id)
+            .map(|i| i.status),
+        Some(TaskItemStatus::Paused)
+    );
+
+    let snap_after: HostedWorkspaceSnapshot = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/runtime",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_after.workspace_status, WorkspaceStatus::Idle);
+    assert_eq!(snap_after.active_item_id, None);
+    assert!(
+        !matches!(
+            snap_after.items_runtime_summary.get(&pty_item.item_id),
+            Some((TaskItemStatus::Running | TaskItemStatus::AwaitingInput, _))
+        ),
+        "stale Running/AwaitingInput entry must be purged from runtime snapshot: {:?}",
+        snap_after.items_runtime_summary
+    );
+
+    // Immediately submit ACP turn after pausing PTY: must succeed 200 without 409 Conflict!
+    let turn_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "HELLO_AFTER_PTY".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("after-pty-turn".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    let turn_st = turn_resp.status();
+    let turn_body = turn_resp.text().await.unwrap();
+    assert!(
+        turn_st.is_success(),
+        "ACP turn after PTY pause must succeed without 409 Conflict, got {turn_st}: {turn_body}"
+    );
+    let turn_out: SubmitWorkspaceTurnResponse = serde_json::from_str(&turn_body).unwrap();
+
+    let mut acp_idle = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.items
+            .iter()
+            .any(|i| i.item_id == turn_out.item_id && i.status == TaskItemStatus::SessionIdle)
+        {
+            acp_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(acp_idle, "ACP turn item must complete to SESSION_IDLE");
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

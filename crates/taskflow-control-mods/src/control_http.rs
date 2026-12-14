@@ -9499,13 +9499,13 @@ async fn post_item_action(
             Destination::Component(ComponentRef::module("state-ledger")),
             TaskItemActionMsg { item_id, req },
             MessageOptions {
-                lane_key: Some(lane_ws_id),
+                lane_key: Some(format!("action:{lane_ws_id}")),
                 ..Default::default()
             },
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(10))
+        .wait(Duration::from_secs(20))
         .await
         .map_err(map_hub_err)?;
     let item: TaskItem = decode_reply(reply)?;

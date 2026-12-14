@@ -15317,3 +15317,190 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
     assert_eq!(ws_after.data_repos_state[0].dirty_count, 2);
     assert_eq!(ws_after.data_repos_state[0].disk_used_mb, 64);
 }
+
+#[tokio::test]
+async fn pause_active_pty_item_clears_active_item_and_returns_workspace_to_idle() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pty".into()),
+        name: "PTY Node".into(),
+        endpoint: "http://127.0.0.1:9099".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 500,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PTY-PAUSE".into()),
+                name: "PtyPauseStorage".into(),
+                owner_group: "qa".into(),
+                common_goal: "Pause active PTY clears active_item_id and converges IDLE".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pty".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind node".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("n-pty"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Interactive Shell".into(),
+                goal_description: "Run on-demand PTY shell".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let pty_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-PTY-SOLE".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "按需终端: bash -i".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "on_demand_pty": true })),
+                exec_command: "bash -i".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        repo.mark_item_dispatched_running(
+            &ws.workspace_id,
+            &pty_item.item_id,
+            ws_bound.current_epoch,
+        )
+        .await
+        .unwrap()
+    );
+
+    let ws_running = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_running.status, WorkspaceStatus::Active);
+    assert_eq!(
+        ws_running.active_item_id.as_deref(),
+        Some(pty_item.item_id.as_str())
+    );
+
+    // Pause sole running PTY item: item becomes PAUSED, active_item_id clears, workspace converges IDLE (not ACTIVE/COMPLETED).
+    let paused = repo
+        .apply_task_item_action(
+            &pty_item.item_id,
+            TaskItemAction::Pause,
+            Some("switch to ACP"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused.status, TaskItemStatus::Paused);
+
+    let ws_after = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after.status, WorkspaceStatus::Idle);
+    assert_eq!(ws_after.active_item_id, None);
+
+    // Pausing a READY decoy item while another item is RUNNING must NOT touch workspace status or active_item_id.
+    repo.apply_task_item_action(&pty_item.item_id, TaskItemAction::Resume, None)
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_item_dispatched_running(
+            &ws.workspace_id,
+            &pty_item.item_id,
+            ws_after.current_epoch,
+        )
+        .await
+        .unwrap()
+    );
+    let decoy = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-DECOY".into()),
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "Ready Decoy".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo decoy".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(decoy.status, TaskItemStatus::Ready);
+
+    repo.apply_task_item_action(&decoy.item_id, TaskItemAction::Pause, Some("hold decoy"))
+        .await
+        .unwrap();
+    let ws_decoy = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_decoy.status, WorkspaceStatus::Active);
+    assert_eq!(
+        ws_decoy.active_item_id.as_deref(),
+        Some(pty_item.item_id.as_str())
+    );
+}

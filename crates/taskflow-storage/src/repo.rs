@@ -3694,6 +3694,8 @@ impl TaskFlowRepo {
         reason: Option<&str>,
     ) -> TaskFlowResult<TaskItem> {
         let item = Self::get_item_tx(tx, item_id).await?;
+        let was_blocking = item.is_blocking_serial_dispatch();
+        let was_awaiting_input = item.status == TaskItemStatus::AwaitingInput;
 
         let target_status = match (item.status, action) {
             (
@@ -3802,7 +3804,69 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         }
 
+        if matches!(action, TaskItemAction::Pause | TaskItemAction::Skip) {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET active_item_id = NULL,
+                    pending_interaction_json = CASE WHEN ? THEN NULL ELSE pending_interaction_json END,
+                    updated_at = ?,
+                    version = version + 1
+                WHERE workspace_id = ? AND active_item_id = ?
+                "#,
+            )
+            .bind(was_awaiting_input)
+            .bind(&now)
+            .bind(&item.workspace_id)
+            .bind(item_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+
+            if was_awaiting_input {
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET pending_interaction_json = NULL,
+                        updated_at = ?,
+                        version = version + 1
+                    WHERE workspace_id = ? AND pending_interaction_json IS NOT NULL
+                    "#,
+                )
+                .bind(&now)
+                .bind(&item.workspace_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+
         self.recompute_rollup_tx(tx, &item.workspace_id).await?;
+        if was_blocking && matches!(action, TaskItemAction::Pause | TaskItemAction::Skip) {
+            let remaining_blocking: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM task_items WHERE workspace_id = ? AND status IN ('RUNNING', 'AWAITING_INPUT')",
+            )
+            .bind(&item.workspace_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if remaining_blocking.0 == 0 {
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET status = 'IDLE', updated_at = ?, version = version + 1
+                    WHERE workspace_id = ?
+                      AND assigned_node_id IS NOT NULL
+                      AND status IN ('ACTIVE', 'AWAITING_INPUT')
+                    "#,
+                )
+                .bind(&now)
+                .bind(&item.workspace_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
         if target_status != item.status {
             crate::drafts_repo::invalidate_workspace_harvest_audit_tx(tx, &item.workspace_id)
                 .await?;

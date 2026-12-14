@@ -4666,6 +4666,12 @@ async fn quiesce_workspace_inner(
                             g.active_item = None;
                             g.active_stage_name = None;
                             g.pending_interaction = None;
+                            g.items_runtime_summary.retain(|_, (st, _)| {
+                                !matches!(
+                                    st,
+                                    TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                                )
+                            });
                         }
                     }
                 }
@@ -4911,18 +4917,22 @@ async fn quiesce_workspace_inner_impl(
             ))
         .then_some(g.status);
         g.context_revision += 1;
-        let active_exec = match (&g.active_task, &g.active_item) {
-            (Some(t), Some(i)) => Some(ActiveExecutionContext {
-                task_id: t.task_id.clone(),
-                item_id: i.item_id.clone(),
-                stage_name: g.active_stage_name.clone().unwrap_or_default(),
-                progress_pct: g.live_progress_pct,
-                session_cursor: g.session_cursor.clone(),
-                pending_interaction: sanitize_interaction_for_context(
-                    g.pending_interaction.as_ref(),
-                ),
-            }),
-            _ => None,
+        let active_exec = if keep_workspace_active {
+            None
+        } else {
+            match (&g.active_task, &g.active_item) {
+                (Some(t), Some(i)) => Some(ActiveExecutionContext {
+                    task_id: t.task_id.clone(),
+                    item_id: i.item_id.clone(),
+                    stage_name: g.active_stage_name.clone().unwrap_or_default(),
+                    progress_pct: g.live_progress_pct,
+                    session_cursor: g.session_cursor.clone(),
+                    pending_interaction: sanitize_interaction_for_context(
+                        g.pending_interaction.as_ref(),
+                    ),
+                }),
+                _ => None,
+            }
         };
         let facts = g.shared_facts_pending.clone();
         (
@@ -5269,6 +5279,9 @@ async fn quiesce_workspace_inner_impl(
                 g.active_item = None;
                 g.active_stage_name = None;
                 g.pending_interaction = None;
+                g.items_runtime_summary.retain(|_, (st, _)| {
+                    !matches!(st, TaskItemStatus::Running | TaskItemStatus::AwaitingInput)
+                });
             } else if matches!(
                 reason,
                 CommitReason::PreMigrateFinal
@@ -5284,6 +5297,11 @@ async fn quiesce_workspace_inner_impl(
             seq
         };
 
+        let (commit_task_id, commit_item_id) = if keep_workspace_active {
+            (None, None)
+        } else {
+            (active_task_id.clone(), active_item_id.clone())
+        };
         match post_workspace_state_commit(
             http,
             config,
@@ -5292,8 +5310,8 @@ async fn quiesce_workspace_inner_impl(
             ckpt.context_file.context_revision,
             &token,
             quiesce_seq,
-            active_task_id.clone(),
-            active_item_id.clone(),
+            commit_task_id,
+            commit_item_id,
             session_cursor.clone(),
             reason,
             &ckpt,
@@ -5397,6 +5415,144 @@ async fn fence_kill_workspace(
     }
 }
 
+async fn stop_active_item_keep_hosted(
+    workspaces: &WorkspaceMap,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    epoch: i64,
+    instance_token: &str,
+) -> TaskFlowResult<AgentWorkspaceActionResponse> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(workspace_id)
+        .cloned()
+        .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
+
+    let (stopped_item_id, finished_rx, process_to_kill, acp_finished_rx, scratch_dir, tmp_dir) = {
+        let mut g = rt.lock().await;
+        if g.epoch != epoch || g.instance_token != instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch/token mismatch"
+            )));
+        }
+        let stopped_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
+        g.quiescing = true;
+
+        let mut finished_rx = None;
+        let mut process_to_kill = None;
+        let mut scratch_dir = None;
+        if let Some(mut run) = g.active_run.take() {
+            if let Some(tx) = run.stop_tx.take() {
+                let _ = tx.send(StopReason::Quiesce);
+            }
+            finished_rx = run.finished_rx.take();
+            process_to_kill = Some(run.process.clone());
+            scratch_dir = Some(run.scratch_dir.clone());
+            g.active_run = Some(ActiveItemRun {
+                process: run.process,
+                ipc: run.ipc,
+                scratch_dir: run.scratch_dir,
+                outcome_patch_path: run.outcome_patch_path,
+                stop_tx: None,
+                finished_rx: None,
+            });
+        }
+
+        let mut acp_finished_rx = None;
+        if let Some(mut turn) = g.active_acp_turn.take() {
+            if let (Some(c), Some(sid)) = (&turn.client, &turn.acp_session_id) {
+                let _ = c.session_cancel(sid);
+            }
+            if let Some(tx) = turn.stop_tx.take() {
+                let _ = tx.send(StopReason::Quiesce);
+            }
+            acp_finished_rx = turn.finished_rx.take();
+            g.active_acp_turn = Some(ActiveAcpTurn {
+                session_key: turn.session_key,
+                acp_session_id: turn.acp_session_id,
+                client: turn.client,
+                session_mode: turn.session_mode,
+                stop_tx: None,
+                finished_rx: None,
+            });
+        }
+
+        for (_, perm) in g.pending_acp_permissions.drain() {
+            let _ = perm.reply_tx.send(None);
+        }
+
+        (
+            stopped_item_id,
+            finished_rx,
+            process_to_kill,
+            acp_finished_rx,
+            scratch_dir,
+            g.tmp_dir.clone(),
+        )
+    };
+
+    if let Some(rx) = finished_rx {
+        if tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .is_err()
+            && let Some(proc_handle) = process_to_kill
+        {
+            proc_handle.terminate_tree().await;
+        }
+    }
+    if let Some(rx) = acp_finished_rx {
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    }
+    if let Some(ref sdir) = scratch_dir {
+        let _ = tokio::fs::remove_dir_all(sdir).await;
+    }
+    let _ = tokio::fs::remove_dir_all(tmp_dir.join("runs")).await;
+
+    let (final_status, head_sha) = {
+        let mut g = rt.lock().await;
+        if g.epoch != epoch || g.instance_token != instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch/token mismatch"
+            )));
+        }
+        g.active_run.take();
+        g.active_acp_turn.take();
+        g.active_item = None;
+        g.active_stage_name = None;
+        g.pending_interaction = None;
+        g.quiescing = false;
+        g.items_runtime_summary.retain(|iid, (st, _)| {
+            Some(iid.as_str()) != stopped_item_id.as_deref()
+                && !matches!(st, TaskItemStatus::Running | TaskItemStatus::AwaitingInput)
+        });
+        for summary in g.session_summaries.values_mut() {
+            if summary.status.eq_ignore_ascii_case("RUNNING") {
+                summary.status = "IDLE".to_string();
+                summary.active_item_id = None;
+            }
+        }
+        if g.status != WorkspaceStatus::Paused {
+            g.status = WorkspaceStatus::Idle;
+        }
+        g.apply_pending_redactor_if_idle(None);
+        g.ring.lock().unwrap().push_system_note(format!(
+            "stopped active item {} (workspace kept idle)",
+            stopped_item_id.as_deref().unwrap_or("-")
+        ));
+        let _ = g.next_runtime_seq();
+        (g.status, g.local_head_sha.clone())
+    };
+    let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
+
+    Ok(AgentWorkspaceActionResponse {
+        workspace_id: workspace_id.to_string(),
+        status: final_status,
+        commit_sha: head_sha,
+        context_digest_sha256: None,
+    })
+}
+
 async fn handle_workspace_action(
     workspaces: &WorkspaceMap,
     git_lease: &GitWorkspaceService,
@@ -5406,6 +5562,16 @@ async fn handle_workspace_action(
     req: &taskflow_proto::AgentWorkspaceActionRequest,
 ) -> TaskFlowResult<AgentWorkspaceActionResponse> {
     match req.action {
+        WorkspaceAction::Pause if req.keep_workspace_active => {
+            stop_active_item_keep_hosted(
+                workspaces,
+                config,
+                workspace_id,
+                req.epoch,
+                &req.instance_token,
+            )
+            .await
+        }
         WorkspaceAction::Pause => {
             if !req.keep_workspace_active
                 && let Some(rt) = workspaces.read().await.get(workspace_id).cloned()
@@ -21191,5 +21357,154 @@ while True:
         .await
         .unwrap_err();
         assert!(matches!(err_paused, TaskFlowError::Conflict(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_workspace_active_item_stop_terminates_interactive_pty_clears_summary_and_preserves_acp_idle()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-pty-stop".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let (rt, workspaces) =
+            make_test_runtime("WS-PTY-STOP", &ws_dir, None, None, WorkspaceStatus::Idle);
+        {
+            let mut g = rt.lock().await;
+            std::fs::create_dir_all(&g.tmp_dir).unwrap();
+            // Invalid repo proves keep_workspace_active=true does not trigger git/checkpoint push.
+            g.git_repo_url = "git://invalid-nonexistent/repo.git".to_string();
+        }
+
+        let now = "2026-12-14T00:00:00Z".to_string();
+        let task = WorkTask {
+            task_id: "TSK-PTY-UNIT".into(),
+            workspace_id: "WS-PTY-STOP".into(),
+            seq_order: 1,
+            name: "PTY Shell".into(),
+            goal_description: "Interactive PTY".into(),
+            priority: TaskPriority::P1,
+            status: TaskStatus::InProgress,
+            progress_pct: 0,
+            task_params: json!({}),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        #[cfg(windows)]
+        let exec_command = "ping -n 30 127.0.0.1".to_string();
+        #[cfg(not(windows))]
+        let exec_command = "sh -c \"trap '' INT; sleep 30\"".to_string();
+
+        let item = TaskItem {
+            item_id: "ITM-PTY-UNIT".into(),
+            task_id: task.task_id.clone(),
+            workspace_id: "WS-PTY-STOP".into(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "按需终端: bash -i".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "on_demand_pty": true })),
+            exec_command,
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: false,
+            status: TaskItemStatus::Ready,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: Vec::new(),
+            last_error: None,
+            started_at: None,
+            updated_at: now,
+            completed_at: None,
+        };
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-PTY-STOP",
+            &task,
+            &item,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("spawn interactive PTY item");
+
+        {
+            let g = rt.lock().await;
+            assert!(g.active_run.is_some());
+            assert!(g.active_item.is_some());
+            assert_eq!(
+                g.items_runtime_summary.get("ITM-PTY-UNIT"),
+                Some(&(TaskItemStatus::Running, 0))
+            );
+        }
+
+        let started = tokio::time::Instant::now();
+        let resp = super::handle_workspace_action(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            "WS-PTY-STOP",
+            &taskflow_proto::AgentWorkspaceActionRequest {
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                action: taskflow_proto::WorkspaceAction::Pause,
+                retention_policy: None,
+                git_repo_url: None,
+                scoped_git_token: None,
+                process_data_store: None,
+                action_version: None,
+                keep_workspace_active: true,
+            },
+        )
+        .await
+        .expect("keep_workspace_active stop must succeed without touching git");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "in-place item stop took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(resp.status, WorkspaceStatus::Idle);
+
+        {
+            let g = rt.lock().await;
+            assert!(g.active_run.is_none());
+            assert!(g.active_item.is_none());
+            assert!(!g.quiescing);
+            assert_eq!(g.status, WorkspaceStatus::Idle);
+            assert!(!g.items_runtime_summary.contains_key("ITM-PTY-UNIT"));
+        }
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
     }
 }
