@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
 pub const TUNNEL_DATA_CHUNK_SIZE: usize = 64 * 1024;
 pub const TUNNEL_INITIAL_STREAM_WINDOW: u32 = 512 * 1024;
+pub const TUNNEL_MAX_STREAM_WINDOW: usize = 64 * 1024 * 1024;
 pub const TUNNEL_MAX_FRAME_PAYLOAD: usize = 256 * 1024;
 pub const TUNNEL_MAX_CONCURRENT_STREAMS: u32 = 128;
 pub const TUNNEL_ENDPOINT_PREFIX: &str = "tunnel://";
@@ -356,18 +358,40 @@ pub fn decode_tunnel_frame(bytes: &[u8]) -> Result<TunnelFrame, String> {
 }
 
 pub fn is_tunnel_endpoint(endpoint: &str) -> bool {
-    endpoint
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with(TUNNEL_ENDPOINT_PREFIX)
+    let trimmed = endpoint.trim();
+    if trimmed.len() <= TUNNEL_ENDPOINT_PREFIX.len() {
+        return false;
+    }
+    trimmed[..TUNNEL_ENDPOINT_PREFIX.len()].eq_ignore_ascii_case(TUNNEL_ENDPOINT_PREFIX)
+        && !trimmed[TUNNEL_ENDPOINT_PREFIX.len()..].trim().is_empty()
 }
 
 pub fn tunnel_endpoint_for(node_id: &str) -> String {
     format!("{TUNNEL_ENDPOINT_PREFIX}{}", node_id.trim())
 }
 
+pub fn saturating_add_tunnel_window(send_window: &AtomicUsize, credit: u32) {
+    let add = credit as usize;
+    loop {
+        let cur = send_window.load(Ordering::Acquire);
+        let next = cur.saturating_add(add).min(TUNNEL_MAX_STREAM_WINDOW);
+        if send_window
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+fn is_valid_nonzero_port(port_part: &str) -> bool {
+    !port_part.is_empty()
+        && port_part.bytes().all(|b| b.is_ascii_digit())
+        && port_part.parse::<u16>().ok().is_some_and(|p| p > 0)
+}
+
 pub fn normalize_tunnel_control_base_url(raw: &str) -> Option<String> {
-    if raw.chars().any(|c| c.is_control()) {
+    if raw.chars().any(|c| c.is_control()) || raw.contains('\\') {
         return None;
     }
     let trimmed = raw.trim();
@@ -398,18 +422,23 @@ pub fn normalize_tunnel_control_base_url(raw: &str) -> Option<String> {
     // Validate host portion exists even when port or IPv6 brackets are specified.
     if let Some(bracketed) = authority.strip_prefix('[') {
         let (host, tail) = bracketed.split_once(']')?;
-        if host.is_empty() {
+        if host.is_empty() || host.contains('[') {
             return None;
         }
         if let Some(port_part) = tail.strip_prefix(':') {
-            if port_part.is_empty() || port_part.parse::<u16>().is_err() {
+            if !is_valid_nonzero_port(port_part) {
                 return None;
             }
         } else if !tail.is_empty() {
             return None;
         }
-    } else if let Some((host, port_part)) = authority.rsplit_once(':') {
-        if host.is_empty() || host.contains(':') || port_part.parse::<u16>().is_err() {
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        if let Some((host, port_part)) = authority.rsplit_once(':')
+            && (host.is_empty() || host.contains(':') || !is_valid_nonzero_port(port_part))
+        {
             return None;
         }
     }
@@ -558,6 +587,14 @@ mod tests {
             None
         );
         assert_eq!(normalize_tunnel_control_base_url("http://"), None);
+        assert_eq!(
+            normalize_tunnel_control_base_url("http://evil.com\\@good.com:8080"),
+            None
+        );
+        assert_eq!(normalize_tunnel_control_base_url("http://host:0"), None);
+        assert_eq!(normalize_tunnel_control_base_url("http://host:+8080"), None);
+        assert_eq!(normalize_tunnel_control_base_url("http://[::1]:0"), None);
+        assert_eq!(normalize_tunnel_control_base_url("http://ho]st:8080"), None);
     }
 
     #[test]
@@ -586,6 +623,8 @@ mod tests {
     fn tunnel_endpoint_helpers_work() {
         assert!(is_tunnel_endpoint("tunnel://node-a"));
         assert!(is_tunnel_endpoint("TUNNEL://node-a"));
+        assert!(!is_tunnel_endpoint("tunnel://"));
+        assert!(!is_tunnel_endpoint("tunnel://   "));
         assert!(!is_tunnel_endpoint("http://127.0.0.1:8081"));
         assert_eq!(tunnel_endpoint_for(" node-a "), "tunnel://node-a");
     }

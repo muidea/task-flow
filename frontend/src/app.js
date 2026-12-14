@@ -76,11 +76,14 @@ function resolveNodeConnectionMode(node) {
   const explicit = String(node?.connection_mode || '').trim().toUpperCase();
   if (explicit && CONNECTION_MODE_META[explicit]) return explicit;
   const ep = String(node?.endpoint || '').trim().toLowerCase();
-  if (ep.startsWith('tunnel://')) {
-    return node?.tunnel_connected ? 'TUNNEL' : 'TUNNEL_OFFLINE';
-  }
   if (ep.startsWith('sim://')) return 'SIM';
+  if (node?.tunnel_connected) return 'TUNNEL';
+  if (ep.startsWith('tunnel://')) return 'TUNNEL_OFFLINE';
   return 'DIRECT';
+}
+
+function isNodeTunnelOffline(node) {
+  return resolveNodeConnectionMode(node) === 'TUNNEL_OFFLINE';
 }
 
 const PHASE_META = {
@@ -626,6 +629,9 @@ function evalNodeCompat(node, req) {
   const errs = [];
   if (node.admin_status !== 'ONLINE' || node.health_status !== 'HEALTHY') {
     errs.push(`节点不可调度 (${node.admin_status}/${node.health_status})`);
+  }
+  if (isNodeTunnelOffline(node)) {
+    errs.push('反向隧道未连接 (TUNNEL_OFFLINE)');
   }
   if ((node.available_slots ?? 0) < (req.required_slots || 1)) {
     errs.push(`空闲槽位不足 (${node.available_slots}/${req.required_slots})`);
@@ -3931,7 +3937,7 @@ function updateOnboardCommandPreview() {
   if (portGroupEl) portGroupEl.classList.toggle('hidden', isTunnelOnly);
   const portEl = document.getElementById('ob-port');
   if (portEl) portEl.disabled = isTunnelOnly;
-  const port = portEl?.value.trim() || '8081';
+  const port = portEl?.value.trim() || (state.osCmdMode === 'wsl' ? '8082' : '8081');
   const nodeId = sanitizeCliValue(document.getElementById('ob-node-id')?.value.trim() || '');
   const nodeName = sanitizeCliValue(document.getElementById('ob-node-name')?.value.trim() || '');
   const zone = sanitizeCliValue(document.getElementById('ob-zone')?.value.trim() || 'default');
@@ -4276,11 +4282,17 @@ function render() {
   const awaitingCount = state.allWorkspaces.filter(w => w.status === 'AWAITING_INPUT').length;
   const unhealthyNodes = state.nodes.filter(n => n.health_status !== 'HEALTHY').length;
   const drainingNodes = state.nodes.filter(n => n.admin_status === 'DRAINING').length;
+  const tunnelOfflineNodes = state.nodes.filter(
+    n => n.health_status === 'HEALTHY' && isNodeTunnelOffline(n)
+  ).length;
+  const tunnelOfflineWarnNodes = state.nodes.filter(
+    n => n.admin_status !== 'DRAINING' && n.health_status === 'HEALTHY' && isNodeTunnelOffline(n)
+  ).length;
   const drainingWsCount = (state.overview?.draining_node_workspaces || []).length;
 
   const ovBadge = document.getElementById('nav-overview-badge');
   if (ovBadge) {
-    const alertTotal = blockedCount + unhealthyNodes + drainingWsCount;
+    const alertTotal = blockedCount + unhealthyNodes + tunnelOfflineNodes + drainingWsCount;
     ovBadge.textContent = alertTotal > 0 ? String(alertTotal) : '';
     ovBadge.classList.toggle('hidden', alertTotal === 0);
   }
@@ -4292,7 +4304,7 @@ function render() {
   }
   const nodeWarn = document.getElementById('nav-nodes-warn');
   if (nodeWarn) {
-    const nodeWarnCount = unhealthyNodes + drainingNodes;
+    const nodeWarnCount = unhealthyNodes + drainingNodes + tunnelOfflineWarnNodes;
     nodeWarn.textContent = nodeWarnCount > 0 ? String(nodeWarnCount) : '';
     nodeWarn.classList.toggle('hidden', nodeWarnCount === 0);
   }
@@ -4475,7 +4487,9 @@ function renderOverview() {
   const drainingList = ov.draining_node_workspaces || [];
   const awaitingList = ov.awaiting_input_workspaces || [];
   const blockedList = state.allWorkspaces.filter(w => w.status === 'BLOCKED');
-  const maintenanceNodes = state.nodes.filter(n => n.admin_status === 'DRAINING' || n.health_status !== 'HEALTHY');
+  const maintenanceNodes = state.nodes.filter(
+    n => n.admin_status === 'DRAINING' || n.health_status !== 'HEALTHY' || isNodeTunnelOffline(n)
+  );
   if (alertsEl) {
     alertsEl.innerHTML = `
       <div class="p-4 rounded-2xl border shadow-sm ${blockedList.length ? 'bg-rose-50/70 border-rose-200' : 'bg-white border-slate-200'}">
@@ -4523,10 +4537,11 @@ function renderOverview() {
           ${maintenanceNodes.slice(0, 4).map(n => {
             const adm = ADMIN_META[n.admin_status]?.label || n.admin_status;
             const hlth = HEALTH_META[n.health_status]?.label || n.health_status;
+            const tunTxt = isNodeTunnelOffline(n) ? ' · 隧道断开' : '';
             const hostedCnt = state.allWorkspaces.filter(w => w.assigned_node_id === n.node_id).length;
             return `
               <div class="flex items-center justify-between bg-white/90 px-2.5 py-1.5 rounded-lg border border-amber-200 gap-2">
-                <span class="truncate"><strong class="text-amber-900">${esc(n.name)}</strong> · ${esc(adm)}/${esc(hlth)} · 托管 ${hostedCnt}</span>
+                <span class="truncate"><strong class="text-amber-900">${esc(n.name)}</strong> · ${esc(adm)}/${esc(hlth)}${tunTxt} · 托管 ${hostedCnt}</span>
                 <button type="button" data-action="view-host" data-id="${esc(n.node_id)}" class="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 shrink-0">详情</button>
               </div>`;
           }).join('') || ''}
@@ -4737,15 +4752,16 @@ function renderNodeSelectors() {
   const newWsNode = document.getElementById('new-ws-node-select');
   if (newWsNode) {
     const createNodeSig = state.nodes
-      .map(n => `${n.node_id}:${n.name}:${n.admin_status}:${n.health_status}:${n.available_slots}/${n.max_slots}`)
+      .map(n => `${n.node_id}:${n.name}:${n.admin_status}:${n.health_status}:${resolveNodeConnectionMode(n)}:${n.available_slots}/${n.max_slots}`)
       .join('|');
     if (newWsNode.dataset.sig !== createNodeSig) {
       newWsNode.dataset.sig = createNodeSig;
       const prev = newWsNode.value || '';
       newWsNode.innerHTML = '<option value="">留空，进入待调度池</option>' +
         state.nodes.map(n => {
-          const disabled = n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY' ? 'disabled' : '';
-          return `<option value="${esc(n.node_id)}" ${disabled}>${esc(n.name)} (${esc(n.node_id)}) · 空闲 ${n.available_slots}/${n.max_slots}</option>`;
+          const tunOff = isNodeTunnelOffline(n);
+          const disabled = n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY' || tunOff ? 'disabled' : '';
+          return `<option value="${esc(n.node_id)}" ${disabled}>${esc(n.name)} (${esc(n.node_id)}) · 空闲 ${n.available_slots}/${n.max_slots}${tunOff ? ' · 隧道断开' : ''}</option>`;
         }).join('');
       newWsNode.value = prev;
       updateCreateDefaultsUI();
@@ -6982,6 +6998,12 @@ function evaluateNodeOnlineForAttach(node, assignedNodeId, nodesLoaded = true) {
   const adminStatus = node.admin_status;
   const healthStatus = node.health_status;
   if (adminStatus === 'ONLINE' && healthStatus === 'HEALTHY') {
+    if (isNodeTunnelOffline(node)) {
+      return {
+        ok: false,
+        reason: `托管节点 ${assignedNodeId} 反向隧道未连接 (TUNNEL_OFFLINE)，无法上传附件至节点临时目录`,
+      };
+    }
     return { ok: true, reason: '' };
   }
   const admLabel = ADMIN_META[adminStatus]?.label || adminStatus || '未知';
@@ -7801,6 +7823,7 @@ function selectBestNodeForPty(ws) {
   const reqDisk = Number(ws?.disk_quota_mb || 0);
   const candidates = (state.nodes || []).filter(n => {
     if (n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY') return false;
+    if (isNodeTunnelOffline(n)) return false;
     if (n.available_slots != null && n.available_slots < reqSlots) return false;
     if (n.disk_free_mb != null && reqDisk > 0 && n.disk_free_mb < reqDisk) return false;
     return true;
@@ -14658,7 +14681,12 @@ function renderUpdateStrip() {
   const latestLabel = latest
     ? `<span class="badge-mono font-semibold text-indigo-700">v${esc(latest.version)}</span>${latest.prerelease ? ' <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">预发布</span>' : ''}`
     : '<span class="text-slate-400">暂未获取最新版本</span>';
-  const idleUpgradeable = (us.nodes || []).filter(n => n.update_available && n.can_upgrade && !n.active_job);
+  const liveNodeMap = new Map((state.nodes || []).map(x => [x.node_id, x]));
+  const idleUpgradeable = (us.nodes || []).filter(n => {
+    if (!n.update_available || !n.can_upgrade || n.active_job) return false;
+    const live = liveNodeMap.get(n.node_id);
+    return !(live && isNodeTunnelOffline(live));
+  });
   const outdatedTotal = (us.nodes || []).filter(n => n.update_available).length;
   const legacyNodes = (us.nodes || []).filter(n => !n.current_version);
   const ctrlActive = us.control_active_job;
@@ -14771,30 +14799,32 @@ function renderTopology() {
     const supportsInplace = Boolean(hi.supports_idle_inplace_upgrade);
     const needsLegacyDrain = !supportsInplace && hostedCnt > 0;
 
+    const isTunnelOffline = isNodeTunnelOffline(n);
     let upgradeControlHtml = '';
     if (updJobMeta) {
       upgradeControlHtml = `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${updJobMeta.cls}">${esc(updJobMeta.label)} (${esc(updJob.job_id)})</span>`;
     } else if (upd?.update_available && latestVersion) {
-      if (upd.can_upgrade) {
+      if (upd.can_upgrade && !isTunnelOffline) {
         const upgradeTitle = idleCnt > 0
           ? `当前无执行中任务（含 ${idleCnt} 个空闲工作区），升级将静默重启并自动恢复`
           : '节点当前空闲，可直接升级';
         upgradeControlHtml = `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" title="${esc(upgradeTitle)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">升级 -> v${esc(latestVersion)}${idleCnt > 0 ? ` (含 ${idleCnt} 空闲)` : ''}</button>`;
       } else {
-        const isTunnelOffline = connMode === 'TUNNEL_OFFLINE';
-        const reason = upd.block_reason || (busyCnt > 0
-          ? `仍有 ${busyCnt} 个运行中工作区，请等待完成或先排空`
-          : needsLegacyDrain
-            ? `旧版客户端托管了 ${hostedCnt} 个工作区，首次升级需先排空`
-            : isTunnelOffline
-              ? '反向隧道未连接，暂无法下发升级指令'
-              : '当前不可升级');
-        const disabledLabel = busyCnt > 0
-          ? `运行中暂不可升 (${busyCnt})`
-          : needsLegacyDrain
-            ? `需先排空 (${hostedCnt})`
-            : isTunnelOffline
-              ? '隧道未连接'
+        const reason = isTunnelOffline
+          ? (upd.block_reason && upd.block_reason.includes('隧道')
+            ? upd.block_reason
+            : '反向隧道未连接，暂无法下发升级指令')
+          : (upd.block_reason || (busyCnt > 0
+            ? `仍有 ${busyCnt} 个运行中工作区，请等待完成或先排空`
+            : needsLegacyDrain
+              ? `旧版客户端托管了 ${hostedCnt} 个工作区，首次升级需先排空`
+              : '当前不可升级'));
+        const disabledLabel = isTunnelOffline
+          ? '隧道未连接'
+          : busyCnt > 0
+            ? `运行中暂不可升 (${busyCnt})`
+            : needsLegacyDrain
+              ? `需先排空 (${hostedCnt})`
               : '暂不可升级';
         upgradeControlHtml = `
           <button disabled type="button" title="${esc(reason)}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 text-[11px] cursor-not-allowed">
@@ -14924,9 +14954,11 @@ function renderHostDrawer(nodeId) {
   const connMeta = CONNECTION_MODE_META[connMode] || CONNECTION_MODE_META.DIRECT;
   const tunnelStatusHtml = connMode === 'TUNNEL'
     ? `<span class="text-emerald-700 font-semibold">已连接</span>${node.tunnel_connected_at ? ` · <span class="badge-mono text-slate-600">${formatTimeHtml(node.tunnel_connected_at)}</span>` : ''}`
-    : (connMode === 'TUNNEL_OFFLINE'
+    : connMode === 'TUNNEL_OFFLINE'
       ? '<span class="text-rose-600 font-semibold">隧道未连接</span>'
-      : '<span class="text-slate-500">直连 / 未启用隧道</span>');
+      : connMode === 'SIM'
+        ? '<span class="text-purple-700 font-semibold">模拟节点（无隧道）</span>'
+        : '<span class="text-slate-500">直连 / 未启用隧道</span>';
 
   document.getElementById('host-drawer-title').textContent = `${node.name} (${node.node_id})`;
   const stBadge = document.getElementById('host-drawer-status');

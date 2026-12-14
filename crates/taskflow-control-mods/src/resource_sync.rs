@@ -38,9 +38,7 @@ pub async fn sync_workspace_resources_to_node(
     let resp = transport
         .post_json(node_id, ep, &path, &req, None)
         .await
-        .map_err(|e| {
-            TaskFlowError::Internal(format!("agent resources/sync request failed: {e}"))
-        })?;
+        .map_err(|e| e.into_taskflow_error("agent resources/sync request failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()

@@ -96,8 +96,8 @@ use taskflow_proto::{
     WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
     classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     is_ephemeral_subsession_key, is_tunnel_endpoint, normalize_and_validate_dir_path,
-    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
-    sanitize_git_url_for_display, sanitize_session_key,
+    normalize_and_validate_workspace_file_path, normalize_tunnel_control_base_url,
+    resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -1457,6 +1457,15 @@ async fn delete_node(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     lease.delete_node(&node_id).await?;
+    drop(lease);
+    let hub_opt = s
+        .transport
+        .hub_handle()
+        .and_then(|h| h.acquire().ok())
+        .map(|h| (*h).clone());
+    if let Some(hub) = hub_opt {
+        hub.disconnect_node(&node_id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3342,9 +3351,7 @@ pub(crate) async fn fetch_agent_json_with_fallback<T: serde::de::DeserializeOwne
             if allow_fallback {
                 return AgentFetchOutcome::Fallback(format!("agent unreachable: {e}"));
             }
-            return AgentFetchOutcome::Fatal(
-                TaskFlowError::Internal(format!("agent request failed: {e}")).into(),
-            );
+            return AgentFetchOutcome::Fatal(e.into_taskflow_error("agent request failed").into());
         }
     };
     let status = resp.status();
@@ -4337,10 +4344,9 @@ async fn get_workspace_file_download(
                     if q.scope != WorkspaceFileScope::Workspace
                         || !matches!(mode, FileProxyMode::Auto)
                     {
-                        return Err(TaskFlowError::Internal(format!(
-                            "agent download request failed: {e}"
-                        ))
-                        .into());
+                        return Err(e
+                            .into_taskflow_error("agent download request failed")
+                            .into());
                     }
                 }
             }
@@ -4399,7 +4405,7 @@ async fn sync_workspace_files_to_node(
             Some(Duration::from_secs(30)),
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent sync-files failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent sync-files failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -5043,7 +5049,7 @@ async fn post_push_workspace_data_repo(
             None,
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent data-repo/push failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent data-repo/push failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -5184,7 +5190,7 @@ async fn post_refresh_workspace_data_repo(
             None,
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent data-repo/refresh failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent data-repo/refresh failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -5275,7 +5281,7 @@ async fn get_workspace_tmp_stats(
             None,
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent tmp/stats failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent tmp/stats failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -5320,7 +5326,7 @@ async fn post_clean_workspace_tmp(
             false,
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent tmp/clean failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent tmp/clean failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -7541,7 +7547,8 @@ async fn get_cluster_agent_profiles(
     let mut by_id: BTreeMap<String, ClusterAgentProfileView> = BTreeMap::new();
     for nv in nodes {
         let online = nv.node.admin_status == NodeAdminStatus::Online
-            && nv.node.health_status == NodeHealthStatus::Healthy;
+            && nv.node.health_status == NodeHealthStatus::Healthy
+            && s.transport.is_node_schedulable_transport(&nv.node).await;
         for ap in &nv.node.host_info.agent_profiles {
             let entry = by_id
                 .entry(ap.id.clone())
@@ -8534,7 +8541,7 @@ async fn post_upload_workspace_chat_attachments(
             Some(Duration::from_secs(60)),
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent chat-attachments failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent chat-attachments failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -8562,6 +8569,7 @@ pub(crate) struct PreparedWorkspaceTurnPreflight {
 
 pub(crate) async fn prepare_workspace_turn_preflight(
     lease: &TaskFlowRepo,
+    transport: &AgentTransport,
     ws_id: &str,
     req: &SubmitWorkspaceTurnRequest,
 ) -> Result<PreparedWorkspaceTurnPreflight, AppHttpError> {
@@ -8658,36 +8666,40 @@ pub(crate) async fn prepare_workspace_turn_preflight(
             Some(a)
         } else {
             let req_tag = format!("acp:{agent_profile}");
-            let chosen = lease
-                .list_nodes()
-                .await?
-                .into_iter()
-                .filter(|n| {
-                    n.node.admin_status == NodeAdminStatus::Online
-                        && n.node.health_status == NodeHealthStatus::Healthy
-                        && n.available_slots >= initial_ws.required_slots as i32
-                        && n.disk_free_mb >= initial_ws.disk_quota_mb as i64
-                        && (n.node.capability_tags.contains(&req_tag)
-                            || n.node
-                                .host_info
-                                .agent_profiles
-                                .iter()
-                                .any(|ap| ap.id == agent_profile && ap.available))
-                })
-                .max_by_key(|n| {
-                    let tag_hits = initial_ws
-                        .affinity_tags
-                        .iter()
-                        .filter(|t| n.node.capability_tags.contains(*t))
-                        .count();
-                    (tag_hits, n.available_slots)
-                })
-                .map(|n| n.node.node_id)
-                .ok_or_else(|| {
-                    TaskFlowError::Conflict(format!(
-                        "no online healthy node available for ACP profile '{agent_profile}'"
-                    ))
-                })?;
+            let candidates = lease.list_nodes().await?;
+            let mut best: Option<((usize, i32), String)> = None;
+            for n in candidates {
+                if n.node.admin_status != NodeAdminStatus::Online
+                    || n.node.health_status != NodeHealthStatus::Healthy
+                    || n.available_slots < initial_ws.required_slots as i32
+                    || n.disk_free_mb < initial_ws.disk_quota_mb as i64
+                    || !(n.node.capability_tags.contains(&req_tag)
+                        || n.node
+                            .host_info
+                            .agent_profiles
+                            .iter()
+                            .any(|ap| ap.id == agent_profile && ap.available))
+                {
+                    continue;
+                }
+                if !transport.is_node_schedulable_transport(&n.node).await {
+                    continue;
+                }
+                let tag_hits = initial_ws
+                    .affinity_tags
+                    .iter()
+                    .filter(|t| n.node.capability_tags.contains(*t))
+                    .count();
+                let score = (tag_hits, n.available_slots);
+                if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                    best = Some((score, n.node.node_id));
+                }
+            }
+            let chosen = best.map(|(_, nid)| nid).ok_or_else(|| {
+                TaskFlowError::Conflict(format!(
+                    "no online healthy node available for ACP profile '{agent_profile}'"
+                ))
+            })?;
             Some(chosen)
         }
     } else {
@@ -8698,6 +8710,14 @@ pub(crate) async fn prepare_workspace_turn_preflight(
         .as_deref()
         .or(initial_ws.assigned_node_id.as_deref())
     {
+        if let Ok(nv) = lease.get_node(check_node_id).await
+            && !transport.is_node_schedulable_transport(&nv.node).await
+        {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {check_node_id} reverse tunnel is offline"
+            ))
+            .into());
+        }
         if lease
             .get_active_update_job(UpdateRole::Agent, check_node_id)
             .await?
@@ -9000,7 +9020,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let preflight = prepare_workspace_turn_preflight(&lease, &ws_id, &req).await?;
+    let preflight = prepare_workspace_turn_preflight(&lease, &s.transport, &ws_id, &req).await?;
 
     let (task, item, reused_idle) = lease
         .ensure_session_turn_item_with_options(
@@ -9210,9 +9230,7 @@ async fn fallback_execute_acp_turn(
             Some(Duration::from_secs(30)),
         )
         .await
-        .map_err(|e| {
-            TaskFlowError::Internal(format!("agent execute RPC {ep}{exec_path} failed: {e}"))
-        })?;
+        .map_err(|e| e.into_taskflow_error(&format!("agent execute RPC {ep}{exec_path} failed")))?;
     if resp.status().is_success() {
         let _ = lease
             .mark_item_dispatched_running(&ws.workspace_id, &updated_item.item_id, ws.current_epoch)
@@ -9803,7 +9821,10 @@ async fn get_recovery_context(
             .await
     } else {
         s.control_advertise_url.clone()
-    };
+    }
+    .or_else(|| {
+        extract_host_hint_from_headers(&headers).and_then(|h| normalize_tunnel_control_base_url(&h))
+    });
     let (git_repo_url, git_base_ref, scoped_git_token) = match &ws.git_source {
         GitRepoSource::BuiltinManaged { base_ref } => {
             if let Ok(gl) = s.git_handle.acquire() {
@@ -10681,7 +10702,7 @@ async fn post_run_workspace_guards(
             Some(Duration::from_secs(330)),
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("agent guards/run request failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("agent guards/run request failed"))?;
     let status = resp.status();
     let bytes = resp
         .bytes()

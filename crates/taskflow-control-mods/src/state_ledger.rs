@@ -1872,6 +1872,9 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     if node.node.health_status != NodeHealthStatus::Healthy {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
+    if !transport.is_node_schedulable_transport(&node.node).await {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
     let has_running_or_awaiting = lease
         .list_workspace_items(workspace_id)
         .await

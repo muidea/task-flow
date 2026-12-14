@@ -2040,6 +2040,7 @@ async fn dispatch_draft_inner(
         Some(
             prepare_workspace_turn_preflight(
                 &lease,
+                &s.transport,
                 &ws.workspace_id,
                 &SubmitWorkspaceTurnRequest {
                     prompt: placeholder_prompt,
@@ -2664,6 +2665,7 @@ async fn reroute_draft(
         let placeholder_prompt = build_dispatched_prompt(&draft, &[], &[]);
         let _ = prepare_workspace_turn_preflight(
             &lease,
+            &s.transport,
             &target_ws.workspace_id,
             &SubmitWorkspaceTurnRequest {
                 prompt: placeholder_prompt,
@@ -2963,6 +2965,17 @@ async fn trigger_draft(
             return Err(TaskFlowError::Conflict(format!(
                 "bound node '{node_id}' is {:?} and cannot execute item '{}'",
                 node_view.node.health_status, item.item_id
+            ))
+            .into());
+        }
+        if !s
+            .transport
+            .is_node_schedulable_transport(&node_view.node)
+            .await
+        {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "bound node '{node_id}' reverse tunnel is offline and cannot execute item '{}'",
+                item.item_id
             ))
             .into());
         }

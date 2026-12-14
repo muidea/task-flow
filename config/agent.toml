@@ -17,6 +17,7 @@ enabled = true
 node_id = "node-01"
 control_url = "http://127.0.0.1:8080"
 safepoint_interval_secs = 10
+# cluster_token = ""
 
 [modules.heartbeat-reporter]
 enabled = true

@@ -13,6 +13,7 @@ FROM_CONTROL=0
 PROXY_URL=""
 NODE_ID=""
 NODE_NAME=""
+NODE_NAME_EXPLICIT=0
 LISTEN_PORT="8081"
 LISTEN_PORT_EXPLICIT=0
 ADVERTISE_ENDPOINT=""
@@ -92,6 +93,52 @@ normalize_node_id() {
 
 escape_toml() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+read_toml_string_key() {
+  local file="$1"
+  local key="$2"
+  [[ -f "${file}" ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${file}" "${key}" <<'PYEOF' 2>/dev/null || true
+import re, sys
+path, target = sys.argv[1], sys.argv[2]
+pat = re.compile(r'^\s*' + re.escape(target) + r'\s*=\s*(?:"((?:\\.|[^"\\])*)"|\x27([^\x27]*)\x27)')
+try:
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            s = line.lstrip()
+            if not s or s.startswith('#'):
+                continue
+            m = pat.match(line)
+            if m:
+                if m.group(1) is not None:
+                    val = re.sub(r'\\(.)', r'\1', m.group(1))
+                else:
+                    val = m.group(2)
+                sys.stdout.write(val)
+                break
+except OSError:
+    pass
+PYEOF
+    return 0
+  fi
+  awk -v key="${key}" '
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0
+      if (match(line, "^[[:space:]]*" key "[[:space:]]*=[[:space:]]*\"([^\"]*)\"", m)) {
+        val = m[1]
+        gsub(/\\"/, "\"", val)
+        gsub(/\\\\/, "\\", val)
+        printf "%s", val
+        exit
+      } else if (match(line, "^[[:space:]]*" key "[[:space:]]*=[[:space:]]*\x27([^\x27]*)\x27", m)) {
+        printf "%s", m[1]
+        exit
+      }
+    }
+  ' "${file}" 2>/dev/null || true
 }
 
 abspath() {
@@ -741,7 +788,7 @@ while [[ $# -gt 0 ]]; do
     --from-control) FROM_CONTROL=1; shift ;;
     --proxy) require_arg "$1" "$#"; PROXY_URL="$2"; shift 2 ;;
     --node-id) require_arg "$1" "$#"; NODE_ID="$2"; shift 2 ;;
-    --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; shift 2 ;;
+    --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; NODE_NAME_EXPLICIT=1; shift 2 ;;
     --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; LISTEN_PORT_EXPLICIT=1; shift 2 ;;
     --advertise-endpoint) require_arg "$1" "$#"; ADVERTISE_ENDPOINT="$2"; shift 2 ;;
     --connect-mode) require_arg "$1" "$#"; CONNECT_MODE="$2"; CONNECT_MODE_EXPLICIT=1; shift 2 ;;
@@ -822,6 +869,33 @@ if [[ -z "${CONTROL_URL}" ]]; then
   exit 1
 fi
 CONTROL_URL="${CONTROL_URL%/}"
+
+EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
+if [[ "${CONNECT_MODE_EXPLICIT}" -eq 1 ]]; then
+  CONNECT_MODE="$(printf '%s' "${CONNECT_MODE}" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+  case "${CONNECT_MODE}" in
+    tunnel-only|auto|direct) ;;
+    *)
+      echo "ERROR: Invalid --connect-mode '${CONNECT_MODE}' (expected tunnel-only, auto, or direct)." >&2
+      exit 1
+      ;;
+  esac
+elif [[ -f "${EXISTING_CFG}" ]]; then
+  EXISTING_MODE="$(read_toml_string_key "${EXISTING_CFG}" "connect_mode" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+  if [[ -n "${EXISTING_MODE}" ]]; then
+    case "${EXISTING_MODE}" in
+      tunnel-only|auto|direct) CONNECT_MODE="${EXISTING_MODE}" ;;
+      *)
+        echo "ERROR: Invalid existing connect_mode '${EXISTING_MODE}' in ${EXISTING_CFG} (expected tunnel-only, auto, or direct)." >&2
+        exit 1
+        ;;
+    esac
+  else
+    CONNECT_MODE="auto"
+  fi
+else
+  CONNECT_MODE="tunnel-only"
+fi
 
 PROXY_RESOLVED=0
 EFFECTIVE_PROXY=""
@@ -973,29 +1047,8 @@ if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is
 fi
 stop_pid_file "${DATA_DIR}/agent.pid"
 
-EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
-if [[ "${CONNECT_MODE_EXPLICIT}" -eq 0 ]]; then
-  if [[ -f "${EXISTING_CFG}" ]]; then
-    EXISTING_MODE="$(grep -E '^[[:space:]]*connect_mode[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
-    if [[ -n "${EXISTING_MODE}" ]]; then
-      CONNECT_MODE="${EXISTING_MODE}"
-    else
-      CONNECT_MODE="auto"
-    fi
-  else
-    CONNECT_MODE="tunnel-only"
-  fi
-fi
-case "${CONNECT_MODE}" in
-  tunnel-only|auto|direct) ;;
-  *)
-    echo "ERROR: Invalid --connect-mode '${CONNECT_MODE}' (expected tunnel-only, auto, or direct)." >&2
-    exit 1
-    ;;
-esac
-
 if [[ "${CLUSTER_TOKEN_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
-  EXISTING_TOKEN="$(grep -E '^[[:space:]]*cluster_token[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+  EXISTING_TOKEN="$(read_toml_string_key "${EXISTING_CFG}" "cluster_token")"
   if [[ -n "${EXISTING_TOKEN}" ]]; then
     CLUSTER_TOKEN="${EXISTING_TOKEN}"
   fi
@@ -1008,7 +1061,7 @@ fi
 
 EXISTING_NODE_ID=""
 if [[ -z "${NODE_ID}" && -f "${EXISTING_CFG}" ]]; then
-  EXISTING_NODE_ID="$(grep -E '^[[:space:]]*node_id[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+  EXISTING_NODE_ID="$(read_toml_string_key "${EXISTING_CFG}" "node_id")"
   if [[ -n "${EXISTING_NODE_ID}" ]]; then
     if [[ "${IS_WSL}" -eq 1 && "${EXISTING_NODE_ID}" == "${BARE_HOST_ID}" ]]; then
       echo "[install] Migrating legacy bare-hostname node_id '${EXISTING_NODE_ID}' on WSL to a unique WSL node_id."
@@ -1109,6 +1162,13 @@ else
     fi
   else
     NODE_ID="$(normalize_node_id "${NODE_ID}")"
+  fi
+fi
+
+if [[ "${NODE_NAME_EXPLICIT}" -eq 0 && -z "${NODE_NAME}" && -f "${EXISTING_CFG}" ]]; then
+  EXISTING_NODE_NAME="$(read_toml_string_key "${EXISTING_CFG}" "node_name")"
+  if [[ -n "${EXISTING_NODE_NAME}" ]]; then
+    NODE_NAME="${EXISTING_NODE_NAME}"
   fi
 fi
 
@@ -1226,6 +1286,7 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 30
 EOF
+chmod 600 "${INSTALL_DIR}/config/agent.toml"
 
 cat > "${INSTALL_DIR}/start-agent.sh" <<EOF
 #!/usr/bin/env bash
@@ -1237,6 +1298,7 @@ chmod +x "${INSTALL_DIR}/start-agent.sh"
 
 if [[ "${EUID}" -eq 0 && "${RUN_USER}" != "root" ]]; then
   chown -R "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}" "${DATA_DIR}"
+  chmod 600 "${INSTALL_DIR}/config/agent.toml"
 fi
 
 echo "[install] Configured node '${NODE_ID}':"
@@ -1298,35 +1360,48 @@ fi
 
 if [[ "${ENABLE_SYSTEMD}" -eq 1 || "${START_NOW}" -eq 1 ]]; then
   confirmed=0
+  heartbeat_seen=0
   for _ in $(seq 1 30); do
-    nodes_json="$(curl --noproxy '*' -sf "${CONTROL_URL}/api/v1/nodes" 2>/dev/null || true)"
+    nodes_json="$(curl_control -sf --max-time 3 "${CONTROL_URL}/api/v1/nodes" 2>/dev/null || true)"
     if [[ -n "${nodes_json}" ]]; then
       if command -v python3 >/dev/null 2>&1; then
-        if python3 - "${nodes_json}" "${NODE_ID}" <<'PYEOF' >/dev/null 2>&1
+        rc=0
+        python3 - "${nodes_json}" "${NODE_ID}" "${CONNECT_MODE}" <<'PYEOF' >/dev/null 2>&1 || rc=$?
 import json, sys
 nodes = json.loads(sys.argv[1])
-target = sys.argv[2]
-ok = any(
-    n.get("node_id") == target
-    and n.get("admin_status") == "ONLINE"
-    and n.get("health_status") == "HEALTHY"
-    for n in nodes
-)
-sys.exit(0 if ok else 1)
+target, mode = sys.argv[2], sys.argv[3]
+node = next((n for n in nodes if n.get("node_id") == target), None)
+if not node or node.get("admin_status") != "ONLINE" or node.get("health_status") != "HEALTHY":
+    sys.exit(1)
+if mode == "tunnel-only":
+    tun_ok = bool(node.get("tunnel_connected")) or str(node.get("connection_mode", "")).upper() == "TUNNEL"
+    sys.exit(0 if tun_ok else 2)
+sys.exit(0)
 PYEOF
-        then
+        if [[ "${rc}" -eq 0 ]]; then
+          confirmed=1
+          break
+        elif [[ "${rc}" -eq 2 ]]; then
+          heartbeat_seen=1
+        fi
+      elif grep -Fq "\"node_id\":\"${NODE_ID}\"" <<< "${nodes_json}"; then
+        heartbeat_seen=1
+        if [[ "${CONNECT_MODE}" != "tunnel-only" ]] || grep -Fq '"tunnel_connected":true' <<< "${nodes_json}" || grep -Fq '"connection_mode":"TUNNEL"' <<< "${nodes_json}"; then
           confirmed=1
           break
         fi
-      elif grep -Fq "\"node_id\":\"${NODE_ID}\"" <<< "${nodes_json}"; then
-        confirmed=1
-        break
       fi
     fi
     sleep 0.5
   done
   if [[ "${confirmed}" -eq 1 ]]; then
-    echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY on Control (${CONTROL_URL})."
+    if [[ "${CONNECT_MODE}" == "tunnel-only" ]]; then
+      echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY with reverse tunnel connected on Control (${CONTROL_URL})."
+    else
+      echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY on Control (${CONTROL_URL})."
+    fi
+  elif [[ "${heartbeat_seen}" -eq 1 && "${CONNECT_MODE}" == "tunnel-only" ]]; then
+    echo "[install] WARNING: Node '${NODE_ID}' registered ONLINE/HEALTHY via heartbeat, but reverse tunnel is not yet connected to ${CONTROL_URL} (check WebSocket path, reverse proxy, or cluster_token in ${DATA_DIR}/logs/agent.log)."
   else
     print_wsl_loopback_hint
     echo "[install] WARNING: Node '${NODE_ID}' not yet ONLINE/HEALTHY on ${CONTROL_URL}/api/v1/nodes (check logs at ${DATA_DIR}/logs/agent.log)."

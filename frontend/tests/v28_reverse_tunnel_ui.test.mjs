@@ -59,6 +59,7 @@ function createV28TunnelHarness() {
       value: '',
       checked: false,
       disabled: false,
+      options: [],
       children: [],
       _innerHTML: '',
       _textContent: '',
@@ -214,7 +215,7 @@ function createV28TunnelHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v28Hooks = { state, CONNECTION_MODE_META, resolveNodeConnectionMode, renderTopology, renderHostDrawer, updateOnboardCommandPreview };\n'
+      '\n;globalThis.__v28Hooks = { state, CONNECTION_MODE_META, resolveNodeConnectionMode, isNodeTunnelOffline, evalNodeCompat, evaluateNodeOnlineForAttach, selectBestNodeForPty, render, renderOverview, renderUpdateStrip, renderTopology, renderHostDrawer, updateOnboardCommandPreview };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -441,4 +442,121 @@ test('updateOnboardCommandPreview adapts port visibility and flags across tunnel
   hooks.updateOnboardCommandPreview();
   assert.match(previewEl.textContent, /--connect-mode "direct"/);
   assert.match(previewEl.textContent, /--listen-addr "0\.0\.0\.0:8095"/);
+});
+
+test('v28 hardening enforces TUNNEL_OFFLINE priority, selector/attach/PTY exclusion, alerts, SIM drawer, and WSL 8082 default', () => {
+  const { hooks, domById } = createV28TunnelHarness();
+
+  // 1. resolveNodeConnectionMode fallback priority matches backend enrich_node_view
+  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'sim://demo', tunnel_connected: true }), 'SIM');
+  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'http://10.0.0.2:8081', tunnel_connected: true }), 'TUNNEL');
+  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'tunnel://n1', tunnel_connected: false }), 'TUNNEL_OFFLINE');
+  assert.equal(hooks.resolveNodeConnectionMode({ endpoint: 'http://10.0.0.2:8081', tunnel_connected: false }), 'DIRECT');
+  assert.equal(hooks.isNodeTunnelOffline({ endpoint: 'tunnel://n1', tunnel_connected: false }), true);
+  assert.equal(hooks.isNodeTunnelOffline({ endpoint: 'tunnel://n1', tunnel_connected: true }), false);
+
+  const tunOffNode = {
+    node_id: 'node-tun-off-busy',
+    name: 'Offline Busy',
+    endpoint: 'tunnel://node-tun-off-busy',
+    zone: 'default',
+    admin_status: 'ONLINE',
+    health_status: 'HEALTHY',
+    connection_mode: 'TUNNEL_OFFLINE',
+    tunnel_connected: false,
+    available_slots: 4,
+    max_slots: 4,
+    used_slots: 0,
+    cpu_usage_pct: 5.0,
+    mem_usage_pct: 20.0,
+    last_heartbeat_at: '2026-12-14T10:00:00Z',
+    disk_used_mb: 100,
+    disk_total_mb: 1000,
+    disk_free_mb: 900,
+    capability_tags: ['Process'],
+    host_info: { supports_idle_inplace_upgrade: true },
+  };
+  const simNode = {
+    node_id: 'node-sim',
+    name: 'Sim Node',
+    endpoint: 'sim://demo',
+    zone: 'default',
+    admin_status: 'ONLINE',
+    health_status: 'HEALTHY',
+    connection_mode: 'SIM',
+    tunnel_connected: false,
+    available_slots: 2,
+    max_slots: 2,
+    used_slots: 0,
+    cpu_usage_pct: 1.0,
+    mem_usage_pct: 10.0,
+    last_heartbeat_at: '2026-12-14T10:00:00Z',
+    disk_used_mb: 100,
+    disk_total_mb: 1000,
+    disk_free_mb: 900,
+    capability_tags: ['Process'],
+    host_info: {},
+  };
+
+  // 2. Scheduling, create-selector, attachment upload, and PTY auto-selection reject TUNNEL_OFFLINE
+  const compatErrs = hooks.evalNodeCompat(tunOffNode, { required_slots: 1, disk_quota_mb: 100, affinity_tags: [] });
+  assert.ok(compatErrs.some(e => e.includes('TUNNEL_OFFLINE')));
+  const attachRes = hooks.evaluateNodeOnlineForAttach(tunOffNode, 'node-tun-off-busy', true);
+  assert.equal(attachRes.ok, false);
+  assert.match(attachRes.reason, /TUNNEL_OFFLINE/);
+
+  hooks.state.allWorkspaces = [];
+  hooks.state.nodes = [tunOffNode, simNode];
+  assert.equal(hooks.selectBestNodeForPty({ required_slots: 1, disk_quota_mb: 10 })?.node_id, 'node-sim');
+
+  // 3. Stale upd.can_upgrade=true and busyCnt>0 still render disabled '隧道未连接' on TUNNEL_OFFLINE, and renderUpdateStrip excludes it
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.65',
+    control_platform: 'linux-x86_64',
+    latest_release: { version: '0.2.0-rc.66' },
+    nodes: [
+      {
+        node_id: 'node-tun-off-busy',
+        update_available: true,
+        can_upgrade: true,
+        current_version: '0.2.0-rc.65',
+        hosted_workspace_count: 1,
+        busy_task_count: 1,
+      },
+    ],
+  };
+  hooks.state.overview = {
+    status_breakdown: {},
+    total_nodes: 2,
+    schedulable_nodes: 1,
+    total_slots: 6,
+    used_slots: 0,
+  };
+  hooks.state.activeTab = 'overview';
+  hooks.render();
+  assert.equal(domById.get('nav-overview-badge').textContent, '1');
+  assert.equal(domById.get('nav-nodes-warn').textContent, '1');
+  assert.match(domById.get('overview-alerts').innerHTML, /隧道断开/);
+  assert.match(domById.get('new-ws-node-select').innerHTML, /<option value="node-tun-off-busy" disabled>.*隧道断开<\/option>/);
+
+  hooks.state.activeTab = 'topology';
+  hooks.render();
+  assert.match(domById.get('cluster-update-strip').innerHTML, /批量升级节点 \(0\)/);
+  assert.match(
+    domById.get('nodes-grid').innerHTML,
+    /<button disabled type="button" title="反向隧道未连接，暂无法下发升级指令"[^>]*>\s*隧道未连接\s*<\/button>/
+  );
+  assert.doesNotMatch(domById.get('nodes-grid').innerHTML, /data-action="upgrade-node" data-id="node-tun-off-busy"/);
+
+  // 4. renderHostDrawer renders '模拟节点（无隧道）' for SIM nodes
+  hooks.renderHostDrawer('node-sim');
+  assert.match(domById.get('host-drawer-body').innerHTML, /模拟节点（无隧道）/);
+
+  // 5. WSL empty port defaults to 8082
+  hooks.state.osCmdMode = 'wsl';
+  domById.get('ob-deploy-source').value = 'cli';
+  domById.get('ob-connect-mode').value = 'direct';
+  domById.get('ob-port').value = '';
+  hooks.updateOnboardCommandPreview();
+  assert.match(domById.get('ob-cmd-preview').textContent, /--listen-addr "0\.0\.0\.0:8082"/);
 });

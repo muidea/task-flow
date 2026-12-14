@@ -15,17 +15,17 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use taskflow_proto::{
     TUNNEL_DATA_CHUNK_SIZE, TUNNEL_INITIAL_STREAM_WINDOW, TUNNEL_MAX_CONCURRENT_STREAMS,
     TUNNEL_PROTOCOL_VERSION, TunnelFrame, decode_tunnel_frame, encode_tunnel_frame,
-    filter_tunnel_headers, normalize_tunnel_control_base_url,
+    filter_tunnel_headers, normalize_tunnel_control_base_url, saturating_add_tunnel_window,
 };
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
-    tungstenite::{Message as WsMsg, client::IntoClientRequest},
+    tungstenite::{Message as WsMsg, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -65,8 +65,14 @@ pub fn build_tunnel_ws_url(control_url: &str, node_id: &str) -> Result<String, S
         return Err(format!("unsupported control_url scheme: {base}"));
     };
     let clean_node = node_id.trim();
-    if clean_node.is_empty() {
-        return Err("node_id cannot be empty for reverse tunnel".into());
+    if clean_node.is_empty()
+        || clean_node.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        return Err(format!(
+            "invalid node_id '{node_id}' for reverse tunnel URL"
+        ));
     }
     Ok(format!("{ws_base}/internal/v1/nodes/{clean_node}/tunnel"))
 }
@@ -148,6 +154,20 @@ impl Stream for TunnelReqBodyStream {
     }
 }
 
+fn compute_reconnect_jitter_ms(node_id: &str, attempt: u64) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in node_id.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mix = hash ^ nanos ^ attempt.wrapping_mul(0x9e3779b97f4a7c15);
+    mix % 500
+}
+
 pub async fn run_tunnel_client_loop(
     cfg: AgentTunnelClientConfig,
     router: Router,
@@ -159,42 +179,76 @@ pub async fn run_tunnel_client_loop(
         if cancel.is_cancelled() {
             break;
         }
-        let connected_at = Instant::now();
-        match run_single_tunnel_session(&cfg, &router, &cancel).await {
+        let mut established_at: Option<Instant> = None;
+        let outcome = run_single_tunnel_session(&cfg, &router, &cancel, &mut established_at).await;
+        if cancel.is_cancelled() {
+            break;
+        }
+        let stable = established_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
+        if stable {
+            backoff_secs = 1;
+        }
+        let delay_secs = backoff_secs;
+        match outcome {
             Ok(()) => {
-                if cancel.is_cancelled() {
-                    break;
-                }
                 tracing::info!(
                     node_id = %cfg.node_id,
                     control_url = %cfg.control_url,
+                    retry_in_secs = delay_secs,
                     "agent reverse tunnel disconnected cleanly; reconnecting"
                 );
             }
             Err(err) => {
-                if cancel.is_cancelled() {
-                    break;
-                }
                 tracing::warn!(
                     node_id = %cfg.node_id,
                     control_url = %cfg.control_url,
                     error = %err,
-                    retry_in_secs = backoff_secs,
+                    retry_in_secs = delay_secs,
                     "agent reverse tunnel session error; scheduling reconnect"
                 );
             }
         }
-        if connected_at.elapsed() >= Duration::from_secs(10) {
-            backoff_secs = 1;
-        } else {
-            backoff_secs = (backoff_secs * 2).min(30);
-        }
         attempt = attempt.wrapping_add(1);
-        let jitter_ms = (attempt.wrapping_mul(137)) % 300;
-        let wait_dur = Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms);
+        let jitter_ms = compute_reconnect_jitter_ms(&cfg.node_id, attempt);
+        let wait_dur = Duration::from_secs(delay_secs) + Duration::from_millis(jitter_ms);
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(wait_dur) => {}
+        }
+        backoff_secs = (backoff_secs * 2).min(30);
+    }
+}
+
+fn frame_stream_id(frame: &TunnelFrame) -> Option<u32> {
+    match frame {
+        TunnelFrame::OpenStream { stream_id, .. }
+        | TunnelFrame::RespHead { stream_id, .. }
+        | TunnelFrame::Data { stream_id, .. }
+        | TunnelFrame::EndStream { stream_id }
+        | TunnelFrame::WindowUpdate { stream_id, .. }
+        | TunnelFrame::ResetStream { stream_id, .. } => Some(*stream_id),
+        TunnelFrame::Hello { .. } | TunnelFrame::HelloAck { .. } => None,
+    }
+}
+
+async fn send_encoded_tunnel_frame<S>(ws_tx: &mut SplitSink<S, WsMsg>, frame: &TunnelFrame) -> bool
+where
+    S: futures_util::Sink<WsMsg, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match encode_tunnel_frame(frame) {
+        Ok(bytes) => ws_tx.send(WsMsg::Binary(bytes.into())).await.is_ok(),
+        Err(err) => {
+            tracing::warn!(error = %err, stream_id = ?frame_stream_id(frame), "agent failed encoding outbound tunnel frame");
+            if let Some(stream_id) = frame_stream_id(frame)
+                && !matches!(frame, TunnelFrame::ResetStream { .. })
+                && let Ok(reset_bytes) = encode_tunnel_frame(&TunnelFrame::ResetStream {
+                    stream_id,
+                    reason: "agent frame encode failed".into(),
+                })
+            {
+                return ws_tx.send(WsMsg::Binary(reset_bytes.into())).await.is_ok();
+            }
+            true
         }
     }
 }
@@ -203,6 +257,7 @@ async fn run_single_tunnel_session(
     cfg: &AgentTunnelClientConfig,
     router: &Router,
     cancel: &CancellationToken,
+    established_at: &mut Option<Instant>,
 ) -> Result<(), String> {
     let ws_url = build_tunnel_ws_url(&cfg.control_url, &cfg.node_id)?;
     let mut ws_req = ws_url
@@ -215,11 +270,19 @@ async fn run_single_tunnel_session(
         ws_req.headers_mut().insert("X-TaskFlow-Cluster-Token", hv);
     }
 
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(512 * 1024);
+    ws_cfg.max_frame_size = Some(512 * 1024);
+
     let connector = build_tls_connector();
     let (ws_stream, _) = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        res = connect_async_tls_with_config(ws_req, None, false, Some(connector)) => {
-            res.map_err(|e| format!("connect tunnel {ws_url} failed: {e}"))?
+        res = tokio::time::timeout(
+            TUNNEL_HANDSHAKE_TIMEOUT,
+            connect_async_tls_with_config(ws_req, Some(ws_cfg), true, Some(connector)),
+        ) => {
+            res.map_err(|_| format!("connect tunnel {ws_url} timed out"))?
+                .map_err(|e| format!("connect tunnel {ws_url} failed: {e}"))?
         }
     };
 
@@ -238,6 +301,7 @@ async fn run_single_tunnel_session(
         .map_err(|e| format!("send tunnel Hello failed: {e}"))?;
 
     let peer_initial_window = read_hello_ack(&mut ws_rx, &mut ws_tx, cancel).await?;
+    *established_at = Some(Instant::now());
     tracing::info!(
         node_id = %cfg.node_id,
         control_url = %cfg.control_url,
@@ -246,9 +310,14 @@ async fn run_single_tunnel_session(
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CtrlOutMsg>();
     let (data_tx, data_rx) = mpsc::channel::<TunnelFrame>(TUNNEL_DATA_QUEUE_CAP);
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let writer_notify = Arc::new(Notify::new());
+    let writer_failed_flag = writer_failed.clone();
+    let writer_notify_tx = writer_notify.clone();
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut data_rx = data_rx;
+        let mut write_err = false;
         loop {
             tokio::select! {
                 biased;
@@ -256,19 +325,20 @@ async fn run_single_tunnel_session(
                     let Some(msg) = msg_opt else { break; };
                     match msg {
                         CtrlOutMsg::Frame(frame) => {
-                            if let Ok(bytes) = encode_tunnel_frame(&frame)
-                                && ws_tx.send(WsMsg::Binary(bytes.into())).await.is_err()
-                            {
+                            if !send_encoded_tunnel_frame(&mut ws_tx, &frame).await {
+                                write_err = true;
                                 break;
                             }
                         }
                         CtrlOutMsg::Ping(bytes) => {
                             if ws_tx.send(WsMsg::Ping(bytes)).await.is_err() {
+                                write_err = true;
                                 break;
                             }
                         }
                         CtrlOutMsg::Pong(bytes) => {
                             if ws_tx.send(WsMsg::Pong(bytes)).await.is_err() {
+                                write_err = true;
                                 break;
                             }
                         }
@@ -280,13 +350,16 @@ async fn run_single_tunnel_session(
                 }
                 frame_opt = data_rx.recv() => {
                     let Some(frame) = frame_opt else { break; };
-                    if let Ok(bytes) = encode_tunnel_frame(&frame)
-                        && ws_tx.send(WsMsg::Binary(bytes.into())).await.is_err()
-                    {
+                    if !send_encoded_tunnel_frame(&mut ws_tx, &frame).await {
+                        write_err = true;
                         break;
                     }
                 }
             }
+        }
+        if write_err {
+            writer_failed_flag.store(true, Ordering::Release);
+            writer_notify_tx.notify_waiters();
         }
     });
 
@@ -298,9 +371,20 @@ async fn run_single_tunnel_session(
     ping_interval.tick().await;
 
     let session_res: Result<(), String> = loop {
+        let writer_notified = writer_notify.notified();
+        tokio::pin!(writer_notified);
+        writer_notified.as_mut().enable();
+        if writer_failed.load(Ordering::Acquire) {
+            break Err("reverse tunnel websocket write failed".to_string());
+        }
         tokio::select! {
             _ = cancel.cancelled() => {
                 break Ok(());
+            }
+            _ = &mut writer_notified => {
+                if writer_failed.load(Ordering::Acquire) {
+                    break Err("reverse tunnel websocket write failed".to_string());
+                }
             }
             _ = ping_interval.tick() => {
                 if last_seen.elapsed() > TUNNEL_LIVENESS_TIMEOUT {
@@ -365,7 +449,13 @@ async fn run_single_tunnel_session(
         }
     }
     let _ = ctrl_tx.send(CtrlOutMsg::Close);
-    let _ = writer_task.await;
+    drop(ws_rx);
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     session_res
 }
 
@@ -406,7 +496,8 @@ where
                             error.unwrap_or_else(|| "unknown error".into())
                         ));
                     }
-                    return Ok((initial_window_bytes as usize).clamp(64 * 1024, 4 * 1024 * 1024));
+                    return Ok((initial_window_bytes as usize)
+                        .clamp(2 * TUNNEL_WINDOW_ACK_THRESHOLD, 4 * 1024 * 1024));
                 }
                 other => {
                     return Err(format!("expected HelloAck first, got {other:?}"));
@@ -453,6 +544,13 @@ async fn handle_control_frame(
             headers,
             end_stream,
         } => {
+            if stream_id == 0 {
+                let _ = ctrl_tx.send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                    stream_id,
+                    reason: "invalid stream_id 0".into(),
+                }));
+                return;
+            }
             let parsed_method = match Method::from_bytes(method.as_bytes()) {
                 Ok(m) => m,
                 Err(e) => {
@@ -512,6 +610,13 @@ async fn handle_control_frame(
 
             {
                 let mut map = streams.lock().await;
+                if map.contains_key(&stream_id) {
+                    let _ = ctrl_tx.send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
+                        stream_id,
+                        reason: format!("duplicate active stream_id {stream_id}"),
+                    }));
+                    return;
+                }
                 if map.len() >= TUNNEL_MAX_CONCURRENT_STREAMS as usize {
                     let _ = ctrl_tx.send(CtrlOutMsg::Frame(TunnelFrame::ResetStream {
                         stream_id,
@@ -608,9 +713,7 @@ async fn handle_control_frame(
             }
             let map = streams.lock().await;
             if let Some(entry) = map.get(&stream_id) {
-                entry
-                    .send_window
-                    .fetch_add(credit as usize, Ordering::AcqRel);
+                saturating_add_tunnel_window(&entry.send_window, credit);
                 entry.window_notify.notify_waiters();
             }
         }
@@ -755,5 +858,94 @@ mod tests {
         );
         assert!(build_tunnel_ws_url("ftp://bad", "node-1").is_err());
         assert!(build_tunnel_ws_url("http://127.0.0.1:8080", "  ").is_err());
+        assert!(build_tunnel_ws_url("http://127.0.0.1:8080", "node/1").is_err());
+        assert!(build_tunnel_ws_url("http://127.0.0.1:8080", "node?x=1").is_err());
+        assert!(build_tunnel_ws_url("http://127.0.0.1:8080", "node#frag").is_err());
+        assert!(build_tunnel_ws_url("http://127.0.0.1:8080", "node%2f1").is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_control_frame_rejects_zero_and_duplicate_stream_id_and_caps_window() {
+        let router = Router::new();
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (data_tx, _data_rx) = mpsc::channel(8);
+
+        handle_control_frame(
+            TunnelFrame::OpenStream {
+                stream_id: 0,
+                method: "GET".into(),
+                path_and_query: "/healthz".into(),
+                headers: vec![],
+                end_stream: true,
+            },
+            &router,
+            &streams,
+            &ctrl_tx,
+            &data_tx,
+            256 * 1024,
+        )
+        .await;
+        match ctrl_rx.recv().await.unwrap() {
+            CtrlOutMsg::Frame(TunnelFrame::ResetStream { stream_id, reason }) => {
+                assert_eq!(stream_id, 0);
+                assert!(reason.contains("invalid stream_id 0"));
+            }
+            _ => panic!("expected ResetStream for stream_id=0"),
+        }
+
+        let dup_win = Arc::new(AtomicUsize::new(1024));
+        {
+            let mut map = streams.lock().await;
+            map.insert(
+                7,
+                InboundStreamEntry {
+                    req_tx: None,
+                    req_buffered: Arc::new(AtomicUsize::new(0)),
+                    max_req_buffered: 64 * 1024,
+                    send_window: dup_win.clone(),
+                    window_notify: Arc::new(Notify::new()),
+                    aborted: Arc::new(AtomicBool::new(false)),
+                    task_abort: None,
+                },
+            );
+        }
+
+        handle_control_frame(
+            TunnelFrame::OpenStream {
+                stream_id: 7,
+                method: "GET".into(),
+                path_and_query: "/healthz".into(),
+                headers: vec![],
+                end_stream: true,
+            },
+            &router,
+            &streams,
+            &ctrl_tx,
+            &data_tx,
+            256 * 1024,
+        )
+        .await;
+        match ctrl_rx.recv().await.unwrap() {
+            CtrlOutMsg::Frame(TunnelFrame::ResetStream { stream_id, reason }) => {
+                assert_eq!(stream_id, 7);
+                assert!(reason.contains("duplicate"));
+            }
+            _ => panic!("expected ResetStream for duplicate stream_id=7"),
+        }
+
+        handle_control_frame(
+            TunnelFrame::WindowUpdate {
+                stream_id: 7,
+                credit: u32::MAX,
+            },
+            &router,
+            &streams,
+            &ctrl_tx,
+            &data_tx,
+            256 * 1024,
+        )
+        .await;
+        assert_eq!(dup_win.load(Ordering::Acquire), 64 * 1024 * 1024);
     }
 }

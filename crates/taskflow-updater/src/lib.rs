@@ -637,11 +637,19 @@ pub fn stage_and_swap_binary(
             .arg(&args_json)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 
+        cmd.arg("--target-version").arg(to_version);
         if !health_url.trim().is_empty() {
             cmd.arg("--health-url").arg(health_url);
         } else {
-            cmd.arg("--health-url-file")
-                .arg(state_dir.join("active-health-url.txt"));
+            let raw_health_file = state_dir.join("active-health-url.txt");
+            let abs_health_file = if raw_health_file.is_relative() {
+                std::env::current_dir()
+                    .map(|d| d.join(&raw_health_file))
+                    .unwrap_or(raw_health_file)
+            } else {
+                raw_health_file
+            };
+            cmd.arg("--health-url-file").arg(abs_health_file);
         }
 
         if let Some(svc) = service_name {
@@ -658,6 +666,34 @@ pub fn stage_and_swap_binary(
     }
 }
 
+pub fn is_valid_loopback_health_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\'))
+    {
+        return false;
+    }
+    if trimmed.len() <= "http://".len() || !trimmed[..7].eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let rest = &trimmed[7..];
+    let Some(host_port) = rest.strip_suffix("/healthz") else {
+        return false;
+    };
+    let port_str = if let Some(p) = host_port.strip_prefix("127.0.0.1:") {
+        p
+    } else if let Some(p) = host_port.strip_prefix("[::1]:") {
+        p
+    } else {
+        return false;
+    };
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().ok().is_some_and(|p| p > 0)
+}
+
 pub fn run_complete_update_watchdog(args: &[String]) -> Result<(), String> {
     let mut old_pid: Option<u32> = None;
     let mut mode = HostingMode::Manual;
@@ -666,6 +702,7 @@ pub fn run_complete_update_watchdog(args: &[String]) -> Result<(), String> {
     let mut work_dir: Option<PathBuf> = None;
     let mut health_url: Option<String> = None;
     let mut health_url_file: Option<PathBuf> = None;
+    let mut target_version: Option<String> = None;
     let mut service_name: Option<String> = None;
     let mut args_json = "[]".to_string();
 
@@ -702,6 +739,10 @@ pub fn run_complete_update_watchdog(args: &[String]) -> Result<(), String> {
                 i += 1;
                 health_url_file = args.get(i).map(PathBuf::from);
             }
+            "--target-version" => {
+                i += 1;
+                target_version = args.get(i).cloned();
+            }
             "--service-name" => {
                 i += 1;
                 service_name = args.get(i).cloned();
@@ -720,23 +761,43 @@ pub fn run_complete_update_watchdog(args: &[String]) -> Result<(), String> {
     let exe = exe_path.ok_or_else(|| "missing --exe-path".to_string())?;
     let old = old_path.ok_or_else(|| "missing --old-path".to_string())?;
     let dir = work_dir.unwrap_or_else(|| PathBuf::from("."));
+    let resolved_health_url_file =
+        health_url_file.map(|f| if f.is_relative() { dir.join(f) } else { f });
     let child_args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
 
     if let Some(pid) = old_pid {
-        wait_for_pid_exit(pid, Duration::from_secs(35));
+        if !wait_for_pid_exit(pid, Duration::from_secs(35)) {
+            eprintln!(
+                "[taskflow-updater] warning: previous process pid={pid} did not exit cleanly within 35s"
+            );
+        }
     } else {
         std::thread::sleep(Duration::from_secs(2));
     }
 
-    if let Some(ref f) = health_url_file {
-        let _ = std::fs::remove_file(f);
+    if let Some(ref f) = resolved_health_url_file
+        && let Err(err) = std::fs::remove_file(f)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "[taskflow-updater] warning: failed removing stale health URL file {}: {err}",
+            f.display()
+        );
     }
 
+    let expected_ver = target_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let start_res = start_target(mode, &exe, &dir, &child_args, service_name.as_deref());
     let healthy = if start_res.is_ok() {
-        match (&health_url, &health_url_file) {
-            (Some(url), _) if !url.trim().is_empty() => poll_healthz(url, Duration::from_secs(25)),
-            (_, Some(path)) => poll_healthz_from_file(path, Duration::from_secs(25)),
+        match (&health_url, &resolved_health_url_file) {
+            (Some(url), _) if !url.trim().is_empty() => {
+                poll_healthz(url, Duration::from_secs(25), expected_ver)
+            }
+            (_, Some(path)) => {
+                poll_healthz_from_file_with_version(path, Duration::from_secs(25), expected_ver)
+            }
             _ => true,
         }
     } else {
@@ -800,10 +861,21 @@ fn start_target(
         .map_err(|e| format!("failed launching {}: {e}", exe.display()))
 }
 
-fn poll_healthz_with<F>(timeout: Duration, mut resolve_url: F) -> bool
+fn normalize_healthz_version(raw: &str) -> &str {
+    raw.trim().trim_start_matches(['v', 'V'])
+}
+
+fn poll_healthz_with<F>(
+    timeout: Duration,
+    expected_version: Option<&str>,
+    mut resolve_url: F,
+) -> bool
 where
     F: FnMut() -> Option<String>,
 {
+    let expected_norm = expected_version
+        .map(normalize_healthz_version)
+        .filter(|s| !s.is_empty());
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -826,7 +898,16 @@ where
                     && let Ok(resp) = client.get(trimmed).send().await
                     && resp.status().is_success()
                 {
-                    return true;
+                    if let Some(exp) = expected_norm {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await
+                            && let Some(actual) = json.get("version").and_then(|v| v.as_str())
+                            && normalize_healthz_version(actual) == exp
+                        {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -835,24 +916,34 @@ where
     })
 }
 
-fn poll_healthz(url: &str, timeout: Duration) -> bool {
+fn poll_healthz(url: &str, timeout: Duration, expected_version: Option<&str>) -> bool {
     let fixed = url.to_string();
-    poll_healthz_with(timeout, || Some(fixed.clone()))
+    poll_healthz_with(timeout, expected_version, || Some(fixed.clone()))
 }
 
-fn poll_healthz_from_file(path: &Path, timeout: Duration) -> bool {
-    poll_healthz_with(timeout, || {
+fn poll_healthz_from_file_with_version(
+    path: &Path,
+    timeout: Duration,
+    expected_version: Option<&str>,
+) -> bool {
+    poll_healthz_with(timeout, expected_version, || {
         std::fs::read_to_string(path)
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_loopback_health_url(s))
     })
 }
 
+#[cfg(test)]
+fn poll_healthz_from_file(path: &Path, timeout: Duration) -> bool {
+    poll_healthz_from_file_with_version(path, timeout, None)
+}
+
 #[cfg(windows)]
-fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     use std::ffi::c_void;
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(
@@ -868,17 +959,19 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) {
         let handle = OpenProcess(SYNCHRONIZE, 0, pid);
         if handle.is_null() {
             std::thread::sleep(Duration::from_secs(1));
-            return;
+            return true;
         }
         let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-        let _ = WaitForSingleObject(handle, ms);
+        let wait_res = WaitForSingleObject(handle, ms);
         let _ = CloseHandle(handle);
+        wait_res == WAIT_OBJECT_0
     }
 }
 
 #[cfg(not(windows))]
-fn wait_for_pid_exit(_pid: u32, timeout: Duration) {
+fn wait_for_pid_exit(_pid: u32, timeout: Duration) -> bool {
     std::thread::sleep(timeout.min(Duration::from_secs(2)));
+    true
 }
 
 #[cfg(test)]
@@ -1115,6 +1208,71 @@ mod tests {
 
         assert!(poll_healthz_from_file(&url_file, Duration::from_secs(5)));
         let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_health_url_validator_and_version_check_enforce_ssrf_and_version() {
+        assert!(is_valid_loopback_health_url(
+            "http://127.0.0.1:8081/healthz"
+        ));
+        assert!(is_valid_loopback_health_url("HTTP://[::1]:19080/healthz"));
+        assert!(!is_valid_loopback_health_url("http://evil.com/healthz"));
+        assert!(!is_valid_loopback_health_url("http://127.0.0.1:0/healthz"));
+        assert!(!is_valid_loopback_health_url("http://127.0.0.1:8081/other"));
+        assert!(!is_valid_loopback_health_url(
+            "http://user@127.0.0.1:8081/healthz"
+        ));
+        assert!(!is_valid_loopback_health_url(
+            "https://127.0.0.1:8081/healthz"
+        ));
+        assert!(!is_valid_loopback_health_url(
+            "http://127.0.0.1:8081/healthz?x=1"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("tf-updater-ssrf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url_file = dir.join("active-health-url.txt");
+
+        let ssrf_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ssrf_addr = ssrf_listener.local_addr().unwrap();
+        std::fs::write(&url_file, format!("http://{ssrf_addr}/not-healthz\n")).unwrap();
+        assert!(!poll_healthz_from_file_with_version(
+            &url_file,
+            Duration::from_millis(650),
+            None
+        ));
+        drop(ssrf_listener);
+
+        let ver_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        std::fs::write(&url_file, format!("http://{ver_addr}/healthz\n")).unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for body in [
+                r#"{"status":"ok","version":"0.2.0-rc.64"}"#,
+                r#"{"status":"ok","version":"0.2.0-rc.65"}"#,
+            ] {
+                if let Ok((mut stream, _)) = ver_listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        assert!(poll_healthz_from_file_with_version(
+            &url_file,
+            Duration::from_secs(5),
+            Some("v0.2.0-rc.65")
+        ));
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

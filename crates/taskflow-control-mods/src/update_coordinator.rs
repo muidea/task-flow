@@ -158,6 +158,9 @@ fn resolve_agent_package_base_url(
         return url.trim_end_matches('/').to_string();
     }
     let clean_req = req_base.trim().trim_end_matches('/');
+    if is_tunnel_endpoint(agent_endpoint) {
+        return clean_req.to_string();
+    }
     let (req_scheme, req_host, req_port) = split_http_url(clean_req);
     let (_ag_scheme, ag_host, ag_port) = split_http_url(agent_endpoint);
 
@@ -512,6 +515,14 @@ impl UpdateCoordinator {
             if active_job.is_some() {
                 can_upgrade = false;
                 block_reason = Some("升级正在执行中".to_string());
+            } else if n.endpoint.starts_with("sim://") {
+                can_upgrade = false;
+                block_reason = Some("模拟节点不支持在线升级".to_string());
+            } else if is_tunnel_endpoint(&n.endpoint)
+                && !transport.is_tunnel_connected(&n.node_id).await
+            {
+                can_upgrade = false;
+                block_reason = Some("反向隧道未连接，暂无法下发升级指令".to_string());
             } else if view.busy_workspace_count > 0 {
                 can_upgrade = false;
                 block_reason = Some(format!(
@@ -533,14 +544,6 @@ impl UpdateCoordinator {
             } else if platform.is_empty() || current_ver.is_empty() {
                 can_upgrade = false;
                 block_reason = Some("等待节点上报 HostInfo 平台与版本信息".to_string());
-            } else if n.endpoint.starts_with("sim://") {
-                can_upgrade = false;
-                block_reason = Some("模拟节点不支持在线升级".to_string());
-            } else if is_tunnel_endpoint(&n.endpoint)
-                && !transport.is_tunnel_connected(&n.node_id).await
-            {
-                can_upgrade = false;
-                block_reason = Some("反向隧道未连接，暂无法下发升级指令".to_string());
             }
 
             nodes.push(NodeUpdateOverview {
@@ -1051,6 +1054,13 @@ impl UpdateCoordinator {
                 "node {node_id} uses simulated endpoint and cannot be online-updated"
             )));
         }
+        let transport = self.transport();
+        if is_tunnel_endpoint(&view.node.endpoint) && !transport.is_tunnel_connected(node_id).await
+        {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {node_id} reverse tunnel is offline"
+            )));
+        }
         if let Some(active) = repo
             .get_active_update_job(UpdateRole::Agent, node_id)
             .await?
@@ -1083,14 +1093,6 @@ impl UpdateCoordinator {
             return Err(TaskFlowError::Conflict(format!(
                 "node {node_id} is already at version {} (target {})",
                 hi.agent_version, manifest.version
-            )));
-        }
-
-        let transport = self.transport();
-        if is_tunnel_endpoint(&view.node.endpoint) && !transport.is_tunnel_connected(node_id).await
-        {
-            return Err(TaskFlowError::NodeNotSchedulable(format!(
-                "node {node_id} reverse tunnel is offline"
             )));
         }
 

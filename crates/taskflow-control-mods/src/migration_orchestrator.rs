@@ -371,6 +371,21 @@ impl SerialHandler for MigrationOrchestratorHandler {
         match message.topic.as_str() {
             MIGRATION_EXECUTE => {
                 let msg = extract_payload::<MigrationExecuteMsg>(&message)?;
+                if let Some(ref target_id) = msg.req.target_node_id
+                    && !target_id.trim().is_empty()
+                    && let Ok(dst_view) = lease.get_node(target_id.trim()).await
+                    && !self
+                        .transport
+                        .is_node_schedulable_transport(&dst_view.node)
+                        .await
+                {
+                    return reply_result::<MigrationOrder>(Err(TaskFlowError::NodeNotSchedulable(
+                        format!(
+                            "target node '{}' reverse tunnel is offline",
+                            dst_view.node.node_id
+                        ),
+                    )));
+                }
                 let order = match lease
                     .create_migration_order(&msg.workspace_id, &msg.req)
                     .await

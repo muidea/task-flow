@@ -921,6 +921,13 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         "printf 'DROP_READY\\n' && sleep 30",
     )
     .await;
+    let (ws_blocked, _task2, _item2) = create_process_workspace(
+        &client,
+        &ctrl_url,
+        "Offline Reject",
+        "printf 'BLOCKED_RECOVERED\\n' && sleep 30",
+    )
+    .await;
 
     let (agent_1, _) = start_tunnel_agent(
         "node-drop",
@@ -938,6 +945,10 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         true,
     )
     .await;
+
+    // Bind and run `ws` on `node-drop` BEFORE disconnecting so bound TUNNEL_OFFLINE RPCs are genuinely exercised.
+    dispatch_to_node_and_wait(&client, &ctrl_url, &ws.workspace_id, "node-drop").await;
+    wait_runtime_marker(&client, &ctrl_url, &ws.workspace_id, "DROP_READY").await;
 
     let ov_online: OverviewResponse = client
         .get(format!("{ctrl_url}/api/v1/overview"))
@@ -999,7 +1010,7 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         upd_drop.block_reason
     );
 
-    // Fail-fast check: Control -> Agent operations against disconnected tunnel must not hang 60s.
+    // Fail-fast checks on BOUND `ws` and offline migration/turn targeting while tunnel is offline (must not hang 60s or return 500).
     let rpc_start = Instant::now();
     let fail_resp = client
         .get(format!(
@@ -1009,15 +1020,66 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         .send()
         .await
         .unwrap();
-    assert!(
-        !fail_resp.status().is_success(),
-        "expected fail-fast error while tunnel offline, got {}",
-        fail_resp.status()
+    let fail_status = fail_resp.status();
+    let fail_body = fail_resp.text().await.unwrap_or_default();
+    assert_eq!(
+        fail_status,
+        reqwest::StatusCode::CONFLICT,
+        "expected 409 conflict while bound tunnel offline, got {fail_status}: {fail_body}"
     );
     assert!(
         rpc_start.elapsed() < Duration::from_secs(3),
         "disconnected tunnel RPC took too long: {:?}",
         rpc_start.elapsed()
+    );
+
+    let mig_reject = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_blocked.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-drop".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "v28-e2e".to_string(),
+            reason: "should reject offline tunnel".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mig_reject.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "expected 400 ERR_NODE_NOT_SCHEDULABLE for migration to offline tunnel"
+    );
+    let mig_body = mig_reject.text().await.unwrap_or_default();
+    assert!(
+        mig_body.contains("reverse tunnel is offline"),
+        "unexpected migration rejection body: {mig_body}"
+    );
+
+    let turn_reject = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_blocked.workspace_id
+        ))
+        .json(&json!({
+            "prompt": "should fail preflight",
+            "target_node_id": "node-drop"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        turn_reject.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "expected 400 ERR_NODE_NOT_SCHEDULABLE for turn to offline tunnel"
+    );
+    let turn_body = turn_reject.text().await.unwrap_or_default();
+    assert!(
+        turn_body.contains("reverse tunnel is offline"),
+        "unexpected turn preflight body: {turn_body}"
     );
 
     // Reconnect with stale-session guard: open a raw dummy tunnel ws1, then start real agent_2,
@@ -1097,8 +1159,71 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         .unwrap();
     assert_eq!(ov_recovered.schedulable_nodes, 1);
 
-    dispatch_to_node_and_wait(&client, &ctrl_url, &ws.workspace_id, "node-drop").await;
-    wait_runtime_marker(&client, &ctrl_url, &ws.workspace_id, "DROP_READY").await;
+    dispatch_to_node_and_wait(&client, &ctrl_url, &ws_blocked.workspace_id, "node-drop").await;
+    wait_runtime_marker(
+        &client,
+        &ctrl_url,
+        &ws_blocked.workspace_id,
+        "BLOCKED_RECOVERED",
+    )
+    .await;
+
+    // Verify DELETE /api/v1/nodes/{node_id} actively disconnects its live reverse tunnel.
+    let del_reg = client
+        .post(format!("{ctrl_url}/api/v1/nodes"))
+        .json(&json!({
+            "node_id": "node-del",
+            "name": "Delete Me",
+            "endpoint": "tunnel://node-del",
+            "zone": "AZ-Test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        del_reg.status().is_success(),
+        "register node-del failed: {}",
+        del_reg.status()
+    );
+    let del_ws_url = format!(
+        "{}/internal/v1/nodes/node-del/tunnel",
+        ctrl_url.replacen("http://", "ws://", 1)
+    );
+    let mut del_req =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+            del_ws_url.as_str(),
+        )
+        .unwrap();
+    del_req.headers_mut().insert(
+        "X-TaskFlow-Cluster-Token",
+        axum::http::HeaderValue::from_static("tok-drop"),
+    );
+    let (mut del_ws, _) = connect_async(del_req).await.unwrap();
+    let del_hello = encode_tunnel_frame(&TunnelFrame::Hello {
+        node_id: "node-del".into(),
+        protocol_version: TUNNEL_PROTOCOL_VERSION,
+        agent_version: "0.2.0-rc.65".into(),
+        control_base_url: None,
+        max_concurrent_streams: 8,
+        initial_window_bytes: TUNNEL_INITIAL_STREAM_WINDOW,
+    })
+    .unwrap();
+    del_ws.send(WsMsg::Binary(del_hello.into())).await.unwrap();
+    let _del_ack = del_ws.next().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(hub.is_connected("node-del").await);
+
+    let del_resp = client
+        .delete(format!("{ctrl_url}/api/v1/nodes/node-del"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(
+        !hub.is_connected("node-del").await,
+        "DELETE /api/v1/nodes/node-del must close active tunnel session"
+    );
+    let _ = del_ws.close(None).await;
 
     agent_2
         .shutdown_checked(ShutdownOptions::default())

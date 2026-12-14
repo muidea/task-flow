@@ -8,9 +8,11 @@ use modorch::ServiceHandle;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, pin::Pin, time::Duration};
 use taskflow_proto::{
-    NodeAdminStatus, NodeConnectionMode, NodeHealthStatus, WorkerNode, WorkerNodeView,
-    is_tunnel_endpoint,
+    NodeAdminStatus, NodeConnectionMode, NodeHealthStatus, TaskFlowError, WorkerNode,
+    WorkerNodeView, is_tunnel_endpoint,
 };
+
+const MAX_BUFFERED_RPC_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum AgentTransportError {
@@ -21,6 +23,15 @@ pub enum AgentTransportError {
 impl AgentTransportError {
     pub fn is_offline(&self) -> bool {
         matches!(self, Self::TunnelOffline(_))
+    }
+
+    pub fn into_taskflow_error(self, context: &str) -> TaskFlowError {
+        match self {
+            Self::TunnelOffline(msg) => {
+                TaskFlowError::NodeNotSchedulable(format!("{context}: {msg}"))
+            }
+            Self::Transport(msg) => TaskFlowError::Internal(format!("{context}: {msg}")),
+        }
     }
 }
 
@@ -47,6 +58,37 @@ pub struct AgentHttpResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: AgentResponseBody,
+    body_deadline: Option<tokio::time::Instant>,
+}
+
+async fn read_tunnel_stream_bounded<S>(
+    mut s: S,
+    deadline: Option<tokio::time::Instant>,
+    max_bytes: usize,
+) -> Result<Bytes, String>
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let next_res = match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, s.next())
+                .await
+                .map_err(|_| "read tunnel response body timed out".to_string())?,
+            None => s.next().await,
+        };
+        let Some(chunk_res) = next_res else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| format!("read tunnel body failed: {e}"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "tunnel buffered response body exceeds {max_bytes} bytes limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
 }
 
 impl AgentHttpResponse {
@@ -66,13 +108,8 @@ impl AgentHttpResponse {
                 .bytes()
                 .await
                 .map_err(|e| format!("read response bytes failed: {}", format_reqwest_error(&e))),
-            AgentResponseBody::Tunnel(mut s) => {
-                let mut buf = Vec::new();
-                while let Some(chunk) = s.next().await {
-                    let chunk = chunk.map_err(|e| format!("read tunnel body failed: {e}"))?;
-                    buf.extend_from_slice(&chunk);
-                }
-                Ok(Bytes::from(buf))
+            AgentResponseBody::Tunnel(s) => {
+                read_tunnel_stream_bounded(s, self.body_deadline, MAX_BUFFERED_RPC_BODY_BYTES).await
             }
         }
     }
@@ -292,49 +329,54 @@ impl AgentTransport {
     ) -> Result<AgentHttpResponse, AgentTransportError> {
         let ep = endpoint.trim().trim_end_matches('/');
         if !node_id.trim().is_empty() {
-            if let Some(ref handle) = self.hub {
+            let tunnel_session = if let Some(ref handle) = self.hub {
                 if let Ok(hub) = handle.acquire() {
-                    if let Some(session) = hub.get_session(node_id.trim()).await {
-                        let path_and_query = build_path_and_query(path, query);
-                        let mut hdrs: Vec<(String, String)> = extra_headers
-                            .iter()
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                            .collect();
-                        let has_cluster_hdr = hdrs
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("X-TaskFlow-Cluster-Token"));
-                        if !self.cluster_token.is_empty() && !has_cluster_hdr {
-                            hdrs.push((
-                                "X-TaskFlow-Cluster-Token".to_string(),
-                                self.cluster_token.clone(),
-                            ));
-                        }
-                        let tunnel_timeout = if streaming {
-                            timeout.or(Some(Duration::from_secs(15)))
-                        } else {
-                            timeout.or(Some(Duration::from_secs(60)))
-                        };
-                        let resp = session
-                            .send_request(
-                                method.as_str(),
-                                &path_and_query,
-                                hdrs,
-                                body,
-                                tunnel_timeout,
-                            )
-                            .await
-                            .map_err(AgentTransportError::Transport)?;
-                        let body = match resp.body {
-                            Some(s) => AgentResponseBody::Tunnel(s),
-                            None => AgentResponseBody::Empty,
-                        };
-                        return Ok(AgentHttpResponse {
-                            status: resp.status,
-                            headers: resp.headers,
-                            body,
-                        });
-                    }
+                    hub.get_session(node_id.trim()).await
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(session) = tunnel_session {
+                let path_and_query = build_path_and_query(path, query);
+                let mut hdrs: Vec<(String, String)> = extra_headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                let has_cluster_hdr = hdrs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("X-TaskFlow-Cluster-Token"));
+                if !self.cluster_token.is_empty() && !has_cluster_hdr {
+                    hdrs.push((
+                        "X-TaskFlow-Cluster-Token".to_string(),
+                        self.cluster_token.clone(),
+                    ));
+                }
+                let tunnel_timeout = if streaming {
+                    timeout.or(Some(Duration::from_secs(15)))
+                } else {
+                    timeout.or(Some(Duration::from_secs(60)))
+                };
+                let body_deadline = if streaming {
+                    None
+                } else {
+                    tunnel_timeout.map(|d| tokio::time::Instant::now() + d)
+                };
+                let resp = session
+                    .send_request(method.as_str(), &path_and_query, hdrs, body, tunnel_timeout)
+                    .await
+                    .map_err(AgentTransportError::Transport)?;
+                let body = match resp.body {
+                    Some(s) => AgentResponseBody::Tunnel(s),
+                    None => AgentResponseBody::Empty,
+                };
+                return Ok(AgentHttpResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body,
+                    body_deadline,
+                });
             }
         }
 
@@ -355,10 +397,14 @@ impl AgentTransport {
         if !query.is_empty() {
             req = req.query(query);
         }
+        let mut has_cluster_hdr = false;
         for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("X-TaskFlow-Cluster-Token") {
+                has_cluster_hdr = true;
+            }
             req = req.header(*k, *v);
         }
-        if !self.cluster_token.is_empty() {
+        if !self.cluster_token.is_empty() && !has_cluster_hdr {
             req = req.header("X-TaskFlow-Cluster-Token", &self.cluster_token);
         }
         if !body.is_empty() {
@@ -391,6 +437,7 @@ impl AgentTransport {
             status,
             headers,
             body: AgentResponseBody::Reqwest(resp),
+            body_deadline: None,
         })
     }
 
@@ -498,5 +545,34 @@ fn build_path_and_query(path: &str, query: &[(&str, &str)]) -> String {
         format!("{path}&{ser}")
     } else {
         format!("{path}?{ser}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_tunnel_stream_bounded_enforces_deadline_and_size_cap() {
+        let pending = stream::pending::<Result<Bytes, std::io::Error>>();
+        let dl = tokio::time::Instant::now() + Duration::from_millis(40);
+        let timeout_err = read_tunnel_stream_bounded(pending, Some(dl), 1024)
+            .await
+            .unwrap_err();
+        assert!(timeout_err.contains("timed out"));
+
+        let huge = stream::iter(vec![
+            Ok(Bytes::from(vec![b'a'; 64])),
+            Ok(Bytes::from(vec![b'b'; 64])),
+        ]);
+        let cap_err = read_tunnel_stream_bounded(huge, None, 100)
+            .await
+            .unwrap_err();
+        assert!(cap_err.contains("exceeds"));
+
+        let offline =
+            AgentTransportError::TunnelOffline("down".into()).into_taskflow_error("dispatch");
+        assert!(matches!(offline, TaskFlowError::NodeNotSchedulable(_)));
+        assert_eq!(offline.http_status(), 400);
     }
 }

@@ -2190,7 +2190,7 @@ async fn invoke_acp_agent_triage(
             Some(Duration::from_secs(50)),
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("call agent triage RPC failed: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("call agent triage RPC failed"))?;
     let status = resp.status();
     if !status.is_success() {
         let err_txt = resp.text().await.unwrap_or_default();

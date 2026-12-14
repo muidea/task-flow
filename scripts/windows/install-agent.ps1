@@ -24,6 +24,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $listenPortExplicit = $PSBoundParameters.ContainsKey('ListenPort')
+$clusterTokenExplicit = $PSBoundParameters.ContainsKey('ClusterToken')
+$nodeNameExplicit = $PSBoundParameters.ContainsKey('NodeName')
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Test-PortFree([int]$Port, [string]$ProbeHost) {
@@ -101,6 +103,25 @@ function Get-UniqueNodeId([string]$RawHost, [string]$AdvertiseEp) {
 function Escape-TomlStr([string]$Value) {
     if ($null -eq $Value) { return '' }
     return $Value.Replace('\', '\\').Replace('"', '\"')
+}
+
+function Read-TomlStringValue([string]$Path, [string]$Key) {
+    if (-not (Test-Path $Path)) { return '' }
+    $pattern = '^\s*' + [Regex]::Escape($Key) + '\s*=\s*(?:"((?:\\.|[^"\\])*)"|''([^'']*)'')'
+    foreach ($line in @(Get-Content -Path $Path -ErrorAction SilentlyContinue)) {
+        $trimLeft = $line.TrimStart()
+        if ([string]::IsNullOrWhiteSpace($trimLeft) -or $trimLeft.StartsWith('#')) { continue }
+        $m = [Regex]::Match($line, $pattern)
+        if ($m.Success) {
+            if ($m.Groups[1].Success) {
+                return [Regex]::Replace($m.Groups[1].Value, '\\(.)', '$1')
+            }
+            if ($m.Groups[2].Success) {
+                return $m.Groups[2].Value
+            }
+        }
+    }
+    return ''
 }
 
 function Stop-TrackedProcess([string]$PidFile, [string[]]$ExePaths) {
@@ -532,7 +553,6 @@ if ([string]::IsNullOrWhiteSpace($DataDir)) {
 
 $rawHost = $env:COMPUTERNAME
 if ([string]::IsNullOrWhiteSpace($rawHost)) { $rawHost = [System.Net.Dns]::GetHostName() }
-if ([string]::IsNullOrWhiteSpace($NodeName)) { $NodeName = $rawHost }
 
 $resolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $resolvedDataDir = [System.IO.Path]::GetFullPath($DataDir)
@@ -559,10 +579,7 @@ if ($Uninstall) {
     }
     Stop-TrackedProcess $pidFile @($targetExe, $legacyExe)
     if ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath)) {
-        $m = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*node_id\s*=\s*"([^"]+)"' | Select-Object -First 1
-        if ($m -and $m.Matches.Count -gt 0) {
-            $NodeId = $m.Matches[0].Groups[1].Value
-        }
+        $NodeId = Read-TomlStringValue $tomlPath 'node_id'
     }
     if (-not [string]::IsNullOrWhiteSpace($NodeId)) {
         $taskName = "TaskFlowAgent-$(Normalize-NodeId $NodeId)"
@@ -580,6 +597,25 @@ if ([string]::IsNullOrWhiteSpace($ControlUrl)) {
     throw 'Parameter -ControlUrl is required (e.g. -ControlUrl "http://192.168.10.10:8080").'
 }
 $ControlUrl = $ControlUrl.TrimEnd('/')
+
+$resolvedConnectMode = $ConnectMode.Trim().ToLowerInvariant()
+if (-not [string]::IsNullOrWhiteSpace($resolvedConnectMode)) {
+    if ($resolvedConnectMode -notin @('tunnel-only', 'auto', 'direct')) {
+        throw "Invalid -ConnectMode '$resolvedConnectMode' (expected tunnel-only, auto, or direct)."
+    }
+} elseif (Test-Path $tomlPath) {
+    $existingMode = (Read-TomlStringValue $tomlPath 'connect_mode').Trim().ToLowerInvariant()
+    if (-not [string]::IsNullOrWhiteSpace($existingMode)) {
+        if ($existingMode -notin @('tunnel-only', 'auto', 'direct')) {
+            throw "Invalid existing connect_mode '$existingMode' in '$tomlPath' (expected tunnel-only, auto, or direct)."
+        }
+        $resolvedConnectMode = $existingMode
+    } else {
+        $resolvedConnectMode = 'auto'
+    }
+} else {
+    $resolvedConnectMode = 'tunnel-only'
+}
 
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if (-not $gitCmd) {
@@ -728,29 +764,20 @@ try {
     }
     Stop-TrackedProcess $pidFile @($targetExe, $legacyExe)
 
-    $resolvedConnectMode = $ConnectMode.Trim().ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($resolvedConnectMode)) {
-        if (Test-Path $tomlPath) {
-            $cm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*connect_mode\s*=\s*"([^"]+)"' | Select-Object -First 1
-            if ($cm -and $cm.Matches.Count -gt 0) {
-                $resolvedConnectMode = $cm.Matches[0].Groups[1].Value.Trim().ToLowerInvariant()
-            } else {
-                $resolvedConnectMode = 'auto'
-            }
-        } else {
-            $resolvedConnectMode = 'tunnel-only'
+    if (-not $clusterTokenExplicit -and [string]::IsNullOrWhiteSpace($ClusterToken) -and (Test-Path $tomlPath)) {
+        $existingToken = (Read-TomlStringValue $tomlPath 'cluster_token').Trim()
+        if (-not [string]::IsNullOrWhiteSpace($existingToken)) {
+            $ClusterToken = $existingToken
         }
-    }
-    if ($resolvedConnectMode -notin @('tunnel-only', 'auto', 'direct')) {
-        throw "Invalid -ConnectMode '$resolvedConnectMode' (expected tunnel-only, auto, or direct)."
     }
 
-    if ([string]::IsNullOrWhiteSpace($ClusterToken) -and (Test-Path $tomlPath)) {
-        $tm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*cluster_token\s*=\s*"([^"]+)"' | Select-Object -First 1
-        if ($tm -and $tm.Matches.Count -gt 0) {
-            $ClusterToken = $tm.Matches[0].Groups[1].Value.Trim()
+    if (-not $nodeNameExplicit -and [string]::IsNullOrWhiteSpace($NodeName) -and (Test-Path $tomlPath)) {
+        $existingNodeName = (Read-TomlStringValue $tomlPath 'node_name').Trim()
+        if (-not [string]::IsNullOrWhiteSpace($existingNodeName)) {
+            $NodeName = $existingNodeName
         }
     }
+    if ([string]::IsNullOrWhiteSpace($NodeName)) { $NodeName = $rawHost }
 
     $existingNodes = @()
     if ($resolvedConnectMode -ne 'tunnel-only' -or ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath))) {
@@ -765,10 +792,7 @@ try {
 
     $existingNodeId = ''
     if ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath)) {
-        $m = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*node_id\s*=\s*"([^"]+)"' | Select-Object -First 1
-        if ($m -and $m.Matches.Count -gt 0) {
-            $existingNodeId = $m.Matches[0].Groups[1].Value.Trim()
-        }
+        $existingNodeId = (Read-TomlStringValue $tomlPath 'node_id').Trim()
         if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
             foreach ($n in $existingNodes) {
                 if ($n.node_id -eq $existingNodeId -and $n.host_info -and $n.host_info.os_family) {
@@ -970,6 +994,14 @@ grace_period_secs = 30
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($tomlPath, $tomlContent, $utf8NoBom)
+    try {
+        $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($isAdmin -or $AsService) {
+            & icacls.exe $tomlPath /inheritance:r /grant "*S-1-5-18:F" "*S-1-5-32-544:F" "*${userSid}:F" /C 2>$null | Out-Null
+        } else {
+            & icacls.exe $tomlPath /inheritance:r /grant "*${userSid}:F" /C 2>$null | Out-Null
+        }
+    } catch {}
 
     $cmdBody = "@echo off`r`ncd /d `"$resolvedInstallDir`"`r`n`"$targetExe`" --config `"$tomlPath`"`r`n"
     [System.IO.File]::WriteAllText($cmdPath, $cmdBody, $utf8NoBom)
@@ -1025,14 +1057,23 @@ grace_period_secs = 30
 
     if ($AsService -or $AutoStart) {
         $confirmed = $false
+        $heartbeatSeen = $false
         for ($i = 0; $i -lt 30; $i++) {
             try {
                 $body = Invoke-DirectGetText "$ControlUrl/api/v1/nodes" 2000
                 $nodes = $body | ConvertFrom-Json
                 foreach ($n in @($nodes)) {
                     if ($n.node_id -eq $NodeId -and $n.admin_status -eq 'ONLINE' -and $n.health_status -eq 'HEALTHY') {
-                        $confirmed = $true
-                        break
+                        $heartbeatSeen = $true
+                        if ($resolvedConnectMode -ne 'tunnel-only') {
+                            $confirmed = $true
+                            break
+                        }
+                        $connModeStr = ([string]$n.connection_mode).ToUpperInvariant()
+                        if ($n.tunnel_connected -eq $true -or $connModeStr -eq 'TUNNEL') {
+                            $confirmed = $true
+                            break
+                        }
                     }
                 }
                 if ($confirmed) { break }
@@ -1040,7 +1081,13 @@ grace_period_secs = 30
             Start-Sleep -Milliseconds 500
         }
         if ($confirmed) {
-            Write-Host "[install] Node '$NodeId' confirmed ONLINE/HEALTHY on $ControlUrl."
+            if ($resolvedConnectMode -eq 'tunnel-only') {
+                Write-Host "[install] Node '$NodeId' confirmed ONLINE/HEALTHY with reverse tunnel connected on $ControlUrl."
+            } else {
+                Write-Host "[install] Node '$NodeId' confirmed ONLINE/HEALTHY on $ControlUrl."
+            }
+        } elseif ($heartbeatSeen -and $resolvedConnectMode -eq 'tunnel-only') {
+            Write-Warning "Node '$NodeId' registered ONLINE/HEALTHY via heartbeat, but reverse tunnel is not yet connected to $ControlUrl (check WebSocket path, proxy, or ClusterToken in $logDir)."
         } else {
             Write-Warning "Node '$NodeId' did not yet confirm on $ControlUrl/api/v1/nodes; check logs in $logDir."
         }

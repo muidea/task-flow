@@ -123,7 +123,9 @@ impl Default for AgentRpcConfig {
 
 fn resolve_control_relative_url(control_url: &str, raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with('/') && !control_url.trim().is_empty() {
+    let is_control_rel_path = !trimmed.starts_with("//")
+        && (trimmed.starts_with("/git/") || trimmed.starts_with("/internal/"));
+    if is_control_rel_path && !control_url.trim().is_empty() {
         format!("{}{}", control_url.trim().trim_end_matches('/'), trimmed)
     } else {
         raw.to_string()
@@ -307,20 +309,19 @@ impl Module for AgentRpcModule {
             .ok_or_else(|| FrameworkError::InvalidConfig("agent-rpc socket missing".into()))?;
         let listener = socket.listen(256).map_err(io_err)?;
         let local_addr = listener.local_addr().map_err(io_err)?;
-        let local_health_url = if local_addr.ip().is_unspecified() {
-            format!("http://127.0.0.1:{}/healthz", local_addr.port())
-        } else {
-            format!("http://{local_addr}/healthz")
+        let local_health_url = match local_addr {
+            std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                format!("http://127.0.0.1:{}/healthz", v4.port())
+            }
+            std::net::SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                format!("http://[::1]:{}/healthz", v6.port())
+            }
+            other => format!("http://{other}/healthz"),
         };
         let state_dir = PathBuf::from(&self.config.update_state_dir);
-        if self.ephemeral_listen_port || self.config.update_state_dir != default_update_state_dir()
-        {
-            let health_url_file = state_dir.join("active-health-url.txt");
-            if let Some(parent) = health_url_file.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&health_url_file, format!("{local_health_url}\n"));
-        }
+        let write_health_url_file = self.ephemeral_listen_port
+            || self.config.update_state_dir != default_update_state_dir()
+            || state_dir.join("pending-verify.json").exists();
 
         let connect_mode = AgentConnectMode::parse(&self.config.connect_mode).ok_or_else(|| {
             FrameworkError::InvalidConfig(format!(
@@ -424,7 +425,7 @@ impl Module for AgentRpcModule {
                 update_state_dir: PathBuf::from(&self.config.update_state_dir),
                 update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
                     .then(|| self.config.update_http_proxy.trim().to_string()),
-                local_health_url,
+                local_health_url: local_health_url.clone(),
                 ephemeral_listen_port: self.ephemeral_listen_port,
                 control_url: control_url.clone(),
                 cluster_token: self.config.cluster_token.trim().to_string(),
@@ -468,6 +469,16 @@ impl Module for AgentRpcModule {
                 .await
                 .map_err(|e| FrameworkError::InvalidConfig(format!("axum serve error: {e}")))
         })?);
+        if write_health_url_file {
+            let health_url_file = state_dir.join("active-health-url.txt");
+            if let Some(parent) = health_url_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp_file = state_dir.join("active-health-url.txt.tmp");
+            if std::fs::write(&tmp_file, format!("{local_health_url}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp_file, &health_url_file);
+            }
+        }
         Ok(())
     }
 }
@@ -729,6 +740,7 @@ async fn post_quiesce(
 ) -> Result<Json<QuiesceWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     req.workspace_id = ws_id.clone();
+    req.git_repo_url = resolve_control_relative_url(&s.control_url, &req.git_repo_url);
     let timeout = Duration::from_secs(req.timeout_sec.saturating_add(10));
     let handle = s
         .external
@@ -2038,5 +2050,35 @@ mod tests {
         let indet = map_err(FrameworkError::Indeterminate(862));
         assert!(matches!(indet, TaskFlowError::Internal(_)));
         assert_eq!(indet.http_status(), 500);
+    }
+
+    #[test]
+    fn resolve_control_relative_url_prefixes_only_control_paths() {
+        use super::resolve_control_relative_url;
+        let ctrl = "http://192.168.1.10:8080";
+        assert_eq!(
+            resolve_control_relative_url(ctrl, "/git/WS-1.git"),
+            "http://192.168.1.10:8080/git/WS-1.git"
+        );
+        assert_eq!(
+            resolve_control_relative_url(
+                ctrl,
+                "/internal/v1/updates/packages/0.2.0/linux-x86_64/agent"
+            ),
+            "http://192.168.1.10:8080/internal/v1/updates/packages/0.2.0/linux-x86_64/agent"
+        );
+        // Unix local repo paths and scheme-relative URLs must never be mangled.
+        assert_eq!(
+            resolve_control_relative_url(ctrl, "/srv/git/proj.git"),
+            "/srv/git/proj.git"
+        );
+        assert_eq!(
+            resolve_control_relative_url(ctrl, "//evil.example/git/proj.git"),
+            "//evil.example/git/proj.git"
+        );
+        assert_eq!(
+            resolve_control_relative_url(ctrl, "https://github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
     }
 }

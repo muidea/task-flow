@@ -358,6 +358,17 @@ fn str_from_map(map: &Map<String, Value>, key: &str) -> Option<String> {
     map.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
+fn is_loopback_socket_addr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("localhost:")
+        || lower.starts_with("127.0.0.1:")
+        || lower.starts_with("[::1]:")
+}
+
 struct ResolvedConfigMaps {
     resolved_node_id: String,
     resolved_control_url: String,
@@ -390,8 +401,7 @@ fn resolve_config_file_maps(
             None => taskflow_proto::AgentConnectMode::Auto,
         },
     };
-    let explicit_cli_tunnel_only = opts.connect_mode.is_some()
-        && resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly;
+    let is_tunnel_only = resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly;
 
     let resolved_control_url = opts
         .control_url
@@ -404,25 +414,50 @@ fn resolve_config_file_maps(
             str_from_map(&sup_cfg, "control_url").map(|u| u.trim_end_matches('/').to_string())
         })
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+    let cfg_listen_addr = str_from_map(&rpc_cfg, "listen_addr");
+    let mut force_tunnel_loopback_listen = false;
     let resolved_listen_addr = if let Some(ref addr) = opts.listen_addr {
         addr.clone()
-    } else if explicit_cli_tunnel_only {
-        "127.0.0.1:0".to_string()
-    } else {
-        str_from_map(&rpc_cfg, "listen_addr").unwrap_or_else(|| {
-            if resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly {
+    } else if is_tunnel_only {
+        match cfg_listen_addr.as_deref() {
+            Some(existing) if is_loopback_socket_addr(existing) => existing.to_string(),
+            Some(existing) => {
+                tracing::warn!(
+                    old_listen_addr = %existing,
+                    "connect_mode=tunnel-only overriding non-loopback [modules.agent-rpc].listen_addr to 127.0.0.1:0"
+                );
+                force_tunnel_loopback_listen = true;
                 "127.0.0.1:0".to_string()
-            } else {
-                "0.0.0.0:8081".to_string()
             }
-        })
+            None => {
+                force_tunnel_loopback_listen = true;
+                "127.0.0.1:0".to_string()
+            }
+        }
+    } else {
+        cfg_listen_addr
+            .clone()
+            .unwrap_or_else(|| "0.0.0.0:8081".to_string())
     };
     let recompute_advertise = opts.advertise_endpoint.is_none()
         && (opts.listen_addr.is_some() || opts.control_url.is_some());
-    let cfg_has_advertise = str_from_map(&hb_cfg, "advertise_endpoint").is_some();
-    let use_tunnel_endpoint = resolved_connect_mode == taskflow_proto::AgentConnectMode::TunnelOnly
-        && opts.advertise_endpoint.is_none()
-        && (explicit_cli_tunnel_only || !cfg_has_advertise);
+    let cfg_adv_raw = str_from_map(&hb_cfg, "advertise_endpoint");
+    let cfg_has_advertise = cfg_adv_raw.is_some();
+    let use_tunnel_endpoint = if is_tunnel_only && opts.advertise_endpoint.is_none() {
+        match cfg_adv_raw.as_deref() {
+            Some(existing) if taskflow_proto::is_tunnel_endpoint(existing) => true,
+            Some(existing) => {
+                tracing::warn!(
+                    old_advertise_endpoint = %existing,
+                    "connect_mode=tunnel-only overriding non-tunnel [modules.heartbeat-reporter].advertise_endpoint to tunnel://<node_id>"
+                );
+                true
+            }
+            None => true,
+        }
+    } else {
+        false
+    };
     let resolved_node_id = opts
         .node_id
         .as_deref()
@@ -479,16 +514,17 @@ fn resolve_config_file_maps(
             Value::String(resolved_control_url.clone()),
         );
     }
-    if opts.listen_addr.is_some()
-        || explicit_cli_tunnel_only
-        || str_from_map(&rpc_cfg, "listen_addr").is_none()
-    {
+    if opts.listen_addr.is_some() || force_tunnel_loopback_listen || cfg_listen_addr.is_none() {
         rpc_cfg.insert(
             "listen_addr".into(),
             Value::String(resolved_listen_addr.clone()),
         );
     }
-    if opts.advertise_endpoint.is_some() || recompute_advertise || use_tunnel_endpoint {
+    if opts.advertise_endpoint.is_some()
+        || recompute_advertise
+        || use_tunnel_endpoint
+        || !cfg_has_advertise
+    {
         hb_cfg.insert(
             "advertise_endpoint".into(),
             Value::String(resolved_advertise_endpoint.clone()),
@@ -543,6 +579,20 @@ fn resolve_config_file_maps(
         sup_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
         hb_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
         rpc_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
+    } else {
+        let non_empty_str = |map: &Map<String, Value>, key: &str| {
+            str_from_map(map, key).filter(|s| !s.trim().is_empty())
+        };
+        if let Some(shared_tok) = non_empty_str(&rpc_cfg, "cluster_token")
+            .or_else(|| non_empty_str(&hb_cfg, "cluster_token"))
+            .or_else(|| non_empty_str(&sup_cfg, "cluster_token"))
+        {
+            for map in [&mut sup_cfg, &mut hb_cfg, &mut rpc_cfg] {
+                if non_empty_str(map, "cluster_token").is_none() {
+                    map.insert("cluster_token".into(), Value::String(shared_tok.clone()));
+                }
+            }
+        }
     }
 
     Ok(ResolvedConfigMaps {
@@ -1092,5 +1142,59 @@ listen_addr = "0.0.0.0:19081"
     fn default_listen_addr_prefers_8082_on_wsl() {
         assert_eq!(default_listen_addr_for_env(false), "0.0.0.0:8081");
         assert_eq!(default_listen_addr_for_env(true), "0.0.0.0:8082");
+    }
+
+    #[test]
+    fn toml_tunnel_only_overrides_non_loopback_and_propagates_cluster_token() {
+        let toml_text = r#"
+[application]
+name = "taskflow-agent"
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "./ws"
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = "tun-node"
+control_url = "http://127.0.0.1:19080"
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = "tun-node"
+control_url = "http://127.0.0.1:19080"
+advertise_endpoint = "http://10.0.0.5:8081"
+cluster_token = "tok-shared-from-hb"
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "0.0.0.0:8081"
+connect_mode = "tunnel-only"
+"#;
+        let comp_cfg = CompositionConfig::parse(toml_text).unwrap();
+        let resolved = resolve_config_file_maps(&comp_cfg, &AgentBootstrapOptions::default())
+            .expect("resolve config");
+        assert_eq!(
+            resolved.resolved_connect_mode,
+            taskflow_proto::AgentConnectMode::TunnelOnly
+        );
+        assert_eq!(resolved.resolved_listen_addr, "127.0.0.1:0");
+        assert_eq!(resolved.resolved_advertise_endpoint, "tunnel://tun-node");
+        assert_eq!(
+            str_from_map(&resolved.rpc_cfg, "listen_addr").as_deref(),
+            Some("127.0.0.1:0")
+        );
+        assert_eq!(
+            str_from_map(&resolved.hb_cfg, "advertise_endpoint").as_deref(),
+            Some("tunnel://tun-node")
+        );
+        assert_eq!(
+            str_from_map(&resolved.rpc_cfg, "cluster_token").as_deref(),
+            Some("tok-shared-from-hb")
+        );
+        assert_eq!(
+            str_from_map(&resolved.sup_cfg, "cluster_token").as_deref(),
+            Some("tok-shared-from-hb")
+        );
     }
 }
