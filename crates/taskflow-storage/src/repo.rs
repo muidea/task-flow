@@ -748,7 +748,7 @@ fn build_worker_node_view(
     let reserved_i32 = reserved_slots as i32;
     let available_slots = (node.max_slots - used_i32 - reserved_i32).max(0);
     let disk_free_mb = (node.disk_total_mb - node.disk_used_mb).max(0);
-    let connection_mode = if node.endpoint.trim().starts_with("sim://") {
+    let connection_mode = if taskflow_proto::is_sim_endpoint(&node.endpoint) {
         NodeConnectionMode::Sim
     } else {
         NodeConnectionMode::TunnelOffline
@@ -963,7 +963,9 @@ impl TaskFlowRepo {
     }
 
     pub async fn upsert_node(&self, req: CreateNodeRequest) -> TaskFlowResult<WorkerNodeView> {
-        if req.name.trim().is_empty() || req.endpoint.trim().is_empty() {
+        let name = req.name.trim().to_string();
+        let endpoint = req.endpoint.trim().to_string();
+        if name.is_empty() || endpoint.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
                 "node name and endpoint are required".into(),
             ));
@@ -976,6 +978,10 @@ impl TaskFlowRepo {
 
         let node_id = req
             .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().simple().to_string()[..8]));
         let tags_json =
             serde_json::to_string(&req.capability_tags).unwrap_or_else(|_| "[]".to_string());
@@ -983,15 +989,14 @@ impl TaskFlowRepo {
 
         let conflict: Option<(String,)> =
             sqlx::query_as("SELECT node_id FROM worker_nodes WHERE endpoint = ? AND node_id != ?")
-                .bind(&req.endpoint)
+                .bind(&endpoint)
                 .bind(&node_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(db_err)?;
         if let Some((other_id,)) = conflict {
             return Err(TaskFlowError::Conflict(format!(
-                "endpoint {} already registered by {other_id}",
-                req.endpoint
+                "endpoint {endpoint} already registered by {other_id}"
             )));
         }
 
@@ -1024,8 +1029,8 @@ impl TaskFlowRepo {
                     WHERE node_id = ?
                     "#,
                 )
-                .bind(&req.name)
-                .bind(&req.endpoint)
+                .bind(&name)
+                .bind(&endpoint)
                 .bind(&req.zone)
                 .bind(&tags_json)
                 .bind(req.max_slots)
@@ -1049,8 +1054,8 @@ impl TaskFlowRepo {
                     WHERE node_id = ?
                     "#,
                 )
-                .bind(&req.name)
-                .bind(&req.endpoint)
+                .bind(&name)
+                .bind(&endpoint)
                 .bind(&req.zone)
                 .bind(&tags_json)
                 .bind(req.max_slots)
@@ -1075,8 +1080,8 @@ impl TaskFlowRepo {
                 "#,
             )
             .bind(&node_id)
-            .bind(&req.name)
-            .bind(&req.endpoint)
+            .bind(&name)
+            .bind(&endpoint)
             .bind(&req.zone)
             .bind(&tags_json)
             .bind(req.max_slots)

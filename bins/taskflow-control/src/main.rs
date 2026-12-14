@@ -111,7 +111,16 @@ async fn run_control(
     taskflow_control_mods::propagate_shared_control_config(&mut comp_cfg);
     let mut selection = comp_cfg.selection()?;
     // Ensure legacy control.toml files automatically enable the v2.8 reverse tunnel initiator on upgrade.
-    if !comp_cfg.initiators.contains_key("agent-tunnel") {
+    let tunnel_enabled = comp_cfg
+        .initiators
+        .get("agent-tunnel")
+        .is_some_and(|c| c.enabled);
+    if !tunnel_enabled {
+        if comp_cfg.initiators.contains_key("agent-tunnel") {
+            tracing::warn!(
+                "legacy [initiators.agent-tunnel] enabled = false is ignored in tunnel-only mode; force-enabling agent-tunnel"
+            );
+        }
         selection.configure(
             modorch::ComponentRef::initiator("agent-tunnel"),
             Default::default(),

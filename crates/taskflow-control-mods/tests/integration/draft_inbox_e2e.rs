@@ -217,6 +217,8 @@ async fn start_agent(
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
+    let update_state_dir = scratch_root.join(format!("update-state-{node_id}"));
+    std::fs::create_dir_all(&update_state_dir).unwrap();
     let endpoint = format!("tunnel://{node_id}");
     let toml_text = format!(
         r#"
@@ -257,6 +259,7 @@ workspace_root = "{}"
 enabled = true
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
+update_state_dir = "{}"
 control_url = "{control_url}"
 node_id = "{node_id}"
 {cls_line}
@@ -272,6 +275,7 @@ grace_period_secs = 10
         toml_path(workspace_root),
         toml_path(scratch_root),
         toml_path(workspace_root),
+        toml_path(&update_state_dir),
     );
 
     let comp = CompositionConfig::parse(&toml_text).unwrap();

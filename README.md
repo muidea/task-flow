@@ -99,7 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/ins
 
 ### 4. 本地三节点演示包（快速体验）
 
-从 Releases 下载 `taskflow-<version>-<platform>.{zip,tar.gz}` 解压后，也可直接运行内置三节点本地演示集群（Control `:19080` + `node-a` `:19081` + `node-b` `:19082`）：
+从 Releases 下载 `taskflow-<version>-<platform>.{zip,tar.gz}` 解压后，也可直接运行内置三节点本地演示集群（Control `:19080` + `node-a` (`tunnel://node-a`) + `node-b` (`tunnel://node-b`)）：
 
 #### Windows (PowerShell)
 

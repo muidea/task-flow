@@ -366,6 +366,10 @@ pub fn is_tunnel_endpoint(endpoint: &str) -> bool {
         && !trimmed[TUNNEL_ENDPOINT_PREFIX.len()..].trim().is_empty()
 }
 
+pub fn is_sim_endpoint(endpoint: &str) -> bool {
+    endpoint.trim().starts_with("sim://")
+}
+
 pub fn tunnel_endpoint_for(node_id: &str) -> String {
     format!("{TUNNEL_ENDPOINT_PREFIX}{}", node_id.trim())
 }
@@ -627,5 +631,8 @@ mod tests {
         assert!(!is_tunnel_endpoint("tunnel://   "));
         assert!(!is_tunnel_endpoint("http://127.0.0.1:8081"));
         assert_eq!(tunnel_endpoint_for(" node-a "), "tunnel://node-a");
+        assert!(is_sim_endpoint("sim://n1"));
+        assert!(is_sim_endpoint("  sim://n1  "));
+        assert!(!is_sim_endpoint("tunnel://n1"));
     }
 }

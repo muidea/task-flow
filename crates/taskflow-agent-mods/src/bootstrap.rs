@@ -18,6 +18,7 @@ pub struct AgentBootstrapOptions {
     pub cluster_token: Option<String>,
     pub scratch_root: Option<String>,
     pub data_roots: Option<String>,
+    pub legacy_listen_addr: Option<String>,
 }
 
 impl AgentBootstrapOptions {
@@ -34,10 +35,13 @@ impl AgentBootstrapOptions {
             "TASKFLOW_ADVERTISE_ENDPOINT",
             "TASKFLOW_CONNECT_MODE",
         ] {
-            if env_opt(legacy_env).is_some() {
+            if let Some(val) = env_opt(legacy_env) {
+                if legacy_env == "TASKFLOW_AGENT_LISTEN_ADDR" && self.legacy_listen_addr.is_none() {
+                    self.legacy_listen_addr = Some(val);
+                }
                 tracing::warn!(
                     env_var = legacy_env,
-                    "legacy direct/auto transport env var is ignored in tunnel-only mode"
+                    "deprecated transport env var is ignored in tunnel-only mode"
                 );
             }
         }
@@ -247,15 +251,14 @@ pub fn derive_unique_node_id(hostname: &str, env_tag: Option<&str>, discriminato
     }
 }
 
-fn default_unique_node_id(hostname: &str, advertise_endpoint: &str) -> String {
+fn default_unique_node_id(hostname: &str) -> String {
     let wsl_distro = detect_wsl_distro();
     let env_tag = wsl_distro.as_ref().map(|_| "wsl");
     let discriminator = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|tunnel",
         std::env::consts::OS,
         wsl_distro.as_deref().unwrap_or(""),
         read_machine_fingerprint(),
-        advertise_endpoint
     );
     derive_unique_node_id(hostname, env_tag, &discriminator)
 }
@@ -281,15 +284,39 @@ fn str_from_map(map: &Map<String, Value>, key: &str) -> Option<String> {
     map.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
-fn is_loopback_socket_addr(raw: &str) -> bool {
+fn non_empty_str(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_loopback_socket_addr(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
-        return sock.ip().is_loopback();
+        return sock.ip().is_loopback().then(|| sock.to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("localhost:")
-        || lower.starts_with("127.0.0.1:")
-        || lower.starts_with("[::1]:")
+    let prefix = "localhost:";
+    if trimmed.len() > prefix.len()
+        && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && let Ok(port) = trimmed[prefix.len()..].parse::<u16>()
+    {
+        return Some(format!("127.0.0.1:{port}"));
+    }
+    None
+}
+
+fn extract_legacy_loopback_health_addr(raw: &str) -> Option<String> {
+    let sock = raw.trim().parse::<std::net::SocketAddr>().ok()?;
+    if sock.ip().is_loopback() || sock.port() == 0 {
+        return None;
+    }
+    if sock.is_ipv6() {
+        Some(format!("[::1]:{}", sock.port()))
+    } else {
+        Some(format!("127.0.0.1:{}", sock.port()))
+    }
 }
 
 struct ResolvedConfigMaps {
@@ -323,67 +350,93 @@ fn resolve_config_file_maps(
     }
     rpc_cfg.remove("connect_mode");
 
-    let resolved_control_url = opts
+    let opt_control_url = opts
         .control_url
         .as_deref()
-        .map(|u| u.trim_end_matches('/').to_string())
-        .or_else(|| {
-            str_from_map(&hb_cfg, "control_url").map(|u| u.trim_end_matches('/').to_string())
-        })
-        .or_else(|| {
-            str_from_map(&sup_cfg, "control_url").map(|u| u.trim_end_matches('/').to_string())
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-    let cfg_listen_addr = str_from_map(&rpc_cfg, "listen_addr");
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_control_url = opt_control_url
+        .map(str::to_string)
+        .or_else(|| non_empty_str(&hb_cfg, "control_url"))
+        .or_else(|| non_empty_str(&sup_cfg, "control_url"))
+        .or_else(|| non_empty_str(&rpc_cfg, "control_url"))
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+        .trim_end_matches('/')
+        .to_string();
+
+    let cfg_listen_addr = non_empty_str(&rpc_cfg, "listen_addr");
     let resolved_listen_addr = match cfg_listen_addr.as_deref() {
-        Some(existing) if is_loopback_socket_addr(existing) => existing.trim().to_string(),
-        Some(existing) => {
-            tracing::warn!(
-                old_listen_addr = %existing,
-                "non-loopback [modules.agent-rpc].listen_addr ignored in tunnel-only mode; coercing to 127.0.0.1:0"
-            );
-            "127.0.0.1:0".to_string()
-        }
+        Some(existing) => match parse_loopback_socket_addr(existing) {
+            Some(loopback) => loopback,
+            None => {
+                tracing::warn!(
+                    old_listen_addr = %existing,
+                    "non-loopback or invalid [modules.agent-rpc].listen_addr ignored in tunnel-only mode; coercing to 127.0.0.1:0"
+                );
+                "127.0.0.1:0".to_string()
+            }
+        },
         None => "127.0.0.1:0".to_string(),
     };
-    let resolved_node_id = opts
+    let legacy_health_addr = opts
+        .legacy_listen_addr
+        .as_deref()
+        .and_then(extract_legacy_loopback_health_addr)
+        .or_else(|| {
+            cfg_listen_addr
+                .as_deref()
+                .and_then(extract_legacy_loopback_health_addr)
+        });
+
+    let opt_node_id = opts
         .node_id
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_node_id = opt_node_id
         .map(sanitize_node_id)
-        .or_else(|| str_from_map(&hb_cfg, "node_id"))
-        .or_else(|| str_from_map(&sup_cfg, "node_id"))
-        .unwrap_or_else(|| default_unique_node_id(&detect_hostname(), "tunnel"));
+        .or_else(|| non_empty_str(&hb_cfg, "node_id"))
+        .or_else(|| non_empty_str(&sup_cfg, "node_id"))
+        .or_else(|| non_empty_str(&rpc_cfg, "node_id"))
+        .unwrap_or_else(|| default_unique_node_id(&detect_hostname()));
     let resolved_advertise_endpoint = taskflow_proto::tunnel_endpoint_for(&resolved_node_id);
-    if let Some(existing_adv) = str_from_map(&hb_cfg, "advertise_endpoint")
-        && existing_adv.trim() != resolved_advertise_endpoint
+    if let Some(existing_adv) = non_empty_str(&hb_cfg, "advertise_endpoint")
+        && existing_adv != resolved_advertise_endpoint
     {
-        tracing::warn!(
-            old_advertise_endpoint = %existing_adv,
-            coerced_advertise_endpoint = %resolved_advertise_endpoint,
-            "non-tunnel [modules.heartbeat-reporter].advertise_endpoint coerced to tunnel://<node_id>"
-        );
+        if !taskflow_proto::is_tunnel_endpoint(&existing_adv) {
+            tracing::warn!(
+                old_advertise_endpoint = %existing_adv,
+                coerced_advertise_endpoint = %resolved_advertise_endpoint,
+                "non-tunnel [modules.heartbeat-reporter].advertise_endpoint coerced to tunnel://<node_id>"
+            );
+        } else {
+            tracing::info!(
+                old_advertise_endpoint = %existing_adv,
+                coerced_advertise_endpoint = %resolved_advertise_endpoint,
+                "updating [modules.heartbeat-reporter].advertise_endpoint to match resolved node_id"
+            );
+        }
     }
-    let update_state_dir = str_from_map(&rpc_cfg, "update_state_dir")
-        .filter(|s| !s.trim().is_empty())
+    let update_state_dir = non_empty_str(&rpc_cfg, "update_state_dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./data/update-state"));
 
-    if opts.node_id.is_some() || str_from_map(&hb_cfg, "node_id").is_none() {
+    if opt_node_id.is_some() || non_empty_str(&hb_cfg, "node_id").is_none() {
         hb_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
     }
-    if opts.node_id.is_some() || str_from_map(&sup_cfg, "node_id").is_none() {
+    if opt_node_id.is_some() || non_empty_str(&sup_cfg, "node_id").is_none() {
         sup_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
     }
     if let Some(ref name) = opts.node_name {
         hb_cfg.insert("node_name".into(), Value::String(name.clone()));
     }
-    if opts.control_url.is_some() || str_from_map(&hb_cfg, "control_url").is_none() {
+    if opt_control_url.is_some() || non_empty_str(&hb_cfg, "control_url").is_none() {
         hb_cfg.insert(
             "control_url".into(),
             Value::String(resolved_control_url.clone()),
         );
     }
-    if opts.control_url.is_some() || str_from_map(&sup_cfg, "control_url").is_none() {
+    if opt_control_url.is_some() || non_empty_str(&sup_cfg, "control_url").is_none() {
         sup_cfg.insert(
             "control_url".into(),
             Value::String(resolved_control_url.clone()),
@@ -393,6 +446,9 @@ fn resolve_config_file_maps(
         "listen_addr".into(),
         Value::String(resolved_listen_addr.clone()),
     );
+    if let Some(compat_addr) = legacy_health_addr {
+        rpc_cfg.insert("legacy_health_addr".into(), Value::String(compat_addr));
+    }
     hb_cfg.insert(
         "advertise_endpoint".into(),
         Value::String(resolved_advertise_endpoint.clone()),
@@ -554,8 +610,11 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
     let listen_addr = "127.0.0.1:0".to_string();
     let node_id = opts
         .node_id
-        .map(|s| sanitize_node_id(&s))
-        .unwrap_or_else(|| default_unique_node_id(&hostname, "tunnel"));
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_node_id)
+        .unwrap_or_else(|| default_unique_node_id(&hostname));
     let advertise_endpoint = taskflow_proto::tunnel_endpoint_for(&node_id);
     let node_name = opts
         .node_name
@@ -612,12 +671,19 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         "hosting_mode": opts.hosting_mode,
         "cluster_token": cluster_tok,
     });
-    let rpc_val = serde_json::json!({
-        "listen_addr": listen_addr,
-        "cluster_token": cluster_tok,
-        "control_url": control_url,
-        "node_id": node_id,
-    });
+    let mut rpc_map = serde_json::Map::new();
+    rpc_map.insert("listen_addr".into(), Value::String(listen_addr.clone()));
+    rpc_map.insert("cluster_token".into(), Value::String(cluster_tok));
+    rpc_map.insert("control_url".into(), Value::String(control_url.clone()));
+    rpc_map.insert("node_id".into(), Value::String(node_id.clone()));
+    if let Some(compat_addr) = opts
+        .legacy_listen_addr
+        .as_deref()
+        .and_then(extract_legacy_loopback_health_addr)
+    {
+        rpc_map.insert("legacy_health_addr".into(), Value::String(compat_addr));
+    }
+    let rpc_val = Value::Object(rpc_map);
 
     let mut selection = ComponentSelection::new();
     selection.configure(ComponentRef::initiator("git-workspace"), git_val);
@@ -952,5 +1018,62 @@ connect_mode = "direct"
             str_from_map(&resolved.sup_cfg, "cluster_token").as_deref(),
             Some("tok-shared-from-hb")
         );
+        assert_eq!(
+            str_from_map(&resolved.rpc_cfg, "legacy_health_addr").as_deref(),
+            Some("127.0.0.1:8081")
+        );
+    }
+
+    #[test]
+    fn loopback_translation_and_empty_or_rpc_only_fallbacks_work() {
+        let toml_text = r#"
+[application]
+name = "taskflow-agent"
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "./ws"
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = ""
+control_url = "   "
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = ""
+control_url = ""
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "localhost:18081"
+control_url = "http://127.0.0.1:19999/"
+node_id = "rpc-only-node"
+"#;
+        let comp_cfg = CompositionConfig::parse(toml_text).unwrap();
+        let resolved = resolve_config_file_maps(&comp_cfg, &AgentBootstrapOptions::default())
+            .expect("resolve rpc fallback config");
+        assert_eq!(resolved.resolved_listen_addr, "127.0.0.1:18081");
+        assert_eq!(resolved.resolved_control_url, "http://127.0.0.1:19999");
+        assert_eq!(resolved.resolved_node_id, "rpc-only-node");
+        assert_eq!(
+            non_empty_str(&resolved.hb_cfg, "node_id").as_deref(),
+            Some("rpc-only-node")
+        );
+        assert_eq!(
+            non_empty_str(&resolved.sup_cfg, "control_url").as_deref(),
+            Some("http://127.0.0.1:19999")
+        );
+
+        assert_eq!(
+            parse_loopback_socket_addr("127.0.0.1:notaport"),
+            None,
+            "malformed loopback port must not slip past coercion"
+        );
+        assert_eq!(
+            extract_legacy_loopback_health_addr("0.0.0.0:8081").as_deref(),
+            Some("127.0.0.1:8081")
+        );
+        assert_eq!(extract_legacy_loopback_health_addr("127.0.0.1:8081"), None);
     }
 }

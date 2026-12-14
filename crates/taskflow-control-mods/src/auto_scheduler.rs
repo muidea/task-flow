@@ -365,7 +365,7 @@ struct AutoSchedulerHandler {
 
 impl AutoSchedulerHandler {
     async fn is_node_schedulable_transport(&self, node: &WorkerNode) -> bool {
-        if node.endpoint.trim().starts_with("sim://") {
+        if taskflow_proto::is_sim_endpoint(&node.endpoint) {
             return true;
         }
         let Ok(hub) = self.tunnel_handle.acquire() else {
@@ -491,7 +491,7 @@ impl SerialHandler for AutoSchedulerHandler {
                         .filter(|n| {
                             n.node.admin_status == NodeAdminStatus::Online
                                 && n.node.health_status == NodeHealthStatus::Healthy
-                                && (n.node.endpoint.trim().starts_with("sim://")
+                                && (taskflow_proto::is_sim_endpoint(&n.node.endpoint)
                                     || connected_tunnels.contains(&n.node.node_id))
                                 && n.available_slots >= ws.required_slots as i32
                                 && n.disk_free_mb >= ws.disk_quota_mb as i64
@@ -628,7 +628,7 @@ impl SerialHandler for AutoSchedulerHandler {
                                             && n.node.node_id != ev.node_id
                                             && n.node.admin_status == NodeAdminStatus::Online
                                             && n.node.health_status == NodeHealthStatus::Healthy
-                                            && (n.node.endpoint.trim().starts_with("sim://")
+                                            && (taskflow_proto::is_sim_endpoint(&n.node.endpoint)
                                                 || connected_tunnels.contains(&n.node.node_id))
                                             && n.available_slots >= ws.required_slots as i32
                                             && n.disk_free_mb >= ws.disk_quota_mb as i64

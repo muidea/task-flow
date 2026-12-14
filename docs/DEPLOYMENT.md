@@ -23,8 +23,8 @@
                       HTTP / WebSocket :8080 (Web UI + /api/v1/* + /install/agent.*)
   [管理员 / 调度端] ──────────────────────────────────────────▶ [taskflow-control]
                                                                       ▲  │
-                           WS 反向隧道 /internal/v1/nodes/*/tunnel    │  │ 心跳 / 状态上报 / 内网拉包
-                         （出站建连承载 /agent/v1/* + SSE + 升级指令） │  ▼ (/internal/v1/*)
+                           WS 反向隧道 /internal/v1/nodes/*/tunnel    │  ▲ 心跳 / 状态上报 / 内网拉包
+                         （出站建连承载 /agent/v1/* + SSE + 升级指令） ▼  │ (/internal/v1/*)
                                                         ┌─────────────┴─────────────┐
                                                         │                           │
                                                  [taskflow-agent A]          [taskflow-agent B]
@@ -252,7 +252,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 ### 3.5 WSL2 部署与主机名重复支持说明
 
 1. **允许主机名重复（同机双开 / 克隆虚机）**：
-   - 未显式指定 `--node-id` / `-NodeId` 时，安装脚本及免配置直启模式会基于规范化主机名与机器指纹/通告地址哈希自动生成 `<= 32` 字符的唯一节点 ID（普通主机为 `<hostname>-<6位指纹>`，WSL 环境为 `<hostname>-wsl-<6位指纹>`），覆盖重装时会自动沿用已存在的 `agent.toml` 中的 `node_id`。
+   - 未显式指定 `--node-id` / `-NodeId` 时，安装脚本及免配置直启模式会基于规范化主机名与机器指纹哈希自动生成 `<= 32` 字符的唯一节点 ID（普通主机为 `<hostname>-<6位指纹>`，WSL 环境为 `<hostname>-wsl-<6位指纹>`），覆盖重装时会自动沿用已存在的 `agent.toml` 中的 `node_id`。
    - 节点展示名称（`node_name` / `host_info.hostname`）允许完全重复，多台同主机名虚机或同机 Windows 宿主机 + WSL2 可同时在线运行而不冲突。
 2. **WSL2 一键部署适配**：
    - 在 WSL2（如 Ubuntu 24.04）直接运行 `install-agent.sh` 即可（支持 `--from-control` 内网装机与 GitHub 联网装机）。
@@ -306,7 +306,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/uni
 
 ### 5.1 使用预编译验证包体验三节点演示集群
 
-若下载了 `taskflow-<version>-linux-x86_64.tar.gz` 或 `taskflow-<version>-windows-x86_64.zip`，解压后即可一键拉起 **1 个 Control (`19080`) + 2 个本地节点 (`node-a:19081`、`node-b:19082`)** 并执行完整功能验收：
+若下载了 `taskflow-<version>-linux-x86_64.tar.gz` 或 `taskflow-<version>-windows-x86_64.zip`，解压后即可一键拉起 **1 个 Control (`19080`) + 2 个本地节点（`node-a` `tunnel://node-a`、`node-b` `tunnel://node-b`）** 并执行完整功能验收：
 
 #### Linux
 ```bash
@@ -390,7 +390,9 @@ python scripts/package-windows.py --binary-dir target/release --validation  # Wi
 | `[modules.heartbeat-reporter.config]` | `zone` / `capability_tags` / `max_slots` | `"default"` / 平台标签 / CPU 核数 | 节点可用区、亲和标签与最大并发槽位 |
 | `[modules.heartbeat-reporter.config]` | `interval_secs` / `auto_register` | `5` / `true` | 心跳上报周期与启动/404 自愈重注册开关 |
 | `[modules.heartbeat-reporter.config]` | `workspace_root` | `<DATA_DIR>/workspaces/<node_id>` | 用于采集所在分区磁盘总量与已用空间上报给控制面 |
-| `[modules.agent-rpc.config]` | `listen_addr` | `"127.0.0.1:0"` | Agent 本地随机回环监听地址（仅提供 `GET /healthz` 供升级看门狗自检；全部 `/agent/v1/*` 路由经反向隧道透传） |
+| `[modules.agent-rpc.config]` | `listen_addr` | `"127.0.0.1:0"` | Agent 本地随机回环监听地址（仅提供 `GET /healthz` 供升级看门狗自检；全部 26 条 `/agent/v1/*` 路由经反向隧道透传） |
+| `[modules.agent-rpc.config]` | `control_url` / `node_id` | 与 `[modules.heartbeat-reporter]` 一致 | 出站反向隧道建连目标 Control 基址与节点 ID（`agent-rpc` 启动强校验非空） |
+| `[modules.agent-rpc.config]` | `cluster_token` | 沿用既有配置或留空 | 集群内网鉴权 Token（用于出站反向隧道 WebSocket 握手校验） |
 | `[modules.agent-rpc.config]` | `update_state_dir` | `<DATA_DIR>/updates/state` | 在线更新暂存、旧版二进制备份与回滚校验目录 |
 
 ### 6.3 关键环境变量与 Nginx 反代参考

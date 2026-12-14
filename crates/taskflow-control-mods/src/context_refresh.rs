@@ -1901,7 +1901,7 @@ pub(crate) async fn apply_workspace_context_refresh(
         && node.node.admin_status != NodeAdminStatus::Offline
         && node.node.health_status == NodeHealthStatus::Healthy
         && !node.node.endpoint.trim().is_empty()
-        && !node.node.endpoint.starts_with("sim://")
+        && !taskflow_proto::is_sim_endpoint(&node.node.endpoint)
         && s.transport.is_tunnel_connected(node_id).await
     {
         Some(node_id.clone())

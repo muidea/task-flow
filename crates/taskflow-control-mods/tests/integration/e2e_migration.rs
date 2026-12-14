@@ -419,6 +419,7 @@ workspace_root = "{}"
 enabled = true
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
+update_state_dir = "{}"
 control_url = "{control_url}"
 node_id = "{node_id}"
 {cls_line}
@@ -434,6 +435,7 @@ grace_period_secs = 15
         toml_path(workspace_root),
         toml_path(scratch_root),
         toml_path(workspace_root),
+        toml_path(&scratch_root.join(format!("update-state-{node_id}"))),
     );
 
     let comp = CompositionConfig::parse(&toml_text).unwrap();
@@ -4585,6 +4587,27 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
     assert_eq!(detail_offline.workspace.status, WorkspaceStatus::Paused);
 
+    struct MockTunnelGuard {
+        cancel: tokio_util::sync::CancellationToken,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for MockTunnelGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            if let Some(t) = self.task.take() {
+                t.abort();
+            }
+        }
+    }
+    impl MockTunnelGuard {
+        async fn shutdown(mut self) {
+            self.cancel.cancel();
+            if let Some(t) = self.task.take() {
+                let _ = t.await;
+            }
+        }
+    }
+
     let mock_cancel = tokio_util::sync::CancellationToken::new();
     let mock_cancel_child = mock_cancel.clone();
     let mock_cfg = taskflow_agent_mods::agent_tunnel_client::AgentTunnelClientConfig {
@@ -4605,14 +4628,30 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             )
         }),
     );
-    let mock_tunnel_task = tokio::spawn(async move {
-        taskflow_agent_mods::agent_tunnel_client::run_tunnel_client_loop(
-            mock_cfg,
-            mock_router,
-            mock_cancel_child,
-        )
+    let mock_tunnel_guard = MockTunnelGuard {
+        cancel: mock_cancel,
+        task: Some(tokio::spawn(async move {
+            taskflow_agent_mods::agent_tunnel_client::run_tunnel_client_loop(
+                mock_cfg,
+                mock_router,
+                mock_cancel_child,
+            )
+            .await;
+        })),
+    };
+    let _ = client
+        .post(format!("{ctrl_url}/internal/v1/nodes/node-a/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 999999,
+            cpu_usage_pct: 1.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 10000,
+            disk_used_mb: 100,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        })
+        .send()
         .await;
-    });
     wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
 
     let fail_turn_resp = client
@@ -4660,8 +4699,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         "workspace last_error must be populated on failed Resume"
     );
 
-    mock_cancel.cancel();
-    let _ = mock_tunnel_task.await;
+    mock_tunnel_guard.shutdown().await;
 
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())

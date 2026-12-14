@@ -560,7 +560,7 @@ impl SerialHandler for StateLedgerHandler {
                             }
                         }
                         if let Ok(node_view) = lease.get_node(node_id).await
-                            && !node_view.node.endpoint.trim().starts_with("sim://")
+                            && !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
                             && !self
                                 .transport
                                 .is_node_schedulable_transport(&node_view.node)
@@ -660,8 +660,13 @@ impl SerialHandler for StateLedgerHandler {
                 if updated.status != WorkspaceStatus::Completed {
                     if let Some(ref node_id) = ws_before.assigned_node_id {
                         if let Ok(node_view) = lease.get_node(node_id).await {
-                            let ep = node_view.node.endpoint.trim_end_matches('/').to_string();
-                            if !ep.starts_with("sim://")
+                            let ep = node_view
+                                .node
+                                .endpoint
+                                .trim()
+                                .trim_end_matches('/')
+                                .to_string();
+                            if !taskflow_proto::is_sim_endpoint(&ep)
                                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                             {
                                 let effective_adv = self
@@ -813,8 +818,9 @@ impl SerialHandler for StateLedgerHandler {
                                         Ok(resp) => {
                                             let st = resp.status();
                                             let body = resp.text().await.unwrap_or_default();
-                                            let err_msg =
-                                                format!("{ep}{action_path} returned {st}: {body}");
+                                            let err_msg = format!(
+                                                "node {node_id} {action_path} returned {st}: {body}"
+                                            );
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
@@ -837,7 +843,8 @@ impl SerialHandler for StateLedgerHandler {
                                             ));
                                         }
                                         Err(e) => {
-                                            let err_msg = format!("{ep}{action_path}: {e}");
+                                            let err_msg =
+                                                format!("node {node_id} {action_path}: {e}");
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
@@ -915,7 +922,7 @@ impl SerialHandler for StateLedgerHandler {
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
-                                                error = %format!("{ep}{action_path} returned {st}: {body}"),
+                                                error = %format!("node {target_node_id} {action_path} returned {st}: {body}"),
                                                 "async agent workspace action failed"
                                             );
                                         }
@@ -923,7 +930,7 @@ impl SerialHandler for StateLedgerHandler {
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
-                                                error = %format!("{ep}{action_path}: {e}"),
+                                                error = %format!("node {target_node_id} {action_path}: {e}"),
                                                 "async agent workspace action failed"
                                             );
                                         }
@@ -986,9 +993,7 @@ impl SerialHandler for StateLedgerHandler {
                         if should_stop_agent_run {
                             if let Some(ref node_id) = ws.assigned_node_id {
                                 if let Ok(node_view) = lease.get_node(node_id).await {
-                                    let ep =
-                                        node_view.node.endpoint.trim_end_matches('/').to_string();
-                                    if !ep.starts_with("sim://")
+                                    if !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
                                         && node_view.node.health_status
                                             != NodeHealthStatus::Unreachable
                                     {
@@ -1046,10 +1051,12 @@ impl SerialHandler for StateLedgerHandler {
                                                     let body =
                                                         resp.text().await.unwrap_or_default();
                                                     Some(format!(
-                                                        "{ep}{action_path} returned {st}: {body}"
+                                                        "node {node_id} {action_path} returned {st}: {body}"
                                                     ))
                                                 }
-                                                Err(e) => Some(format!("{ep}{action_path}: {e}")),
+                                                Err(e) => Some(format!(
+                                                    "node {node_id} {action_path}: {e}"
+                                                )),
                                             };
                                             if let Some(err) = stop_err {
                                                 tracing::warn!(
@@ -1799,8 +1806,7 @@ pub(crate) async fn sync_pending_workspace_edits_if_needed(
     ws: &taskflow_proto::Workspace,
     node_endpoint: &str,
 ) {
-    let ep = node_endpoint.trim_end_matches('/');
-    if ep.starts_with("sim://") {
+    if taskflow_proto::is_sim_endpoint(node_endpoint) {
         return;
     }
     let Some(ref target_sha) = ws.head_commit_sha else {
@@ -1881,8 +1887,8 @@ pub(crate) async fn sync_pending_workspace_resources_if_needed(
     ws: &taskflow_proto::Workspace,
     node_endpoint: &str,
 ) {
-    let ep = node_endpoint.trim_end_matches('/');
-    if ep.is_empty() || ep.starts_with("sim://") {
+    let ep = node_endpoint.trim();
+    if ep.is_empty() || taskflow_proto::is_sim_endpoint(ep) {
         return;
     }
     let Some(ref node_id) = ws.assigned_node_id else {
@@ -2056,7 +2062,7 @@ async fn dispatch_next_runnable_item_unlocked(
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let ep = node.node.endpoint.trim_end_matches('/').to_string();
-    if ep.starts_with("sim://") {
+    if taskflow_proto::is_sim_endpoint(&ep) {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let mut heads_map = std::collections::BTreeMap::new();
@@ -2151,7 +2157,7 @@ async fn dispatch_next_runnable_item_unlocked(
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let err_msg = format!("{ep}{exec_path} returned {st}: {body}");
+            let err_msg = format!("node {node_id} {exec_path} returned {st}: {body}");
             tracing::warn!(
                 workspace_id = %workspace_id,
                 error = %err_msg,
@@ -2160,7 +2166,7 @@ async fn dispatch_next_runnable_item_unlocked(
             Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(err) => {
-            let err_msg = format!("{ep}{exec_path}: {err}");
+            let err_msg = format!("node {node_id} {exec_path}: {err}");
             tracing::warn!(
                 workspace_id = %workspace_id,
                 error = %err,
@@ -2676,7 +2682,9 @@ async fn reactivate_fenced_workspace_with_rollback(
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let err_msg = format!("reactivate workspace {ep}{act_path} returned {st}: {body}");
+            let err_msg = format!(
+                "reactivate workspace node {expected_node_id} {act_path} returned {st}: {body}"
+            );
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             let (restore_status, restore_items) = match explicit_rollback {
                 Some((restore_st, items)) => (restore_st, items),
@@ -2703,7 +2711,7 @@ async fn reactivate_fenced_workspace_with_rollback(
             Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(e) => {
-            let err_msg = format!("reactivate workspace {ep}{act_path}: {e}");
+            let err_msg = format!("reactivate workspace node {expected_node_id} {act_path}: {e}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             let (restore_status, restore_items) = match explicit_rollback {
                 Some((restore_st, items)) => (restore_st, items),
@@ -2827,7 +2835,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             && node.node.admin_status == taskflow_proto::NodeAdminStatus::Online
             && node.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
             && !node.node.endpoint.trim().is_empty()
-            && !node.node.endpoint.starts_with("sim://")
+            && !taskflow_proto::is_sim_endpoint(&node.node.endpoint)
             && transport.is_node_live_reachable(&node.node).await
             && let Some(gh) = git_handle
         {

@@ -112,6 +112,7 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
+update_state_dir = "./data/updates/{node_id}"
 control_url = "http://127.0.0.1:19080"
 node_id = "{node_id}"
 

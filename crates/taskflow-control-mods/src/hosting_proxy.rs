@@ -345,8 +345,7 @@ impl HostingProxyService {
         if let Some(ref node_id) = ws.assigned_node_id {
             if ws.status != WorkspaceStatus::Unbound {
                 if let Ok(node) = repo.get_node(node_id).await {
-                    let ep = node.node.endpoint.trim_end_matches('/');
-                    if !ep.starts_with("sim://") {
+                    if !taskflow_proto::is_sim_endpoint(&node.node.endpoint) {
                         let tail_s = tail_lines.to_string();
                         if let Ok(resp) = self
                             .transport
@@ -408,8 +407,7 @@ impl HostingProxyService {
             )));
         };
         let node = repo.get_node(node_id).await?;
-        let ep = node.node.endpoint.trim_end_matches('/');
-        if ep.starts_with("sim://") {
+        if taskflow_proto::is_sim_endpoint(&node.node.endpoint) {
             return Err(TaskFlowError::InvalidRequest(
                 "simulated node does not support live SSE stream".into(),
             ));
@@ -428,7 +426,7 @@ impl HostingProxyService {
             .await
             .map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!(
-                    "upstream stream connect to node {node_id} ({ep}) failed: {e}"
+                    "upstream stream connect to node {node_id} failed: {e}"
                 ))
             })?;
         let status = upstream.status();
@@ -561,8 +559,7 @@ impl HostingProxyService {
                 return Err(err);
             }
         };
-        let ep = node.node.endpoint.trim_end_matches('/');
-        if ep.starts_with("sim://") {
+        if taskflow_proto::is_sim_endpoint(&node.node.endpoint) {
             return Ok(WorkspaceInputAck {
                 accepted: true,
                 deduplicated: false,

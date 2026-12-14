@@ -2110,7 +2110,7 @@ async fn select_acp_triage_node(
         if n.node.admin_status == NodeAdminStatus::Online
             && n.node.health_status == NodeHealthStatus::Healthy
             && !ep.is_empty()
-            && !ep.starts_with("sim://")
+            && !taskflow_proto::is_sim_endpoint(ep)
             && transport.is_tunnel_connected(&n.node.node_id).await
         {
             eligible.push(n.clone());

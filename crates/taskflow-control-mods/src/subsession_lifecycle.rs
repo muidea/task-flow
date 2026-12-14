@@ -343,27 +343,24 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(workspace_id).await?;
 
-    let mut online_target: Option<(String, String)> = None;
+    let mut online_target: Option<String> = None;
     if let Some(ref node_id) = ws.assigned_node_id
         && !matches!(
             ws.status,
             WorkspaceStatus::Unbound | WorkspaceStatus::Migrating
         )
         && let Ok(nv) = lease.get_node(node_id).await
+        && !nv.node.endpoint.trim().is_empty()
+        && !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+        && nv.node.admin_status != NodeAdminStatus::Offline
+        && nv.node.health_status != NodeHealthStatus::Unreachable
+        && transport.is_tunnel_connected(node_id).await
     {
-        let ep = nv.node.endpoint.trim().trim_end_matches('/').to_string();
-        if !ep.is_empty()
-            && !ep.starts_with("sim://")
-            && nv.node.admin_status != NodeAdminStatus::Offline
-            && nv.node.health_status != NodeHealthStatus::Unreachable
-            && transport.is_tunnel_connected(node_id).await
-        {
-            online_target = Some((node_id.clone(), ep));
-        }
+        online_target = Some(node_id.clone());
     }
 
     let mut need_offline_git_purge = online_target.is_none();
-    if let Some((target_node_id, ep)) = online_target {
+    if let Some(target_node_id) = online_target {
         let cmd = WorkspaceInputCommand {
             expected_epoch: ws.current_epoch,
             idempotency_key: format!(
@@ -384,7 +381,7 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
             .await
             .map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!(
-                    "agent CloseSession {ep}{input_path} failed: {e}"
+                    "agent CloseSession node {target_node_id} {input_path} failed: {e}"
                 ))
             })?;
         let st = resp.status();
@@ -398,7 +395,9 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
             return Err(decode_agent_http_error(
                 st,
                 &body,
-                format!("agent CloseSession purge {ep}{input_path} returned {st}: {body}"),
+                format!(
+                    "agent CloseSession purge node {target_node_id} {input_path} returned {st}: {body}"
+                ),
             ));
         }
     }
@@ -1034,9 +1033,9 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
             });
         }
     };
-    let ep = node_view.node.endpoint.trim().trim_end_matches('/');
+    let ep = node_view.node.endpoint.trim();
     if ep.is_empty()
-        || ep.starts_with("sim://")
+        || taskflow_proto::is_sim_endpoint(ep)
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
         || !transport.is_tunnel_connected(node_id).await
@@ -1247,7 +1246,7 @@ async fn dispatch_prepared_main_turn(
     cfg.turn_id = turn_id.map(str::to_string);
 
     if reused_idle {
-        if ep.starts_with("sim://") {
+        if taskflow_proto::is_sim_endpoint(ep) {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_NO_HEALTHY_NODE"));
         }
         let _dispatch_guard =
@@ -1333,7 +1332,7 @@ async fn dispatch_prepared_main_turn(
                 let err = decode_agent_http_error(
                     st,
                     &body,
-                    format!("agent SendTurn {ep}{input_path} returned {st}: {body}"),
+                    format!("agent SendTurn node {node_id} {input_path} returned {st}: {body}"),
                 );
                 match &err {
                     TaskFlowError::Conflict(_) | TaskFlowError::NotFound(_) => true,
@@ -1367,7 +1366,7 @@ async fn dispatch_prepared_main_turn(
                         .await;
                 }
                 return Err(TaskFlowError::GitSyncFailed(format!(
-                    "agent SendTurn {ep}{input_path} failed: {e}"
+                    "agent SendTurn node {node_id} {input_path} failed: {e}"
                 )));
             }
         };
@@ -1442,7 +1441,7 @@ async fn dispatch_prepared_main_turn(
                     return Err(decode_agent_http_error(
                         st,
                         &body,
-                        format!("agent execute {ep}{exec_path} returned {st}: {body}"),
+                        format!("agent execute node {node_id} {exec_path} returned {st}: {body}"),
                     ));
                 }
                 Err(e) => {
@@ -1456,7 +1455,7 @@ async fn dispatch_prepared_main_turn(
                             .await;
                     }
                     return Err(TaskFlowError::GitSyncFailed(format!(
-                        "agent execute {ep}{exec_path} failed: {e}"
+                        "agent execute node {node_id} {exec_path} failed: {e}"
                     )));
                 }
             }
@@ -2461,9 +2460,9 @@ async fn trigger_main_review_for_managed_subsessions(
     let Ok(node_view) = lease.get_node(&node_id).await else {
         return;
     };
-    let ep = node_view.node.endpoint.trim().trim_end_matches('/');
+    let ep = node_view.node.endpoint.trim();
     if ep.is_empty()
-        || ep.starts_with("sim://")
+        || taskflow_proto::is_sim_endpoint(ep)
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
         || !transport.is_tunnel_connected(&node_id).await

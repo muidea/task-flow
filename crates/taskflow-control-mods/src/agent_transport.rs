@@ -154,7 +154,7 @@ fn apply_node_connection_state(
     view: &mut WorkerNodeView,
     info: Option<&crate::agent_tunnel::TunnelInfo>,
 ) {
-    if view.node.endpoint.trim().starts_with("sim://") {
+    if taskflow_proto::is_sim_endpoint(&view.node.endpoint) {
         view.connection_mode = NodeConnectionMode::Sim;
         view.tunnel_connected = false;
         view.tunnel_connected_at = None;
@@ -237,7 +237,7 @@ impl AgentTransport {
     }
 
     pub async fn enrich_node_view(&self, view: &mut WorkerNodeView) {
-        let tunnel_info = if view.node.endpoint.trim().starts_with("sim://") {
+        let tunnel_info = if taskflow_proto::is_sim_endpoint(&view.node.endpoint) {
             None
         } else if let Some(hub) = self.acquire_hub_cloned().await {
             hub.tunnel_info(&view.node.node_id).await
@@ -260,7 +260,7 @@ impl AgentTransport {
     }
 
     pub async fn is_node_schedulable_transport(&self, node: &WorkerNode) -> bool {
-        if node.endpoint.trim().starts_with("sim://") {
+        if taskflow_proto::is_sim_endpoint(&node.endpoint) {
             true
         } else {
             self.is_tunnel_connected(&node.node_id).await
@@ -272,7 +272,7 @@ impl AgentTransport {
         if node.admin_status != NodeAdminStatus::Online
             || node.health_status != NodeHealthStatus::Healthy
             || ep.is_empty()
-            || ep.starts_with("sim://")
+            || taskflow_proto::is_sim_endpoint(ep)
         {
             return false;
         }

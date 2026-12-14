@@ -90,6 +90,8 @@ pub struct AgentRpcConfig {
     pub control_url: String,
     #[serde(default)]
     pub node_id: String,
+    #[serde(default)]
+    pub legacy_health_addr: Option<String>,
 }
 
 fn default_listen_addr() -> String {
@@ -109,6 +111,7 @@ impl Default for AgentRpcConfig {
             cluster_token: String::new(),
             control_url: String::new(),
             node_id: String::new(),
+            legacy_health_addr: None,
         }
     }
 }
@@ -202,8 +205,10 @@ impl ModuleFactory for AgentRpcFactory {
             restart_trigger: self.restart_trigger.clone(),
             git_handle: None,
             ephemeral_listen_port: false,
+            legacy_health_addr: None,
             socket: None,
             server_task: None,
+            legacy_health_task: None,
             tunnel_task: None,
         }))
     }
@@ -217,8 +222,10 @@ pub struct AgentRpcModule {
     restart_trigger: Arc<RestartTrigger>,
     git_handle: Option<ServiceHandle<GitWorkspaceService>>,
     ephemeral_listen_port: bool,
+    legacy_health_addr: Option<SocketAddr>,
     socket: Option<TcpSocket>,
     server_task: Option<TaskHandle>,
+    legacy_health_task: Option<TaskHandle>,
     tunnel_task: Option<TaskHandle>,
 }
 
@@ -246,9 +253,25 @@ impl Lifecycle for AgentRpcModule {
                     old_listen_addr = %non_loopback,
                     "non-loopback [modules.agent-rpc].listen_addr ignored in tunnel-only mode; binding 127.0.0.1:0"
                 );
+                if non_loopback.port() > 0 {
+                    let compat = if non_loopback.is_ipv6() {
+                        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, non_loopback.port()))
+                    } else {
+                        SocketAddr::from(([127, 0, 0, 1], non_loopback.port()))
+                    };
+                    self.legacy_health_addr = Some(compat);
+                }
                 SocketAddr::from(([127, 0, 0, 1], 0))
             }
         };
+        if self.legacy_health_addr.is_none()
+            && let Some(raw_legacy) = self.config.legacy_health_addr.as_deref()
+            && let Ok(parsed) = raw_legacy.trim().parse::<SocketAddr>()
+            && parsed.ip().is_loopback()
+            && parsed.port() > 0
+        {
+            self.legacy_health_addr = Some(parsed);
+        }
         self.ephemeral_listen_port = addr.port() == 0;
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()
@@ -271,6 +294,9 @@ impl Lifecycle for AgentRpcModule {
         if let Some(task) = &self.server_task {
             task.cancel();
         }
+        if let Some(task) = &self.legacy_health_task {
+            task.cancel();
+        }
         Ok(())
     }
 
@@ -281,12 +307,16 @@ impl Lifecycle for AgentRpcModule {
         if let Some(task) = &self.server_task {
             let _ = task.wait_finished().await;
         }
+        if let Some(task) = &self.legacy_health_task {
+            let _ = task.wait_finished().await;
+        }
         Ok(())
     }
 
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.socket.take();
         self.server_task.take();
+        self.legacy_health_task.take();
         self.tunnel_task.take();
         Ok(())
     }
@@ -305,19 +335,11 @@ impl Module for AgentRpcModule {
             .ok_or_else(|| FrameworkError::InvalidConfig("agent-rpc socket missing".into()))?;
         let listener = socket.listen(256).map_err(io_err)?;
         let local_addr = listener.local_addr().map_err(io_err)?;
-        let local_health_url = match local_addr {
-            std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-                format!("http://127.0.0.1:{}/healthz", v4.port())
-            }
-            std::net::SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-                format!("http://[::1]:{}/healthz", v6.port())
-            }
-            other => format!("http://{other}/healthz"),
-        };
+        let local_health_url = format!("http://{local_addr}/healthz");
         let state_dir = PathBuf::from(&self.config.update_state_dir);
-        let write_health_url_file = self.ephemeral_listen_port
-            || self.config.update_state_dir != default_update_state_dir()
-            || state_dir.join("pending-verify.json").exists();
+        let has_pending_verify = state_dir.join("pending-verify.json").exists();
+        let write_health_url_file =
+            self.config.update_state_dir != default_update_state_dir() || has_pending_verify;
 
         let control_url = self
             .config
@@ -451,6 +473,7 @@ impl Module for AgentRpcModule {
             node_id = %node_id,
             "agent loopback /healthz and outbound reverse tunnel active"
         );
+        let shim_router = has_pending_verify.then(|| health_router.clone());
         self.server_task = Some(ctx.tasks.spawn(move |cancel| async move {
             axum::serve(listener, health_router)
                 .with_graceful_shutdown(async move {
@@ -459,12 +482,55 @@ impl Module for AgentRpcModule {
                 .await
                 .map_err(|e| FrameworkError::InvalidConfig(format!("axum serve error: {e}")))
         })?);
+        if let (Some(router), Some(compat_addr)) = (
+            shim_router,
+            self.legacy_health_addr
+                .filter(|a| a.port() != local_addr.port()),
+        ) {
+            match tokio::net::TcpListener::bind(compat_addr).await {
+                Ok(compat_listener) => {
+                    tracing::info!(
+                        compat_addr = %compat_addr,
+                        "serving temporary loopback /healthz shim for legacy in-place upgrade watchdog"
+                    );
+                    self.legacy_health_task = Some(ctx.tasks.spawn(move |cancel| async move {
+                        axum::serve(compat_listener, router)
+                            .with_graceful_shutdown(async move {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {}
+                                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                                }
+                            })
+                            .await
+                            .map_err(|e| {
+                                FrameworkError::InvalidConfig(format!(
+                                    "legacy healthz shim error: {e}"
+                                ))
+                            })
+                    })?);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        compat_addr = %compat_addr,
+                        error = %err,
+                        "failed to bind temporary legacy /healthz shim; continuing"
+                    );
+                }
+            }
+        }
         if write_health_url_file {
+            static HEALTH_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = HEALTH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let health_url_file = state_dir.join("active-health-url.txt");
             if let Some(parent) = health_url_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let tmp_file = state_dir.join("active-health-url.txt.tmp");
+            let tmp_file = state_dir.join(format!(
+                "active-health-url.{}.{}.tmp",
+                std::process::id(),
+                seq
+            ));
             if std::fs::write(&tmp_file, format!("{local_health_url}\n")).is_ok() {
                 let _ = std::fs::rename(&tmp_file, &health_url_file);
             }
@@ -2070,5 +2136,166 @@ mod tests {
             resolve_control_relative_url(ctrl, "https://github.com/org/repo.git"),
             "https://github.com/org/repo.git"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_verify_binds_legacy_loopback_healthz_shim_and_skips_when_absent() {
+        use super::AgentRpcFactory;
+        use crate::{GitWorkspaceFactory, SessionSupervisorFactory};
+        use modorch::{ApplicationBuilder, ComponentRef, DependencyResolution, ShutdownOptions};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> Result<u16, String> {
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|e| e.to_string())?;
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 256];
+            let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+            let first = std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            first
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| format!("bad HTTP response line: {first}"))
+        }
+
+        let probe_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let compat_port = probe_l.local_addr().unwrap().port();
+        drop(probe_l);
+        let compat_addr: std::net::SocketAddr = ([127, 0, 0, 1], compat_port).into();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let scratch_root = tmp.path().join("scratch");
+        let state_with_pending = tmp.path().join("state-pending");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::create_dir_all(&state_with_pending).unwrap();
+        std::fs::write(state_with_pending.join("pending-verify.json"), b"{}").unwrap();
+
+        let factory1 = AgentRpcFactory::default();
+        let bound_slot1 = factory1.bound_addr.clone();
+        let mut b1 = ApplicationBuilder::new("agent-shim-on");
+        b1.register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(factory1)
+            .unwrap();
+        let mut sel1 = modorch::ComponentSelection::new();
+        sel1.configure(
+            ComponentRef::initiator("git-workspace"),
+            serde_json::json!({
+                "workspace_root": ws_root,
+                "scratch_root": scratch_root
+            }),
+        );
+        sel1.configure(
+            ComponentRef::module("session-supervisor"),
+            serde_json::json!({
+                "node_id": "shim-node",
+                "control_url": "http://127.0.0.1:19999"
+            }),
+        );
+        sel1.configure(
+            ComponentRef::module("agent-rpc"),
+            serde_json::json!({
+                "listen_addr": "127.0.0.1:0",
+                "legacy_health_addr": compat_addr.to_string(),
+                "update_state_dir": state_with_pending,
+                "control_url": "http://127.0.0.1:19999",
+                "node_id": "shim-node"
+            }),
+        );
+        let handle1 = b1
+            .selection(sel1)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let primary_addr1 = bound_slot1.lock().unwrap().unwrap();
+        assert_eq!(http_get_status(primary_addr1, "/healthz").await, Ok(200));
+        assert_eq!(
+            http_get_status(primary_addr1, "/agent/v1/workspaces/WS-X/runtime").await,
+            Ok(404)
+        );
+        assert_eq!(http_get_status(compat_addr, "/healthz").await, Ok(200));
+        assert_eq!(
+            http_get_status(compat_addr, "/agent/v1/workspaces/WS-X/runtime").await,
+            Ok(404)
+        );
+        handle1
+            .shutdown_checked(ShutdownOptions::default())
+            .await
+            .unwrap();
+
+        // Without pending-verify.json, legacy_health_addr must NOT be bound.
+        let probe_l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let compat_port2 = probe_l2.local_addr().unwrap().port();
+        drop(probe_l2);
+        let compat_addr2: std::net::SocketAddr = ([127, 0, 0, 1], compat_port2).into();
+        let state_no_pending = tmp.path().join("state-clean");
+        std::fs::create_dir_all(&state_no_pending).unwrap();
+
+        let factory2 = AgentRpcFactory::default();
+        let bound_slot2 = factory2.bound_addr.clone();
+        let mut b2 = ApplicationBuilder::new("agent-shim-off");
+        b2.register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(factory2)
+            .unwrap();
+        let mut sel2 = modorch::ComponentSelection::new();
+        sel2.configure(
+            ComponentRef::initiator("git-workspace"),
+            serde_json::json!({
+                "workspace_root": ws_root,
+                "scratch_root": scratch_root
+            }),
+        );
+        sel2.configure(
+            ComponentRef::module("session-supervisor"),
+            serde_json::json!({
+                "node_id": "shim-node-2",
+                "control_url": "http://127.0.0.1:19999"
+            }),
+        );
+        sel2.configure(
+            ComponentRef::module("agent-rpc"),
+            serde_json::json!({
+                "listen_addr": "127.0.0.1:0",
+                "legacy_health_addr": compat_addr2.to_string(),
+                "update_state_dir": state_no_pending,
+                "control_url": "http://127.0.0.1:19999",
+                "node_id": "shim-node-2"
+            }),
+        );
+        let handle2 = b2
+            .selection(sel2)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let primary_addr2 = bound_slot2.lock().unwrap().unwrap();
+        assert_eq!(http_get_status(primary_addr2, "/healthz").await, Ok(200));
+        assert!(http_get_status(compat_addr2, "/healthz").await.is_err());
+        handle2
+            .shutdown_checked(ShutdownOptions::default())
+            .await
+            .unwrap();
     }
 }

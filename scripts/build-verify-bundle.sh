@@ -137,6 +137,7 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
+update_state_dir = "./data/updates/node-a"
 control_url = "http://127.0.0.1:19080"
 node_id = "node-a"
 
@@ -189,6 +190,7 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
+update_state_dir = "./data/updates/node-b"
 control_url = "http://127.0.0.1:19080"
 node_id = "node-b"
 
@@ -361,7 +363,7 @@ PYEOF
 done
 
 if [[ "${nodes_ready}" -ne 1 ]]; then
-  echo "ERROR: node-a and node-b did not reach ONLINE/HEALTHY within 20s." >&2
+  echo "ERROR: node-a and node-b did not reach ONLINE/HEALTHY with tunnel connected within 20s." >&2
   tail -n 30 "${ROOT_DIR}/data/logs/agent-node-a.log" >&2 || true
   tail -n 30 "${ROOT_DIR}/data/logs/agent-node-b.log" >&2 || true
   "${ROOT_DIR}/scripts/stop-cluster.sh" || true

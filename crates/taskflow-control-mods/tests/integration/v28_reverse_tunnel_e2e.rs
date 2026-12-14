@@ -1246,7 +1246,7 @@ async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_
     );
 
     let client = no_proxy_client();
-    // 2A invariant: loopback TCP serves ONLY GET /healthz (200) and rejects /agent/v1/* (404).
+    // 2A invariant: loopback TCP serves ONLY GET /healthz (200) and rejects registered /agent/v1/* routes (404).
     for local_url in [&loopback_a, &loopback_b] {
         let hz = client
             .get(format!("{local_url}/healthz"))
@@ -1254,13 +1254,28 @@ async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_
             .await
             .unwrap();
         assert_eq!(hz.status(), reqwest::StatusCode::OK);
-        let rpc_probe = client
-            .get(format!("{local_url}/agent/v1/workspaces"))
-            .header("X-TaskFlow-Cluster-Token", "tok-mix")
+        let rt_probe = client
+            .get(format!("{local_url}/agent/v1/workspaces/WS-PROBE/runtime"))
             .send()
             .await
             .unwrap();
-        assert_eq!(rpc_probe.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rt_probe.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "loopback TCP must NOT mount GET /agent/v1/workspaces/{{ws_id}}/runtime (tunnel_router returns 401)"
+        );
+        let upg_probe = client
+            .post(format!("{local_url}/agent/v1/upgrade"))
+            .header("X-TaskFlow-Cluster-Token", "tok-mix")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            upg_probe.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "loopback TCP must NOT mount POST /agent/v1/upgrade"
+        );
     }
 
     let view_a = wait_node_state(
@@ -1376,27 +1391,16 @@ async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_
         .send()
         .await
         .unwrap();
-    if rej_mig.status().is_success() {
-        let ord: MigrationOrder = rej_mig.json().await.unwrap();
-        for _ in 0..40 {
-            let cur: MigrationOrder = client
-                .get(format!("{ctrl_url}/api/v1/migrations/{}", ord.order_id))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if matches!(
-                cur.phase,
-                MigrationPhase::Failed | MigrationPhase::RolledBack | MigrationPhase::Succeeded
-            ) {
-                assert_ne!(cur.phase, MigrationPhase::Succeeded);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
+    assert_eq!(
+        rej_mig.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "legacy http:// node row must fail migration synchronously with 400 ERR_NODE_NOT_SCHEDULABLE"
+    );
+    let rej_body = rej_mig.text().await.unwrap_or_default();
+    assert!(
+        rej_body.contains("reverse tunnel is offline"),
+        "expected 'reverse tunnel is offline' in rejection body: {rej_body}"
+    );
     assert_eq!(
         dummy_hits.load(Ordering::SeqCst),
         0,
@@ -1425,10 +1429,91 @@ async fn v28_multi_tunnel_nodes_coexistence_loopback_healthz_only_and_no_direct_
     wait_runtime_marker(&client, &ctrl_url, &ws_a.workspace_id, "TUN_A_OK").await;
     wait_runtime_marker(&client, &ctrl_url, &ws_b.workspace_id, "TUN_B_OK").await;
 
+    // P0-1 regression check: LiveCheckpoint migration from Healthy source whose tunnel is offline
+    // MUST attempt quiesce and roll back cleanly instead of silently skipping QUIESCING_SOURCE.
     agent_a
         .shutdown_checked(ShutdownOptions::default())
         .await
         .unwrap();
+    let _ = wait_node_state(
+        &client,
+        &ctrl_url,
+        "node-tun-a",
+        NodeConnectionMode::TunnelOffline,
+        false,
+    )
+    .await;
+
+    let src_off_mig = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_a.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-tun-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "v28-e2e".into(),
+            reason: "verify offline source tunnel rolls back instead of skipping quiesce".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    let src_off_st = src_off_mig.status();
+    let src_off_body = src_off_mig.text().await.unwrap();
+    assert!(
+        src_off_st.is_success(),
+        "expected migration order creation against live target node-tun-b: {src_off_st} {src_off_body}"
+    );
+    let src_off_ord: MigrationOrder = serde_json::from_str(&src_off_body).unwrap();
+    let mut rolled_back_phase = None;
+    for _ in 0..80 {
+        let cur: MigrationOrder = client
+            .get(format!(
+                "{ctrl_url}/api/v1/migrations/{}",
+                src_off_ord.order_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if matches!(
+            cur.phase,
+            MigrationPhase::Failed | MigrationPhase::RolledBack | MigrationPhase::Succeeded
+        ) {
+            rolled_back_phase = Some(cur);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let settled_ord = rolled_back_phase.expect("migration order must settle");
+    assert_eq!(
+        settled_ord.phase,
+        MigrationPhase::RolledBack,
+        "LiveCheckpoint with offline source tunnel must roll back QUIESCING_SOURCE instead of succeeding: {settled_ord:?}"
+    );
+    let ws_a_after: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_a.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_a_after.workspace.assigned_node_id.as_deref(),
+        Some("node-tun-a")
+    );
+    assert_eq!(
+        ws_a_after.workspace.status,
+        taskflow_proto::WorkspaceStatus::Active
+    );
+
     agent_b
         .shutdown_checked(ShutdownOptions::default())
         .await

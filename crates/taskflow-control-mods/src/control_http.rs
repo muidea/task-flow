@@ -1360,10 +1360,61 @@ async fn list_nodes(
 async fn create_node_admin(
     State(s): State<HttpState>,
     headers: HeaderMap,
-    Json(req): Json<CreateNodeRequest>,
+    Json(mut req): Json<CreateNodeRequest>,
 ) -> Result<(StatusCode, Json<WorkerNodeView>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    validate_admin_create_node_request(&mut req)?;
     dispatch_register_node(&s, req).await
+}
+
+fn validate_admin_create_node_request(req: &mut CreateNodeRequest) -> Result<(), TaskFlowError> {
+    let ep = req.endpoint.trim().to_string();
+    let mut clean_node_id = req
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if taskflow_proto::is_tunnel_endpoint(&ep) {
+        let tun_id = ep[taskflow_proto::TUNNEL_ENDPOINT_PREFIX.len()..].trim();
+        if tun_id.is_empty()
+            || tun_id.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+            })
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid tunnel endpoint '{ep}': node_id segment contains forbidden characters"
+            )));
+        }
+        match clean_node_id.as_deref() {
+            None => {
+                clean_node_id = Some(tun_id.to_string());
+            }
+            Some(nid) if nid != tun_id => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "tunnel endpoint '{ep}' does not match node_id '{nid}'; expected '{}'",
+                    taskflow_proto::tunnel_endpoint_for(nid)
+                )));
+            }
+            _ => {}
+        }
+        req.endpoint = taskflow_proto::tunnel_endpoint_for(tun_id);
+    } else if taskflow_proto::is_sim_endpoint(&ep) {
+        let sim_id = ep["sim://".len()..].trim();
+        if sim_id.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "invalid sim:// endpoint: missing simulator identifier".into(),
+            ));
+        }
+        req.endpoint = format!("sim://{sim_id}");
+    } else {
+        return Err(TaskFlowError::InvalidRequest(
+            "manual node registration requires a tunnel://<node_id> (or sim://<id>) endpoint; HTTP direct endpoints are no longer supported".into(),
+        ));
+    }
+    req.node_id = clean_node_id;
+    Ok(())
 }
 
 async fn create_node_internal(
@@ -1679,7 +1730,7 @@ async fn patch_workspace(
             n.node.admin_status == NodeAdminStatus::Online
                 && n.node.health_status == NodeHealthStatus::Healthy
                 && !n.node.endpoint.trim().is_empty()
-                && !n.node.endpoint.starts_with("sim://")
+                && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
         });
         let node = match node_cand {
             Some(n) if s.transport.is_tunnel_connected(&n.node.node_id).await => Some(n),
@@ -2099,7 +2150,7 @@ pub(crate) async fn push_workspace_metadata_sync(
     if node.node.admin_status == NodeAdminStatus::Offline
         || node.node.health_status != NodeHealthStatus::Healthy
         || node.node.endpoint.trim().is_empty()
-        || node.node.endpoint.starts_with("sim://")
+        || taskflow_proto::is_sim_endpoint(&node.node.endpoint)
         || !transport.is_tunnel_connected(node_id).await
     {
         return false;
@@ -2166,13 +2217,11 @@ async fn delete_workspace(
             .get_node(node_id)
             .await
             .ok()
-            .map(|n| {
-                (
-                    node_id.clone(),
-                    n.node.endpoint.trim_end_matches('/').to_string(),
-                )
+            .filter(|n| {
+                !n.node.endpoint.trim().is_empty()
+                    && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
             })
-            .filter(|(_, ep)| !ep.is_empty() && !ep.starts_with("sim://"))
+            .map(|_| node_id.clone())
     } else {
         None
     };
@@ -2200,7 +2249,7 @@ async fn delete_workspace(
         .notify_workspace_catalog_changed("workspace_deleted");
 
     // Stop active child process tree and clean active directory on bound Agent ONLY AFTER DB deletion succeeds.
-    if let Some((target_node_id, _ep)) = bound_node_target {
+    if let Some(target_node_id) = bound_node_target {
         let pause_req = serde_json::json!({
             "epoch": ws.current_epoch,
             "instance_token": ws.instance_token.clone().unwrap_or_default(),
@@ -6308,10 +6357,10 @@ async fn get_workspace_harvest_audit(
         }
     }
 
-    let (_, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
     let live_node = node
         .as_ref()
-        .filter(|n| can_live && !n.node.endpoint.starts_with("sim://"));
+        .filter(|n| can_live && !taskflow_proto::is_sim_endpoint(&n.node.endpoint));
     let node_online = live_node.is_some();
     let tunnel_offline_on_bound_healthy_node = ws.status != WorkspaceStatus::Migrating
         && ws.status != WorkspaceStatus::Unbound
@@ -6320,7 +6369,7 @@ async fn get_workspace_harvest_audit(
             n.node.admin_status == NodeAdminStatus::Online
                 && n.node.health_status == NodeHealthStatus::Healthy
                 && !n.node.endpoint.trim().is_empty()
-                && !n.node.endpoint.starts_with("sim://")
+                && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
         });
 
     let items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
@@ -8397,8 +8446,20 @@ fn format_chat_attachment_unavailable_reason(
             n.node.health_status.as_str(),
         );
     }
+    if n.node.health_status != NodeHealthStatus::Healthy {
+        return format!(
+            "hosted node '{nid}' is unhealthy (admin_status={}, health_status={}); cannot upload chat attachments",
+            n.node.admin_status.as_str(),
+            n.node.health_status.as_str(),
+        );
+    }
+    if taskflow_proto::is_sim_endpoint(&n.node.endpoint) {
+        return format!(
+            "hosted node '{nid}' is a simulated node (sim://); cannot upload chat attachments"
+        );
+    }
     format!(
-        "hosted node '{nid}' is unhealthy (admin_status={}, health_status={}); cannot upload chat attachments",
+        "hosted node '{nid}' reverse tunnel is offline (admin_status={}, health_status={}); cannot upload chat attachments",
         n.node.admin_status.as_str(),
         n.node.health_status.as_str(),
     )
@@ -8789,7 +8850,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
         {
             let ep = node_view.node.endpoint.trim();
             if !ep.is_empty()
-                && !ep.starts_with("sim://")
+                && !taskflow_proto::is_sim_endpoint(ep)
                 && node_view.node.admin_status != NodeAdminStatus::Offline
                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                 && s.transport.is_tunnel_connected(node_id).await
@@ -9159,8 +9220,7 @@ async fn fallback_execute_acp_turn(
             )
             .await;
     }
-    let nv = lease.get_node(nid).await?;
-    let ep = nv.node.endpoint.trim_end_matches('/');
+    let _nv = lease.get_node(nid).await?;
     let exec_path = format!("/agent/v1/workspaces/{}/items/execute", ws.workspace_id);
     let exec_req = ExecuteWorkspaceItemRequest {
         epoch: ws.current_epoch,
@@ -9172,7 +9232,9 @@ async fn fallback_execute_acp_turn(
         .transport
         .post_json(nid, &exec_path, &exec_req, Some(Duration::from_secs(30)))
         .await
-        .map_err(|e| e.into_taskflow_error(&format!("agent execute RPC {ep}{exec_path} failed")))?;
+        .map_err(|e| {
+            e.into_taskflow_error(&format!("agent execute RPC node {nid} {exec_path} failed"))
+        })?;
     if resp.status().is_success() {
         let _ = lease
             .mark_item_dispatched_running(&ws.workspace_id, &updated_item.item_id, ws.current_epoch)
@@ -10256,7 +10318,7 @@ async fn post_sync_workspace_resources(
     let node_view = lease.get_node(node_id).await?;
     if node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status == NodeHealthStatus::Unreachable
-        || node_view.node.endpoint.trim().starts_with("sim://")
+        || taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
         || !s.transport.is_tunnel_connected(node_id).await
     {
         return Err(TaskFlowError::Conflict(format!(
@@ -10590,7 +10652,7 @@ async fn post_run_workspace_guards(
     let node_view = lease.get_node(node_id).await?;
     let ep = node_view.node.endpoint.trim();
     if ep.is_empty()
-        || ep.starts_with("sim://")
+        || taskflow_proto::is_sim_endpoint(ep)
         || node_view.node.admin_status == NodeAdminStatus::Offline
         || node_view.node.health_status != NodeHealthStatus::Healthy
         || !s.transport.is_tunnel_connected(node_id).await
@@ -10948,6 +11010,58 @@ mod tests {
                 && unreachable_msg.contains("health_status=UNREACHABLE"),
             "unreachable node reason: {unreachable_msg}"
         );
+
+        let mut sim_node = make_node(NodeAdminStatus::Online, NodeHealthStatus::Healthy);
+        sim_node.node.endpoint = "sim://node-1".into();
+        sim_node.tunnel_connected = false;
+        let sim_msg = format_chat_attachment_unavailable_reason(&hosted, Some(&sim_node));
+        assert!(
+            sim_msg.contains("simulated node (sim://)"),
+            "sim node reason: {sim_msg}"
+        );
+
+        let mut tun_offline = make_node(NodeAdminStatus::Online, NodeHealthStatus::Healthy);
+        tun_offline.node.endpoint = "tunnel://node-1".into();
+        tun_offline.tunnel_connected = false;
+        let tun_msg = format_chat_attachment_unavailable_reason(&hosted, Some(&tun_offline));
+        assert!(
+            tun_msg.contains("reverse tunnel is offline")
+                && tun_msg.contains("health_status=HEALTHY"),
+            "tunnel offline reason: {tun_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_admin_create_node_request_enforces_tunnel_or_sim_endpoints() {
+        use super::validate_admin_create_node_request;
+        use taskflow_proto::CreateNodeRequest;
+
+        let mk = |node_id: Option<&str>, endpoint: &str| CreateNodeRequest {
+            node_id: node_id.map(str::to_string),
+            name: "n".into(),
+            endpoint: endpoint.into(),
+            zone: "default".into(),
+            capability_tags: vec![],
+            max_slots: 2,
+            disk_total_mb: 1000,
+            disk_used_mb: 10,
+            host_info: None,
+        };
+
+        let mut bad_http = mk(Some("n1"), "http://127.0.0.1:8081");
+        assert!(validate_admin_create_node_request(&mut bad_http).is_err());
+
+        let mut mismatch = mk(Some("n1"), "tunnel://n2");
+        assert!(validate_admin_create_node_request(&mut mismatch).is_err());
+
+        let mut infer = mk(Some("   "), "  TUNNEL://node-02  ");
+        validate_admin_create_node_request(&mut infer).unwrap();
+        assert_eq!(infer.node_id.as_deref(), Some("node-02"));
+        assert_eq!(infer.endpoint, "tunnel://node-02");
+
+        let mut sim = mk(Some("sim-1"), " sim://sim-1 ");
+        validate_admin_create_node_request(&mut sim).unwrap();
+        assert_eq!(sim.endpoint, "sim://sim-1");
     }
 
     #[test]

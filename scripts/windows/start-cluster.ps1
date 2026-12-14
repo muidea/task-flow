@@ -106,7 +106,7 @@ for ($i = 0; $i -lt 80; $i++) {
     Start-Sleep -Milliseconds 250
 }
 if (-not $nodesReady) {
-    Write-Host 'ERROR: node-a and node-b did not reach ONLINE/HEALTHY within 20s.' -ForegroundColor Red
+    Write-Host 'ERROR: node-a and node-b did not reach ONLINE/HEALTHY with tunnel connected within 20s.' -ForegroundColor Red
     & (Join-Path $PSScriptRoot 'stop-cluster.ps1')
     exit 1
 }

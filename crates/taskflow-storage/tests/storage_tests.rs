@@ -16378,3 +16378,29 @@ async fn delayed_runtime_reports_cannot_revive_paused_item_and_proposals_enforce
         None
     );
 }
+
+#[tokio::test]
+async fn upsert_node_trims_node_id_name_and_endpoint() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let view = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("  sim-node-1  ".into()),
+            name: "  Sim Node One  ".into(),
+            endpoint: "  sim://sim-node-1  ".into(),
+            zone: "AZ-Test".into(),
+            capability_tags: vec!["Process".into()],
+            max_slots: 2,
+            disk_total_mb: 1000,
+            disk_used_mb: 10,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.node.node_id, "sim-node-1");
+    assert_eq!(view.node.name, "Sim Node One");
+    assert_eq!(view.node.endpoint, "sim://sim-node-1");
+    assert_eq!(
+        view.connection_mode,
+        taskflow_proto::NodeConnectionMode::Sim
+    );
+}

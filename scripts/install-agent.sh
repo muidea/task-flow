@@ -20,7 +20,6 @@ CLUSTER_TOKEN_EXPLICIT=0
 ZONE="default"
 MAX_SLOTS=""
 TAGS="Process,Git-Sync,linux"
-TAGS_EXPLICIT=0
 ENABLE_SYSTEMD=0
 START_NOW=0
 UNINSTALL=0
@@ -681,7 +680,7 @@ while [[ $# -gt 0 ]]; do
     --cluster-token) require_arg "$1" "$#"; CLUSTER_TOKEN="$2"; CLUSTER_TOKEN_EXPLICIT=1; shift 2 ;;
     --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
     --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
-    --tags) require_arg "$1" "$#"; TAGS="$2"; TAGS_EXPLICIT=1; shift 2 ;;
+    --tags) require_arg "$1" "$#"; TAGS="$2"; shift 2 ;;
     --systemd) ENABLE_SYSTEMD=1; shift ;;
     --start) START_NOW=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -1164,11 +1163,14 @@ PYEOF
         elif [[ "${rc}" -eq 2 ]]; then
           heartbeat_seen=1
         fi
-      elif grep -Fq "\"node_id\":\"${NODE_ID}\"" <<< "${nodes_json}"; then
-        heartbeat_seen=1
-        if grep -Fq '"tunnel_connected":true' <<< "${nodes_json}" || grep -Fq '"connection_mode":"TUNNEL"' <<< "${nodes_json}"; then
-          confirmed=1
-          break
+      else
+        node_rec="$(printf '%s' "${nodes_json}" | awk -v id="\"node_id\":\"${NODE_ID}\"" 'BEGIN{RS="\"node\":"} index($0, id){print; exit}')"
+        if [[ -n "${node_rec}" ]] && grep -Fq '"admin_status":"ONLINE"' <<< "${node_rec}" && grep -Fq '"health_status":"HEALTHY"' <<< "${node_rec}"; then
+          heartbeat_seen=1
+          if grep -Fq '"tunnel_connected":true' <<< "${node_rec}" || grep -Fq '"connection_mode":"TUNNEL"' <<< "${node_rec}"; then
+            confirmed=1
+            break
+          fi
         fi
       fi
     fi

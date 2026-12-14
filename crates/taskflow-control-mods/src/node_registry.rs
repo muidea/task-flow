@@ -343,8 +343,7 @@ impl SerialHandler for NodeRegistryHandler {
                         if view.node.admin_status == NodeAdminStatus::Offline
                             && !active_workspaces.is_empty()
                         {
-                            let ep = view.node.endpoint.trim_end_matches('/');
-                            let reachable = !ep.starts_with("sim://")
+                            let reachable = !taskflow_proto::is_sim_endpoint(&view.node.endpoint)
                                 && view.node.health_status != NodeHealthStatus::Unreachable
                                 && self.transport.is_tunnel_connected(&view.node.node_id).await;
                             let repo_handle = self.repo_handle.clone();

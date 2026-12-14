@@ -451,7 +451,7 @@ impl UpdateCoordinator {
             if active_job.is_some() {
                 can_upgrade = false;
                 block_reason = Some("升级正在执行中".to_string());
-            } else if n.endpoint.starts_with("sim://") {
+            } else if taskflow_proto::is_sim_endpoint(&n.endpoint) {
                 can_upgrade = false;
                 block_reason = Some("模拟节点不支持在线升级".to_string());
             } else if !transport.is_tunnel_connected(&n.node_id).await {
@@ -983,7 +983,7 @@ impl UpdateCoordinator {
                 view.node.health_status
             )));
         }
-        if view.node.endpoint.starts_with("sim://") {
+        if taskflow_proto::is_sim_endpoint(&view.node.endpoint) {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "node {node_id} uses simulated endpoint and cannot be online-updated"
             )));

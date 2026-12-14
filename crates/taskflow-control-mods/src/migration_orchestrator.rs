@@ -530,8 +530,8 @@ async fn run_migration_workflow(
                 lease.get_node(target_id).await,
                 lease.get_state(state_id).await,
             ) {
-                let ep = target_node.node.endpoint.trim_end_matches('/');
-                if !ep.starts_with("sim://") {
+                let ep = target_node.node.endpoint.trim();
+                if !taskflow_proto::is_sim_endpoint(ep) {
                     let (repo_url, _, tok) = resolve_git_access(
                         &lease,
                         &git_handle,
@@ -636,10 +636,9 @@ async fn run_migration_workflow(
         if !is_cold {
             if let Some(ref src_id) = order.source_node_id {
                 if let Ok(src_node) = lease.get_node(src_id).await {
-                    let ep = src_node.node.endpoint.trim_end_matches('/');
-                    let reachable = !ep.starts_with("sim://")
-                        && src_node.node.health_status != NodeHealthStatus::Unreachable
-                        && transport.is_tunnel_connected(src_id).await;
+                    let ep = src_node.node.endpoint.trim();
+                    let reachable = !taskflow_proto::is_sim_endpoint(ep)
+                        && src_node.node.health_status != NodeHealthStatus::Unreachable;
                     let has_runtime = !matches!(
                         prev_status,
                         WorkspaceStatus::Unbound
@@ -1227,8 +1226,8 @@ async fn activate_on_target(
         }
     };
 
-    let ep = target_node.node.endpoint.trim_end_matches('/');
-    if ep.starts_with("sim://") {
+    let ep = target_node.node.endpoint.trim().trim_end_matches('/');
+    if taskflow_proto::is_sim_endpoint(ep) {
         if let Some(ref sha) = ws_after.head_commit_sha {
             let _ = lease
                 .mark_workspace_node_synced(&ws_after.workspace_id, sha)
@@ -1745,8 +1744,9 @@ async fn send_source_gc(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let node = lease.get_node(src_id).await?;
-    let ep = node.node.endpoint.trim_end_matches('/');
-    if ep.starts_with("sim://") || node.node.health_status == NodeHealthStatus::Unreachable {
+    if taskflow_proto::is_sim_endpoint(&node.node.endpoint)
+        || node.node.health_status == NodeHealthStatus::Unreachable
+    {
         return Ok(());
     }
     let req = GcWorkspaceRequest {

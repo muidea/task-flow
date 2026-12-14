@@ -74,6 +74,18 @@ struct Cli {
     /// Windows Service name when running with --service
     #[arg(long, default_value = "TaskFlowAgent")]
     service_name: String,
+
+    /// Deprecated compatibility flag ignored in strict tunnel-only mode (retained for seamless in-place self-upgrade).
+    #[arg(long, hide = true)]
+    listen_addr: Option<String>,
+
+    /// Deprecated compatibility flag ignored in strict tunnel-only mode (retained for seamless in-place self-upgrade).
+    #[arg(long, hide = true)]
+    advertise_endpoint: Option<String>,
+
+    /// Deprecated compatibility flag ignored in strict tunnel-only mode (retained for seamless in-place self-upgrade).
+    #[arg(long, hide = true)]
+    connect_mode: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -94,6 +106,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(ref legacy) = cli.listen_addr {
+        tracing::warn!(
+            legacy_flag = "--listen-addr",
+            value = %legacy,
+            "deprecated CLI flag is ignored in tunnel-only mode; binding 127.0.0.1:0"
+        );
+    }
+    if let Some(ref legacy) = cli.advertise_endpoint {
+        tracing::warn!(
+            legacy_flag = "--advertise-endpoint",
+            value = %legacy,
+            "deprecated CLI flag is ignored in tunnel-only mode; using tunnel://<node_id>"
+        );
+    }
+    if let Some(ref legacy) = cli.connect_mode {
+        tracing::warn!(
+            legacy_flag = "--connect-mode",
+            value = %legacy,
+            "deprecated CLI flag is ignored in tunnel-only mode"
+        );
+    }
     let hosting_mode = detect_hosting_mode(Some(&cli.hosting_mode), cli.service);
     let service_name = if hosting_mode == HostingMode::WinService {
         Some(cli.service_name.clone())
@@ -116,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         auto_register: None,
         hosting_mode: Some(hosting_mode.as_str().to_string()),
         cluster_token: cli.cluster_token,
+        legacy_listen_addr: cli.listen_addr,
     }
     .with_env_fallback();
 
@@ -266,5 +300,44 @@ async fn wait_for_shutdown_signal(svc_stop: Option<Arc<Notify>>) {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_help_hides_deprecated_flags_while_accepting_upgrade_reexec_flags() {
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("--connect-mode"));
+        assert!(!help.contains("--listen-addr"));
+        assert!(!help.contains("--advertise-endpoint"));
+
+        let clean =
+            Cli::try_parse_from(["taskflow-agent", "--control-url", "http://127.0.0.1:8080"])
+                .expect("clean CLI flags must parse");
+        assert_eq!(clean.control_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(clean.listen_addr, None);
+
+        let compat = Cli::try_parse_from([
+            "taskflow-agent",
+            "--control-url",
+            "http://127.0.0.1:8080",
+            "--listen-addr",
+            "0.0.0.0:8081",
+            "--connect-mode",
+            "auto",
+            "--advertise-endpoint",
+            "http://10.0.0.1:8081",
+        ])
+        .expect("hidden legacy flags must parse for seamless in-place upgrades");
+        assert_eq!(compat.listen_addr.as_deref(), Some("0.0.0.0:8081"));
+        assert_eq!(compat.connect_mode.as_deref(), Some("auto"));
+        assert_eq!(
+            compat.advertise_endpoint.as_deref(),
+            Some("http://10.0.0.1:8081")
+        );
     }
 }

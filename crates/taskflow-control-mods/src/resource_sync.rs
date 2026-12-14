@@ -18,7 +18,7 @@ pub async fn sync_workspace_resources_to_node(
     node_endpoint: &str,
 ) -> TaskFlowResult<SyncWorkspaceResourcesResponse> {
     let ep = node_endpoint.trim_end_matches('/');
-    if ep.is_empty() || ep.starts_with("sim://") {
+    if ep.is_empty() || taskflow_proto::is_sim_endpoint(ep) {
         return Err(TaskFlowError::InvalidRequest(
             "cannot sync runtime resources to simulated or empty endpoint".into(),
         ));
@@ -128,7 +128,7 @@ pub async fn propagate_workspace_resource_updates(
         };
         let ep = node_view.node.endpoint.trim();
         let reachable = !ep.is_empty()
-            && !ep.starts_with("sim://")
+            && !taskflow_proto::is_sim_endpoint(ep)
             && node_view.node.admin_status != NodeAdminStatus::Offline
             && node_view.node.health_status != NodeHealthStatus::Unreachable
             && transport.is_tunnel_connected(node_id).await;

@@ -684,6 +684,10 @@ impl AgentTunnelHub {
             let notified = session_hold.close_notify.notified();
             tokio::pin!(notified);
             loop {
+                notified.as_mut().enable();
+                if session_hold.is_closed() {
+                    break;
+                }
                 tokio::select! {
                     _ = &mut notified => break,
                     msg = ctrl_rx.recv() => {

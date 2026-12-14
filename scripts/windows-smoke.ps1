@@ -130,6 +130,7 @@ workspace_root = "$workFwd/ws-$NodeId"
 enabled = true
 [modules.agent-rpc.config]
 listen_addr = "127.0.0.1:0"
+update_state_dir = "$workFwd/updates-$NodeId"
 control_url = "$ctrlUrl"
 node_id = "$NodeId"
 
@@ -207,7 +208,7 @@ grace_period_secs = 15
         }
         Start-Sleep -Milliseconds 250
     }
-    if (-not $nodesOk) { throw 'Nodes did not register ONLINE/HEALTHY on Windows' }
+    if (-not $nodesOk) { throw 'Nodes did not register ONLINE/HEALTHY with tunnel connected on Windows' }
     Write-Host '[PASS] Windows node-a & node-b registered ONLINE/HEALTHY'
 
     # 3. Create v2.0 Workspace -> WorkTask -> TaskItem -> dispatch to node-a, verify completion & Builtin Git epoch-1

@@ -183,18 +183,17 @@ impl Lifecycle for HeartbeatReporterModule {
                 "heartbeat-reporter requires non-empty node_id".into(),
             ));
         }
+        self.config.node_id = clean_node_id.clone();
         let expected_ep = taskflow_proto::tunnel_endpoint_for(&clean_node_id);
         let raw_ep = self.config.advertise_endpoint.trim();
-        if raw_ep.is_empty() {
-            self.config.advertise_endpoint = expected_ep;
-        } else if raw_ep != expected_ep {
+        if !raw_ep.is_empty() && raw_ep != expected_ep {
             tracing::warn!(
                 old_advertise_endpoint = %raw_ep,
                 coerced_advertise_endpoint = %expected_ep,
                 "non-tunnel [modules.heartbeat-reporter].advertise_endpoint ignored in tunnel-only mode; coercing to tunnel://<node_id>"
             );
-            self.config.advertise_endpoint = expected_ep;
         }
+        self.config.advertise_endpoint = expected_ep;
         self.git_handle = Some(git);
         Ok(())
     }

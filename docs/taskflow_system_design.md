@@ -74,11 +74,12 @@
 | 组件 ID（`ComponentId`） | 组件角色（`ComponentKind`） | DAG 依赖（`requires` / `optional`） | 执行策略（`ExecutionPolicy`）与失败策略 | 核心编排机制说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `storage` | `Module` | 无上游依赖 | `Concurrent { max_in_flight: 64 }` / `FailFast` | 在 `setup`/`start` 阶段初始化 `sqlx` 连接池并执行建表迁移；通过 `ServicePublisher` 注册共享 `Arc<TaskFlowRepo>` 租约 |
-| `node-registry` | `Module` | `requires: ["storage"]` | `Partitioned { shards: 16 }` / `Restart` | 按 `LaneKey(node_id)` 分片顺序处理节点心跳，避免同节点 `report_seq` 并发乱序；利用 `TaskScheduler` 每 5s 巡检超时节点并向 `EventHub` 广播 `node.health.changed` |
-| `state-ledger` | `Module` | `requires: ["storage"]` | **`Dynamic { max_lanes: 2048, idle_timeout: 300s }`** / `StopDependents` | **按 `LaneKey(task_id)` 动态单车道串行化同一任务的状态跃迁与权威状态提交**，不同任务全并行执行，无锁消除单任务并发提交竞态 |
-| `migration-orchestrator` | `Module` | `requires: ["storage", "node-registry", "state-ledger"]` | `Dynamic { max_lanes: 512, idle_timeout: 600s }` / `StopDependents` | 订阅 `Topic("migration.execute")`，通过 `ctx.tasks`（`TaskScheduler`）驱动四阶段跨节点迁移协程；在 `Quiesce`/`Drain` 阶段等待进行中的原子纪元切换落盘完毕 |
+| `agent-tunnel` | `Initiator` | 无上游依赖 | `Concurrent { max_in_flight: 128 }` / `FailFast` | 维护在线计算节点的出站 WebSocket 反向隧道会话注册表（`AgentTunnelHub`），承担 Control → Agent 全量 RPC、SSE 流代理与断链主动清理 |
+| `node-registry` | `Module` | `requires: ["storage", "agent-tunnel"]` | `Partitioned { shards: 16 }` / `Restart` | 按 `LaneKey(node_id)` 分片顺序处理节点心跳，利用 `TaskScheduler` 每 5s 巡检超时节点并向 `EventHub` 广播 `node.health.changed` |
+| `state-ledger` | `Module` | `requires: ["storage", "agent-tunnel"]` | **`Dynamic { max_lanes: 2048, idle_timeout: 300s }`** / `StopDependents` | **按 `LaneKey(task_id)` 动态单车道串行化同一任务的状态跃迁与权威状态提交**，不同任务全并行执行，无锁消除单任务并发提交竞态 |
+| `migration-orchestrator` | `Module` | `requires: ["storage", "node-registry", "state-ledger", "agent-tunnel"]` | `Dynamic { max_lanes: 512, idle_timeout: 600s }` / `StopDependents` | 订阅 `Topic("migration.execute")`，通过 `ctx.tasks`（`TaskScheduler`）驱动四阶段跨节点迁移协程；在 `Quiesce`/`Drain` 阶段等待进行中的原子纪元切换落盘完毕 |
 | `auto-scheduler` | `Module`（二期可选） | `optional: ["node-registry", "migration-orchestrator"]` | `Serial` | **一期在 `ApplicationBuilder` 显式装配列表中默认关闭**；二期启用后监听待调度与失联事件自动投递迁移工单 |
-| `control-http` | `Initiator` | `requires: ["node-registry", "state-ledger", "migration-orchestrator"]` | `Concurrent { max_in_flight: 256 }` / `FailFast` | 在 `activate_ingress` 启动 `axum` HTTP 服务；在 `begin_shutdown` 立即停止接收新写请求，配合 `DrainMetrics` 排空在途请求 |
+| `control-http` | `Initiator` | `requires: ["node-registry", "state-ledger", "migration-orchestrator", "agent-tunnel"]` | `Concurrent { max_in_flight: 256 }` / `FailFast` | 在 `activate_ingress` 启动 `axum` HTTP 服务；在 `begin_shutdown` 立即停止接收新写请求，配合 `DrainMetrics` 排空在途请求 |
 
 #### 2.3.2 执行节点代理进程（`taskflow-agent`）组件装配清单
 
