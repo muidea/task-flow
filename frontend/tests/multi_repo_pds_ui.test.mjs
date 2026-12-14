@@ -12,6 +12,7 @@ const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8'
 const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
 const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
 const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+const stylesCssRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/styles.css'), 'utf8');
 
 function createMultiRepoHarness(apiOverrides = {}) {
   const domById = new Map();
@@ -328,6 +329,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'cw-pds-storage-details',
     'cw-pds-tree-preview',
     'cw-pds-derived-preview',
+    'cw-pds-derived-tip',
     'cw-pds-validation-summary',
     'new-ws-node-select',
     'wc-git-popover',
@@ -1427,32 +1429,72 @@ test('openMigrateDialog includes PDS required disk and renders multi-repo dirty 
   assert.ok(treeCalls.some(c => c.wsId === 'WS-MIG-MULTI' && c.opts.scope === 'data'));
 });
 
-test('create-workspace wizard promotes PDS onto main canvas, widens modal, renders live tree/derived preview with secret redaction, and auto-expands nested path conflicts', async () => {
+test('create-workspace wizard keeps fixed modal frame across PDS toggles/layout switches, prevents preview overflow, redacts secrets, and auto-expands nested path conflicts', async () => {
   const { hooks, domById } = createMultiRepoHarness();
 
   const cwPdsCardIdx = indexHtmlRaw.indexOf('id="cw-pds-card"');
   const cwAdvBtnIdx = indexHtmlRaw.indexOf('id="cw-adv-btn"');
   const cwAdvBodyIdx = indexHtmlRaw.indexOf('id="cw-adv-body"');
+  const pdsStageIdx = indexHtmlRaw.indexOf('class="pds-mode-stage"');
+  const singlePanelIdx = indexHtmlRaw.indexOf('id="cw-pds-single-panel"');
+  const multiPanelIdx = indexHtmlRaw.indexOf('id="cw-pds-multi-panel"');
   assert.ok(cwPdsCardIdx > 0, 'index.html must contain #cw-pds-card');
   assert.ok(cwAdvBtnIdx > cwPdsCardIdx, '#cw-pds-card must be promoted before #cw-adv-btn (outside advanced options)');
   assert.ok(cwAdvBodyIdx > cwAdvBtnIdx);
+  assert.ok(pdsStageIdx > 0 && singlePanelIdx > pdsStageIdx && multiPanelIdx > singlePanelIdx);
+  assert.ok(indexHtmlRaw.includes('cw-modal-body'));
   assert.ok(indexHtmlRaw.includes('id="cw-pds-tree-preview"'));
   assert.ok(indexHtmlRaw.includes('id="cw-pds-derived-preview"'));
+  assert.ok(indexHtmlRaw.includes('id="cw-pds-derived-tip"'));
   assert.ok(indexHtmlRaw.includes('id="cw-pds-validation-summary"'));
 
+  const newWsFormTagMatch = /<form\b[^>]*\bid="new-workspace-form"[^>]*>/.exec(indexHtmlRaw);
+  assert.ok(newWsFormTagMatch, 'index.html must declare #new-workspace-form');
+  const newWsFormTag = newWsFormTagMatch[0];
+  assert.ok(newWsFormTag.includes('cw-modal-shell'));
+  assert.ok(newWsFormTag.includes('max-w-6xl'));
+  assert.equal(newWsFormTag.includes('max-w-3xl'), false);
+  assert.equal(newWsFormTag.includes('transition-[max-width]'), false);
+
+  assert.ok(stylesCssRaw.includes('.cw-modal-shell'));
+  assert.ok(stylesCssRaw.includes('height: min(88vh, 760px)'));
+  assert.ok(stylesCssRaw.includes('.cw-modal-body') && stylesCssRaw.includes('scrollbar-gutter: stable'));
+  assert.ok(stylesCssRaw.includes('.pds-mode-stage') && stylesCssRaw.includes('min-height:'));
+  const treeBoxCss = /\.pds-tree-box\s*\{[^}]*\}/.exec(stylesCssRaw)?.[0] || '';
+  assert.ok(treeBoxCss.includes('min-height:'));
+
   const form = domById.get('new-workspace-form');
-  form.className = 'max-w-3xl';
+  form.className = 'cw-modal-shell max-w-6xl w-full';
+  const initialClassName = form.className;
   const chk = domById.get('cw-pds-enabled');
   chk.checked = true;
   await chk.dispatchEvent({ type: 'change', target: chk });
 
-  assert.equal(form.classList.contains('max-w-6xl'), true);
+  assert.equal(form.className, initialClassName, 'enabling PDS must keep fixed modal width');
   assert.equal(form.classList.contains('max-w-3xl'), false);
   assert.equal(domById.get('cw-pds-status-pill').textContent, 'SINGLE_ROOT');
-  assert.ok(domById.get('cw-pds-tree-preview').innerHTML.includes('SINGLE_ROOT'));
+  const singleTreeLines = domById.get('cw-pds-tree-preview').innerHTML.split('\n');
+  assert.ok(singleTreeLines.length >= 2);
+  assert.equal(singleTreeLines[0].includes('SINGLE_ROOT'), false);
+  assert.ok(singleTreeLines[1].includes('# SINGLE_ROOT'));
+  const singleDerivedHtml = domById.get('cw-pds-derived-preview').innerHTML;
+  assert.ok(singleDerivedHtml.includes('(根目录)'));
+  assert.ok(singleDerivedHtml.includes('凭据：'));
+  assert.ok(domById.get('cw-pds-derived-tip').textContent.includes('单仓模式默认以根目录作为 PRIMARY 仓库'));
 
   assert.equal(hooks.setPdsLayoutMode('cw', 'MULTI_SUBDIR'), true);
+  assert.equal(form.className, initialClassName, 'switching to MULTI_SUBDIR must keep fixed modal width');
   assert.equal(domById.get('cw-pds-status-pill').textContent, 'MULTI_SUBDIR · 1 仓');
+  const multiTreeLines = domById.get('cw-pds-tree-preview').innerHTML.split('\n');
+  assert.ok(multiTreeLines.length >= 2);
+  assert.equal(multiTreeLines[0].includes('容器根'), false);
+  assert.ok(multiTreeLines[1].includes('# MULTI_SUBDIR 容器根'));
+  assert.ok(domById.get('cw-pds-derived-tip').textContent.includes('多仓仅需填 Git URL'));
+
+  assert.equal(hooks.setPdsLayoutMode('cw', 'SINGLE_ROOT'), true);
+  assert.equal(form.className, initialClassName, 'switching back to SINGLE_ROOT must keep fixed modal width');
+  assert.ok(domById.get('cw-pds-derived-tip').textContent.includes('单仓模式默认以根目录作为 PRIMARY 仓库'));
+  assert.equal(hooks.setPdsLayoutMode('cw', 'MULTI_SUBDIR'), true);
 
   // Verify raw token redaction in both derived manifest preview & row footer
   domById.get('cw-pds-cred').value = 'raw-secret-xyz-1234';
@@ -1491,11 +1533,11 @@ test('create-workspace wizard promotes PDS onto main canvas, widens modal, rende
   assert.equal(domById.get('cw-submit-btn').textContent, '创建工作区');
   assert.ok(domById.get('cw-pds-validation-summary').innerHTML.includes('✓'));
 
-  // Unchecking cw-pds-enabled collapses width back to max-w-3xl & re-enables submit
+  // Unchecking cw-pds-enabled keeps fixed width & resets status pill
   chk.checked = false;
   await chk.dispatchEvent({ type: 'change', target: chk });
-  assert.equal(form.classList.contains('max-w-3xl'), true);
-  assert.equal(form.classList.contains('max-w-6xl'), false);
+  assert.equal(form.className, initialClassName, 'disabling PDS must keep fixed modal width');
+  assert.equal(form.classList.contains('max-w-3xl'), false);
   assert.equal(domById.get('cw-pds-status-pill').textContent, '未启用');
 });
 

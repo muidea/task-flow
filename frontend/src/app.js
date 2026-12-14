@@ -1624,11 +1624,6 @@ function formatPdsCredSummaryText(info) {
 
 function renderCreatePdsPreview(valOverride = null) {
   const enabled = Boolean(document.getElementById('cw-pds-enabled')?.checked);
-  const formEl = document.getElementById('new-workspace-form');
-  if (formEl?.classList) {
-    formEl.classList.toggle('max-w-6xl', enabled);
-    formEl.classList.toggle('max-w-3xl', !enabled);
-  }
   const st = pdsFormState.cw || { layoutMode: 'SINGLE_ROOT', rows: [] };
   const isMulti = st.layoutMode === 'MULTI_SUBDIR';
 
@@ -1694,7 +1689,8 @@ function renderCreatePdsPreview(valOverride = null) {
 
   if (treeEl) {
     const lines = [
-      `<span class="pds-tree-dim">/&lt;data-root&gt;/.workdata/${esc(wsLabel)}/  (${isMulti ? '容器根 · 无顶层 .git' : 'SINGLE_ROOT · 直接为 .git 根'})</span>`,
+      `<span class="pds-tree-dim">/&lt;data-root&gt;/.workdata/${esc(wsLabel)}/</span>`,
+      `<span class="pds-tree-dim"># ${isMulti ? 'MULTI_SUBDIR 容器根（无顶层 .git）' : 'SINGLE_ROOT 根仓（直接为 .git）'}</span>`,
     ];
     if (!isMulti) {
       const singleBranch =
@@ -1702,7 +1698,7 @@ function renderCreatePdsPreview(valOverride = null) {
       const singlePolicy =
         document.getElementById('cw-pds-policy')?.value || 'AUTO_COMMIT_PUSH';
       lines.push(
-        `├── <span class="pds-tree-ok">.git/</span>  <span class="pds-tree-dim">(${esc(singleBranch)} · ${esc(singlePolicy)})</span>`
+        `├── <span class="pds-tree-ok">.git/</span> <span class="pds-tree-dim">(${esc(singleBranch)} · ${esc(singlePolicy)})</span>`
       );
       lines.push('├── <span class="pds-tree-dim">src/</span>');
       lines.push('└── <span class="pds-tree-dim">docs/</span>');
@@ -1743,10 +1739,10 @@ function renderCreatePdsPreview(valOverride = null) {
       const credInfo = formatPdsEffectiveCredInfo('', defaultCred);
       derivedEl.innerHTML = `
         <div class="pds-derived-row">
-          <span class="font-mono text-slate-800">.</span>
+          <span class="font-mono text-slate-800">. <span class="text-slate-400 font-sans text-[10px]">(根目录)</span></span>
           <span class="flex items-center gap-1.5 flex-wrap justify-end">
             <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${rolePillCls}">${esc(singleRole)}</span>
-            <span class="text-slate-600">${formatPdsCredSummaryHtml(credInfo)}</span>
+            <span class="text-slate-600">凭据：${formatPdsCredSummaryHtml(credInfo)}</span>
           </span>
         </div>
       `;
@@ -1778,6 +1774,13 @@ function renderCreatePdsPreview(valOverride = null) {
         })
         .join('');
     }
+  }
+
+  const tipEl = document.getElementById('cw-pds-derived-tip');
+  if (tipEl) {
+    tipEl.textContent = isMulti
+      ? '多仓仅需填 Git URL（或批量粘贴），目录名、角色与默认凭据继承均自动推导，按需展开「高级 ▾」。'
+      : '单仓模式默认以根目录作为 PRIMARY 仓库；若填默认共享凭据将自动应用并脱敏展示。';
   }
 
   if (summaryEl) {

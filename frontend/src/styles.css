@@ -981,6 +981,17 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   height: auto;
 }
 
+.cw-modal-shell {
+  width: 100%;
+  max-width: 1152px;
+  height: min(88vh, 760px);
+  max-height: 90vh;
+}
+
+.cw-modal-body {
+  scrollbar-gutter: stable;
+}
+
 .pds-seg {
   display: inline-flex;
   padding: 2px;
@@ -1029,7 +1040,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 
 .pds-wizard-split {
   display: grid;
-  grid-template-columns: minmax(0, 1.48fr) minmax(280px, 0.85fr);
+  grid-template-columns: minmax(0, 1.52fr) minmax(300px, 0.88fr);
   gap: 14px;
   align-items: start;
 }
@@ -1037,6 +1048,12 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 @media (max-width: 1024px) {
   .pds-wizard-split {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 1025px) {
+  .pds-mode-stage {
+    min-height: 172px;
   }
 }
 
@@ -1132,6 +1149,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   color: #e2e8f0;
   border-radius: 10px;
   padding: 10px 12px;
+  min-height: 116px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
   line-height: 1.6;
@@ -1144,6 +1162,10 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 .pds-tree-warn { color: #fcd34d; font-weight: 700; }
 .pds-tree-ro { color: #7dd3fc; font-weight: 700; }
 .pds-tree-err { color: #fda4af; font-weight: 700; text-decoration: underline; }
+
+.pds-derived-list {
+  min-height: 36px;
+}
 
 .pds-derived-row {
   display: flex;
