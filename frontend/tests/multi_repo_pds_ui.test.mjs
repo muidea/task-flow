@@ -125,6 +125,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
       value: '',
       checked: false,
       disabled: false,
+      scrollTop: 0,
       options: [],
       children: [],
       _parsed: [],
@@ -315,7 +316,9 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'pm-pds-repos-heading',
     'pm-pds-storage-details',
     'pm-submit-btn',
+    'create-workspace-modal',
     'new-workspace-form',
+    'cw-modal-body',
     'cw-defaults-strip',
     'cw-node-compat',
     'cw-work-dir',
@@ -1442,6 +1445,7 @@ test('create-workspace wizard keeps fixed modal frame across PDS toggles/layout 
   assert.ok(cwAdvBtnIdx > cwPdsCardIdx, '#cw-pds-card must be promoted before #cw-adv-btn (outside advanced options)');
   assert.ok(cwAdvBodyIdx > cwAdvBtnIdx);
   assert.ok(pdsStageIdx > 0 && singlePanelIdx > pdsStageIdx && multiPanelIdx > singlePanelIdx);
+  assert.ok(indexHtmlRaw.includes('id="cw-modal-body"'));
   assert.ok(indexHtmlRaw.includes('cw-modal-body'));
   assert.ok(indexHtmlRaw.includes('id="cw-pds-tree-preview"'));
   assert.ok(indexHtmlRaw.includes('id="cw-pds-derived-preview"'));
@@ -1456,10 +1460,19 @@ test('create-workspace wizard keeps fixed modal frame across PDS toggles/layout 
   assert.equal(newWsFormTag.includes('max-w-3xl'), false);
   assert.equal(newWsFormTag.includes('transition-[max-width]'), false);
 
-  assert.ok(stylesCssRaw.includes('.cw-modal-shell'));
-  assert.ok(stylesCssRaw.includes('height: min(88vh, 760px)'));
-  assert.ok(stylesCssRaw.includes('.cw-modal-body') && stylesCssRaw.includes('scrollbar-gutter: stable'));
-  assert.ok(stylesCssRaw.includes('.pds-mode-stage') && stylesCssRaw.includes('min-height:'));
+  const modalShellCss = /\.cw-modal-shell\s*\{[^}]*\}/.exec(stylesCssRaw)?.[0] || '';
+  assert.ok(modalShellCss.includes('height: min(88vh, 760px)'));
+  const modalBodyCss = /\.cw-modal-body\s*\{[^}]*\}/.exec(stylesCssRaw)?.[0] || '';
+  assert.ok(modalBodyCss.includes('scrollbar-gutter: stable'));
+  const wizardSplitMedia =
+    /@media\s*\(max-width:\s*1120px\)\s*\{\s*\.pds-wizard-split\s*\{[^}]*\}\s*\}/.exec(stylesCssRaw)?.[0] || '';
+  assert.ok(wizardSplitMedia.includes('grid-template-columns: minmax(0, 1fr)'));
+  const modeStageMedia =
+    /@media\s*\(min-width:\s*1121px\)\s*\{\s*\.pds-mode-stage\s*\{[^}]*\}\s*\}/.exec(stylesCssRaw)?.[0] || '';
+  assert.ok(modeStageMedia.includes('min-height: 184px'));
+  const compactGridMedia =
+    /@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.pds-repo-compact-grid\s*\{[^}]*\}/.exec(stylesCssRaw)?.[0] || '';
+  assert.ok(compactGridMedia.includes('grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)'));
   const treeBoxCss = /\.pds-tree-box\s*\{[^}]*\}/.exec(stylesCssRaw)?.[0] || '';
   assert.ok(treeBoxCss.includes('min-height:'));
 
@@ -1499,6 +1512,13 @@ test('create-workspace wizard keeps fixed modal frame across PDS toggles/layout 
   // Verify raw token redaction in both derived manifest preview & row footer
   domById.get('cw-pds-cred').value = 'raw-secret-xyz-1234';
   hooks.updatePdsRowField('cw', 0, 'git_repo_url', 'https://git.corp/platform/backend.git');
+  const multiRepoTreeHtml = domById.get('cw-pds-tree-preview').innerHTML;
+  assert.ok(multiRepoTreeHtml.includes('backend/'));
+  assert.equal(
+    multiRepoTreeHtml.includes('(.git · '),
+    false,
+    'MULTI_SUBDIR repo lines should omit redundant .git prefix'
+  );
   const derivedRawHtml = domById.get('cw-pds-derived-preview').innerHTML;
   assert.equal(derivedRawHtml.includes('raw-secret-xyz-1234'), false);
   assert.ok(derivedRawHtml.includes('已隐匿'));
@@ -1533,12 +1553,18 @@ test('create-workspace wizard keeps fixed modal frame across PDS toggles/layout 
   assert.equal(domById.get('cw-submit-btn').textContent, '创建工作区');
   assert.ok(domById.get('cw-pds-validation-summary').innerHTML.includes('✓'));
 
-  // Unchecking cw-pds-enabled keeps fixed width & resets status pill
+  // Unchecking cw-pds-enabled keeps fixed width, resets status pill & derived tip copy
   chk.checked = false;
   await chk.dispatchEvent({ type: 'change', target: chk });
   assert.equal(form.className, initialClassName, 'disabling PDS must keep fixed modal width');
   assert.equal(form.classList.contains('max-w-3xl'), false);
   assert.equal(domById.get('cw-pds-status-pill').textContent, '未启用');
+  assert.ok(domById.get('cw-pds-derived-tip').textContent.includes('单仓模式默认以根目录作为 PRIMARY 仓库'));
+
+  // Closing modal resets cw-modal-body scrollTop back to 0
+  domById.get('cw-modal-body').scrollTop = 240;
+  hooks.closeModal('create-workspace-modal');
+  assert.equal(domById.get('cw-modal-body').scrollTop, 0);
 });
 
 test('P0-1: evalNodeCompat matches backend node_satisfies_process_data_store across data_roots, writable, and tags; SINGLE_ROOT #mig-pds-summary renders', () => {

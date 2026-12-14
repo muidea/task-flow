@@ -1045,15 +1045,15 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   align-items: start;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1120px) {
   .pds-wizard-split {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (min-width: 1025px) {
+@media (min-width: 1121px) {
   .pds-mode-stage {
-    min-height: 172px;
+    min-height: 184px;
   }
 }
 
@@ -1064,7 +1064,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   align-items: end;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 720px) {
   .pds-repo-compact-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }

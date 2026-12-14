@@ -1671,11 +1671,15 @@ function renderCreatePdsPreview(valOverride = null) {
   const treeEl = document.getElementById('cw-pds-tree-preview');
   const derivedEl = document.getElementById('cw-pds-derived-preview');
   const summaryEl = document.getElementById('cw-pds-validation-summary');
+  const tipEl = document.getElementById('cw-pds-derived-tip');
   const defaultCred = (document.getElementById('cw-pds-cred')?.value || '').trim();
+  const singleTipText =
+    '单仓模式默认以根目录作为 PRIMARY 仓库；若填默认共享凭据将自动应用并脱敏展示。';
 
   if (!enabled) {
     if (treeEl) treeEl.innerHTML = '';
     if (derivedEl) derivedEl.innerHTML = '';
+    if (tipEl) tipEl.textContent = singleTipText;
     if (summaryEl) summaryEl.innerHTML = '';
     updateCreateDefaultsUI();
     return;
@@ -1720,7 +1724,7 @@ function renderCreatePdsPreview(valOverride = null) {
         const pol = r.sync_policy || 'AUTO_COMMIT_PUSH';
         const roTag = pol === 'READ_ONLY_PULL' ? ' [只读]' : '';
         lines.push(
-          `${branchPrefix}<span class="${cls}">${esc(mp)}/</span> <span class="pds-tree-dim">(.git · ${esc(br)} · ${esc(pol)}${roTag})</span>`
+          `${branchPrefix}<span class="${cls}">${esc(mp)}/</span> <span class="pds-tree-dim">(${esc(br)} · ${esc(pol)}${roTag})</span>`
         );
       });
     }
@@ -1776,11 +1780,10 @@ function renderCreatePdsPreview(valOverride = null) {
     }
   }
 
-  const tipEl = document.getElementById('cw-pds-derived-tip');
   if (tipEl) {
     tipEl.textContent = isMulti
       ? '多仓仅需填 Git URL（或批量粘贴），目录名、角色与默认凭据继承均自动推导，按需展开「高级 ▾」。'
-      : '单仓模式默认以根目录作为 PRIMARY 仓库；若填默认共享凭据将自动应用并脱敏展示。';
+      : singleTipText;
   }
 
   if (summaryEl) {
@@ -1801,6 +1804,8 @@ function renderCreatePdsPreview(valOverride = null) {
 }
 
 function resetCreatePdsModalUI() {
+  const bodyEl = document.getElementById('cw-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
   const pdsChk = document.getElementById('cw-pds-enabled');
   if (pdsChk) pdsChk.checked = false;
   document.getElementById('cw-pds-fields')?.classList.add('hidden');
