@@ -526,6 +526,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 /* TaskFlow v2.2 Shared Resources & Credentials */
 .res-kind-pill.active,
 .cred-kind-pill.active,
+.gov-cat-pill.active,
 .ws-res-code-tab.active,
 .wrb-tab.active {
   background-color: #ffffff;

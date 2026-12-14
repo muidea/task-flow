@@ -794,6 +794,75 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .unwrap();
     assert!(dup_res.duplicate);
 
+    // P2-3: promote-lesson with auto_sync=false emits PENDING_OFFLINE & sets pending_sync=true.
+    let toggled_on: GovernanceProfileMutationResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/toggle",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&ToggleGovernanceProfileRequest {
+            enabled: true,
+            change_note: "re-enable for no-sync check".into(),
+            auto_sync: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(toggled_on.profile.enabled);
+
+    let promote_no_sync: PromoteGovernanceLessonResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/governance/profiles/{}/promote-lesson",
+            created.profile_id
+        ))
+        .bearer_auth(adm)
+        .json(&PromoteGovernanceLessonRequest {
+            source_workspace_id: ws_follow.workspace_id.clone(),
+            source_task_id: None,
+            section: PromoteGovernanceLessonSection::CharterRules,
+            text_rule: Some("Promoted offline: record pending sync".into()),
+            guard_rule: None,
+            change_note: "no auto sync".into(),
+            dry_run: false,
+            auto_sync: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!promote_no_sync.dry_run);
+    assert!(
+        promote_no_sync
+            .synced_workspaces
+            .iter()
+            .any(|s| { s.workspace_id == ws_follow.workspace_id && s.status == "PENDING_OFFLINE" })
+    );
+    let pending_gov_view: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws_follow.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pending_gov_view.pending_sync);
+
     // 8. Unbind both workspaces -> DELETE succeeds with 204 No Content.
     for ws_id in [&ws_follow.workspace_id, &ws_pinned.workspace_id] {
         let _: PutWorkspaceGovernanceBindingsResponse = client
@@ -824,6 +893,81 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .await
         .unwrap();
     assert_eq!(del_ok.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // P2-2: deleting an unbound built-in profile returns 409 BUILTIN_PROFILE_PROTECTED.
+    let del_builtin = client
+        .delete(format!(
+            "{ctrl_url}/api/v1/governance/profiles/gov-frontend-web"
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_builtin.status(), reqwest::StatusCode::CONFLICT);
+    let del_builtin_json: Value = del_builtin.json().await.unwrap();
+    assert_eq!(
+        del_builtin_json["code"].as_str(),
+        Some("BUILTIN_PROFILE_PROTECTED")
+    );
+
+    // P0-1: fe-csp-inline-scan built-in command has zero backslashes, passes on repo & fails on synthetic inline handler.
+    let fe_detail: GovernanceProfileDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/governance/profiles/gov-frontend-web"
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let csp_rule = fe_detail
+        .profile
+        .spec
+        .guard_rules
+        .iter()
+        .find(|r| r.rule_id == "fe-csp-inline-scan")
+        .expect("gov-frontend-web must contain fe-csp-inline-scan");
+    assert!(csp_rule.command.contains("String.fromCharCode"));
+    assert!(!csp_rule.command.contains('\\'));
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let pass_out = tokio::process::Command::new("sh")
+        .args(["-c", &csp_rule.command])
+        .current_dir(repo_root)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "fe-csp-inline-scan should pass on clean repo, stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+
+    let bad_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(bad_dir.path().join("frontend/src")).unwrap();
+    std::fs::write(
+        bad_dir.path().join("frontend/index.html"),
+        "<button onclick=\"alert(1)\">bad</button>",
+    )
+    .unwrap();
+    let fail_out = tokio::process::Command::new("sh")
+        .args(["-c", &csp_rule.command])
+        .current_dir(bad_dir.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "fe-csp-inline-scan must fail on synthetic inline onclick attribute"
+    );
 
     shutdown_app(ctrl_h).await;
 }
@@ -1224,6 +1368,28 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(manual_run.guard_runs[0].rule_id, "sentinel-check");
     assert_eq!(manual_run.guard_runs[0].status, GuardRunStatus::Passed);
 
+    // P1-4: ws1 reports node_synced_governance_revision matching governance_policy_revision and pending_sync=false.
+    let gov1: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gov1.governance_policy_revision > 0);
+    assert_eq!(
+        gov1.node_synced_governance_revision,
+        gov1.governance_policy_revision
+    );
+    assert!(!gov1.pending_sync);
+
     // Harvest-audit on ws1 shows OK governance_guards after sentinel passes.
     let audit1: WorkspaceHarvestAuditReport = client
         .get(format!(
@@ -1436,6 +1602,110 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .find(|c| c.key == "governance_guards")
         .unwrap();
     assert_eq!(chk2.status, "WARN");
+
+    // P1-4: Switching ws2 to a passing guard rule and running manual run-guards clears WARN -> OK.
+    let passing_profile: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "passing-override-prof".into(),
+            name: "Passing Guard Override".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "Allows manual re-run to clear stale WARN".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy::default(),
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "override-pass".into(),
+                    name: "Passing Override".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "sh -c 'exit 0'".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: passing_profile.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 1,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manual_ws2: RunWorkspaceGuardsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/run-guards",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&RunWorkspaceGuardsApiRequest { rule_ids: vec![] })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manual_ws2.guard_runs.len(), 1);
+    assert_eq!(manual_ws2.guard_runs[0].status, GuardRunStatus::Passed);
+
+    let audit2_cleared: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chk2_cleared = audit2_cleared
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .unwrap();
+    assert_eq!(chk2_cleared.status, "OK");
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;

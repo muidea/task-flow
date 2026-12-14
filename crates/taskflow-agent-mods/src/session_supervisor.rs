@@ -581,9 +581,39 @@ pub struct HostedWorkspaceRuntime {
     pending_ephemeral_purge_commit: bool,
     checkpoint_commit_lock: Arc<Mutex<()>>,
     state_io_lock: Arc<Mutex<()>>,
+    runtime_fs_lock: Arc<Mutex<()>>,
     fenced: bool,
     committing_outcome_item_id: Arc<StdMutex<Option<String>>>,
     committing_outcome_notify: Arc<Notify>,
+}
+
+fn build_guard_secret_redactor(
+    base: &SecretRedactor,
+    scoped_git_token: Option<&str>,
+    pds: Option<&ProcessDataStoreConfig>,
+    cluster_token: Option<&str>,
+) -> SecretRedactor {
+    let mut redactor = base
+        .with_extra_secret(scoped_git_token, "[REDACTED:scoped_git_token]")
+        .with_extra_secret(cluster_token, "[REDACTED:cluster_token]");
+    if let Some(cfg) = pds {
+        if let Some(tok) = cfg.credential_ref.as_deref().map(str::trim)
+            && !tok.is_empty()
+            && !tok.starts_with("cred:")
+        {
+            redactor = redactor.with_extra_secret(Some(tok), "[REDACTED:pds_cred]");
+        }
+        for repo in &cfg.repos {
+            if let Some(tok) = repo.credential_ref.as_deref().map(str::trim)
+                && !tok.is_empty()
+                && !tok.starts_with("cred:")
+            {
+                let ph = format!("[REDACTED:repo_{}]", repo.repo_id);
+                redactor = redactor.with_extra_secret(Some(tok), &ph);
+            }
+        }
+    }
+    redactor
 }
 
 struct IdleDataArchiveGuard {
@@ -1336,7 +1366,9 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_RUN_GUARDS => {
                 let msg = message.payload::<WorkspaceRunGuardsMsg>()?;
-                let res = handle_run_workspace_guards(&self.workspaces, &git_lease, &msg.0).await;
+                let res =
+                    handle_run_workspace_guards(&self.workspaces, &git_lease, &self.config, &msg.0)
+                        .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
@@ -1576,6 +1608,7 @@ async fn activate_workspace_session(
         pending_ephemeral_purge_commit: false,
         checkpoint_commit_lock: Arc::new(Mutex::new(())),
         state_io_lock: Arc::new(Mutex::new(())),
+        runtime_fs_lock: Arc::new(Mutex::new(())),
         fenced: false,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
@@ -1801,7 +1834,7 @@ async fn handle_sync_workspace_resources(
             ))
         })?;
 
-    let (ws_dir, tmp_dir, orch_tok_for_redact) = {
+    let (ws_dir, tmp_dir, orch_tok_for_redact, fs_lock) = {
         let g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -1813,11 +1846,15 @@ async fn handle_sync_workspace_resources(
             g.workspace_dir.clone(),
             g.tmp_dir.clone(),
             g.orchestrator_token.clone(),
+            g.runtime_fs_lock.clone(),
         )
     };
 
-    wipe_legacy_workspace_runtime_resources(&ws_dir);
-    let mat = materialize_runtime_resources(&tmp_dir, &req.payload)?;
+    let mat = {
+        let _fs_guard = fs_lock.lock().await;
+        wipe_legacy_workspace_runtime_resources(&ws_dir);
+        materialize_runtime_resources(&tmp_dir, &req.payload)?
+    };
     let eff_redactor = Arc::new(
         mat.redactor
             .with_orchestrator_token(orch_tok_for_redact.as_deref()),
@@ -1860,7 +1897,12 @@ async fn handle_sync_workspace_resources(
     for sess in stale_sessions {
         sess.client.terminate().await;
     }
-    if gov_policy_to_rematerialize.is_some() {
+    if gov_policy_to_rematerialize
+        .as_ref()
+        .is_some_and(|p| !p.materializations.is_empty())
+        && !tmp_dir.join("runtime/profiles").exists()
+    {
+        let _fs_guard = fs_lock.lock().await;
         let _ = materialize_governance_profiles(&tmp_dir, gov_policy_to_rematerialize.as_ref());
     }
 
@@ -2374,6 +2416,7 @@ async fn handle_sync_workspace_metadata(
         epoch,
         instance_token,
         goal_changed,
+        force_reanchor_applied,
         can_idle_checkpoint,
         pruned_delivery_count,
         gov_sync_target,
@@ -2416,22 +2459,26 @@ async fn handle_sync_workspace_metadata(
                 || v.charter_notes != g.context_manifest.charter_notes
                 || v.pinned_t2_notes != g.context_manifest.pinned_t2_notes
         });
-        let gov_rev_advanced = req.governance_policy_revision > g.governance_policy_revision;
-        let gov_policy_changed = if req.clear_governance_policy {
-            g.effective_governance_policy.is_some()
-        } else if let Some(ref next_gov) = req.effective_governance_policy {
-            g.effective_governance_policy
-                .as_ref()
-                .is_none_or(|cur| cur.compiled_hash != next_gov.compiled_hash)
-        } else {
-            false
-        };
+        let has_gov_payload = req.clear_governance_policy
+            || req.effective_governance_policy.is_some()
+            || req.governance_policy_revision > 0;
+        let gov_update_allowed =
+            has_gov_payload && req.governance_policy_revision >= g.governance_policy_revision;
+        let gov_rev_advanced =
+            gov_update_allowed && req.governance_policy_revision > g.governance_policy_revision;
+        let gov_policy_changed = gov_update_allowed
+            && if req.clear_governance_policy {
+                g.effective_governance_policy.is_some()
+            } else if let Some(ref next_gov) = req.effective_governance_policy {
+                g.effective_governance_policy
+                    .as_ref()
+                    .is_none_or(|cur| cur.compiled_hash != next_gov.compiled_hash)
+            } else {
+                false
+            };
         let governance_changed = gov_rev_advanced || gov_policy_changed;
-        let any_field_changed = name_changed
-            || goal_field_changed
-            || retention_changed
-            || manifest_changed
-            || governance_changed;
+        let meta_fields_changed =
+            name_changed || goal_field_changed || retention_changed || manifest_changed;
         let force_ops_requested = req.force_reanchor
             || req.rebuild_t2_memory
             || !req.prune_recent_delivery_keys.is_empty();
@@ -2442,24 +2489,14 @@ async fn handle_sync_workspace_metadata(
                 req.workspace_id, req.metadata_version
             )));
         }
-        if req.metadata_version > 0
-            && !governance_changed
-            && (req.metadata_version < g.metadata_version
-                || (req.metadata_version == g.metadata_version
-                    && !any_field_changed
-                    && !force_ops_requested))
-        {
-            return Ok(SyncWorkspaceMetadataResponse {
-                workspace_id: req.workspace_id.clone(),
-                synced: true,
-                goal_changed: false,
-                checkpoint_triggered: false,
-                reanchor_scheduled: false,
-                pruned_delivery_count: 0,
-                synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            });
-        }
-        if req.metadata_version == 0 && !any_field_changed && !force_ops_requested {
+        let meta_update_allowed =
+            req.metadata_version == 0 || req.metadata_version >= g.metadata_version;
+        let meta_is_noop = !meta_update_allowed
+            || (req.metadata_version == g.metadata_version
+                && !meta_fields_changed
+                && !force_ops_requested)
+            || (req.metadata_version == 0 && !meta_fields_changed && !force_ops_requested);
+        if !governance_changed && meta_is_noop {
             return Ok(SyncWorkspaceMetadataResponse {
                 workspace_id: req.workspace_id.clone(),
                 synced: true,
@@ -2471,33 +2508,39 @@ async fn handle_sync_workspace_metadata(
             });
         }
 
-        let changed_goal = goal_field_changed || tier0_changed || gov_policy_changed;
-        if let Some(ref name) = req.name {
-            g.name = name.clone();
+        let changed_goal =
+            (meta_update_allowed && (goal_field_changed || tier0_changed)) || gov_policy_changed;
+        let force_reanchor_applied = meta_update_allowed && req.force_reanchor;
+        if meta_update_allowed {
+            if let Some(ref name) = req.name {
+                g.name = name.clone();
+            }
+            if let Some(ref goal) = req.common_goal {
+                g.common_goal = goal.clone();
+            }
+            if let Some(ref pol) = req.retention_policy {
+                g.retention_policy = pol.clone();
+            }
+            if let Some(ref manifest) = req.context_manifest {
+                g.context_manifest = manifest.clone();
+            }
+            if req.metadata_version > g.metadata_version {
+                g.metadata_version = req.metadata_version;
+            } else if req.metadata_version == 0 && (meta_fields_changed || force_ops_requested) {
+                g.metadata_version = g.metadata_version.saturating_add(1);
+            }
         }
-        if let Some(ref goal) = req.common_goal {
-            g.common_goal = goal.clone();
+        if gov_update_allowed {
+            if req.governance_policy_revision > g.governance_policy_revision {
+                g.governance_policy_revision = req.governance_policy_revision;
+            }
+            if req.clear_governance_policy {
+                g.effective_governance_policy = None;
+            } else if let Some(ref next_gov) = req.effective_governance_policy {
+                g.effective_governance_policy = Some(next_gov.clone());
+            }
         }
-        if let Some(ref pol) = req.retention_policy {
-            g.retention_policy = pol.clone();
-        }
-        if let Some(ref manifest) = req.context_manifest {
-            g.context_manifest = manifest.clone();
-        }
-        if req.governance_policy_revision > g.governance_policy_revision {
-            g.governance_policy_revision = req.governance_policy_revision;
-        }
-        if req.clear_governance_policy {
-            g.effective_governance_policy = None;
-        } else if let Some(ref next_gov) = req.effective_governance_policy {
-            g.effective_governance_policy = Some(next_gov.clone());
-        }
-        if req.metadata_version > g.metadata_version {
-            g.metadata_version = req.metadata_version;
-        } else if req.metadata_version == 0 {
-            g.metadata_version = g.metadata_version.saturating_add(1);
-        }
-        if changed_goal || req.force_reanchor {
+        if changed_goal || force_reanchor_applied {
             g.session_anchor_cursors.clear();
             g.pending_goal_anchor_refresh = true;
             g.reanchor_generation = g.reanchor_generation.wrapping_add(1);
@@ -2513,7 +2556,9 @@ async fn handle_sync_workspace_metadata(
                 obj.insert("recent_deliveries".to_string(), rd.clone());
             }
         }
-        let pruned_count = if !req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory {
+        let pruned_count = if meta_update_allowed
+            && (!req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory)
+        {
             prune_and_rebuild_recent_deliveries(
                 &mut g.shared_facts_pending,
                 &req.prune_recent_delivery_keys,
@@ -2522,32 +2567,40 @@ async fn handle_sync_workspace_metadata(
         } else {
             0
         };
-        let context_json_changed = goal_field_changed || retention_changed || pruned_count > 0;
+        let context_json_changed =
+            (meta_update_allowed && (goal_field_changed || retention_changed)) || pruned_count > 0;
         let can_ckpt = context_json_changed
             && !g.quiescing
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
             && !g.is_busy_for_new_execution()
             && !g.git_repo_url.trim().is_empty();
-        let gov_sync =
-            governance_changed.then(|| (g.tmp_dir.clone(), g.effective_governance_policy.clone()));
+        let gov_sync = governance_changed.then(|| {
+            (
+                g.tmp_dir.clone(),
+                g.runtime_fs_lock.clone(),
+                g.effective_governance_policy.clone(),
+            )
+        });
         (
             g.epoch,
             g.instance_token.clone(),
             changed_goal,
+            force_reanchor_applied,
             can_ckpt,
             pruned_count,
             gov_sync,
         )
     };
 
-    if let Some((gov_tmp_dir, gov_policy_opt)) = gov_sync_target
-        && let Err(err) = materialize_governance_profiles(&gov_tmp_dir, gov_policy_opt.as_ref())
-    {
-        tracing::warn!(
-            workspace_id = %req.workspace_id,
-            error = %err,
-            "failed materializing governance profiles on metadata sync"
-        );
+    if let Some((gov_tmp_dir, gov_fs_lock, gov_policy_opt)) = gov_sync_target {
+        let _fs_guard = gov_fs_lock.lock().await;
+        if let Err(err) = materialize_governance_profiles(&gov_tmp_dir, gov_policy_opt.as_ref()) {
+            tracing::warn!(
+                workspace_id = %req.workspace_id,
+                error = %err,
+                "failed materializing governance profiles on metadata sync"
+            );
+        }
     }
 
     // Never bare-write `.taskflow/context.json`; persist runtime state only and rely on
@@ -2587,7 +2640,7 @@ async fn handle_sync_workspace_metadata(
         synced: true,
         goal_changed,
         checkpoint_triggered,
-        reanchor_scheduled: goal_changed || req.force_reanchor,
+        reanchor_scheduled: goal_changed || force_reanchor_applied,
         pruned_delivery_count,
         synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     })
@@ -2596,6 +2649,7 @@ async fn handle_sync_workspace_metadata(
 async fn handle_run_workspace_guards(
     workspaces: &WorkspaceMap,
     git_lease: &GitWorkspaceService,
+    config: &SessionSupervisorConfig,
     req: &RunWorkspaceGuardsRequest,
 ) -> TaskFlowResult<RunWorkspaceGuardsResponse> {
     let rt = {
@@ -2610,21 +2664,49 @@ async fn handle_run_workspace_guards(
 
     let (ws_dir, data_dir, pds, policy_opt, policy_rev, redactor) = {
         let g = rt.lock().await;
+        if g.fenced || g.quiescing || g.status == WorkspaceStatus::Paused {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {} is fenced, quiescing, or paused",
+                req.workspace_id
+            )));
+        }
+        if (req.epoch > 0 && i64::try_from(req.epoch).ok() != Some(g.epoch))
+            || (!req.instance_token.trim().is_empty() && req.instance_token != g.instance_token)
+        {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} epoch/token fenced on run-guards",
+                req.workspace_id
+            )));
+        }
         let policy = req
             .effective_governance_policy
             .clone()
             .or_else(|| g.effective_governance_policy.clone());
+        if let Some(ref p) = policy
+            && p.workspace_id != req.workspace_id
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "effective_governance_policy workspace mismatch (expected {}, got {})",
+                req.workspace_id, p.workspace_id
+            )));
+        }
         let rev = policy
             .as_ref()
             .map(|p| p.policy_revision)
             .unwrap_or(g.governance_policy_revision);
+        let redactor = build_guard_secret_redactor(
+            &g.ring.lock().unwrap().redactor(),
+            g.scoped_git_token.as_deref(),
+            g.process_data_store.as_ref(),
+            Some(config.cluster_token.as_str()),
+        );
         (
             g.workspace_dir.clone(),
             g.active_data_dir.clone(),
             g.process_data_store.clone(),
             policy,
             rev,
-            g.ring.lock().unwrap().redactor(),
+            redactor,
         )
     };
 
@@ -2640,7 +2722,7 @@ async fn handle_run_workspace_guards(
 
     let started = std::time::Instant::now();
     let empty_heads = HashMap::new();
-    let (ws_changed, data_changed) = git_lease
+    let (ws_changed, data_changed, changed_files_err) = match git_lease
         .list_changed_files_for_guards(
             &ws_dir,
             data_dir.as_deref(),
@@ -2649,7 +2731,18 @@ async fn handle_run_workspace_guards(
             None,
             &empty_heads,
         )
-        .await;
+        .await
+    {
+        Ok((ws_c, data_c)) => (ws_c, data_c, None),
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %req.workspace_id,
+                error = %err,
+                "failed listing changed files for manual run-guards; running manual guards anyway"
+            );
+            (Vec::new(), Vec::new(), Some(err.to_string()))
+        }
+    };
 
     let mut changed_set = std::collections::BTreeSet::new();
     for p in &ws_changed {
@@ -2672,9 +2765,11 @@ async fn handle_run_workspace_guards(
         process_data_store: pds.as_ref(),
         ws_changed_files: &ws_changed,
         data_changed_files: &data_changed,
+        changed_files_error: changed_files_err.as_deref(),
         secret_redactor: &redactor,
         filter_rule_ids: filter_ids,
         manual_run: true,
+        cancel_rx: None,
     })
     .await;
 
@@ -3174,6 +3269,50 @@ async fn spawn_item_into_runtime(
     env.insert("TMP".into(), tmp_str);
     let hook_env = env.clone();
 
+    let pre_pty_ws_sha = if guard.workspace_dir.exists() {
+        Some(
+            git_lease
+                .read_head_sha(&guard.workspace_dir)
+                .await
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+    let mut pre_pty_data_head: Option<String> = None;
+    let mut pre_pty_repo_heads: HashMap<String, String> = HashMap::new();
+    if let (Some(ddir), Some(cfg)) = (
+        guard.active_data_dir.as_ref(),
+        guard.process_data_store.as_ref().filter(|c| c.enabled),
+    ) {
+        match cfg.layout_mode {
+            taskflow_proto::DataStoreLayoutMode::SingleRoot => {
+                if cfg.sync_policy != DataRepoSyncPolicy::ReadOnlyPull && ddir.exists() {
+                    pre_pty_data_head =
+                        Some(git_lease.read_head_sha(ddir).await.unwrap_or_default());
+                }
+            }
+            taskflow_proto::DataStoreLayoutMode::MultiSubdir => {
+                for (idx, repo) in cfg.effective_repos().iter().enumerate() {
+                    if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                        continue;
+                    }
+                    if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                        ddir,
+                        &repo.effective_mount_path(),
+                        &format!("pre_pty.repos[{idx}]"),
+                    ) && sub_dir.exists()
+                    {
+                        pre_pty_repo_heads.insert(
+                            repo.repo_id.clone(),
+                            git_lease.read_head_sha(&sub_dir).await.unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let (ipc_server, ipc_rx) = if item.driver_mode == ExecutionDriverMode::StructuredIpc {
         let (srv, rx) = IpcSidecarServer::bind().await?;
         env.insert("TASKFLOW_IPC_ADDR".into(), srv.addr.clone());
@@ -3509,14 +3648,26 @@ async fn spawn_item_into_runtime(
         );
 
         let git_handle_for_pty = git_handle.clone();
-        let (ws_dir_pty_snap, data_dir_pty_snap, pds_pty_snap, gov_pty_snap, redactor_pty_snap) = {
+        let (
+            ws_dir_pty_snap,
+            data_dir_pty_snap,
+            pds_pty_snap,
+            gov_pty_snap,
+            redactor_pty_snap,
+        ) = {
             let g = rt_clone.lock().await;
+            let redactor = build_guard_secret_redactor(
+                &g.ring.lock().unwrap().redactor(),
+                g.scoped_git_token.as_deref(),
+                g.process_data_store.as_ref(),
+                Some(config.cluster_token.as_str()),
+            );
             (
                 g.workspace_dir.clone(),
                 g.active_data_dir.clone(),
                 g.process_data_store.clone(),
                 g.effective_governance_policy.clone(),
-                g.ring.lock().unwrap().redactor(),
+                redactor,
             )
         };
         if ok_exit
@@ -3524,17 +3675,34 @@ async fn spawn_item_into_runtime(
             && gov_pol.guard_rules.iter().any(|r| r.auto_run)
             && let Ok(git_lease_pty) = git_handle_for_pty.acquire()
         {
-            let empty_heads = HashMap::new();
-            let (ws_changed, data_changed) = git_lease_pty
+            let (ws_changed, data_changed, changed_files_err) = match git_lease_pty
                 .list_changed_files_for_guards(
                     &ws_dir_pty_snap,
                     data_dir_pty_snap.as_deref(),
                     pds_pty_snap.as_ref(),
-                    None,
-                    None,
-                    &empty_heads,
+                    pre_pty_ws_sha.as_deref(),
+                    pre_pty_data_head.as_deref(),
+                    &pre_pty_repo_heads,
                 )
-                .await;
+                .await
+            {
+                Ok((ws_c, data_c)) => (ws_c, data_c, None),
+                Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
+            };
+            let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
+            let cancel_bridge_app = app_cancel.clone();
+            let guard_cancel_bridge = tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancel_bridge_app.cancelled() => {
+                        let _ = guard_cancel_tx.send(true);
+                    }
+                    res = stop_rx => {
+                        if res.is_ok() {
+                            let _ = guard_cancel_tx.send(true);
+                        }
+                    }
+                }
+            });
             let pty_guard_runs = run_governance_guards(GuardExecutionContext {
                 policy: gov_pol,
                 workspace_dir: &ws_dir_pty_snap,
@@ -3542,11 +3710,14 @@ async fn spawn_item_into_runtime(
                 process_data_store: pds_pty_snap.as_ref(),
                 ws_changed_files: &ws_changed,
                 data_changed_files: &data_changed,
+                changed_files_error: changed_files_err.as_deref(),
                 secret_redactor: &redactor_pty_snap,
                 filter_rule_ids: None,
                 manual_run: false,
+                cancel_rx: Some(guard_cancel_rx),
             })
             .await;
+            guard_cancel_bridge.abort();
             if !pty_guard_runs.is_empty() {
                 let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
                 if let Some(obj) = doc.as_object_mut() {
@@ -4542,6 +4713,7 @@ async fn quiesce_workspace_inner_impl(
         patch_path,
         ws_dir_for_ckpt,
         tmp_dir_for_quiesce,
+        runtime_fs_lock_for_quiesce,
         acp_sessions_to_close,
         ckpt_lock,
     ) = {
@@ -4639,6 +4811,7 @@ async fn quiesce_workspace_inner_impl(
             patch_path,
             g.workspace_dir.clone(),
             g.tmp_dir.clone(),
+            g.runtime_fs_lock.clone(),
             acp_sessions_to_close,
             g.checkpoint_commit_lock.clone(),
         )
@@ -4654,6 +4827,7 @@ async fn quiesce_workspace_inner_impl(
         sess.client.terminate().await;
     }
     if !keep_workspace_active {
+        let _fs_guard = runtime_fs_lock_for_quiesce.lock().await;
         wipe_legacy_workspace_runtime_resources(&ws_dir_for_ckpt);
         wipe_runtime_resources(&tmp_dir_for_quiesce);
     }
@@ -5195,7 +5369,7 @@ async fn fence_kill_workspace(
 ) {
     let candidate = workspaces.read().await.get(workspace_id).cloned();
     if let Some(rt) = candidate {
-        let (io_lock, ws_dir, tmp_dir) = {
+        let (io_lock, fs_lock, ws_dir, tmp_dir) = {
             let mut g = rt.lock().await;
             if let Some(exp) = expected_epoch {
                 if g.epoch > exp {
@@ -5207,13 +5381,15 @@ async fn fence_kill_workspace(
                 gl.remove_workspace_redactor(workspace_id, Some(g.epoch));
             }
             let io_lock = g.state_io_lock.clone();
+            let fs_lock = g.runtime_fs_lock.clone();
             let ws_dir = g.workspace_dir.clone();
             let tmp_dir = g.tmp_dir.clone();
             workspaces.write().await.remove(workspace_id);
             stop_active_run(&mut g, StopReason::Fenced).await;
-            (io_lock, ws_dir, tmp_dir)
+            (io_lock, fs_lock, ws_dir, tmp_dir)
         };
         let _io_guard = io_lock.lock().await;
+        let _fs_guard = fs_lock.lock().await;
         wipe_legacy_workspace_runtime_resources(&ws_dir);
         wipe_runtime_resources(&tmp_dir);
         remove_runtime_state_file(&ws_dir).await;
@@ -5314,39 +5490,57 @@ async fn handle_workspace_action(
                 .ok_or_else(|| {
                     TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted"))
                 })?;
-            let mut g = rt.lock().await;
-            if g.epoch != req.epoch || g.instance_token != req.instance_token {
-                return Err(TaskFlowError::EpochFenced(format!(
-                    "workspace {workspace_id} epoch/token mismatch"
-                )));
-            }
-            if let Some(av) = req.action_version {
-                if av < g.last_action_version {
-                    return Ok(AgentWorkspaceActionResponse {
+            let (resp, tmp_dir, fs_lock, gov_policy_opt) = {
+                let mut g = rt.lock().await;
+                if g.epoch != req.epoch || g.instance_token != req.instance_token {
+                    return Err(TaskFlowError::EpochFenced(format!(
+                        "workspace {workspace_id} epoch/token mismatch"
+                    )));
+                }
+                if let Some(av) = req.action_version {
+                    if av < g.last_action_version {
+                        return Ok(AgentWorkspaceActionResponse {
+                            workspace_id: workspace_id.to_string(),
+                            status: g.status,
+                            commit_sha: g.local_head_sha.clone(),
+                            context_digest_sha256: None,
+                        });
+                    }
+                    g.last_action_version = av;
+                }
+                if let Some(ref tok) = req.scoped_git_token {
+                    g.scoped_git_token = Some(tok.clone());
+                }
+                g.quiescing = false;
+                g.status = if g.has_active_execution() {
+                    WorkspaceStatus::Active
+                } else {
+                    WorkspaceStatus::Idle
+                };
+                let _ = g.next_runtime_seq();
+                (
+                    AgentWorkspaceActionResponse {
                         workspace_id: workspace_id.to_string(),
                         status: g.status,
                         commit_sha: g.local_head_sha.clone(),
                         context_digest_sha256: None,
-                    });
-                }
-                g.last_action_version = av;
-            }
-            if let Some(ref tok) = req.scoped_git_token {
-                g.scoped_git_token = Some(tok.clone());
-            }
-            g.quiescing = false;
-            g.status = if g.has_active_execution() {
-                WorkspaceStatus::Active
-            } else {
-                WorkspaceStatus::Idle
+                    },
+                    g.tmp_dir.clone(),
+                    g.runtime_fs_lock.clone(),
+                    g.effective_governance_policy.clone(),
+                )
             };
-            let _ = g.next_runtime_seq();
-            Ok(AgentWorkspaceActionResponse {
-                workspace_id: workspace_id.to_string(),
-                status: g.status,
-                commit_sha: g.local_head_sha.clone(),
-                context_digest_sha256: None,
-            })
+            if let Some(ref policy) = gov_policy_opt {
+                let _fs_guard = fs_lock.lock().await;
+                if let Err(err) = materialize_governance_profiles(&tmp_dir, Some(policy)) {
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        error = %err,
+                        "failed rematerializing governance profiles on Start/Resume"
+                    );
+                }
+            }
+            Ok(resp)
         }
     }
 }
@@ -6428,6 +6622,7 @@ async fn recover_workspace_after_restart(
         last_ipc_outcome: None,
         checkpoint_commit_lock: Arc::new(Mutex::new(())),
         state_io_lock: Arc::new(Mutex::new(())),
+        runtime_fs_lock: Arc::new(Mutex::new(())),
         fenced: false,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
@@ -11776,48 +11971,109 @@ async fn launch_acp_turn(
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
             let acp_guard_runs: Vec<GuardRunEvidence> = if turn_res.is_ok()
-                && !session_key.starts_with("draft-")
+                && !taskflow_proto::is_ephemeral_subsession_key(&session_key)
             {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
+                    let redactor = build_guard_secret_redactor(
+                        &g.ring.lock().unwrap().redactor(),
+                        g.scoped_git_token.as_deref(),
+                        g.process_data_store.as_ref(),
+                        Some(config.cluster_token.as_str()),
+                    );
                     (
                         g.workspace_dir.clone(),
                         g.active_data_dir.clone(),
                         g.process_data_store.clone(),
                         g.effective_governance_policy.clone(),
-                        g.ring.lock().unwrap().redactor(),
+                        redactor,
                     )
                 };
                 if let Some(ref gov_pol) = gov_snap
                     && gov_pol.guard_rules.iter().any(|r| r.auto_run)
                     && let Ok(git_lease_acp) = git_handle.acquire()
                 {
-                    let pre_repo_heads_map: HashMap<String, String> = pre_turn_repo_heads_snap
+                    let mut pre_repo_heads_map: HashMap<String, String> = pre_turn_repo_heads_snap
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    let (ws_changed, data_changed) = git_lease_acp
+                    if let (Some(ddir), Some(cfg)) =
+                        (data_snap.as_ref(), pds_snap.as_ref().filter(|c| c.enabled))
+                        && cfg.layout_mode == taskflow_proto::DataStoreLayoutMode::MultiSubdir
+                    {
+                        for (idx, repo) in cfg.effective_repos().iter().enumerate() {
+                            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                                || pre_repo_heads_map.contains_key(&repo.repo_id)
+                            {
+                                continue;
+                            }
+                            if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                                ddir,
+                                &repo.effective_mount_path(),
+                                &format!("post_acp.repos[{idx}]"),
+                            ) && sub_dir.exists()
+                            {
+                                pre_repo_heads_map.insert(repo.repo_id.clone(), String::new());
+                            }
+                        }
+                    }
+                    let eff_ws_pre = ws_snap
+                        .exists()
+                        .then_some(pre_turn_ws_sha_snap.as_deref().unwrap_or(""));
+                    let eff_data_pre = data_snap
+                        .as_ref()
+                        .filter(|d| d.exists())
+                        .map(|_| pre_turn_data_head_sha_snap.as_deref().unwrap_or(""));
+                    let (ws_changed, data_changed, changed_files_err) = match git_lease_acp
                         .list_changed_files_for_guards(
                             &ws_snap,
                             data_snap.as_deref(),
                             pds_snap.as_ref(),
-                            pre_turn_ws_sha_snap.as_deref(),
-                            pre_turn_data_head_sha_snap.as_deref(),
+                            eff_ws_pre,
+                            eff_data_pre,
                             &pre_repo_heads_map,
                         )
-                        .await;
-                    run_governance_guards(GuardExecutionContext {
+                        .await
+                    {
+                        Ok((ws_c, data_c)) => (ws_c, data_c, None),
+                        Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
+                    };
+                    let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
+                    let cancel_bridge_app = app_cancel.clone();
+                    let guard_cancel_bridge = tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel_bridge_app.cancelled() => {
+                                let _ = guard_cancel_tx.send(true);
+                            }
+                            maybe_reason = async {
+                                if stop_rx_open {
+                                    stop_rx.recv().await
+                                } else {
+                                    std::future::pending::<Option<StopReason>>().await
+                                }
+                            } => {
+                                if maybe_reason.is_some() {
+                                    let _ = guard_cancel_tx.send(true);
+                                }
+                            }
+                        }
+                    });
+                    let runs = run_governance_guards(GuardExecutionContext {
                         policy: gov_pol,
                         workspace_dir: &ws_snap,
                         data_dir: data_snap.as_deref(),
                         process_data_store: pds_snap.as_ref(),
                         ws_changed_files: &ws_changed,
                         data_changed_files: &data_changed,
+                        changed_files_error: changed_files_err.as_deref(),
                         secret_redactor: &redactor_snap,
                         filter_rule_ids: None,
                         manual_run: false,
+                        cancel_rx: Some(guard_cancel_rx),
                     })
-                    .await
+                    .await;
+                    guard_cancel_bridge.abort();
+                    runs
                 } else {
                     Vec::new()
                 }
@@ -11978,9 +12234,7 @@ async fn launch_acp_turn(
                                 "response_preview": harvest.summary,
                                 "turn_harvest": harvest,
                             });
-                            if !acp_guard_runs.is_empty()
-                                && let Some(obj) = outcome.as_object_mut()
-                            {
+                            if let Some(obj) = outcome.as_object_mut() {
                                 obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
                             }
                             if let Some(ref tid) = active_turn_id
@@ -14870,6 +15124,7 @@ while True:
             pending_ephemeral_purge_commit: false,
             checkpoint_commit_lock: Arc::new(Mutex::new(())),
             state_io_lock: Arc::new(Mutex::new(())),
+            runtime_fs_lock: Arc::new(Mutex::new(())),
             fenced: false,
             committing_outcome_item_id: Arc::new(StdMutex::new(None)),
             committing_outcome_notify: Arc::new(Notify::new()),
@@ -20786,5 +21041,155 @@ while True:
         assert_eq!(filtered, vec!["[P1] Real blocker if present".to_string()]);
         let kept = taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items, false);
         assert_eq!(kept.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn governance_metadata_rev_decoupling_and_run_guards_fencing_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("ws-gov-unit");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (rt, workspaces) =
+            make_test_runtime("WS-GOV-UNIT", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let git_lease =
+            GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig::default());
+        let http = reqwest::Client::new();
+        let cfg = super::SessionSupervisorConfig::default();
+
+        // Seed metadata_version=3 and governance_policy_revision=2.
+        let gov_rev2 = taskflow_proto::EffectiveGovernancePolicy {
+            workspace_id: "WS-GOV-UNIT".into(),
+            policy_revision: 2,
+            compiled_hash: "hash-rev-2".into(),
+            t0_compiled_anchor: "[T0 Policy v2]".into(),
+            ..Default::default()
+        };
+        let gov_rev3 = taskflow_proto::EffectiveGovernancePolicy {
+            workspace_id: "WS-GOV-UNIT".into(),
+            policy_revision: 3,
+            compiled_hash: "hash-rev-3".into(),
+            t0_compiled_anchor: "[T0 Policy v3]".into(),
+            ..Default::default()
+        };
+        {
+            let mut g = rt.lock().await;
+            g.metadata_version = 3;
+            g.common_goal = "Modern Goal v3".into();
+            g.governance_policy_revision = 2;
+            g.effective_governance_policy = Some(gov_rev2.clone());
+        }
+
+        // P1-11 Case 1: Higher governance_policy_revision (3 > 2) with stale metadata_version (1 < 3)
+        // advances governance WITHOUT regressing common_goal or metadata_version.
+        let resp_gov_only = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-GOV-UNIT".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                common_goal: Some("Stale Goal v1".into()),
+                metadata_version: 1,
+                governance_policy_revision: 3,
+                effective_governance_policy: Some(gov_rev3.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp_gov_only.goal_changed);
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.metadata_version, 3);
+            assert_eq!(g.common_goal, "Modern Goal v3");
+            assert_eq!(g.governance_policy_revision, 3);
+            assert_eq!(
+                g.effective_governance_policy
+                    .as_ref()
+                    .map(|p| p.compiled_hash.as_str()),
+                Some("hash-rev-3")
+            );
+        }
+
+        // P1-11 Case 2: Higher metadata_version (4 > 3) with stale governance_policy_revision (2 < 3)
+        // updates metadata WITHOUT overwriting or clearing newer rev.3 governance policy.
+        let resp_meta_only = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-GOV-UNIT".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                common_goal: Some("Modern Goal v4".into()),
+                metadata_version: 4,
+                governance_policy_revision: 2,
+                clear_governance_policy: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp_meta_only.goal_changed);
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.metadata_version, 4);
+            assert_eq!(g.common_goal, "Modern Goal v4");
+            assert_eq!(g.governance_policy_revision, 3);
+            assert!(g.effective_governance_policy.is_some());
+        }
+
+        // P1-12: handle_run_workspace_guards rejects wrong epoch, wrong workspace_id, and Paused state.
+        let err_ep = super::handle_run_workspace_guards(
+            &workspaces,
+            &git_lease,
+            &cfg,
+            &taskflow_proto::RunWorkspaceGuardsRequest {
+                workspace_id: "WS-GOV-UNIT".into(),
+                epoch: 99,
+                instance_token: "tok-unit-1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_ep, TaskFlowError::EpochFenced(_)));
+
+        let err_ws_mismatch = super::handle_run_workspace_guards(
+            &workspaces,
+            &git_lease,
+            &cfg,
+            &taskflow_proto::RunWorkspaceGuardsRequest {
+                workspace_id: "WS-GOV-UNIT".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                effective_governance_policy: Some(taskflow_proto::EffectiveGovernancePolicy {
+                    workspace_id: "WS-OTHER".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_ws_mismatch, TaskFlowError::InvalidRequest(_)));
+
+        rt.lock().await.status = WorkspaceStatus::Paused;
+        let err_paused = super::handle_run_workspace_guards(
+            &workspaces,
+            &git_lease,
+            &cfg,
+            &taskflow_proto::RunWorkspaceGuardsRequest {
+                workspace_id: "WS-GOV-UNIT".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_paused, TaskFlowError::Conflict(_)));
     }
 }

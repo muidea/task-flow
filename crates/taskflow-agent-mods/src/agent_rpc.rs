@@ -1643,7 +1643,7 @@ async fn post_run_workspace_guards(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceRunGuardsMsg(req),
             MessageOptions {
-                lane_key: Some(format!("ws:{ws_id}")),
+                lane_key: Some(format!("guards:{ws_id}")),
                 ..Default::default()
             },
         )

@@ -3051,6 +3051,27 @@ fn is_human_confirmation_open_item(item: &str) -> bool {
     has_review_or_input && has_human_actor
 }
 
+fn severity_counts_blocked(
+    counts: Option<&taskflow_proto::ReviewSeverityCounts>,
+    review_policy: Option<&GovernanceReviewPolicy>,
+) -> bool {
+    let Some(c) = counts else {
+        return false;
+    };
+    let (block_p0, block_p1) = match review_policy {
+        Some(rp) => (
+            rp.blocking_severities
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("P0")),
+            rp.blocking_severities
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("P1")),
+        ),
+        None => (true, true),
+    };
+    (block_p0 && c.p0 > 0) || (block_p1 && c.p1 > 0)
+}
+
 /// Deterministic fallback completeness check used when `LLM_API` is unavailable or disabled.
 /// Conservative by design so normal completed executions pass without triggering loops, while
 /// flagging structured `TurnHarvestRecord` `PARTIAL`/`BLOCKED`/actionable `open_items` or explicit gaps.
@@ -3090,9 +3111,8 @@ pub fn run_rules_execution_review_with_evidence(
         })
         .collect();
 
-    let p2_as_info = evidence
-        .and_then(|e| e.effective_review_policy.as_ref())
-        .is_some_and(|p| p.p2_as_info);
+    let effective_review_policy = evidence.and_then(|e| e.effective_review_policy.as_ref());
+    let p2_as_info = effective_review_policy.is_some_and(|p| p.p2_as_info);
 
     let mut human_confirmation_items: Vec<String> = Vec::new();
     let mut skip_prose_gap_signals = false;
@@ -3114,7 +3134,8 @@ pub fn run_rules_execution_review_with_evidence(
                 "BLOCKED" | "NEEDS_FIX"
             )
         });
-        let severity_blocked = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+        let severity_blocked =
+            severity_counts_blocked(th.severity_counts.as_ref(), effective_review_policy);
 
         let mut all_open: Vec<String> = Vec::new();
         for s in &th.open_items {
@@ -3298,6 +3319,43 @@ fn build_bounded_review_user_prompt(
     let effective_harvest = evidence
         .and_then(|e| e.turn_harvest.as_ref())
         .or(completed_item.turn_harvest.as_ref());
+    let effective_review_policy = evidence.and_then(|e| e.effective_review_policy.as_ref());
+    let p2_as_info = effective_review_policy.is_some_and(|p| p.p2_as_info);
+    let effective_guards: &[GuardRunEvidence] = evidence
+        .filter(|e| !e.guard_runs.is_empty())
+        .map(|e| e.guard_runs.as_slice())
+        .unwrap_or(completed_item.guard_runs.as_slice());
+    let guard_runs_val: Vec<Value> = effective_guards
+        .iter()
+        .take(12)
+        .map(|g| {
+            json!({
+                "rule_id": g.rule_id,
+                "enforcement": g.enforcement.as_str(),
+                "status": g.status.as_str(),
+                "exit_code": g.exit_code,
+                "duration_ms": g.duration_ms,
+                "matched_files": g.matched_files.iter().take(6).collect::<Vec<_>>(),
+                "tail": if g.status.is_failure() {
+                    Some(clip_head_tail_chars(&g.output_tail_redacted, 400).0)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    let compact_guards_val: Vec<Value> = effective_guards
+        .iter()
+        .take(12)
+        .map(|g| {
+            json!({
+                "rule_id": g.rule_id,
+                "enforcement": g.enforcement.as_str(),
+                "status": g.status.as_str(),
+                "exit_code": g.exit_code,
+            })
+        })
+        .collect();
 
     for (raw_lim, org_lim, out_lim, t0_lim, diff_lim) in [
         (2600usize, 1200usize, 2200usize, 1500usize, 1500usize),
@@ -3349,9 +3407,19 @@ fn build_bounded_review_user_prompt(
         };
         let harvest_val = effective_harvest.map(|th| {
             let (sum_c, _) = clip_head_tail_chars(&th.summary, out_lim.min(800));
+            let filtered_open = filter_p2_info_open_items(
+                th.open_items
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                p2_as_info,
+            );
             json!({
                 "scope": th.scope.as_deref().map(|s| clip_head_tail_chars(s, 80).0),
                 "goal_alignment": th.goal_alignment.as_deref().map(|s| clip_head_tail_chars(s, 80).0),
+                "review_verdict": th.review_verdict.as_deref().map(|s| clip_head_tail_chars(s, 40).0),
+                "severity_counts": th.severity_counts,
                 "summary": sum_c,
                 "deliverables": {
                     "workspace_docs": th.deliverables.workspace_docs.iter().take(8).map(|s| clip_head_tail_chars(s, 200).0).collect::<Vec<_>>(),
@@ -3360,33 +3428,10 @@ fn build_bounded_review_user_prompt(
                     "release_tag": th.deliverables.release_tag.as_deref().map(|s| clip_head_tail_chars(s, 120).0),
                 },
                 "verification": th.verification.iter().take(8).map(|s| clip_head_tail_chars(s, 240).0).collect::<Vec<_>>(),
-                "open_items": th.open_items.iter().take(8).map(|s| clip_head_tail_chars(s, 240).0).collect::<Vec<_>>(),
+                "open_items": filtered_open.into_iter().take(8).map(|s| clip_head_tail_chars(&s, 240).0).collect::<Vec<_>>(),
                 "source_kind": clip_head_tail_chars(&th.source_kind, 80).0,
             })
         });
-        let effective_guards: &[GuardRunEvidence] = evidence
-            .filter(|e| !e.guard_runs.is_empty())
-            .map(|e| e.guard_runs.as_slice())
-            .unwrap_or(completed_item.guard_runs.as_slice());
-        let guard_runs_val: Vec<Value> = effective_guards
-            .iter()
-            .take(12)
-            .map(|g| {
-                json!({
-                    "rule_id": g.rule_id,
-                    "enforcement": g.enforcement.as_str(),
-                    "status": g.status.as_str(),
-                    "exit_code": g.exit_code,
-                    "duration_ms": g.duration_ms,
-                    "matched_files": g.matched_files.iter().take(6).collect::<Vec<_>>(),
-                    "tail": if g.status.is_failure() {
-                        Some(clip_head_tail_chars(&g.output_tail_redacted, 400).0)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
         let payload = json!({
             "tier0_goal_and_charter": {
                 "common_goal": common_goal,
@@ -3452,9 +3497,19 @@ fn build_bounded_review_user_prompt(
             })
             .collect();
         let min_harvest = effective_harvest.map(|th| {
+            let filtered_open = filter_p2_info_open_items(
+                th.open_items
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                p2_as_info,
+            );
             json!({
                 "scope": th.scope.as_deref().map(|s| clip_head_tail_bytes(s, 48)),
                 "goal_alignment": th.goal_alignment.as_deref().map(|s| clip_head_tail_bytes(s, 32)),
+                "review_verdict": th.review_verdict.as_deref().map(|s| clip_head_tail_bytes(s, 24)),
+                "severity_counts": th.severity_counts,
                 "summary": clip_head_tail_bytes(&th.summary, h_sum_b),
                 "deliverables": {
                     "workspace_docs": th.deliverables.workspace_docs.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
@@ -3463,7 +3518,7 @@ fn build_bounded_review_user_prompt(
                     "release_tag": th.deliverables.release_tag.as_deref().map(|s| clip_head_tail_bytes(s, 64)),
                 },
                 "verification": th.verification.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
-                "open_items": th.open_items.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
+                "open_items": filtered_open.into_iter().take(h_vec_n).map(|s| clip_head_tail_bytes(&s, h_vec_b)).collect::<Vec<_>>(),
                 "source_kind": clip_head_tail_bytes(&th.source_kind, 48),
             })
         });
@@ -3503,6 +3558,8 @@ fn build_bounded_review_user_prompt(
             "action_items": min_actions,
             "followup_round": draft.followup_count,
             "turn_harvest": min_harvest,
+            "guard_runs": compact_guards_val,
+            "effective_review_policy": evidence.and_then(|e| e.effective_review_policy.as_ref()),
             "execution_outcome_summary": clip_head_tail_bytes(&outcome_text, out_b),
         })
         .to_string();
@@ -3515,6 +3572,8 @@ fn build_bounded_review_user_prompt(
         "draft_id": clip_head_tail_bytes(&draft.draft_id, 64),
         "title": draft.title.as_deref().map(|s| clip_head_tail_bytes(s, 96)),
         "followup_round": draft.followup_count,
+        "guard_runs": compact_guards_val,
+        "effective_review_policy": evidence.and_then(|e| e.effective_review_policy.as_ref()),
         "execution_outcome_summary": clip_head_tail_bytes(&outcome_text, 256),
     })
     .to_string()
@@ -3578,9 +3637,10 @@ fn parse_llm_execution_review_with_evidence(
                 "BLOCKED" | "NEEDS_FIX"
             )
         });
-    let severity_blocked = effective_harvest
-        .and_then(|th| th.severity_counts)
-        .is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+    let severity_blocked = severity_counts_blocked(
+        effective_harvest.and_then(|th| th.severity_counts.as_ref()),
+        review_policy,
+    );
     let mut harvest_open_items: Vec<String> = Vec::new();
     if let Some(th) = effective_harvest {
         for s in &th.open_items {
@@ -3608,7 +3668,17 @@ fn parse_llm_execution_review_with_evidence(
         || verdict_blocked
         || severity_blocked
         || !actionable_open_items.is_empty();
-    let final_passed = passed && !hard_veto;
+    let mut p2_only_ignored = false;
+    if !passed && !hard_veto && p2_as_info {
+        let filtered_llm = filter_p2_info_open_items(missing_points.clone(), true);
+        if filtered_llm.is_empty() && !missing_points.is_empty() {
+            missing_points.clear();
+            p2_only_ignored = true;
+        } else {
+            missing_points = filtered_llm;
+        }
+    }
+    let final_passed = (passed || p2_only_ignored) && !hard_veto;
 
     if hard_veto {
         let llm_points = if passed {
@@ -5900,5 +5970,97 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("冲突或歧义") && !s.contains("未命中研发工作区"))
         );
+    }
+
+    #[test]
+    fn auto_review_honors_blocking_severities_and_filters_p2_everywhere() {
+        let mut draft = mk_draft("Fix edge case");
+        draft.status = DraftStatus::Dispatched;
+        let harvest = taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-POL".into()),
+            goal_alignment: Some("PASS".into()),
+            summary: "Done fixing edge case cleanly".into(),
+            review_verdict: Some("LGTM".into()),
+            severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+                p0: 0,
+                p1: 2,
+                p2: 1,
+            }),
+            open_items: vec!["[P2] consider helper".into(), "[INFO] minor doc".into()],
+            source_kind: "STRUCTURED_BLOCK".into(),
+            ..Default::default()
+        };
+        let item = TaskItem {
+            item_id: "ITM-POL".into(),
+            task_id: "TSK-POL".into(),
+            workspace_id: "WS-POL".into(),
+            step_index: 1,
+            name: "pol".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(
+                json!({ "ok": true, "response_preview": "Done fixing edge case cleanly" }),
+            ),
+            turn_harvest: Some(harvest.clone()),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+            guard_runs: vec![],
+        };
+        let p0_only_policy = GovernanceReviewPolicy {
+            blocking_severities: vec!["P0".into()],
+            p2_as_info: true,
+            allow_lgtm: true,
+            max_fix_rounds: 1,
+            recheck_scope_freeze: true,
+        };
+        let ev = AutoReviewEvidence {
+            turn_harvest: Some(harvest.clone()),
+            effective_review_policy: Some(p0_only_policy.clone()),
+            ..Default::default()
+        };
+        assert!(run_rules_execution_review_with_evidence(&draft, &item, Some(&ev)).passed);
+
+        let prompt_str = build_bounded_review_user_prompt(&draft, &item, Some(&ev));
+        let prompt_val: Value = serde_json::from_str(&prompt_str).unwrap();
+        assert_eq!(
+            prompt_val["turn_harvest"]["review_verdict"].as_str(),
+            Some("LGTM")
+        );
+        assert_eq!(
+            prompt_val["turn_harvest"]["severity_counts"]["p1"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            prompt_val["turn_harvest"]["open_items"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(0)
+        );
+
+        let llm_p2_only = json!({
+            "passed": false,
+            "missing_points": ["[P2] minor style suggestion"],
+            "summary": "Only P2 suggestion",
+        });
+        let parsed = parse_llm_execution_review_with_evidence(
+            &llm_p2_only,
+            Some(&harvest),
+            &[],
+            Some(&p0_only_policy),
+        )
+        .unwrap();
+        assert!(parsed.passed);
+        assert!(parsed.missing_points.is_empty());
     }
 }

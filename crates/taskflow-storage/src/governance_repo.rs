@@ -1,4 +1,4 @@
-use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
+use crate::repo::{TaskFlowRepo, db_err, now_utc_str, parse_utc};
 use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::{HashMap, HashSet};
 use taskflow_proto::{
@@ -13,7 +13,8 @@ use taskflow_proto::{
     PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult,
     ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGovernanceResponse,
-    compile_effective_governance_policy_pure, validate_extra_charter_rules,
+    compile_effective_governance_policy_pure, normalize_governance_profile_spec,
+    validate_extra_charter_rules, validate_governance_profile_name,
     validate_governance_profile_spec, validate_governance_slug,
 };
 use uuid::Uuid;
@@ -143,6 +144,7 @@ struct WorkspaceBindingJoinRow {
 pub enum DeleteGovernanceProfileOutcome {
     Deleted,
     NotFound,
+    BuiltinProtected,
     InUse(Vec<GovernanceBoundWorkspaceSummary>),
 }
 
@@ -164,7 +166,8 @@ struct BuiltinSeed {
 fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
     let csp_scan_cmd = concat!(
         "node -e \"const fs=require('fs');",
-        "const re=new RegExp('\\\\bon[a-z]+\\\\s*=','i');",
+        "const ws='[ '+String.fromCharCode(9,10,13)+']';",
+        "const re=new RegExp('<[a-z][^>]*'+ws+'+on[a-z]+'+ws+'*=','i');",
         "for(const p of ['frontend/index.html','frontend/src/app.js','frontend/src/drafts.js','frontend/src/api.js']){",
         "if(fs.existsSync(p)&&re.test(fs.readFileSync(p,'utf8'))){",
         "console.error('INLINE_HANDLER',p);process.exit(1);}}\""
@@ -331,15 +334,74 @@ impl TaskFlowRepo {
             validate_governance_slug(seed.slug).map_err(TaskFlowError::Internal)?;
             validate_governance_profile_spec(&seed.spec).map_err(TaskFlowError::Internal)?;
 
-            let exists: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
+            let exists: Option<(i64, String)> = sqlx::query_as(
+                "SELECT revision, spec_json FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
             )
             .bind(seed.profile_id)
             .bind(seed.slug)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
-            if exists.is_some() {
+            if let Some((_existing_rev, existing_spec_json)) = exists {
+                if seed.profile_id == "gov-frontend-web"
+                    && let Some(clean_rule) = seed
+                        .spec
+                        .guard_rules
+                        .iter()
+                        .find(|r| r.rule_id == "fe-csp-inline-scan")
+                    && let Ok(mut cur_spec) =
+                        serde_json::from_str::<GovernanceProfileSpec>(&existing_spec_json)
+                {
+                    let mut changed = false;
+                    for rule in &mut cur_spec.guard_rules {
+                        if rule.rule_id == "fe-csp-inline-scan"
+                            && rule.command.contains("\\\\bon[a-z]+\\\\s*=")
+                        {
+                            rule.command = clean_rule.command.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed && let Ok(next_json) = serde_json::to_string(&cur_spec) {
+                        sqlx::query(
+                            "UPDATE governance_profiles SET spec_json = ?, updated_at = ? WHERE profile_id = ?",
+                        )
+                        .bind(&next_json)
+                        .bind(&now)
+                        .bind(seed.profile_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                    }
+                    if let Ok(Some((rev1_raw,))) = sqlx::query_as::<_, (String,)>(
+                        "SELECT spec_json FROM governance_profile_revisions WHERE profile_id = ? AND revision = 1",
+                    )
+                    .bind(seed.profile_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                        && let Ok(mut rev1_spec) =
+                            serde_json::from_str::<GovernanceProfileSpec>(&rev1_raw)
+                    {
+                        let mut rev1_changed = false;
+                        for rule in &mut rev1_spec.guard_rules {
+                            if rule.rule_id == "fe-csp-inline-scan"
+                                && rule.command.contains("\\\\bon[a-z]+\\\\s*=")
+                            {
+                                rule.command = clean_rule.command.clone();
+                                rev1_changed = true;
+                            }
+                        }
+                        if rev1_changed && let Ok(rev1_next) = serde_json::to_string(&rev1_spec) {
+                            sqlx::query(
+                                "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = ? AND revision = 1",
+                            )
+                            .bind(&rev1_next)
+                            .bind(seed.profile_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -565,15 +627,13 @@ impl TaskFlowRepo {
         &self,
         req: CreateGovernanceProfileRequest,
     ) -> TaskFlowResult<GovernanceProfile> {
+        validate_governance_slug(&req.slug).map_err(TaskFlowError::InvalidRequest)?;
         let slug = req.slug.trim().to_string();
-        validate_governance_slug(&slug).map_err(TaskFlowError::InvalidRequest)?;
+        validate_governance_profile_name(&req.name).map_err(TaskFlowError::InvalidRequest)?;
         let name = req.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > 80 {
-            return Err(TaskFlowError::InvalidRequest(
-                "governance profile name must be 1..=80 characters".to_string(),
-            ));
-        }
-        validate_governance_profile_spec(&req.spec).map_err(TaskFlowError::InvalidRequest)?;
+        let mut spec = req.spec;
+        validate_governance_profile_spec(&spec).map_err(TaskFlowError::InvalidRequest)?;
+        normalize_governance_profile_spec(&mut spec);
 
         let profile_id = format!("gov-{slug}");
         let owner_group = if req.owner_group.trim().is_empty() {
@@ -589,7 +649,7 @@ impl TaskFlowRepo {
             .collect();
         let tags_json = serde_json::to_string(&tags)
             .map_err(|e| TaskFlowError::Internal(format!("serialize tags: {e}")))?;
-        let spec_json = serde_json::to_string(&req.spec)
+        let spec_json = serde_json::to_string(&spec)
             .map_err(|e| TaskFlowError::Internal(format!("serialize spec: {e}")))?;
         let now = now_utc_str();
 
@@ -658,13 +718,11 @@ impl TaskFlowRepo {
         profile_id: &str,
         req: UpdateGovernanceProfileRequest,
     ) -> TaskFlowResult<(GovernanceProfile, Vec<String>, usize)> {
+        validate_governance_profile_name(&req.name).map_err(TaskFlowError::InvalidRequest)?;
         let name = req.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > 80 {
-            return Err(TaskFlowError::InvalidRequest(
-                "governance profile name must be 1..=80 characters".to_string(),
-            ));
-        }
-        validate_governance_profile_spec(&req.spec).map_err(TaskFlowError::InvalidRequest)?;
+        let mut spec = req.spec;
+        validate_governance_profile_spec(&spec).map_err(TaskFlowError::InvalidRequest)?;
+        normalize_governance_profile_spec(&mut spec);
 
         let owner_group = if req.owner_group.trim().is_empty() {
             "default".to_string()
@@ -679,7 +737,7 @@ impl TaskFlowRepo {
             .collect();
         let tags_json = serde_json::to_string(&tags)
             .map_err(|e| TaskFlowError::Internal(format!("serialize tags: {e}")))?;
-        let spec_json = serde_json::to_string(&req.spec)
+        let spec_json = serde_json::to_string(&spec)
             .map_err(|e| TaskFlowError::Internal(format!("serialize spec: {e}")))?;
         let now = now_utc_str();
 
@@ -690,6 +748,7 @@ impl TaskFlowRepo {
                 TaskFlowError::NotFound(format!("governance profile '{}' not found", profile_id))
             })?;
         let next_rev = current.revision + 1;
+        let include_pinned = current.enabled != req.enabled;
 
         sqlx::query(
             r#"
@@ -735,7 +794,7 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
 
         let (follow_ws_ids, pinned_count) =
-            Self::bump_follow_latest_workspaces_tx(&mut tx, profile_id, &now).await?;
+            Self::bump_bound_workspaces_tx(&mut tx, profile_id, &now, include_pinned).await?;
         let updated = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| TaskFlowError::Internal("updated governance profile missing".into()))?;
@@ -809,12 +868,15 @@ impl TaskFlowRepo {
         profile_id: &str,
     ) -> TaskFlowResult<DeleteGovernanceProfileOutcome> {
         let mut tx = self.begin_write().await?;
-        let Some(_existing) = Self::fetch_profile_by_id_tx(&mut tx, profile_id).await? else {
+        let Some(existing) = Self::fetch_profile_by_id_tx(&mut tx, profile_id).await? else {
             return Ok(DeleteGovernanceProfileOutcome::NotFound);
         };
         let bound = Self::fetch_bound_workspaces_tx(&mut tx, profile_id).await?;
         if !bound.is_empty() {
             return Ok(DeleteGovernanceProfileOutcome::InUse(bound));
+        }
+        if existing.is_builtin {
+            return Ok(DeleteGovernanceProfileOutcome::BuiltinProtected);
         }
         sqlx::query("DELETE FROM governance_profiles WHERE profile_id = ?")
             .bind(profile_id)
@@ -830,7 +892,18 @@ impl TaskFlowRepo {
         profile_id: &str,
         req: PromoteGovernanceLessonRequest,
     ) -> TaskFlowResult<PromoteGovernanceLessonOutcome> {
-        let mut tx = self.begin_write().await?;
+        let source_ws = req.source_workspace_id.trim();
+        if source_ws.is_empty() || source_ws.chars().any(char::is_control) {
+            return Err(TaskFlowError::InvalidRequest(
+                "source_workspace_id is required".to_string(),
+            ));
+        }
+
+        let mut tx = if req.dry_run {
+            self.begin_read().await?
+        } else {
+            self.begin_write().await?
+        };
         let profile = Self::fetch_profile_by_id_tx(&mut tx, profile_id)
             .await?
             .ok_or_else(|| {
@@ -838,21 +911,27 @@ impl TaskFlowRepo {
             })?;
 
         let mut next_spec = profile.spec.clone();
+        normalize_governance_profile_spec(&mut next_spec);
         let mut duplicate = false;
 
         match req.section {
             PromoteGovernanceLessonSection::CharterRules => {
-                let text = req
-                    .text_rule
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        TaskFlowError::InvalidRequest(
-                            "text_rule is required for charter_rules promotion".to_string(),
-                        )
-                    })?
-                    .to_string();
+                let raw_text = req.text_rule.as_deref().ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "text_rule is required for charter_rules promotion".to_string(),
+                    )
+                })?;
+                if raw_text.chars().any(char::is_control) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "text_rule cannot contain newlines or control characters".to_string(),
+                    ));
+                }
+                let text = raw_text.trim().to_string();
+                if text.is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "text_rule is required for charter_rules promotion".to_string(),
+                    ));
+                }
                 let key = text.to_ascii_lowercase();
                 if next_spec
                     .charter_rules
@@ -865,17 +944,22 @@ impl TaskFlowRepo {
                 }
             }
             PromoteGovernanceLessonSection::PreflightChecklist => {
-                let text = req
-                    .text_rule
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        TaskFlowError::InvalidRequest(
-                            "text_rule is required for preflight_checklist promotion".to_string(),
-                        )
-                    })?
-                    .to_string();
+                let raw_text = req.text_rule.as_deref().ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "text_rule is required for preflight_checklist promotion".to_string(),
+                    )
+                })?;
+                if raw_text.chars().any(char::is_control) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "text_rule cannot contain newlines or control characters".to_string(),
+                    ));
+                }
+                let text = raw_text.trim().to_string();
+                if text.is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "text_rule is required for preflight_checklist promotion".to_string(),
+                    ));
+                }
                 let key = text.to_ascii_lowercase();
                 if next_spec
                     .preflight_checklist
@@ -888,15 +972,22 @@ impl TaskFlowRepo {
                 }
             }
             PromoteGovernanceLessonSection::GuardRules => {
-                let rule = req.guard_rule.clone().ok_or_else(|| {
+                let raw_rule = req.guard_rule.clone().ok_or_else(|| {
                     TaskFlowError::InvalidRequest(
                         "guard_rule is required for guard_rules promotion".to_string(),
                     )
                 })?;
+                let mut single = GovernanceProfileSpec {
+                    guard_rules: vec![raw_rule],
+                    ..Default::default()
+                };
+                validate_governance_profile_spec(&single).map_err(TaskFlowError::InvalidRequest)?;
+                normalize_governance_profile_spec(&mut single);
+                let rule = single.guard_rules.remove(0);
                 if let Some(pos) = next_spec
                     .guard_rules
                     .iter()
-                    .position(|r| r.rule_id.eq_ignore_ascii_case(rule.rule_id.trim()))
+                    .position(|r| r.rule_id.eq_ignore_ascii_case(&rule.rule_id))
                 {
                     if next_spec.guard_rules[pos] == rule {
                         duplicate = true;
@@ -910,6 +1001,7 @@ impl TaskFlowRepo {
         }
 
         validate_governance_profile_spec(&next_spec).map_err(TaskFlowError::InvalidRequest)?;
+        normalize_governance_profile_spec(&mut next_spec);
 
         let bound = Self::fetch_bound_workspaces_tx(&mut tx, profile_id).await?;
         let affected_workspaces: Vec<GovernanceAffectedWorkspacePreview> = bound
@@ -919,7 +1011,9 @@ impl TaskFlowRepo {
                 workspace_id: b.workspace_id.clone(),
                 workspace_name: b.workspace_name.clone(),
                 version_mode: b.version_mode,
-                will_auto_sync: b.version_mode == GovernanceVersionMode::FollowLatest,
+                will_auto_sync: profile.enabled
+                    && req.auto_sync
+                    && b.version_mode == GovernanceVersionMode::FollowLatest,
             })
             .collect();
 
@@ -1127,30 +1221,35 @@ impl TaskFlowRepo {
                     ))
                 })?;
 
-            let pinned_rev = match inp.version_mode {
-                GovernanceVersionMode::FollowLatest => None,
+            let (pinned_rev, effective_spec) = match inp.version_mode {
+                GovernanceVersionMode::FollowLatest => (None, profile.spec.clone()),
                 GovernanceVersionMode::PinnedRevision => {
                     let rev = inp.pinned_revision.unwrap_or(profile.revision);
-                    let exists: Option<(i64,)> = sqlx::query_as(
-                        "SELECT 1 FROM governance_profile_revisions WHERE profile_id = ? AND revision = ? LIMIT 1",
+                    let rev_row: Option<(String,)> = sqlx::query_as(
+                        "SELECT spec_json FROM governance_profile_revisions WHERE profile_id = ? AND revision = ? LIMIT 1",
                     )
                     .bind(pid)
                     .bind(rev)
                     .fetch_optional(&mut **tx)
                     .await
                     .map_err(db_err)?;
-                    if exists.is_none() {
+                    let Some((rev_spec_raw,)) = rev_row else {
                         return Err(TaskFlowError::InvalidRequest(format!(
                             "governance profile '{}' revision {} not found",
                             pid, rev
                         )));
-                    }
-                    Some(rev)
+                    };
+                    let rev_spec: GovernanceProfileSpec = serde_json::from_str(&rev_spec_raw)
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!(
+                                "corrupt governance revision spec_json: {e}"
+                            ))
+                        })?;
+                    (Some(rev), rev_spec)
                 }
             };
 
-            let valid_rule_ids: HashSet<String> = profile
-                .spec
+            let valid_rule_ids: HashSet<String> = effective_spec
                 .guard_rules
                 .iter()
                 .map(|r| r.rule_id.trim().to_ascii_lowercase())
@@ -1158,17 +1257,22 @@ impl TaskFlowRepo {
             let mut clean_disabled = Vec::new();
             let mut disabled_seen = HashSet::new();
             for raw_rid in &inp.disabled_guard_rule_ids {
+                if raw_rid.chars().any(char::is_control) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "disabled_guard_rule_id cannot contain control characters".to_string(),
+                    ));
+                }
                 let clean = raw_rid.trim().to_string();
                 if clean.is_empty() {
                     continue;
                 }
                 let lower = clean.to_ascii_lowercase();
-                if !valid_rule_ids.contains(&lower)
-                    && inp.version_mode == GovernanceVersionMode::FollowLatest
-                {
+                if !valid_rule_ids.contains(&lower) {
                     return Err(TaskFlowError::InvalidRequest(format!(
-                        "disabled_guard_rule_id '{}' does not exist in profile '{}'",
-                        clean, pid
+                        "disabled_guard_rule_id '{}' does not exist in profile '{}' (rev.{})",
+                        clean,
+                        pid,
+                        pinned_rev.unwrap_or(profile.revision)
                     )));
                 }
                 if disabled_seen.insert(lower) {
@@ -1417,12 +1521,23 @@ impl TaskFlowRepo {
 
         let effective_policy =
             compile_effective_governance_policy_pure(workspace_id, policy_rev, &resolved_inputs);
+        let synced_rev: i64 = sqlx::query_scalar(
+            "SELECT node_synced_governance_revision FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?
+        .unwrap_or(0);
+        let pending_sync = policy_rev > 0 && synced_rev < policy_rev;
         drop(conn);
         let latest_guard_runs = self.list_latest_workspace_guard_runs(workspace_id).await?;
 
         Ok(WorkspaceGovernanceResponse {
             workspace_id: workspace_id.to_string(),
             governance_policy_revision: policy_rev,
+            node_synced_governance_revision: synced_rev,
+            pending_sync,
             bindings: binding_views,
             effective_policy,
             latest_guard_runs,
@@ -1453,14 +1568,27 @@ impl TaskFlowRepo {
             }
         }
 
+        let mut seen_profiles = HashSet::new();
         let mut resolved_inputs = Vec::new();
         for (idx, inp) in req.bindings.iter().enumerate() {
+            let pid = inp.profile_id.trim();
+            if pid.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "governance binding profile_id cannot be empty".to_string(),
+                ));
+            }
+            if !seen_profiles.insert(pid.to_string()) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "duplicate governance binding for profile '{}'",
+                    pid
+                )));
+            }
             if !inp.enabled {
                 continue;
             }
             validate_extra_charter_rules(&inp.extra_charter_rules)
                 .map_err(TaskFlowError::InvalidRequest)?;
-            let Some(profile) = profile_map.get(inp.profile_id.trim()) else {
+            let Some(profile) = profile_map.get(pid) else {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "governance profile '{}' not found",
                     inp.profile_id
@@ -1480,13 +1608,41 @@ impl TaskFlowRepo {
                     .fetch_optional(&mut *conn)
                     .await
                     .map_err(db_err)?;
-                    let spec = rev_spec_row
-                        .and_then(|(s,)| serde_json::from_str(&s).ok())
-                        .unwrap_or_else(|| profile.spec.clone());
+                    let Some((spec_raw,)) = rev_spec_row else {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "governance profile '{}' revision {} not found",
+                            profile.profile_id, rev
+                        )));
+                    };
+                    let spec: GovernanceProfileSpec =
+                        serde_json::from_str(&spec_raw).map_err(|e| {
+                            TaskFlowError::Internal(format!(
+                                "corrupt governance revision spec_json: {e}"
+                            ))
+                        })?;
                     (rev, spec)
                 }
                 GovernanceVersionMode::FollowLatest => (profile.revision, profile.spec.clone()),
             };
+            let valid_rule_ids: HashSet<String> = resolved_spec
+                .guard_rules
+                .iter()
+                .map(|r| r.rule_id.trim().to_ascii_lowercase())
+                .collect();
+            for raw_rid in &inp.disabled_guard_rule_ids {
+                if raw_rid.chars().any(char::is_control) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "disabled_guard_rule_id cannot contain control characters".to_string(),
+                    ));
+                }
+                let clean = raw_rid.trim();
+                if !clean.is_empty() && !valid_rule_ids.contains(&clean.to_ascii_lowercase()) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "disabled_guard_rule_id '{}' does not exist in profile '{}' (rev.{})",
+                        clean, profile.profile_id, resolved_rev
+                    )));
+                }
+            }
             resolved_inputs.push(ResolvedGovernanceBinding {
                 profile: profile.clone(),
                 resolved_revision: resolved_rev,
@@ -1548,14 +1704,106 @@ impl TaskFlowRepo {
         })
     }
 
-    pub async fn list_latest_workspace_guard_runs(
+    pub async fn mark_workspace_governance_synced(
         &self,
         workspace_id: &str,
-    ) -> TaskFlowResult<Vec<GuardRunEvidence>> {
-        let mut conn = self.begin_read().await?;
-        let rows: Vec<(String,)> = sqlx::query_as(
+        synced_rev: i64,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let target_rev = synced_rev.max(0);
+        sqlx::query(
             r#"
-            SELECT guard_runs_json
+            UPDATE workspaces
+            SET node_synced_governance_revision = CASE
+                    WHEN ? = 0 THEN 0
+                    WHEN ? > node_synced_governance_revision THEN ?
+                    ELSE node_synced_governance_revision END,
+                last_harvest_audit_json = NULL,
+                last_harvest_audited_at = NULL
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(target_rev)
+        .bind(target_rev)
+        .bind(target_rev)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn record_manual_workspace_guard_runs(
+        &self,
+        workspace_id: &str,
+        runs: &[GuardRunEvidence],
+        targeted_rule_ids: &[String],
+        executed_at: &str,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let merged = if targeted_rule_ids.is_empty() {
+            runs.to_vec()
+        } else {
+            let mut prev = Self::list_latest_workspace_guard_runs_tx(&mut tx, workspace_id).await?;
+            for new_run in runs {
+                if let Some(slot) = prev
+                    .iter_mut()
+                    .find(|r| r.rule_id.eq_ignore_ascii_case(&new_run.rule_id))
+                {
+                    *slot = new_run.clone();
+                } else {
+                    prev.push(new_run.clone());
+                }
+            }
+            prev
+        };
+        let runs_json = serde_json::to_string(&merged)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize manual guard_runs: {e}")))?;
+        let clean_ts = if executed_at.trim().is_empty() {
+            now_utc_str()
+        } else {
+            executed_at.trim().to_string()
+        };
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET latest_manual_guard_runs_json = ?,
+                latest_manual_guard_runs_at = ?,
+                last_harvest_audit_json = NULL,
+                last_harvest_audited_at = NULL
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&runs_json)
+        .bind(&clean_ts)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn list_latest_workspace_guard_runs_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<GuardRunEvidence>> {
+        let manual_row: Option<(String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT latest_manual_guard_runs_json, latest_manual_guard_runs_at
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        let item_row: Option<(String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT guard_runs_json, COALESCE(completed_at, updated_at) AS ts
             FROM task_items
             WHERE workspace_id = ?
               AND guard_runs_json IS NOT NULL
@@ -1565,18 +1813,58 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(workspace_id)
-        .fetch_all(&mut *conn)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(db_err)?;
 
-        for (raw,) in rows {
-            if let Ok(runs) = serde_json::from_str::<Vec<GuardRunEvidence>>(&raw)
-                && !runs.is_empty()
-            {
-                return Ok(runs);
+        let manual_runs = manual_row.and_then(|(raw, ts)| {
+            serde_json::from_str::<Vec<GuardRunEvidence>>(&raw)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| (v, ts))
+        });
+        let item_runs = item_row.and_then(|(raw, ts)| {
+            serde_json::from_str::<Vec<GuardRunEvidence>>(&raw)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| (v, ts))
+        });
+
+        match (manual_runs, item_runs) {
+            (Some((m_vec, m_ts)), Some((i_vec, i_ts))) => {
+                let m_dt = m_ts.as_deref().and_then(parse_utc);
+                let i_dt = i_ts.as_deref().and_then(parse_utc);
+                match (m_dt, i_dt) {
+                    (Some(md), Some(id)) => {
+                        if md >= id {
+                            Ok(m_vec)
+                        } else {
+                            Ok(i_vec)
+                        }
+                    }
+                    (Some(_), None) => Ok(m_vec),
+                    (None, Some(_)) => Ok(i_vec),
+                    (None, None) => {
+                        if m_ts.as_deref().unwrap_or("") >= i_ts.as_deref().unwrap_or("") {
+                            Ok(m_vec)
+                        } else {
+                            Ok(i_vec)
+                        }
+                    }
+                }
             }
+            (Some((m_vec, _)), None) => Ok(m_vec),
+            (None, Some((i_vec, _))) => Ok(i_vec),
+            (None, None) => Ok(vec![]),
         }
-        Ok(vec![])
+    }
+
+    pub async fn list_latest_workspace_guard_runs(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<GuardRunEvidence>> {
+        let mut conn = self.begin_read().await?;
+        Self::list_latest_workspace_guard_runs_tx(&mut conn, workspace_id).await
     }
 }
 
@@ -1863,6 +2151,276 @@ mod tests {
                 .charter_rules
                 .iter()
                 .any(|r| r == "晋升经验规则")
+        );
+    }
+
+    #[tokio::test]
+    async fn hardening_covers_csp_seed_pinned_toggle_manual_guards_and_validation() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+        // P0-1: Verify fe-csp-inline-scan uses backslash-free HTML-attribute scan & repairs legacy seed.
+        let fe_prof = repo
+            .get_governance_profile_detail("gov-frontend-web")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        let csp_rule = fe_prof
+            .spec
+            .guard_rules
+            .iter()
+            .find(|r| r.rule_id == "fe-csp-inline-scan")
+            .unwrap();
+        assert!(!csp_rule.command.contains("\\\\bon"));
+        assert!(csp_rule.command.contains("String.fromCharCode(9,10,13)"));
+
+        // Inject legacy broken regex into DB row & verify seed_builtin_governance_profiles repairs it.
+        let mut legacy_spec = fe_prof.spec.clone();
+        legacy_spec.guard_rules[1].command =
+            "node -e \"const re=new RegExp('\\\\bon[a-z]+\\\\s*=','i');\"".to_string();
+        let legacy_json = serde_json::to_string(&legacy_spec).unwrap();
+        sqlx::query(
+            "UPDATE governance_profiles SET spec_json = ? WHERE profile_id = 'gov-frontend-web'",
+        )
+        .bind(&legacy_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        repo.seed_builtin_governance_profiles().await.unwrap();
+        let repaired = repo
+            .get_governance_profile_detail("gov-frontend-web")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        assert!(
+            repaired.spec.guard_rules[1]
+                .command
+                .contains("String.fromCharCode(9,10,13)")
+        );
+
+        // P2-2: Built-in profiles cannot be deleted even when unbound.
+        assert!(matches!(
+            repo.delete_governance_profile("gov-frontend-web")
+                .await
+                .unwrap(),
+            DeleteGovernanceProfileOutcome::BuiltinProtected
+        ));
+
+        // Create a custom multi-revision profile with guard-a (rev 1) -> remove guard-a & add guard-b (rev 2).
+        let custom = repo
+            .create_governance_profile(CreateGovernanceProfileRequest {
+                slug: "custom-stack".to_string(),
+                name: "Custom Stack".to_string(),
+                category: GovernanceProfileCategory::Stack,
+                owner_group: "default".to_string(),
+                tags: vec![],
+                description: "custom".to_string(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    guard_rules: vec![GovernanceGuardRule {
+                        rule_id: "guard-a".to_string(),
+                        name: "Guard A".to_string(),
+                        file_globs: vec![],
+                        cwd_scope: GuardCwdScope::DataRoot,
+                        repo_selector: None,
+                        command: "echo a".to_string(),
+                        enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                    }],
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let (custom_v2, _, _) = repo
+            .update_governance_profile(
+                &custom.profile_id,
+                UpdateGovernanceProfileRequest {
+                    name: custom.name.clone(),
+                    category: custom.category,
+                    owner_group: custom.owner_group.clone(),
+                    tags: vec![],
+                    description: custom.description.clone(),
+                    enabled: true,
+                    spec: GovernanceProfileSpec {
+                        guard_rules: vec![GovernanceGuardRule {
+                            rule_id: "guard-b".to_string(),
+                            name: "Guard B".to_string(),
+                            file_globs: vec![],
+                            cwd_scope: GuardCwdScope::DataRoot,
+                            repo_selector: None,
+                            command: "echo b".to_string(),
+                            enforcement: GuardEnforcementMode::Required,
+                            auto_run: true,
+                            timeout_secs: 60,
+                            platforms: vec![],
+                        }],
+                        ..Default::default()
+                    },
+                    change_note: "replace guard-a with guard-b".to_string(),
+                    auto_sync: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_v2.revision, 2);
+
+        // P2-1: PINNED_REVISION validates disabled_guard_rule_ids against pinned rev.1 (`guard-a`, not `guard-b`),
+        // and preview rejects non-existent pinned revision & duplicate profiles.
+        assert!(
+            repo.preview_effective_governance_policy(PreviewEffectiveGovernanceRequest {
+                workspace_id: None,
+                bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: custom.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::PinnedRevision,
+                    pinned_revision: Some(999),
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    sort_order: 1,
+                }],
+            })
+            .await
+            .is_err()
+        );
+        assert!(
+            repo.preview_effective_governance_policy(PreviewEffectiveGovernanceRequest {
+                workspace_id: None,
+                bindings: vec![
+                    WorkspaceGovernanceBindingInput {
+                        profile_id: custom.profile_id.clone(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        sort_order: 1,
+                    },
+                    WorkspaceGovernanceBindingInput {
+                        profile_id: custom.profile_id.clone(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        sort_order: 2,
+                    },
+                ],
+            })
+            .await
+            .is_err()
+        );
+
+        let (ws, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-PIN-HARD",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: custom.profile_id.clone(),
+                        version_mode: GovernanceVersionMode::PinnedRevision,
+                        pinned_revision: Some(1),
+                        enabled: true,
+                        disabled_guard_rule_ids: vec!["guard-a".to_string()],
+                        extra_charter_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        // Reject disabling guard-b when pinned to rev.1.
+        assert!(
+            repo.put_workspace_governance_bindings(
+                &ws.workspace_id,
+                &[WorkspaceGovernanceBindingInput {
+                    profile_id: custom.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::PinnedRevision,
+                    pinned_revision: Some(1),
+                    enabled: true,
+                    disabled_guard_rule_ids: vec!["guard-b".to_string()],
+                    extra_charter_rules: vec![],
+                    sort_order: 1,
+                }],
+            )
+            .await
+            .is_err()
+        );
+
+        // P1-2: PUT update changing `enabled: false` must bump PINNED workspace revision too.
+        let (_, bumped_ids, _) = repo
+            .update_governance_profile(
+                &custom.profile_id,
+                UpdateGovernanceProfileRequest {
+                    name: custom.name.clone(),
+                    category: custom.category,
+                    owner_group: custom.owner_group.clone(),
+                    tags: vec![],
+                    description: custom.description.clone(),
+                    enabled: false,
+                    spec: custom_v2.spec.clone(),
+                    change_note: "disable profile".to_string(),
+                    auto_sync: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(bumped_ids, vec![ws.workspace_id.clone()]);
+
+        // P1-4: pending_sync tracking + mark_workspace_governance_synced + manual guard run persistence.
+        let gov_before = repo
+            .get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert!(gov_before.pending_sync);
+        repo.mark_workspace_governance_synced(
+            &ws.workspace_id,
+            gov_before.governance_policy_revision,
+        )
+        .await
+        .unwrap();
+        let gov_synced = repo
+            .get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert!(!gov_synced.pending_sync);
+        assert_eq!(
+            gov_synced.node_synced_governance_revision,
+            gov_synced.governance_policy_revision
+        );
+
+        let manual_ev = GuardRunEvidence {
+            rule_id: "guard-a".to_string(),
+            rule_name: "Guard A".to_string(),
+            source_profile_slug: "custom-stack".to_string(),
+            enforcement: GuardEnforcementMode::Required,
+            status: taskflow_proto::GuardRunStatus::Passed,
+            exit_code: Some(0),
+            duration_ms: 15,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: "ok".to_string(),
+            executed_at: "2099-01-01T00:00:00Z".to_string(),
+        };
+        repo.record_manual_workspace_guard_runs(
+            &ws.workspace_id,
+            std::slice::from_ref(&manual_ev),
+            &[],
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        let latest_runs = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_runs.len(), 1);
+        assert_eq!(
+            latest_runs[0].status,
+            taskflow_proto::GuardRunStatus::Passed
         );
     }
 }

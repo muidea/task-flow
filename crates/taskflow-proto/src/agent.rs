@@ -429,6 +429,10 @@ pub struct SyncWorkspaceMetadataRequest {
 pub struct RunWorkspaceGuardsRequest {
     pub workspace_id: String,
     #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub instance_token: String,
+    #[serde(default)]
     pub rule_ids: Vec<String>,
     #[serde(default)]
     pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,

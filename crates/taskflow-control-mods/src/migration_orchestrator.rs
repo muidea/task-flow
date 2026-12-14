@@ -1337,6 +1337,12 @@ async fn activate_on_target(
         Vec::new()
     };
 
+    let effective_gov = lease
+        .compile_effective_governance_policy(&ws_after.workspace_id)
+        .await?;
+    let effective_gov_rev = effective_gov
+        .as_ref()
+        .map_or(ws_after.governance_policy_revision, |p| p.policy_revision);
     let act_req = ActivateWorkspaceRequest {
         workspace_id: ws_after.workspace_id.clone(),
         new_epoch: ws_after.current_epoch,
@@ -1403,12 +1409,8 @@ async fn activate_on_target(
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws_after.workspace_id)),
             context_manifest: ws_after.context_manifest.clone(),
             metadata_version: ws_after.metadata_version,
-            governance_policy_revision: ws_after.governance_policy_revision,
-            effective_governance_policy: lease
-                .compile_effective_governance_policy(&ws_after.workspace_id)
-                .await
-                .ok()
-                .flatten(),
+            governance_policy_revision: effective_gov_rev,
+            effective_governance_policy: effective_gov,
         },
         scoped_git_token: scoped_tok,
         resolved_resources,
@@ -1508,6 +1510,12 @@ async fn activate_on_target(
             }
             let _ = lease
                 .mark_workspace_node_synced(&ws_after.workspace_id, &act_resp.checked_out_sha)
+                .await;
+            let _ = lease
+                .mark_workspace_governance_synced(
+                    &ws_after.workspace_id,
+                    act_req.runtime_spec.governance_policy_revision,
+                )
                 .await;
             if let Some(ref res_payload) = act_req.resolved_resources {
                 if let Err(err) = lease

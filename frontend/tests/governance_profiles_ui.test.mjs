@@ -292,6 +292,7 @@ function createGovernanceHarness(apiOverrides = {}) {
       },
       remove() {},
       focus() {},
+      reset() {},
       click() {
         return this.dispatchEvent({ type: 'click', target: this });
       },
@@ -551,14 +552,14 @@ function createGovernanceHarness(apiOverrides = {}) {
               calls.getWorkspaceHarvestAudit.push(wsId);
               return {
                 workspace_id: wsId,
-                overall_level: 'WARN',
+                level: 'WARN',
                 pending_dispatched_drafts: 0,
                 awaiting_review_drafts: 0,
                 checks: [
                   {
                     key: 'governance_guards',
                     title: '托管客观门禁与共享规程对齐',
-                    level: 'WARN',
+                    status: 'WARN',
                     summary: '1 项 REQUIRED 门禁失败',
                     details: ['fe-node-tests [FAILED exit=1]'],
                   },
@@ -610,7 +611,11 @@ function createGovernanceHarness(apiOverrides = {}) {
                 p.profile_id === profileId ? { ...p, ...payload, revision: (p.revision || 1) + 1 } : p
               );
               const updated = profiles.find(p => p.profile_id === profileId);
-              return { profile: updated, synced_workspaces: ['WS-1'] };
+              return {
+                profile: updated,
+                pinned_workspace_count: 0,
+                synced_workspaces: [{ workspace_id: 'WS-1', status: 'SYNCED', detail: null }],
+              };
             },
             toggleGovernanceProfile: async (profileId, payload) => {
               calls.toggleGovernanceProfile.push({ profileId, payload });
@@ -618,7 +623,11 @@ function createGovernanceHarness(apiOverrides = {}) {
                 p.profile_id === profileId ? { ...p, enabled: Boolean(payload.enabled), revision: p.revision + 1 } : p
               );
               const updated = profiles.find(p => p.profile_id === profileId);
-              return { profile: updated, synced_workspaces: ['WS-1'] };
+              return {
+                profile: updated,
+                pinned_workspace_count: 0,
+                synced_workspaces: [{ workspace_id: 'WS-1', status: 'SYNCED', detail: null }],
+              };
             },
             deleteGovernanceProfile: async profileId => {
               calls.deleteGovernanceProfile.push(profileId);
@@ -638,7 +647,7 @@ function createGovernanceHarness(apiOverrides = {}) {
               return {
                 total_anchor_budget: n > 0 ? 1920 : 1600,
                 t0_char_count: hasExtra ? 168 : 112,
-                t0_budget_max: 320,
+                t0_budget_max: 280,
                 effective_policy: {
                   compiled_hash: 'deadbeefcafebabe',
                   t0_compiled_anchor: `[T0 Policy (rev=2 · core-engineering)]\nMust: 禁止静默绕过安全边界${hasExtra ? '\nExtra: must pass' : ''}`,
@@ -674,7 +683,7 @@ function createGovernanceHarness(apiOverrides = {}) {
                         auto_run: true,
                       },
                     ],
-                    sort_order: 0,
+                    sort_order: 1,
                   },
                 ],
                 effective_policy: {
@@ -712,7 +721,12 @@ function createGovernanceHarness(apiOverrides = {}) {
                 latest_guard_runs: [],
               };
               wsGovMap.set(wsId, nextGov);
-              return { governance: nextGov, synced_online: Boolean(payload.sync_if_online) };
+              return {
+                governance: nextGov,
+                sync_result: payload.sync_if_online
+                  ? { workspace_id: wsId, status: 'SYNCED', detail: null }
+                  : null,
+              };
             },
             runWorkspaceGuards: async (wsId, payload) => {
               calls.runWorkspaceGuards.push({ wsId, payload });
@@ -737,10 +751,14 @@ function createGovernanceHarness(apiOverrides = {}) {
               return {
                 duplicate: false,
                 next_revision: 3,
+                pinned_workspace_count: 1,
                 affected_workspaces: [
                   { workspace_id: 'WS-1', workspace_name: 'Primary App', will_auto_sync: true },
+                  { workspace_id: 'WS-2', workspace_name: 'Pinned App', will_auto_sync: false },
                 ],
-                synced_workspaces: payload.dry_run ? [] : ['WS-1'],
+                synced_workspaces: payload.dry_run
+                  ? []
+                  : [{ workspace_id: 'WS-1', status: 'SYNCED', detail: null }],
               };
             },
           },
@@ -771,7 +789,7 @@ function createGovernanceHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, computeAcpTurnRenderSig, renderAcpTurnCard, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
+      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, computeAcpTurnRenderSig, renderAcpTurnCard, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -852,13 +870,33 @@ test('static CSP, API surface, sidebar 5-item layout, and fixed create-workspace
   const navTabs = [...indexHtmlRaw.matchAll(/<button\s+data-tab="([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(navTabs, ['overview', 'drafts', 'workspaces', 'topology', 'resources']);
 
-  // 4. Create-workspace fixed shell & mount position
+  // 4. Create-workspace fixed shell, mount position, Promote modal z-59 & gpm-modal-body
   const formMatch = /<form\b[^>]*id="new-workspace-form"[^>]*>/.exec(indexHtmlRaw);
   assert.ok(formMatch && formMatch[0].includes('cw-modal-shell'));
   const cwBodyPos = indexHtmlRaw.indexOf('id="cw-modal-body"');
   const cwGovPos = indexHtmlRaw.indexOf('id="cw-governance-card"');
   const cwAdvPos = indexHtmlRaw.indexOf('id="cw-adv-body"');
   assert.ok(cwBodyPos > 0 && cwGovPos > cwBodyPos && cwGovPos < cwAdvPos, '#cw-governance-card must sit on main canvas inside #cw-modal-body before advanced fold');
+  assert.ok(indexHtmlRaw.includes('0 / 280 字符'));
+  assert.ok(/id="gov-promote-modal"[^>]*z-\[59\]/.test(indexHtmlRaw), '#gov-promote-modal must use z-[59]');
+  assert.ok(indexHtmlRaw.includes('id="gpm-modal-body"'));
+  assert.ok(indexHtmlRaw.includes('<option value="DATA_REPO"'));
+
+  // 5. Escape dismisses gov-promote-modal & gov-profile-modal above context-refresh-wizard-modal & patch-workspace-modal
+  const { hooks: escHooks, domById: escDom, dispatchDocEvent: escDoc } = createGovernanceHarness();
+  escHooks.openModal('patch-workspace-modal');
+  escHooks.openModal('context-refresh-wizard-modal');
+  escHooks.openModal('gov-profile-modal');
+  escHooks.openModal('gov-promote-modal');
+  await escDoc({ type: 'keydown', key: 'Escape' });
+  assert.equal(escDom.get('gov-promote-modal').classList.contains('hidden'), true);
+  assert.equal(escDom.get('gov-profile-modal').classList.contains('hidden'), false);
+  await escDoc({ type: 'keydown', key: 'Escape' });
+  assert.equal(escDom.get('gov-profile-modal').classList.contains('hidden'), true);
+  assert.equal(escDom.get('context-refresh-wizard-modal').classList.contains('hidden'), false);
+  await escDoc({ type: 'keydown', key: 'Escape' });
+  assert.equal(escDom.get('context-refresh-wizard-modal').classList.contains('hidden'), true);
+  assert.equal(escDom.get('patch-workspace-modal').classList.contains('hidden'), false);
 });
 
 test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 409 delete conflict', async () => {
@@ -914,21 +952,45 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   domById.get('gp-charter-rules').value = '禁止 unwrap()\n提交前通过 clippy';
   domById.get('gp-preflight').value = 'cargo test';
   domById.get('gp-playbook').value = '# Rust Playbook';
+  const hotMsg = hooks.formatGovHotSyncToast('测试同步', {
+    pinned_workspace_count: 1,
+    synced_workspaces: [
+      { workspace_id: 'WS-A', status: 'SYNCED' },
+      { workspace_id: 'WS-B', status: 'PENDING_OFFLINE' },
+      { workspace_id: 'WS-C', status: 'FAILED' },
+    ],
+  });
+  assert.equal(hotMsg.isError, true);
+  assert.ok(hotMsg.text.includes('已热同步 1') && hotMsg.text.includes('离线待同步 1') && hotMsg.text.includes('同步失败 1') && hotMsg.text.includes('锁定版本跳过 1'));
+
   await domById.get('gp-add-guard-btn').click();
   assert.equal(hooks.state.govEditorState.guards.length, 1);
   const cmdInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="command"]');
-  assert.ok(cmdInp);
+  const timeoutInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="timeout_secs"]');
+  const repoSelInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="repo_selector"]');
+  const platInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="platforms"]');
+  assert.ok(cmdInp && timeoutInp && repoSelInp && platInp);
   cmdInp.value = 'cargo test --lib';
   await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: cmdInp });
+  timeoutInp.value = '999';
+  await domById.get('gp-guards-list').dispatchEvent({ type: 'change', target: timeoutInp });
+  assert.equal(timeoutInp.value, '600');
+  repoSelInp.value = ' api ';
+  await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: repoSelInp });
+  platInp.value = 'linux,macos';
+  await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: platInp });
 
   await domById.get('gov-profile-form').dispatchEvent({ type: 'submit', target: domById.get('gov-profile-form') });
   assert.equal(calls.createGovernanceProfile.length, 1);
   assert.equal(calls.createGovernanceProfile[0].slug, 'rust-workspace');
   assert.deepEqual(plain(calls.createGovernanceProfile[0].spec.charter_rules), ['禁止 unwrap()', '提交前通过 clippy']);
   assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].command, 'cargo test --lib');
+  assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].timeout_secs, 600);
+  assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].repo_selector, 'api');
+  assert.deepEqual(plain(calls.createGovernanceProfile[0].spec.guard_rules[0].platforms), ['linux', 'macos']);
   assert.equal(domById.get('gov-profile-modal').classList.contains('hidden'), true);
 
-  // Edit existing profile + toggle + 409 delete conflict
+  // Edit existing profile + toggle + confirm-gated 409 delete conflict & BUILTIN_PROFILE_PROTECTED
   const editBtn = grid.querySelector('[data-gov-edit="gov-core-engineering"]');
   assert.ok(editBtn);
   await grid.dispatchEvent({ type: 'click', target: editBtn });
@@ -938,6 +1000,9 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   assert.ok(domById.get('gp-revisions-list').innerHTML.includes('初始化内置模板'));
 
   await domById.get('gp-delete-btn').click();
+  assert.equal(calls.deleteGovernanceProfile.length, 0, 'delete must require confirmation modal first');
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+  await domById.get('confirm-modal-ok').click();
   assert.equal(calls.deleteGovernanceProfile[0], 'gov-core-engineering');
   assert.equal(domById.get('gp-delete-conflict-box').classList.contains('hidden'), false);
   assert.ok(domById.get('gp-delete-conflict-box').innerHTML.includes('409 Conflict'));
@@ -949,6 +1014,61 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   assert.equal(calls.toggleGovernanceProfile[0].payload.enabled, false);
 });
 
+test('Scene 1b: BUILTIN_PROFILE_PROTECTED delete protection & strict review_policy preservation', async () => {
+  const { hooks, domById, calls, toasts } = createGovernanceHarness({
+    getGovernanceProfile: async id => ({
+      profile: {
+        profile_id: id,
+        slug: 'core-engineering',
+        name: '核心工程通用规程',
+        category: 'CORE',
+        owner_group: 'default',
+        tags: [],
+        description: '',
+        enabled: true,
+        is_builtin: true,
+        revision: 2,
+        spec: {
+          charter_rules: ['keep safe'],
+          preflight_checklist: [],
+          review_policy: {
+            blocking_severities: ['P0', 'P1', 'P2'],
+            p2_as_info: false,
+            allow_lgtm: false,
+            max_fix_rounds: 2,
+            recheck_scope_freeze: true,
+          },
+          guard_rules: [],
+          playbook_markdown: '',
+        },
+      },
+      bound_workspaces: [],
+      revisions: [],
+    }),
+    deleteGovernanceProfile: async profileId => {
+      calls.deleteGovernanceProfile.push(profileId);
+      const err = new Error('Builtin profile cannot be deleted');
+      err.status = 409;
+      err.body = { code: 'BUILTIN_PROFILE_PROTECTED', error: '内置模板受系统保护，仅可编辑或停用' };
+      throw err;
+    },
+  });
+  await hooks.refreshData();
+  await hooks.openGovernanceProfileModal('gov-core-engineering');
+  await domById.get('gp-delete-btn').click();
+  await domById.get('confirm-modal-ok').click();
+  assert.ok(domById.get('gp-delete-conflict-box').innerHTML.includes('内置模板受保护'));
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('内置模板受系统保护')));
+
+  await domById.get('gov-profile-form').dispatchEvent({ type: 'submit', target: domById.get('gov-profile-form') });
+  assert.deepEqual(
+    plain(calls.updateGovernanceProfile[0].payload.spec.review_policy.blocking_severities),
+    ['P0', 'P1', 'P2'],
+    'existing blocking_severities must be preserved rather than reset to [P0, P1]'
+  );
+  assert.equal(calls.updateGovernanceProfile[0].payload.spec.review_policy.max_fix_rounds, 2);
+});
+
 test('Scene 2: Create Workspace modal scrollTop reset, governance binding, live [T0 Policy] preview & submit', async () => {
   const { hooks, domById, calls } = createGovernanceHarness();
   await hooks.refreshData();
@@ -958,12 +1078,15 @@ test('Scene 2: Create Workspace modal scrollTop reset, governance binding, live 
   await hooks.refreshCwGovernancePreviewNow();
   assert.equal(domById.get('cw-modal-body').scrollTop, 0, '#cw-modal-body.scrollTop must reset to 0 on open');
   assert.equal(domById.get('cw-gov-budget-pill').textContent, '未挂载 · 1600 字基线');
+  assert.equal(domById.get('cw-gov-char-stats').textContent, '0 / 280 字符');
+  assert.equal(domById.get('cw-gov-extra-charter').disabled, true, '#cw-gov-extra-charter must be disabled when 0 profiles bound');
 
   const cwList = domById.get('cw-gov-profiles-list');
   const chk = cwList.querySelector('[data-cw-gov-check="gov-core-engineering"]');
   assert.ok(chk);
   chk.checked = true;
   await cwList.dispatchEvent({ type: 'change', target: chk });
+  assert.equal(domById.get('cw-gov-extra-charter').disabled, false);
 
   const modeSel = cwList.querySelector('[data-cw-gov-mode="gov-core-engineering"]');
   assert.ok(modeSel);
@@ -977,8 +1100,10 @@ test('Scene 2: Create Workspace modal scrollTop reset, governance binding, live 
   const lastPreview = calls.previewEffectiveGovernance.at(-1);
   assert.equal(lastPreview.bindings[0].version_mode, 'PINNED_REVISION');
   assert.equal(lastPreview.bindings[0].pinned_revision, 2);
+  assert.equal(lastPreview.bindings[0].sort_order, 1, 'create-workspace sort_order must be 1-based');
   assert.deepEqual(plain(lastPreview.bindings[0].extra_charter_rules), ['must pass']);
   assert.ok(domById.get('cw-gov-budget-pill').textContent.includes('1920'));
+  assert.ok(domById.get('cw-gov-char-stats').textContent.includes('/ 280 字符'));
   assert.ok(domById.get('cw-gov-preview-box').textContent.includes('[T0 Policy'));
 
   domById.get('cw-name').value = 'Governance Test WS';
@@ -989,6 +1114,54 @@ test('Scene 2: Create Workspace modal scrollTop reset, governance binding, live 
   assert.equal(calls.createWorkspace[0].governance_bindings.length, 1);
   assert.equal(calls.createWorkspace[0].governance_bindings[0].profile_id, 'gov-core-engineering');
   assert.equal(calls.createWorkspace[0].governance_bindings[0].version_mode, 'PINNED_REVISION');
+  assert.equal(hooks.state.cwGovBindings.length, 0, 'submit must reset create workspace governance bindings');
+  assert.equal(domById.get('cw-gov-extra-charter').disabled, true);
+});
+
+test('Scene 2b: resetCreateWorkspaceGovernanceUI on prefill/close and stale preview race cancellation', async () => {
+  let resolveSlow;
+  const slowPromise = new Promise(r => {
+    resolveSlow = r;
+  });
+  let previewCalls = 0;
+  const { hooks, domById } = createGovernanceHarness({
+    previewEffectiveGovernance: () => {
+      previewCalls += 1;
+      if (previewCalls === 1) return slowPromise;
+      return Promise.resolve({
+        total_anchor_budget: 1920,
+        t0_char_count: 90,
+        t0_budget_max: 280,
+        effective_policy: { compiled_hash: 'aa', t0_compiled_anchor: 'fresh anchor', guard_rules: [] },
+      });
+    },
+  });
+  await hooks.refreshData();
+  await hooks.openCreateWorkspacePrefill({ name: 'Pre', goal: 'Test' });
+  const cwList = domById.get('cw-gov-profiles-list');
+  const chk = cwList.querySelector('[data-cw-gov-check="gov-core-engineering"]');
+  chk.checked = true;
+  const slowTrigger = cwList.dispatchEvent({ type: 'change', target: chk });
+
+  hooks.resetCreateWorkspaceGovernanceUI();
+  assert.equal(hooks.state.cwGovBindings.length, 0);
+  assert.equal(domById.get('cw-gov-extra-charter').disabled, true);
+  assert.equal(domById.get('cw-gov-char-stats').textContent, '0 / 280 字符');
+
+  resolveSlow({
+    total_anchor_budget: 1920,
+    t0_char_count: 250,
+    t0_budget_max: 280,
+    effective_policy: { compiled_hash: 'stale', t0_compiled_anchor: 'STALE_PREVIEW_SHOULD_IGNORE', guard_rules: [] },
+  });
+  await slowTrigger;
+  assert.equal(domById.get('cw-gov-preview-box').textContent.includes('STALE_PREVIEW_SHOULD_IGNORE'), false);
+
+  chk.checked = true;
+  await cwList.dispatchEvent({ type: 'change', target: chk });
+  assert.equal(domById.get('cw-gov-preview-box').textContent, 'fresh anchor');
+  hooks.closeModal('create-workspace-modal');
+  assert.equal(hooks.state.cwGovBindings.length, 0);
 });
 
 test('Scene 3: Edit Workspace modal hydrates PINNED update banner, guard exemption & extra charter PUT', async () => {
@@ -1021,12 +1194,18 @@ test('Scene 3: Edit Workspace modal hydrates PINNED update banner, guard exempti
   const pwList = domById.get('pw-gov-bindings-list');
   assert.ok(pwList.innerHTML.includes('新版 rev.2 可用'));
 
-  // Upgrade pinned revision, exempt core-lint guard, mount frontend-web profile, update extra charter
+  // Upgrade pinned revision, toggle case-insensitive exemption, mount frontend-web, reorder, update extra charter
   const upgBtn = pwList.querySelector('[data-pw-gov-upgrade="0"]');
   await pwList.dispatchEvent({ type: 'click', target: upgBtn });
   assert.equal(hooks.state.pwGovBindings[0].pinned_revision, 2);
+  assert.equal(hooks.state.pwGovBindings[0].available_guard_rules[0].command, undefined);
+  assert.equal(hooks.state.pwGovBindings[0].available_guard_rules[0].rule_id, 'core-lint');
 
+  hooks.state.pwGovBindings[0].disabled_guard_rule_ids = ['Core-Lint'];
   const disChk = pwList.querySelector('[data-pw-gov-disable-rule="0"]');
+  disChk.checked = false;
+  await pwList.dispatchEvent({ type: 'change', target: disChk });
+  assert.deepEqual(plain(hooks.state.pwGovBindings[0].disabled_guard_rule_ids), [], 'unchecking must be case-insensitive');
   disChk.checked = true;
   await pwList.dispatchEvent({ type: 'change', target: disChk });
   assert.deepEqual(plain(hooks.state.pwGovBindings[0].disabled_guard_rule_ids), ['core-lint']);
@@ -1040,15 +1219,78 @@ test('Scene 3: Edit Workspace modal hydrates PINNED update banner, guard exempti
   await domById.get('pw-gov-add-btn').click();
   assert.equal(hooks.state.pwGovBindings.length, 2);
 
+  // Move second row up -> puts gov-frontend-web at index 0
+  const moveUpBtn = pwList.querySelector('[data-pw-gov-move-up="1"]');
+  assert.ok(moveUpBtn);
+  await pwList.dispatchEvent({ type: 'click', target: moveUpBtn });
+  assert.equal(hooks.state.pwGovBindings[0].profile_id, 'gov-frontend-web');
+  assert.equal(hooks.state.pwGovBindings[1].profile_id, 'gov-core-engineering');
+
   await domById.get('patch-workspace-form').dispatchEvent({ type: 'submit', target: domById.get('patch-workspace-form') });
   assert.equal(calls.patchWorkspace.length, 1);
   assert.equal(calls.putWorkspaceGovernanceBindings.length, 1);
   const putBindings = calls.putWorkspaceGovernanceBindings[0].payload.bindings;
   assert.equal(putBindings.length, 2);
-  assert.equal(putBindings[0].pinned_revision, 2);
-  assert.deepEqual(plain(putBindings[0].disabled_guard_rule_ids), ['core-lint']);
-  assert.deepEqual(plain(putBindings[0].extra_charter_rules), ['line a', 'line b']);
-  assert.equal(putBindings[1].profile_id, 'gov-frontend-web');
+  assert.equal(putBindings[0].profile_id, 'gov-frontend-web');
+  assert.equal(putBindings[0].sort_order, 1);
+  assert.equal(putBindings[1].profile_id, 'gov-core-engineering');
+  assert.equal(putBindings[1].sort_order, 2);
+  assert.equal(putBindings[1].pinned_revision, 2);
+  assert.deepEqual(plain(putBindings[1].disabled_guard_rule_ids), ['core-lint']);
+  assert.deepEqual(plain(putBindings[1].extra_charter_rules), ['line a', 'line b']);
+});
+
+test('Scene 3b: Fail-closed Patch hydration & partial PUT failure inline #pw-gov-sync-status error', async () => {
+  const wsList = [
+    {
+      workspace_id: 'WS-1',
+      name: 'Primary App',
+      work_dir: 'WS-1',
+      owner_group: 'default',
+      common_goal: 'Ship safely',
+      priority: 'P1',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      default_input_timeout: { policy: 'KEEP_WAITING' },
+      affinity_tags: [],
+      routing_keywords: [],
+      context_manifest: { metadata_version: 1, features: [], tier2_index_files: [], tier3_archive_files: [], locked_paths: [] },
+      process_data_store: { enabled: false },
+    },
+  ];
+  const failLoad = createGovernanceHarness({
+    getWorkspaces: async () => wsList,
+    getWorkspaceGovernance: async () => {
+      throw new Error('503 backend unavailable');
+    },
+  });
+  await failLoad.hooks.refreshData();
+  failLoad.hooks.openPatchWorkspaceModal('WS-1');
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(failLoad.hooks.state.pwGovLoadError);
+  assert.equal(failLoad.domById.get('pw-gov-add-select').disabled, true);
+  assert.equal(failLoad.domById.get('pw-gov-add-btn').disabled, true);
+  await failLoad.domById.get('patch-workspace-form').dispatchEvent({ type: 'submit', target: failLoad.domById.get('patch-workspace-form') });
+  assert.equal(failLoad.calls.patchWorkspace.length, 1);
+  assert.equal(failLoad.calls.putWorkspaceGovernanceBindings.length, 0, 'must NOT overwrite bindings when governance load failed');
+
+  const partialFail = createGovernanceHarness({
+    getWorkspaces: async () => wsList,
+    putWorkspaceGovernanceBindings: async () => {
+      throw new Error('PUT bindings failed');
+    },
+  });
+  await partialFail.hooks.refreshData();
+  partialFail.hooks.openPatchWorkspaceModal('WS-1');
+  await new Promise(r => setTimeout(r, 10));
+  const addSel = partialFail.domById.get('pw-gov-add-select');
+  addSel.value = 'gov-frontend-web';
+  await partialFail.domById.get('pw-gov-add-btn').click();
+  await partialFail.domById.get('patch-workspace-form').dispatchEvent({ type: 'submit', target: partialFail.domById.get('patch-workspace-form') });
+  assert.equal(partialFail.calls.patchWorkspace.length, 1);
+  assert.equal(partialFail.domById.get('patch-workspace-modal').classList.contains('hidden'), false);
+  const statusEl = partialFail.domById.get('pw-gov-sync-status');
+  assert.equal(statusEl.classList.contains('hidden'), false);
+  assert.ok(statusEl.textContent.includes('PUT bindings failed'));
 });
 
 test('Scene 4: Console turn guard evidence badge/sig/accordion + strictly read-only context drawer', async () => {
@@ -1115,9 +1357,52 @@ test('Scene 4: Console turn guard evidence badge/sig/accordion + strictly read-o
   const nextSectionIdx = drawerBody.innerHTML.indexOf('保留策略与清理概况', secSliceStart);
   const govSecHtml = drawerBody.innerHTML.slice(secSliceStart, nextSectionIdx > secSliceStart ? nextSectionIdx : undefined);
   assert.equal(/<(button|input|select|textarea)\b/i.test(govSecHtml), false, 'Context Drawer governance section must contain ZERO interactive controls');
+
+  // Multi-turn & cross-session guard_runs isolation + SKIPPED_UNSUPPORTED_PLATFORM + empty-body guard card
+  const turn2NoGuards = {
+    turnIndex: 2,
+    itemId: 'ITM-1',
+    completed: true,
+    userPrompt: 'Turn 2',
+    assistantText: 'OK',
+    thoughtText: '',
+    blocks: [],
+  };
+  hooks.state.liveConsole.sessionKey = 'main';
+  hooks.state.liveConsole.detail = {
+    items: [
+      {
+        item_id: 'ITM-1',
+        structured_outcome: { turn_count: 1, session_key: 'main', guard_runs: failedRuns },
+      },
+    ],
+  };
+  const resolvedT2 = hooks.resolveTurnGuardRuns(hooks.state.liveConsole, turn2NoGuards, { turns: { 1: turn, 2: turn2NoGuards } }, [1, 2]);
+  assert.deepEqual(plain(resolvedT2), [], 'Turn 2 must NOT inherit Turn 1 item or unscoped latest_guard_runs');
+
+  const skipAndGuardOnlyTurn = {
+    turnIndex: 3,
+    completed: true,
+    userPrompt: 'Check platform skip',
+    assistantText: '',
+    thoughtText: '',
+    blocks: [],
+    guardRuns: [
+      {
+        rule_id: 'mac-check',
+        rule_name: 'macOS Check',
+        enforcement: 'REQUIRED',
+        status: 'SKIPPED_UNSUPPORTED_PLATFORM',
+        duration_ms: 1,
+      },
+    ],
+  };
+  const skipHtml = hooks.renderAcpTurnCard(skipAndGuardOnlyTurn);
+  assert.ok(skipHtml.includes('0/1 通过 (1 跳过)'));
+  assert.ok(skipHtml.includes('mac-check'));
 });
 
-test('Scene 5: Harvest Audit run-guards action & Promote Lesson mandatory dry_run gate', async () => {
+test('Scene 5: Harvest Audit run-guards card rendering & Promote Lesson dry_run/invalidation/refresh', async () => {
   const wsList = [
     {
       workspace_id: 'WS-1',
@@ -1131,6 +1416,7 @@ test('Scene 5: Harvest Audit run-guards action & Promote Lesson mandatory dry_ru
     getWorkspaces: async () => wsList,
   });
   await hooks.refreshData();
+  hooks.openModal('harvest-audit-modal');
   hooks.state.wsHarvestAuditModalWsId = 'WS-1';
   hooks.state.wsHarvestAuditById['WS-1'] = await hooks.api.getWorkspaceHarvestAudit('WS-1');
 
@@ -1142,6 +1428,8 @@ test('Scene 5: Harvest Audit run-guards action & Promote Lesson mandatory dry_ru
   await dispatchDocEvent({ type: 'click', target: runGuardsBtn });
   assert.equal(calls.runWorkspaceGuards.length, 1);
   assert.equal(calls.runWorkspaceGuards[0].wsId, 'WS-1');
+  assert.ok(hooks.state.wsManualGuardRunsByWs['WS-1']?.guard_runs?.length);
+  assert.ok(auditBody.innerHTML.includes('fe-node-tests') && auditBody.innerHTML.includes('PASSED'), 'manual run-guards card must appear in harvest-audit-modal');
 
   // Open promote modal from console Manage menu item #wc-act-promote-lesson
   hooks.state.liveConsole.wsId = 'WS-1';
@@ -1161,7 +1449,7 @@ test('Scene 5: Harvest Audit run-guards action & Promote Lesson mandatory dry_ru
   assert.equal(domById.get('gpm-apply-btn').disabled, true);
   assert.ok(domById.get('gpm-preview-result').innerHTML.includes('检测到重复条款'));
 
-  // Valid guard_rules section toggle -> dry_run -> apply
+  // Valid guard_rules section toggle -> dry_run -> invalidation on auto-sync/change-note -> re-preview -> apply
   const secSel = domById.get('gpm-section-select');
   secSel.value = 'guard_rules';
   await secSel.dispatchEvent({ type: 'change', target: secSel });
@@ -1177,8 +1465,31 @@ test('Scene 5: Harvest Audit run-guards action & Promote Lesson mandatory dry_ru
   assert.equal(calls.promoteGovernanceLesson.at(-1).payload.dry_run, true);
   assert.equal(calls.promoteGovernanceLesson.at(-1).payload.section, 'guard_rules');
   assert.equal(domById.get('gpm-apply-btn').disabled, false);
+  assert.ok(domById.get('gpm-preview-result').innerHTML.includes('锁定版本 / 跳过自动热同步：Pinned App'));
 
+  domById.get('gpm-change-note').value = 'edited after preview';
+  await domById.get('gpm-change-note').dispatchEvent({ type: 'input', target: domById.get('gpm-change-note') });
+  assert.equal(domById.get('gpm-apply-btn').disabled, true, 'gpm-change-note edit must invalidate preview');
+  domById.get('gpm-auto-sync').checked = false;
+  await domById.get('gpm-auto-sync').dispatchEvent({ type: 'change', target: domById.get('gpm-auto-sync') });
+  assert.equal(domById.get('gpm-apply-btn').disabled, true, 'gpm-auto-sync change must invalidate preview');
+
+  await domById.get('gpm-preview-btn').click();
+  assert.equal(domById.get('gpm-apply-btn').disabled, false);
+
+  // Stale submit check even if form input mutated without dispatching input event
+  const prevLen = calls.promoteGovernanceLesson.length;
+  domById.get('gpm-guard-cmd').value = 'mutated-without-event';
+  await domById.get('gov-promote-form').dispatchEvent({ type: 'submit', target: domById.get('gov-promote-form') });
+  assert.equal(calls.promoteGovernanceLesson.length, prevLen, 'stale snapshot mismatch must reject apply submit');
+
+  domById.get('gpm-guard-cmd').value = 'node frontend/tests/run.mjs';
+  await domById.get('gpm-preview-btn').click();
+  const auditCallsBefore = calls.getWorkspaceHarvestAudit.length;
+  const govCallsBefore = calls.getWorkspaceGovernance.length;
   await domById.get('gov-promote-form').dispatchEvent({ type: 'submit', target: domById.get('gov-promote-form') });
   assert.equal(calls.promoteGovernanceLesson.at(-1).payload.dry_run, false);
   assert.equal(domById.get('gov-promote-modal').classList.contains('hidden'), true);
+  assert.ok(calls.getWorkspaceGovernance.length > govCallsBefore, 'apply must refresh wsGovernanceById');
+  assert.ok(calls.getWorkspaceHarvestAudit.length > auditCallsBefore, 'apply must refresh open harvest-audit-modal');
 });

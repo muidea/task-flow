@@ -283,10 +283,6 @@ fn zero_wipe_regular_file(path: &Path) {
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return;
     }
-    let len = (meta.len() as usize).min(4 * 1024 * 1024);
-    if len == 0 {
-        return;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -304,6 +300,10 @@ fn zero_wipe_regular_file(path: &Path) {
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(path, perms);
         }
+    }
+    let len = (meta.len() as usize).min(4 * 1024 * 1024);
+    if len == 0 {
+        return;
     }
     let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) else {
         return;
@@ -507,6 +507,88 @@ fn substitute_placeholder_in_json(val: &mut Value, ssh_dir_str: &str) {
     }
 }
 
+fn wipe_runtime_resources_preserving_profiles(runtime_root: &Path) {
+    if let Ok(root_meta) = std::fs::symlink_metadata(runtime_root)
+        && !root_meta.file_type().is_symlink()
+        && root_meta.file_type().is_dir()
+    {
+        safe_wipe_tree(&runtime_root.join(RUNTIME_STAGING_DIR_REL));
+        safe_wipe_tree(&runtime_root.join(RUNTIME_OLD_DIR_REL));
+        let runtime_dir = runtime_root.join(RUNTIME_DIR_REL);
+        if let Ok(rt_meta) = std::fs::symlink_metadata(&runtime_dir) {
+            if rt_meta.file_type().is_symlink() {
+                remove_symlink_entry(&runtime_dir);
+            } else if rt_meta.file_type().is_dir() {
+                let mut has_profiles = false;
+                if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name == "profiles" {
+                            has_profiles = true;
+                        } else {
+                            safe_wipe_tree(&entry.path());
+                        }
+                    }
+                }
+                if !has_profiles {
+                    let _ = std::fs::remove_dir(&runtime_dir);
+                }
+            }
+        }
+    }
+    wipe_legacy_workspace_runtime_resources(runtime_root);
+}
+
+fn copy_profiles_dir_into_staging(src_profiles: &Path, dst_profiles: &Path) -> TaskFlowResult<()> {
+    let Ok(src_meta) = std::fs::symlink_metadata(src_profiles) else {
+        return Ok(());
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst_profiles).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating staging governance profiles dir {}: {e}",
+            dst_profiles.display()
+        ))
+    })?;
+    restrict_dir_permissions(dst_profiles)?;
+    let entries = std::fs::read_dir(src_profiles).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed reading governance profiles dir {}: {e}",
+            src_profiles.display()
+        ))
+    })?;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let name_lossy = entry.file_name().to_string_lossy().to_string();
+        let Ok(safe_name) = validate_safe_profile_filename(&name_lossy) else {
+            continue;
+        };
+        let bytes = std::fs::read(&src_path).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed reading governance profile {}: {e}",
+                src_path.display()
+            ))
+        })?;
+        let dst_path = dst_profiles.join(safe_name);
+        std::fs::write(&dst_path, &bytes).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed copying governance profile {}: {e}",
+                dst_path.display()
+            ))
+        })?;
+        set_readonly_playbook_permissions(&dst_path)?;
+    }
+    Ok(())
+}
+
 pub fn materialize_runtime_resources(
     runtime_root: &Path,
     payload: &ResolvedWorkspaceResourcesPayload,
@@ -524,7 +606,7 @@ pub fn materialize_runtime_resources(
         || !payload.ssh_config.trim().is_empty();
 
     if !has_content {
-        wipe_runtime_resources(runtime_root);
+        wipe_runtime_resources_preserving_profiles(runtime_root);
         return Ok(MaterializedRuntimeResources {
             synced_digest: None,
             env_vars: BTreeMap::new(),
@@ -650,6 +732,13 @@ pub fn materialize_runtime_resources(
 
     let final_dir = runtime_root.join(RUNTIME_DIR_REL);
     let old_dir = runtime_root.join(RUNTIME_OLD_DIR_REL);
+    let final_profiles_dir = final_dir.join("profiles");
+    if let Err(e) =
+        copy_profiles_dir_into_staging(&final_profiles_dir, &staging_dir.join("profiles"))
+    {
+        safe_wipe_tree(&staging_dir);
+        return Err(e);
+    }
     safe_wipe_tree(&old_dir);
     let moved_old = match std::fs::symlink_metadata(&final_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -690,7 +779,7 @@ pub fn materialize_runtime_resources(
 
 fn validate_safe_profile_filename(rel: &str) -> TaskFlowResult<&str> {
     let trimmed = rel.trim();
-    if trimmed.is_empty()
+    if trimmed.len() <= 3
         || !trimmed.ends_with(".md")
         || trimmed.contains('/')
         || trimmed.contains('\\')
@@ -758,9 +847,31 @@ pub fn materialize_governance_profiles(
     tmp_dir: &Path,
     policy: Option<&EffectiveGovernancePolicy>,
 ) -> TaskFlowResult<()> {
-    let profiles_dir = tmp_dir.join(RUNTIME_PROFILES_DIR_REL);
+    if let Ok(meta) = std::fs::symlink_metadata(tmp_dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "workspace tmp directory cannot be a symlink or non-directory".into(),
+        ));
+    }
+    let runtime_dir = tmp_dir.join(RUNTIME_DIR_REL);
+    if let Ok(meta) = std::fs::symlink_metadata(&runtime_dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "workspace runtime directory cannot be a symlink or non-directory".into(),
+        ));
+    }
+
     let Some(policy) = policy.filter(|p| !p.materializations.is_empty()) else {
-        safe_wipe_tree(&profiles_dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&runtime_dir)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+        {
+            safe_wipe_tree(&runtime_dir.join("profiles"));
+            safe_wipe_tree(&runtime_dir.join("profiles.staging"));
+            safe_wipe_tree(&runtime_dir.join("profiles.old"));
+        }
         return Ok(());
     };
 
@@ -768,46 +879,71 @@ pub fn materialize_governance_profiles(
         validate_safe_profile_filename(&mat.rel_path)?;
     }
 
-    if let Ok(meta) = std::fs::symlink_metadata(&profiles_dir) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            safe_wipe_tree(&profiles_dir);
-        }
-    }
-    std::fs::create_dir_all(&profiles_dir).map_err(|e| {
+    std::fs::create_dir_all(&runtime_dir).map_err(|e| {
         TaskFlowError::Internal(format!(
-            "failed creating governance profiles dir {}: {e}",
-            profiles_dir.display()
+            "failed creating governance runtime dir {}: {e}",
+            runtime_dir.display()
         ))
     })?;
-    restrict_dir_permissions(&profiles_dir)?;
+    restrict_dir_permissions(&runtime_dir)?;
 
-    let mut desired = HashSet::new();
+    let staging_dir = runtime_dir.join("profiles.staging");
+    let old_dir = runtime_dir.join("profiles.old");
+    let profiles_dir = runtime_dir.join("profiles");
+    safe_wipe_tree(&staging_dir);
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating governance profiles staging dir {}: {e}",
+            staging_dir.display()
+        ))
+    })?;
+    restrict_dir_permissions(&staging_dir)?;
+
     for mat in &policy.materializations {
         let name = validate_safe_profile_filename(&mat.rel_path)?;
-        desired.insert(name.to_string());
-        let target = profiles_dir.join(name);
-        if let Ok(meta) = std::fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
-        {
-            remove_symlink_entry(&target);
-        }
+        let target = staging_dir.join(name);
         reset_writable_for_replace(&target);
-        std::fs::write(&target, mat.content_markdown.as_bytes()).map_err(|e| {
-            TaskFlowError::Internal(format!(
+        if let Err(e) = std::fs::write(&target, mat.content_markdown.as_bytes()) {
+            safe_wipe_tree(&staging_dir);
+            return Err(TaskFlowError::Internal(format!(
                 "failed writing governance playbook {}: {e}",
                 target.display()
-            ))
-        })?;
-        set_readonly_playbook_permissions(&target)?;
+            )));
+        }
+        if let Err(e) = set_readonly_playbook_permissions(&target) {
+            safe_wipe_tree(&staging_dir);
+            return Err(e);
+        }
     }
 
-    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if !desired.contains(&file_name) {
-                safe_wipe_tree(&entry.path());
-            }
+    safe_wipe_tree(&old_dir);
+    let moved_old = match std::fs::symlink_metadata(&profiles_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            remove_symlink_entry(&profiles_dir);
+            false
         }
+        Ok(_) => {
+            if let Err(e) = std::fs::rename(&profiles_dir, &old_dir) {
+                safe_wipe_tree(&staging_dir);
+                return Err(TaskFlowError::Internal(format!(
+                    "failed rotating previous governance profiles dir: {e}"
+                )));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if let Err(e) = std::fs::rename(&staging_dir, &profiles_dir) {
+        if moved_old {
+            let _ = std::fs::rename(&old_dir, &profiles_dir);
+        }
+        safe_wipe_tree(&staging_dir);
+        return Err(TaskFlowError::Internal(format!(
+            "failed swapping governance profiles dir: {e}"
+        )));
+    }
+    if moved_old {
+        safe_wipe_tree(&old_dir);
     }
     Ok(())
 }
@@ -937,7 +1073,7 @@ pub fn is_blocked_control_runtime_file(ws_dir: &Path, candidate: &Path) -> bool 
     is_blocked_control_runtime_rel_path(&rel_fwd)
 }
 
-fn strip_win_verbatim(p: &Path) -> PathBuf {
+pub(crate) fn strip_win_verbatim(p: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = p.to_string_lossy();
@@ -1473,5 +1609,60 @@ mod tests {
         // Clear removes directory.
         materialize_governance_profiles(&tmp, None).unwrap();
         assert!(!tmp.join("runtime/profiles").exists());
+
+        // Invalid ".md" stem-less filename and symlink tmp_dir are rejected before mutation.
+        let bad_policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-1".into(),
+            policy_revision: 3,
+            compiled_hash: "bad".into(),
+            materializations: vec![taskflow_proto::ProfileRuntimeMaterialization {
+                rel_path: ".md".into(),
+                content_markdown: "# Bad\n".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(materialize_governance_profiles(&tmp, Some(&bad_policy)).is_err());
+
+        // Resource sync (both empty and non-empty) preserves runtime/profiles/*.md and cleans staging/old.
+        materialize_governance_profiles(&tmp, Some(&policy2)).unwrap();
+        let empty_res = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-1".into(),
+            bundle_digest: None,
+            resources_manifest: json!({}),
+            ssh_config: String::new(),
+            ssh_keys: Vec::new(),
+            env_vars: BTreeMap::new(),
+            managed_env_keys: Vec::new(),
+            redaction_secrets: Vec::new(),
+        };
+        materialize_runtime_resources(&tmp, &empty_res).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&playbook).unwrap(),
+            "# Effective v2\n"
+        );
+        let non_empty_res = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-1".into(),
+            bundle_digest: Some("dig-1".into()),
+            resources_manifest: json!({}),
+            ssh_config: String::new(),
+            ssh_keys: Vec::new(),
+            env_vars: BTreeMap::from([("FOO".into(), "BAR".into())]),
+            managed_env_keys: Vec::new(),
+            redaction_secrets: Vec::new(),
+        };
+        materialize_runtime_resources(&tmp, &non_empty_res).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&playbook).unwrap(),
+            "# Effective v2\n"
+        );
+        assert!(!tmp.join("runtime/profiles.staging").exists());
+        assert!(!tmp.join("runtime/profiles.old").exists());
+
+        #[cfg(unix)]
+        {
+            let link_tmp = dir.path().join("tmp-link");
+            std::os::unix::fs::symlink(&tmp, &link_tmp).unwrap();
+            assert!(materialize_governance_profiles(&link_tmp, Some(&policy2)).is_err());
+        }
     }
 }

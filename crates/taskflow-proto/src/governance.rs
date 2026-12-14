@@ -581,6 +581,10 @@ pub struct WorkspaceGovernanceResponse {
     pub workspace_id: String,
     pub governance_policy_revision: i64,
     #[serde(default)]
+    pub node_synced_governance_revision: i64,
+    #[serde(default)]
+    pub pending_sync: bool,
+    #[serde(default)]
     pub bindings: Vec<WorkspaceGovernanceBindingView>,
     #[serde(default)]
     pub effective_policy: Option<EffectiveGovernancePolicy>,
@@ -627,16 +631,71 @@ fn has_control_or_newline(s: &str) -> bool {
         .any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_control())
 }
 
+pub fn validate_governance_profile_name(name: &str) -> Result<(), String> {
+    if has_control_or_newline(name) {
+        return Err("profile name cannot contain newlines or control characters".to_string());
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 120 {
+        return Err("profile name must be 1..=120 characters".to_string());
+    }
+    Ok(())
+}
+
+pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
+    spec.charter_rules = spec
+        .charter_rules
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    spec.preflight_checklist = spec
+        .preflight_checklist
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    spec.review_policy.blocking_severities = spec
+        .review_policy
+        .blocking_severities
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for rule in &mut spec.guard_rules {
+        rule.rule_id = rule.rule_id.trim().to_ascii_lowercase();
+        rule.name = rule.name.trim().to_string();
+        rule.command = rule.command.trim().to_string();
+        rule.repo_selector = rule
+            .repo_selector
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        rule.file_globs = rule
+            .file_globs
+            .iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        rule.platforms = rule
+            .platforms
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+    spec.playbook_markdown = spec.playbook_markdown.trim().to_string();
+}
+
 pub fn validate_governance_slug(slug: &str) -> Result<(), String> {
+    if has_control_or_newline(slug) {
+        return Err("slug contains forbidden path or control characters".to_string());
+    }
     let trimmed = slug.trim();
     if trimmed.is_empty() || trimmed.len() < 2 || trimmed.len() > 48 {
         return Err("slug length must be 2..=48 characters".to_string());
     }
-    if trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || has_control_or_newline(trimmed)
-    {
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
         return Err("slug contains forbidden path or control characters".to_string());
     }
     let mut chars = trimmed.chars();
@@ -653,6 +712,9 @@ pub fn validate_governance_slug(slug: &str) -> Result<(), String> {
 }
 
 pub fn validate_governance_rule_id(rule_id: &str) -> Result<(), String> {
+    if has_control_or_newline(rule_id) {
+        return Err("guard rule_id cannot contain newlines or control characters".to_string());
+    }
     let trimmed = rule_id.trim();
     if trimmed.is_empty() || trimmed.len() < 2 || trimmed.len() > 40 {
         return Err(format!(
@@ -685,12 +747,14 @@ pub fn validate_extra_charter_rules(rules: &[String]) -> Result<(), String> {
     }
     let mut seen = HashSet::new();
     for rule in rules {
+        if has_control_or_newline(rule) {
+            return Err(
+                "charter rule cannot contain newlines, NUL, or control characters".to_string(),
+            );
+        }
         let trimmed = rule.trim();
         if trimmed.is_empty() {
             return Err("charter rule cannot be empty".to_string());
-        }
-        if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
-            return Err("charter rule cannot contain newlines or NUL bytes".to_string());
         }
         if trimmed.chars().count() > GOVERNANCE_MAX_CHARTER_RULE_CHARS {
             return Err(format!(
@@ -715,12 +779,15 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
     }
     let mut charter_seen = HashSet::new();
     for rule in &spec.charter_rules {
+        if has_control_or_newline(rule) {
+            return Err(
+                "charter_rules entry cannot contain newlines, NUL, or control characters"
+                    .to_string(),
+            );
+        }
         let trimmed = rule.trim();
         if trimmed.is_empty() {
             return Err("charter_rules entry cannot be empty".to_string());
-        }
-        if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
-            return Err("charter_rules entry cannot contain newlines or NUL".to_string());
         }
         if trimmed.chars().count() > GOVERNANCE_MAX_CHARTER_RULE_CHARS {
             return Err(format!(
@@ -742,12 +809,15 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
     }
     let mut check_seen = HashSet::new();
     for item in &spec.preflight_checklist {
+        if has_control_or_newline(item) {
+            return Err(
+                "preflight_checklist entry cannot contain newlines, NUL, or control characters"
+                    .to_string(),
+            );
+        }
         let trimmed = item.trim();
         if trimmed.is_empty() {
             return Err("preflight_checklist entry cannot be empty".to_string());
-        }
-        if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
-            return Err("preflight_checklist entry cannot contain newlines or NUL".to_string());
         }
         if trimmed.chars().count() > GOVERNANCE_MAX_PREFLIGHT_ITEM_CHARS {
             return Err(format!(
@@ -761,6 +831,9 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
     }
 
     for sev in &spec.review_policy.blocking_severities {
+        if has_control_or_newline(sev) {
+            return Err("blocking_severities contains control characters".to_string());
+        }
         let upper = sev.trim().to_ascii_uppercase();
         if upper != "P0" && upper != "P1" {
             return Err(format!(
@@ -790,6 +863,12 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
         if !rule_ids.insert(rule_id_key) {
             return Err(format!("duplicate guard rule_id '{}'", rule.rule_id));
         }
+        if has_control_or_newline(&rule.name) {
+            return Err(format!(
+                "guard '{}' name cannot contain newlines or control characters",
+                rule.rule_id
+            ));
+        }
         let name_trimmed = rule.name.trim();
         if name_trimmed.is_empty() || name_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_NAME_CHARS
         {
@@ -798,15 +877,26 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
                 rule.rule_id, GOVERNANCE_MAX_GUARD_NAME_CHARS
             ));
         }
+        if let Some(ref sel) = rule.repo_selector
+            && has_control_or_newline(sel)
+        {
+            return Err(format!(
+                "guard '{}' repo_selector cannot contain newlines or control characters",
+                rule.rule_id
+            ));
+        }
+        if has_control_or_newline(&rule.command) {
+            return Err(format!(
+                "guard '{}' command must be single-line without NUL or control characters",
+                rule.rule_id
+            ));
+        }
         let cmd_trimmed = rule.command.trim();
         if cmd_trimmed.is_empty()
             || cmd_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_COMMAND_CHARS
-            || cmd_trimmed.contains('\0')
-            || cmd_trimmed.contains('\r')
-            || cmd_trimmed.contains('\n')
         {
             return Err(format!(
-                "guard '{}' command must be single-line 1..={} chars without NUL",
+                "guard '{}' command must be 1..={} chars",
                 rule.rule_id, GOVERNANCE_MAX_GUARD_COMMAND_CHARS
             ));
         }
@@ -822,18 +912,27 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
             ));
         }
         for glob in &rule.file_globs {
-            let g = glob.trim();
-            if g.is_empty() || g.contains('\0') {
+            if has_control_or_newline(glob) {
                 return Err(format!(
-                    "guard '{}' contains empty or NUL file_glob",
+                    "guard '{}' file_glob cannot contain control characters",
                     rule.rule_id
                 ));
+            }
+            let g = glob.trim();
+            if g.is_empty() {
+                return Err(format!("guard '{}' contains empty file_glob", rule.rule_id));
             }
             globset::Glob::new(g).map_err(|err| {
                 format!("guard '{}' has invalid glob '{}': {}", rule.rule_id, g, err)
             })?;
         }
         for plat in &rule.platforms {
+            if has_control_or_newline(plat) {
+                return Err(format!(
+                    "guard '{}' platform cannot contain control characters",
+                    rule.rule_id
+                ));
+            }
             let p = plat.trim().to_ascii_lowercase();
             if p != "linux" && p != "windows" {
                 return Err(format!(
@@ -950,18 +1049,33 @@ pub fn compile_effective_governance_policy_pure(
             }
             if guard_seen.insert(rule_key) {
                 guard_rules.push(EffectiveGuardRule {
-                    rule_id: rule.rule_id.clone(),
-                    name: rule.name.clone(),
+                    rule_id: rule.rule_id.trim().to_ascii_lowercase(),
+                    name: rule.name.trim().to_string(),
                     source_profile_id: binding.profile.profile_id.clone(),
                     source_profile_slug: binding.profile.slug.clone(),
-                    file_globs: rule.file_globs.clone(),
+                    file_globs: rule
+                        .file_globs
+                        .iter()
+                        .map(|g| g.trim().to_string())
+                        .filter(|g| !g.is_empty())
+                        .collect(),
                     cwd_scope: rule.cwd_scope,
-                    repo_selector: rule.repo_selector.clone(),
-                    command: rule.command.clone(),
+                    repo_selector: rule
+                        .repo_selector
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    command: rule.command.trim().to_string(),
                     enforcement: rule.enforcement,
                     auto_run: rule.auto_run,
                     timeout_secs: rule.timeout_secs,
-                    platforms: rule.platforms.clone(),
+                    platforms: rule
+                        .platforms
+                        .iter()
+                        .map(|p| p.trim().to_ascii_lowercase())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
                 });
             }
         }
@@ -1106,8 +1220,22 @@ fn build_t0_compiled_anchor(
         let trimmed_check = truncate_chars_clean(&check_items.join(" "), remain);
         return format!("{header} SelfCheck: {trimmed_check}{stop_rule}{guard_part}");
     }
+    if essential_len <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+        return essential;
+    }
 
-    truncate_chars_clean(&full, GOVERNANCE_T0_ANCHOR_MAX_CHARS)
+    let base = format!("{header}{stop_rule}");
+    let base_len = base.chars().count();
+    let trimmed_guard_src = guard_part.trim_start();
+    if base_len + 2 < GOVERNANCE_T0_ANCHOR_MAX_CHARS && !trimmed_guard_src.is_empty() {
+        let rem = GOVERNANCE_T0_ANCHOR_MAX_CHARS - base_len - 1;
+        let trimmed_guards = truncate_chars_clean(trimmed_guard_src, rem);
+        if !trimmed_guards.is_empty() {
+            return format!("{base} {trimmed_guards}");
+        }
+    }
+
+    truncate_chars_clean(&base, GOVERNANCE_T0_ANCHOR_MAX_CHARS)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1498,5 +1626,103 @@ mod tests {
         );
         let unfiltered = filter_p2_info_open_items(raw.clone(), false);
         assert_eq!(unfiltered.len(), 5);
+    }
+
+    #[test]
+    fn validation_rejects_raw_newlines_normalizes_and_preserves_t0_stop_rule_guards() {
+        assert!(validate_governance_profile_name("Valid Profile").is_ok());
+        assert!(validate_governance_profile_name("Bad\nName").is_err());
+        assert!(validate_governance_rule_id("fe-tests\n").is_err());
+        assert!(validate_governance_slug("core-slug\r").is_err());
+        assert!(validate_extra_charter_rules(&["rule\n".to_string()]).is_err());
+
+        let mut spec = GovernanceProfileSpec {
+            charter_rules: vec!["  Keep clean  ".to_string()],
+            preflight_checklist: vec!["  Verify tests  ".to_string()],
+            review_policy: GovernanceReviewPolicy {
+                blocking_severities: vec![" p0 ".to_string(), " p1 ".to_string()],
+                ..Default::default()
+            },
+            guard_rules: vec![GovernanceGuardRule {
+                rule_id: "  fe-tests  ".to_string(),
+                name: "  Frontend Tests  ".to_string(),
+                file_globs: vec!["  frontend/**  ".to_string()],
+                cwd_scope: GuardCwdScope::DataRoot,
+                repo_selector: Some("   ".to_string()),
+                command: "  node frontend/tests/run.mjs  ".to_string(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 120,
+                platforms: vec!["  Linux  ".to_string()],
+            }],
+            playbook_markdown: "  # Playbook  ".to_string(),
+        };
+        assert!(validate_governance_profile_spec(&spec).is_ok());
+        normalize_governance_profile_spec(&mut spec);
+        assert_eq!(spec.guard_rules[0].rule_id, "fe-tests");
+        assert_eq!(spec.guard_rules[0].name, "Frontend Tests");
+        assert_eq!(spec.guard_rules[0].repo_selector, None);
+        assert_eq!(spec.guard_rules[0].platforms, vec!["linux".to_string()]);
+
+        // When essential exceeds 262 chars, StopRule and AutoGuards must still be preserved over SelfCheck.
+        let guards: Vec<EffectiveGuardRule> = (1..=8)
+            .map(|i| EffectiveGuardRule {
+                rule_id: format!("guard-rule-long-{i}"),
+                name: format!("Guard {i}"),
+                source_profile_id: "gov-core".to_string(),
+                source_profile_slug: "core-engineering".to_string(),
+                file_globs: vec![],
+                cwd_scope: GuardCwdScope::DataRoot,
+                repo_selector: None,
+                command: "echo ok".to_string(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 120,
+                platforms: vec![],
+            })
+            .collect();
+        let anchor = build_t0_compiled_anchor(
+            5,
+            &[
+                EffectiveProfileSourceSummary {
+                    profile_id: "gov-core".to_string(),
+                    slug: "core-engineering".to_string(),
+                    name: "Core".to_string(),
+                    category: GovernanceProfileCategory::Core,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+                EffectiveProfileSourceSummary {
+                    profile_id: "gov-fe".to_string(),
+                    slug: "frontend-web".to_string(),
+                    name: "FE".to_string(),
+                    category: GovernanceProfileCategory::Stack,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+                EffectiveProfileSourceSummary {
+                    profile_id: "gov-rs".to_string(),
+                    slug: "rust-workspace".to_string(),
+                    name: "Rust".to_string(),
+                    category: GovernanceProfileCategory::Stack,
+                    revision: 1,
+                    latest_revision: 1,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    update_available: false,
+                },
+            ],
+            &["Long charter rule number one for self check squeeze".to_string()],
+            &[],
+            &GovernanceReviewPolicy::default(),
+            &guards,
+        );
+        assert!(anchor.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS);
+        assert!(anchor.contains("StopRule:"));
+        assert!(anchor.contains("AutoGuards:"));
+        assert!(!anchor.contains("SelfCheck:"));
     }
 }

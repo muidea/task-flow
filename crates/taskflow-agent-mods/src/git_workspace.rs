@@ -5800,13 +5800,28 @@ impl GitWorkspaceService {
         dir: &Path,
         pre_sha: Option<&str>,
         exclude_taskflow: bool,
-    ) -> Vec<String> {
-        const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+    ) -> TaskFlowResult<Vec<String>> {
+        const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(15);
         let mut paths = std::collections::BTreeSet::new();
         if !dir.exists() {
-            return Vec::new();
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "repo directory '{}' does not exist",
+                dir.display()
+            )));
         }
-        if let Ok(raw) = self
+        let push_clean = |paths: &mut std::collections::BTreeSet<String>, raw_path: &str| {
+            let clean = raw_path.trim_end_matches('/').replace('\\', "/");
+            if clean.is_empty()
+                || clean == ".git"
+                || clean.starts_with(".git/")
+                || (exclude_taskflow && is_internal_taskflow_runtime_path(&clean))
+            {
+                return;
+            }
+            paths.insert(clean);
+        };
+
+        let raw = self
             .run_git_raw_with_timeout(
                 dir,
                 &[],
@@ -5819,61 +5834,70 @@ impl GitWorkspaceService {
                 ],
                 LOCAL_GIT_TIMEOUT,
             )
-            .await
-        {
-            let mut iter = raw.split('\0');
-            while let Some(rec) = iter.next() {
-                if rec.len() < 4 || !rec.is_char_boundary(2) || !rec.is_char_boundary(3) {
-                    continue;
-                }
-                let status_xy = &rec[..2];
-                let raw_path = &rec[3..];
-                if status_xy.starts_with('R') || status_xy.starts_with('C') {
-                    let _ = iter.next();
-                }
-                let clean = raw_path.trim_end_matches('/').replace('\\', "/");
-                if clean.is_empty()
-                    || clean == ".git"
-                    || clean.starts_with(".git/")
-                    || (exclude_taskflow && is_internal_taskflow_runtime_path(&clean))
-                {
-                    continue;
-                }
-                paths.insert(clean);
+            .await?;
+        let mut iter = raw.split('\0');
+        while let Some(rec) = iter.next() {
+            if rec.len() < 4 || !rec.is_char_boundary(2) || !rec.is_char_boundary(3) {
+                continue;
             }
+            let status_xy = &rec.as_bytes()[..2];
+            let raw_path = &rec[3..];
+            let is_rename_or_copy = status_xy[0] == b'R'
+                || status_xy[0] == b'C'
+                || status_xy[1] == b'R'
+                || status_xy[1] == b'C';
+            if is_rename_or_copy && let Some(orig_path) = iter.next() {
+                push_clean(&mut paths, orig_path);
+            }
+            push_clean(&mut paths, raw_path);
         }
-        if let Some(base) = pre_sha.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(head) = self.read_head_sha(dir).await.ok_or(())
-            && !head.eq_ignore_ascii_case(base)
-        {
-            let range = format!("{base}..{head}");
-            if let Ok(raw_diff) = self
-                .run_git_raw_with_timeout(
-                    dir,
-                    &[],
-                    &["--no-optional-locks", "diff", "--name-only", "-z", &range],
-                    LOCAL_GIT_TIMEOUT,
-                )
-                .await
-            {
-                for raw_path in raw_diff.split('\0') {
-                    let clean = raw_path.trim_end_matches('/').replace('\\', "/");
-                    if clean.is_empty()
-                        || clean == ".git"
-                        || clean.starts_with(".git/")
-                        || (exclude_taskflow && is_internal_taskflow_runtime_path(&clean))
-                    {
-                        continue;
+
+        if let Some(raw_base) = pre_sha {
+            let base = raw_base.trim();
+            if let Some(head) = self.read_head_sha(dir).await {
+                if base.is_empty() {
+                    let raw_root = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &[
+                                "--no-optional-locks",
+                                "diff-tree",
+                                "--no-commit-id",
+                                "--name-only",
+                                "-r",
+                                "--root",
+                                "-z",
+                                &head,
+                            ],
+                            LOCAL_GIT_TIMEOUT,
+                        )
+                        .await?;
+                    for raw_path in raw_root.split('\0') {
+                        push_clean(&mut paths, raw_path);
                     }
-                    paths.insert(clean);
+                } else if !head.eq_ignore_ascii_case(base) {
+                    let range = format!("{base}..{head}");
+                    let raw_diff = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &["--no-optional-locks", "diff", "--name-only", "-z", &range],
+                            LOCAL_GIT_TIMEOUT,
+                        )
+                        .await?;
+                    for raw_path in raw_diff.split('\0') {
+                        push_clean(&mut paths, raw_path);
+                    }
                 }
             }
         }
-        paths.into_iter().collect()
+        Ok(paths.into_iter().collect())
     }
 
     /// Collects changed/untracked paths across `$WORKSPACE` and writable `$DATA` repos
     /// (unconditionally skipping `READ_ONLY_PULL` sub-repos) without the `dirty_sample` cap.
+    /// Fails closed (`Err`) if Git inspection fails or times out or if a sub-repo path escapes root.
     pub async fn list_changed_files_for_guards(
         &self,
         ws_dir: &Path,
@@ -5882,10 +5906,10 @@ impl GitWorkspaceService {
         pre_ws_sha: Option<&str>,
         pre_data_head: Option<&str>,
         pre_repo_heads: &HashMap<String, String>,
-    ) -> (Vec<String>, Vec<(Option<String>, String)>) {
+    ) -> TaskFlowResult<(Vec<String>, Vec<(Option<String>, String)>)> {
         let ws_paths = self
             .collect_single_repo_changed_paths(ws_dir, pre_ws_sha, true)
-            .await;
+            .await?;
 
         let mut data_out = std::collections::BTreeSet::new();
         if let (Some(ddir), Some(cfg)) = (data_dir, pds)
@@ -5896,7 +5920,7 @@ impl GitWorkspaceService {
                     if cfg.sync_policy != DataRepoSyncPolicy::ReadOnlyPull {
                         for p in self
                             .collect_single_repo_changed_paths(ddir, pre_data_head, false)
-                            .await
+                            .await?
                         {
                             data_out.insert((None, p));
                         }
@@ -5908,11 +5932,15 @@ impl GitWorkspaceService {
                             continue;
                         }
                         let mount = repo.effective_mount_path();
-                        let sub_dir = ddir.join(&mount);
+                        let (_, sub_dir) = Self::resolve_safe_subrepo_dir(
+                            ddir,
+                            &mount,
+                            &format!("process_data_store.repos[{}]", repo.repo_id),
+                        )?;
                         let pre = pre_repo_heads.get(&repo.repo_id).map(String::as_str);
                         for p in self
                             .collect_single_repo_changed_paths(&sub_dir, pre, false)
-                            .await
+                            .await?
                         {
                             data_out.insert((Some(repo.repo_id.clone()), p));
                         }
@@ -5921,7 +5949,7 @@ impl GitWorkspaceService {
             }
         }
 
-        (ws_paths, data_out.into_iter().collect())
+        Ok((ws_paths, data_out.into_iter().collect()))
     }
 
     fn is_transient_git_remote_error(err: &TaskFlowError) -> bool {

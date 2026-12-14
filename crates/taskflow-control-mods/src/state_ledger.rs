@@ -21,8 +21,9 @@ use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     DraftDispatchMode, DraftStatus, ExecuteWorkspaceItemRequest, GitRepoSource,
     MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskItemAction,
-    TaskItemStatus, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
+    TaskItemAction, TaskItemStatus, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec,
+    WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -616,6 +617,17 @@ impl SerialHandler for StateLedgerHandler {
                                     }
                                     match b.send().await {
                                         Ok(resp) if resp.status().is_success() => {
+                                            if ws_before.status == WorkspaceStatus::Paused
+                                                || ws_before.governance_policy_revision > 0
+                                            {
+                                                let _ = crate::control_http::push_workspace_metadata_sync(
+                                                    &lease,
+                                                    &self.http,
+                                                    &cluster_token,
+                                                    &ws_id,
+                                                )
+                                                .await;
+                                            }
                                             if let Err(err) = dispatch_next_runnable_item(
                                                 &self.repo_handle,
                                                 self.git_handle.as_ref(),
@@ -2096,7 +2108,7 @@ async fn build_activate_workspace_request(
     scoped_git_token: Option<String>,
     active_task: Option<taskflow_proto::WorkTask>,
     active_item: Option<taskflow_proto::TaskItem>,
-) -> ActivateWorkspaceRequest {
+) -> TaskFlowResult<ActivateWorkspaceRequest> {
     let mut completed_task_refs = std::collections::BTreeMap::new();
     if let Ok(all_tasks) = lease.list_work_tasks(&ws.workspace_id).await {
         for t in all_tasks {
@@ -2131,10 +2143,11 @@ async fn build_activate_workspace_request(
             .await;
     let effective_governance_policy = lease
         .compile_effective_governance_policy(&ws.workspace_id)
-        .await
-        .ok()
-        .flatten();
-    ActivateWorkspaceRequest {
+        .await?;
+    let effective_gov_rev = effective_governance_policy
+        .as_ref()
+        .map_or(ws.governance_policy_revision, |p| p.policy_revision);
+    Ok(ActivateWorkspaceRequest {
         workspace_id: ws.workspace_id.clone(),
         new_epoch: ws.current_epoch,
         instance_token: ws.instance_token.clone().unwrap_or_default(),
@@ -2173,13 +2186,13 @@ async fn build_activate_workspace_request(
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws.workspace_id)),
             context_manifest: ws.context_manifest.clone(),
             metadata_version: ws.metadata_version,
-            governance_policy_revision: ws.governance_policy_revision,
+            governance_policy_revision: effective_gov_rev,
             effective_governance_policy,
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
         initial_runtime_seq: ws.runtime_seq,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2200,6 +2213,12 @@ async fn persist_activate_workspace_response(
             .mark_workspace_node_synced(&ws.workspace_id, &act_resp.checked_out_sha)
             .await;
     }
+    let _ = lease
+        .mark_workspace_governance_synced(
+            &ws.workspace_id,
+            act_req.runtime_spec.governance_policy_revision,
+        )
+        .await;
     if let Some(ref res_payload) = act_req.resolved_resources {
         if let Err(err) = lease
             .mark_workspace_resource_synced(
@@ -2377,7 +2396,7 @@ async fn reattach_workspace_idle_on_agent(
         None,
         None,
     )
-    .await;
+    .await?;
 
     let url = format!("{ep}/agent/v1/workspaces/activate");
     let mut builder = http
@@ -2479,7 +2498,7 @@ pub(crate) async fn reactivate_fenced_workspace(
         active_task,
         active_item,
     )
-    .await;
+    .await?;
 
     let url = format!("{ep}/agent/v1/workspaces/activate");
     let mut builder = http

@@ -228,27 +228,40 @@ pub async fn broadcast_governance_policy_updates(
                     detail: Some(format!("node {} offline or unreachable", node_id)),
                 };
             }
-            let effective_governance_policy = repo
-                .compile_effective_governance_policy(&ws.workspace_id)
-                .await
-                .ok()
-                .flatten();
-            let sync_resp = crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
-                &http,
-                &tok,
-                ep,
-                &ws,
-                false,
-                false,
-                Vec::new(),
-                effective_governance_policy,
-            )
-            .await;
+            let gov_update =
+                match crate::control_http::resolve_governance_sync_update(&repo, &ws).await {
+                    Ok(up) => up,
+                    Err(err) => {
+                        return GovernanceSyncWorkspaceResult {
+                            workspace_id: ws_id,
+                            status: "PENDING_OFFLINE".to_string(),
+                            detail: Some(format!("compile_error: {err}")),
+                        };
+                    }
+                };
+            let (sync_resp, synced_rev) =
+                crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
+                    &http,
+                    &tok,
+                    ep,
+                    &ws,
+                    false,
+                    false,
+                    Vec::new(),
+                    gov_update,
+                )
+                .await;
             if sync_resp.is_some() {
+                if let Some(rev) = synced_rev {
+                    let _ = repo.mark_workspace_governance_synced(&ws_id, rev).await;
+                }
                 GovernanceSyncWorkspaceResult {
                     workspace_id: ws_id,
                     status: "SYNCED".to_string(),
-                    detail: Some(format!("rev={}", ws.governance_policy_revision)),
+                    detail: Some(format!(
+                        "rev={}",
+                        synced_rev.unwrap_or(ws.governance_policy_revision)
+                    )),
                 }
             } else {
                 GovernanceSyncWorkspaceResult {

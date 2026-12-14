@@ -25,9 +25,11 @@ pub struct GuardExecutionContext<'a> {
     pub process_data_store: Option<&'a ProcessDataStoreConfig>,
     pub ws_changed_files: &'a [String],
     pub data_changed_files: &'a [(Option<String>, String)],
+    pub changed_files_error: Option<&'a str>,
     pub secret_redactor: &'a SecretRedactor,
     pub filter_rule_ids: Option<&'a [String]>,
     pub manual_run: bool,
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardRunEvidence> {
@@ -59,10 +61,14 @@ fn compile_rule_globset(rule: &EffectiveGuardRule) -> Result<Option<GlobSet>, St
 }
 
 fn verify_cwd_contained(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
-    let canon_root =
-        std::fs::canonicalize(root).map_err(|e| format!("root {} invalid: {e}", root.display()))?;
-    let canon_cand = std::fs::canonicalize(candidate)
-        .map_err(|e| format!("cwd {} invalid: {e}", candidate.display()))?;
+    let canon_root = crate::runtime_resources::strip_win_verbatim(
+        &std::fs::canonicalize(root)
+            .map_err(|e| format!("root {} invalid: {e}", root.display()))?,
+    );
+    let canon_cand = crate::runtime_resources::strip_win_verbatim(
+        &std::fs::canonicalize(candidate)
+            .map_err(|e| format!("cwd {} invalid: {e}", candidate.display()))?,
+    );
     if !canon_cand.starts_with(&canon_root) {
         return Err(format!(
             "guard cwd '{}' escapes root '{}'",
@@ -73,17 +79,37 @@ fn verify_cwd_contained(root: &Path, candidate: &Path) -> Result<PathBuf, String
     Ok(canon_cand)
 }
 
-fn truncate_utf8_tail_and_redact(raw: &[u8], redactor: &SecretRedactor) -> String {
+fn truncate_utf8_tail_and_redact_with_prefix(
+    raw: &[u8],
+    redactor: &SecretRedactor,
+    notice_prefix: Option<&str>,
+) -> String {
     let text = String::from_utf8_lossy(raw);
     let redacted = redactor.redact_str(text.as_ref());
-    if redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES {
-        return redacted;
+    let notice = notice_prefix.map(str::trim).filter(|s| !s.is_empty());
+    let prefix_with_nl = match notice {
+        Some(n) if !redacted.is_empty() => format!("{n}\n"),
+        Some(n) => n.to_string(),
+        None => String::new(),
+    };
+    if prefix_with_nl.len() + redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES {
+        return format!("{prefix_with_nl}{redacted}");
     }
-    let mut start = redacted.len() - GUARD_OUTPUT_TAIL_MAX_BYTES;
+    let marker = "…[truncated]\n";
+    let full_prefix = format!("{prefix_with_nl}{marker}");
+    if full_prefix.len() >= GUARD_OUTPUT_TAIL_MAX_BYTES {
+        let mut end = GUARD_OUTPUT_TAIL_MAX_BYTES;
+        while end > 0 && !full_prefix.is_char_boundary(end) {
+            end -= 1;
+        }
+        return full_prefix[..end].to_string();
+    }
+    let remain = GUARD_OUTPUT_TAIL_MAX_BYTES - full_prefix.len();
+    let mut start = redacted.len().saturating_sub(remain);
     while start < redacted.len() && !redacted.is_char_boundary(start) {
         start += 1;
     }
-    format!("…[truncated]\n{}", &redacted[start..])
+    format!("{full_prefix}{}", &redacted[start..])
 }
 
 async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
@@ -118,7 +144,6 @@ fn resolve_rule_targets(
     globset: Option<&GlobSet>,
     ctx: &GuardExecutionContext<'_>,
 ) -> Result<Vec<TargetInvocation>, Box<GuardRunEvidence>> {
-    let all_changed_empty = ctx.ws_changed_files.is_empty() && ctx.data_changed_files.is_empty();
     let mk_skip = |reason: &str| {
         Box::new(GuardRunEvidence {
             rule_id: rule.rule_id.clone(),
@@ -150,6 +175,15 @@ fn resolve_rule_targets(
         })
     };
 
+    if globset.is_some()
+        && !ctx.manual_run
+        && let Some(err_msg) = ctx.changed_files_error
+    {
+        return Err(mk_err(format!(
+            "failed collecting changed files for glob guard: {err_msg}"
+        )));
+    }
+
     match rule.cwd_scope {
         GuardCwdScope::Workspace => {
             let matched: Vec<String> = match globset {
@@ -167,7 +201,7 @@ fn resolve_rule_targets(
                     .cloned()
                     .collect(),
             };
-            if globset.is_some() && matched.is_empty() && !(ctx.manual_run && all_changed_empty) {
+            if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                 return Err(mk_skip("no workspace files matched file_globs"));
             }
             Ok(vec![TargetInvocation {
@@ -196,7 +230,28 @@ fn resolve_rule_targets(
                     ddir.display()
                 )));
             }
-            let pds = ctx.process_data_store;
+            let Some(cfg) = ctx.process_data_store.filter(|c| c.enabled) else {
+                if globset.is_some() && !ctx.manual_run {
+                    return Err(mk_skip("process_data_store is disabled"));
+                }
+                return Err(mk_err("process_data_store is disabled".to_string()));
+            };
+            match cfg.layout_mode {
+                DataStoreLayoutMode::SingleRoot
+                    if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull =>
+                {
+                    return Err(mk_skip("single-root data store is READ_ONLY_PULL"));
+                }
+                DataStoreLayoutMode::MultiSubdir
+                    if !cfg
+                        .effective_repos()
+                        .iter()
+                        .any(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull) =>
+                {
+                    return Err(mk_skip("all multi-subdir data repos are READ_ONLY_PULL"));
+                }
+                _ => {}
+            }
             let matched: Vec<String> = match globset {
                 None => ctx
                     .data_changed_files
@@ -211,7 +266,7 @@ fn resolve_rule_targets(
                         if gs.is_match(rel.as_str()) {
                             return Some(rel.clone());
                         }
-                        if let (Some(rid), Some(cfg)) = (rid_opt, pds)
+                        if let Some(rid) = rid_opt
                             && let Some(repo) = cfg
                                 .effective_repos()
                                 .into_iter()
@@ -227,7 +282,7 @@ fn resolve_rule_targets(
                     .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                     .collect(),
             };
-            if globset.is_some() && matched.is_empty() && !(ctx.manual_run && all_changed_empty) {
+            if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                 return Err(mk_skip("no data files matched file_globs"));
             }
             Ok(vec![TargetInvocation {
@@ -266,8 +321,7 @@ fn resolve_rule_targets(
                         .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                         .collect(),
                 };
-                if globset.is_some() && matched.is_empty() && !(ctx.manual_run && all_changed_empty)
-                {
+                if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                     return Err(mk_skip("no single-root data files matched file_globs"));
                 }
                 return Ok(vec![TargetInvocation {
@@ -320,8 +374,7 @@ fn resolve_rule_targets(
                         .map(|s| (*s).to_string())
                         .collect(),
                 };
-                if globset.is_some() && matched.is_empty() && !(ctx.manual_run && all_changed_empty)
-                {
+                if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                     continue;
                 }
                 let sub_dir = ddir.join(&mount);
@@ -362,7 +415,8 @@ pub(crate) async fn run_governance_guards_with_limits(
     };
 
     let mut out = Vec::new();
-    for rule in &ctx.policy.guard_rules {
+    let mut cancel_rx_opt = ctx.cancel_rx.clone();
+    'rules: for rule in &ctx.policy.guard_rules {
         if !ctx.manual_run && !rule.auto_run {
             continue;
         }
@@ -373,6 +427,22 @@ pub(crate) async fn run_governance_guards_with_limits(
                 .any(|id| id.eq_ignore_ascii_case(&rule.rule_id))
         {
             continue;
+        }
+        if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
+            out.push(GuardRunEvidence {
+                rule_id: rule.rule_id.clone(),
+                rule_name: rule.name.clone(),
+                source_profile_slug: rule.source_profile_slug.clone(),
+                enforcement: rule.enforcement,
+                status: GuardRunStatus::Error,
+                exit_code: None,
+                duration_ms: 0,
+                matched_files: vec![],
+                repo_id: None,
+                output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
+                executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
+            break 'rules;
         }
 
         if !rule.platforms.is_empty()
@@ -426,6 +496,22 @@ pub(crate) async fn run_governance_guards_with_limits(
         };
 
         for target in targets {
+            if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
+                out.push(GuardRunEvidence {
+                    rule_id: rule.rule_id.clone(),
+                    rule_name: rule.name.clone(),
+                    source_profile_slug: rule.source_profile_slug.clone(),
+                    enforcement: rule.enforcement,
+                    status: GuardRunStatus::Error,
+                    exit_code: None,
+                    duration_ms: 0,
+                    matched_files: target.matched_files,
+                    repo_id: target.repo_id,
+                    output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
+                    executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                });
+                break 'rules;
+            }
             let elapsed_turn = turn_started.elapsed();
             if elapsed_turn >= total_budget {
                 out.push(GuardRunEvidence {
@@ -468,6 +554,12 @@ pub(crate) async fn run_governance_guards_with_limits(
             };
 
             let mut env = target.extra_env;
+            if env.contains_key("TASKFLOW_REPO_DIR") {
+                env.insert(
+                    "TASKFLOW_REPO_DIR".to_string(),
+                    safe_cwd.to_string_lossy().to_string(),
+                );
+            }
             env.insert(
                 "TASKFLOW_WORKSPACE_DIR".to_string(),
                 ctx.workspace_dir.to_string_lossy().to_string(),
@@ -482,6 +574,16 @@ pub(crate) async fn run_governance_guards_with_limits(
 
             let run_started = Instant::now();
             let mut cmd = build_tokio_shell_command(&rule.command, &safe_cwd, &env);
+            for sensitive_key in [
+                "TASKFLOW_CLUSTER_TOKEN",
+                "TASKFLOW_MASTER_KEY",
+                "TASKFLOW_GITHUB_TOKEN",
+                "TASKFLOW_GIT_TOKEN",
+                "TASKFLOW_ORCHESTRATOR_TOKEN",
+                "TASKFLOW_ADMIN_TOKEN",
+            ] {
+                cmd.env_remove(sensitive_key);
+            }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -510,6 +612,8 @@ pub(crate) async fn run_governance_guards_with_limits(
             };
 
             let pid_opt = child.id();
+            #[cfg(windows)]
+            let mut job_guard = pid_opt.and_then(crate::pty_driver::JobObjectGuard::attach_pid);
             let stdout_task = child
                 .stdout
                 .take()
@@ -519,9 +623,33 @@ pub(crate) async fn run_governance_guards_with_limits(
                 .take()
                 .map(|r| tokio::spawn(read_stream_bounded(r)));
 
-            let wait_res = tokio::time::timeout(effective_timeout, child.wait()).await;
-            let (status, exit_code) = match wait_res {
-                Ok(Ok(exit_status)) => {
+            enum GuardWaitOutcome {
+                Completed(std::io::Result<std::process::ExitStatus>),
+                TimedOut,
+                Cancelled,
+            }
+
+            let wait_outcome = tokio::select! {
+                biased;
+                _ = async {
+                    match cancel_rx_opt.as_mut() {
+                        Some(rx) => {
+                            if !*rx.borrow() {
+                                let _ = rx.changed().await;
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => GuardWaitOutcome::Cancelled,
+                wait_res = tokio::time::timeout(effective_timeout, child.wait()) => match wait_res {
+                    Ok(res) => GuardWaitOutcome::Completed(res),
+                    Err(_) => GuardWaitOutcome::TimedOut,
+                }
+            };
+
+            let mut cancelled = false;
+            let (status, exit_code) = match wait_outcome {
+                GuardWaitOutcome::Completed(Ok(exit_status)) => {
                     let code = exit_status.code();
                     let st = if exit_status.success() {
                         GuardRunStatus::Passed
@@ -530,41 +658,64 @@ pub(crate) async fn run_governance_guards_with_limits(
                     };
                     (st, code)
                 }
-                Ok(Err(_err)) => (GuardRunStatus::Error, None),
-                Err(_) => {
+                GuardWaitOutcome::Completed(Err(_err)) => (GuardRunStatus::Error, None),
+                GuardWaitOutcome::TimedOut => {
                     if let Some(pid) = pid_opt {
                         send_sigkill_group(pid).await;
                     }
                     let _ = child.kill().await;
+                    #[cfg(windows)]
+                    drop(job_guard.take());
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                     (GuardRunStatus::TimedOut, None)
+                }
+                GuardWaitOutcome::Cancelled => {
+                    cancelled = true;
+                    if let Some(pid) = pid_opt {
+                        send_sigkill_group(pid).await;
+                    }
+                    let _ = child.kill().await;
+                    #[cfg(windows)]
+                    drop(job_guard.take());
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    (GuardRunStatus::Error, None)
                 }
             };
 
             let mut combined = Vec::new();
-            if let Some(t) = stdout_task
-                && let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), t).await
-            {
-                combined.extend_from_slice(&bytes);
-            }
-            if let Some(t) = stderr_task
-                && let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), t).await
-            {
-                if !combined.is_empty() && !bytes.is_empty() {
-                    combined.push(b'\n');
+            if let Some(mut t) = stdout_task {
+                match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
+                    Ok(Ok(bytes)) => combined.extend_from_slice(&bytes),
+                    Ok(Err(_)) => {}
+                    Err(_) => t.abort(),
                 }
-                combined.extend_from_slice(&bytes);
+            }
+            if let Some(mut t) = stderr_task {
+                match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
+                    Ok(Ok(bytes)) => {
+                        if !combined.is_empty() && !bytes.is_empty() {
+                            combined.push(b'\n');
+                        }
+                        combined.extend_from_slice(&bytes);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => t.abort(),
+                }
             }
 
-            let mut tail = truncate_utf8_tail_and_redact(&combined, ctx.secret_redactor);
-            if status == GuardRunStatus::TimedOut {
-                let notice = format!("[TIMED_OUT after {}s]", effective_timeout.as_secs().max(1));
-                tail = if tail.is_empty() {
-                    notice
-                } else {
-                    format!("{notice}\n{tail}")
-                };
-            }
+            let notice_str = match status {
+                GuardRunStatus::TimedOut => Some(format!(
+                    "[TIMED_OUT after {}s]",
+                    effective_timeout.as_secs().max(1)
+                )),
+                _ if cancelled => Some("[CANCELLED] guard execution cancelled".to_string()),
+                _ => None,
+            };
+            let tail = truncate_utf8_tail_and_redact_with_prefix(
+                &combined,
+                ctx.secret_redactor,
+                notice_str.as_deref(),
+            );
 
             out.push(GuardRunEvidence {
                 rule_id: rule.rule_id.clone(),
@@ -579,6 +730,9 @@ pub(crate) async fn run_governance_guards_with_limits(
                 output_tail_redacted: tail,
                 executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
+            if cancelled {
+                break 'rules;
+            }
         }
     }
     out
@@ -662,9 +816,11 @@ mod tests {
             process_data_store: None,
             ws_changed_files: &[],
             data_changed_files: &[],
+            changed_files_error: None,
             secret_redactor: &redactor,
             filter_rule_ids: None,
             manual_run: false,
+            cancel_rx: None,
         })
         .await;
 
@@ -744,9 +900,11 @@ mod tests {
             process_data_store: Some(&pds),
             ws_changed_files: &[],
             data_changed_files: &changed,
+            changed_files_error: None,
             secret_redactor: &redactor,
             filter_rule_ids: None,
             manual_run: false,
+            cancel_rx: None,
         })
         .await;
 
@@ -763,7 +921,7 @@ mod tests {
                 .output_tail_redacted
                 .contains("[REDACTED:api_tok]")
         );
-        assert!(results[0].output_tail_redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES + 32);
+        assert!(results[0].output_tail_redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES);
     }
 
     #[tokio::test]
@@ -776,7 +934,7 @@ mod tests {
             "slow-guard",
             vec![],
             GuardCwdScope::Workspace,
-            "sleep 10",
+            "python3 -c 'import time; print(\"x\"*5000, flush=True); time.sleep(10)'",
             GuardEnforcementMode::Required,
         );
         rule.timeout_secs = 1;
@@ -791,9 +949,11 @@ mod tests {
                 process_data_store: None,
                 ws_changed_files: &["README.md".to_string()],
                 data_changed_files: &[],
+                changed_files_error: None,
                 secret_redactor: &redactor,
                 filter_rule_ids: None,
                 manual_run: false,
+                cancel_rx: None,
             },
             10,
             1,
@@ -803,5 +963,177 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].status, GuardRunStatus::TimedOut);
         assert!(results[0].output_tail_redacted.contains("TIMED_OUT"));
+        assert!(results[0].output_tail_redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn manual_run_bypasses_globs_changed_err_fails_closed_env_stripped_ro_data_root_skipped_and_cancel_stops()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        // 1. manual_run runs even when unrelated dirty file is present and glob does not match.
+        let pds_ro = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+            ..Default::default()
+        };
+        let pds_rw = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        };
+        let pol_manual = mk_policy(vec![mk_rule(
+            "manual-glob",
+            vec!["frontend/**"],
+            GuardCwdScope::Workspace,
+            "echo manual_ran_ok",
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
+        let res_manual = run_governance_guards(GuardExecutionContext {
+            policy: &pol_manual,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_rw),
+            ws_changed_files: &["README.md".to_string()],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+        })
+        .await;
+        assert_eq!(res_manual.len(), 1);
+        assert_eq!(res_manual[0].status, GuardRunStatus::Passed);
+
+        // 2. changed_files_error fails closed on glob-filtered automatic run.
+        let res_err = run_governance_guards(GuardExecutionContext {
+            policy: &pol_manual,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_rw),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: Some("git status timed out"),
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+        })
+        .await;
+        assert_eq!(res_err.len(), 1);
+        assert_eq!(res_err[0].status, GuardRunStatus::Error);
+        assert!(
+            res_err[0]
+                .output_tail_redacted
+                .contains("git status timed out")
+        );
+
+        // 3. DATA_ROOT skips READ_ONLY_PULL data store cleanly.
+        let pol_ro = mk_policy(vec![mk_rule(
+            "data-ro",
+            vec![],
+            GuardCwdScope::DataRoot,
+            "exit 1",
+            GuardEnforcementMode::Required,
+        )]);
+        let res_ro = run_governance_guards(GuardExecutionContext {
+            policy: &pol_ro,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_ro),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+        })
+        .await;
+        assert_eq!(res_ro.len(), 1);
+        assert_eq!(res_ro[0].status, GuardRunStatus::SkippedNoMatch);
+
+        // 4. Sensitive daemon env vars are scrubbed from child environment.
+        let prev_cluster_tok = std::env::var_os("TASKFLOW_CLUSTER_TOKEN");
+        unsafe {
+            std::env::set_var("TASKFLOW_CLUSTER_TOKEN", "sentinel_cluster_secret_123");
+        }
+        let pol_env = mk_policy(vec![mk_rule(
+            "env-check",
+            vec![],
+            GuardCwdScope::Workspace,
+            "python3 -c \"import os,sys; sys.exit(1 if 'TASKFLOW_CLUSTER_TOKEN' in os.environ else 0)\"",
+            GuardEnforcementMode::Required,
+        )]);
+        let res_env = run_governance_guards(GuardExecutionContext {
+            policy: &pol_env,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds_rw),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+        })
+        .await;
+        match prev_cluster_tok {
+            Some(v) => unsafe { std::env::set_var("TASKFLOW_CLUSTER_TOKEN", v) },
+            None => unsafe { std::env::remove_var("TASKFLOW_CLUSTER_TOKEN") },
+        }
+        assert_eq!(res_env.len(), 1);
+        assert_eq!(res_env[0].status, GuardRunStatus::Passed);
+
+        // 5. Cancellation terminates child promptly and aborts remaining rules.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let pol_cancel = mk_policy(vec![
+            mk_rule(
+                "slow-1",
+                vec![],
+                GuardCwdScope::Workspace,
+                "sleep 10",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "never-runs",
+                vec![],
+                GuardCwdScope::Workspace,
+                "echo should_not_run",
+                GuardEnforcementMode::Required,
+            ),
+        ]);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = tx.send(true);
+        });
+        let started = Instant::now();
+        let res_cancel = run_governance_guards(GuardExecutionContext {
+            policy: &pol_cancel,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: Some(rx),
+        })
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(res_cancel.len(), 1);
+        assert_eq!(res_cancel[0].status, GuardRunStatus::Error);
+        assert!(res_cancel[0].output_tail_redacted.contains("CANCELLED"));
     }
 }

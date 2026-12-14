@@ -1908,14 +1908,22 @@ pub(crate) async fn apply_workspace_context_refresh(
         None
     };
 
-    let effective_governance_policy = lease
-        .compile_effective_governance_policy(ws_id)
+    let gov_update = match crate::control_http::resolve_governance_sync_update(&lease, &updated)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(up) => up,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %updated.workspace_id,
+                error = %err,
+                "compile_effective_governance_policy failed on apply_workspace_context_refresh; skipping governance payload"
+            );
+            crate::control_http::GovernanceSyncUpdate::Skip
+        }
+    };
     let (agent_sync_status, checkpoint_triggered, reanchor_scheduled, pruned_delivery_count) =
         if let Some(ref ep) = online_node_ep {
-            if let Some(sync_resp) =
+            let (sync_resp_opt, synced_gov_rev) =
                 crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
                     &s.int_http,
                     &s.cluster_token,
@@ -1924,10 +1932,15 @@ pub(crate) async fn apply_workspace_context_refresh(
                     req.force_reanchor,
                     req.rebuild_t2_memory,
                     req.prune_recent_delivery_keys,
-                    effective_governance_policy,
+                    gov_update,
                 )
-                .await
-            {
+                .await;
+            if let Some(sync_resp) = sync_resp_opt {
+                if let Some(rev) = synced_gov_rev {
+                    let _ = lease
+                        .mark_workspace_governance_synced(&updated.workspace_id, rev)
+                        .await;
+                }
                 let status_str = if sync_resp.checkpoint_triggered {
                     if let Ok(fresh_ws) = lease.get_workspace(ws_id).await {
                         updated = fresh_ws;

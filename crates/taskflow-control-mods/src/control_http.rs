@@ -1852,12 +1852,18 @@ async fn patch_workspace(
     }
 
     if metadata_patched && let Some(ref ep) = online_node_ep {
-        let effective_gov = lease
-            .compile_effective_governance_policy(&updated.workspace_id)
-            .await
-            .ok()
-            .flatten();
-        let _ = send_workspace_metadata_sync_to_endpoint_with_gov(
+        let gov_update = match resolve_governance_sync_update(&lease, &updated).await {
+            Ok(up) => up,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %updated.workspace_id,
+                    error = %err,
+                    "compile_effective_governance_policy failed on patch_workspace; skipping governance sync payload"
+                );
+                GovernanceSyncUpdate::Skip
+            }
+        };
+        let (sync_resp, synced_gov_rev) = send_workspace_metadata_sync_to_endpoint_with_gov(
             &s.int_http,
             &s.cluster_token,
             ep,
@@ -1865,15 +1871,44 @@ async fn patch_workspace(
             false,
             false,
             vec![],
-            effective_gov,
+            gov_update,
         )
         .await;
+        if sync_resp.is_some()
+            && let Some(rev) = synced_gov_rev
+        {
+            let _ = lease
+                .mark_workspace_governance_synced(&updated.workspace_id, rev)
+                .await;
+        }
     }
     if catalog_relevant {
         s.triage_coord
             .notify_workspace_catalog_changed("workspace_patched");
     }
     Ok(Json(updated))
+}
+
+pub(crate) enum GovernanceSyncUpdate {
+    Skip,
+    Clear { policy_revision: i64 },
+    Apply(Box<EffectiveGovernancePolicy>),
+}
+
+pub(crate) async fn resolve_governance_sync_update(
+    repo: &TaskFlowRepo,
+    ws: &Workspace,
+) -> Result<GovernanceSyncUpdate, String> {
+    match repo
+        .compile_effective_governance_policy(&ws.workspace_id)
+        .await
+    {
+        Ok(Some(pol)) => Ok(GovernanceSyncUpdate::Apply(Box::new(pol))),
+        Ok(None) => Ok(GovernanceSyncUpdate::Clear {
+            policy_revision: ws.governance_policy_revision,
+        }),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1885,9 +1920,23 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
     force_reanchor: bool,
     rebuild_t2_memory: bool,
     prune_recent_delivery_keys: Vec<String>,
-    effective_governance_policy: Option<EffectiveGovernancePolicy>,
-) -> Option<SyncWorkspaceMetadataResponse> {
-    let clear_governance_policy = effective_governance_policy.is_none();
+    gov_update: GovernanceSyncUpdate,
+) -> (Option<SyncWorkspaceMetadataResponse>, Option<i64>) {
+    let (
+        governance_policy_revision,
+        effective_governance_policy,
+        clear_governance_policy,
+        synced_rev,
+    ) = match gov_update {
+        GovernanceSyncUpdate::Skip => (0, None, false, None),
+        GovernanceSyncUpdate::Clear { policy_revision } => {
+            (policy_revision, None, true, Some(policy_revision))
+        }
+        GovernanceSyncUpdate::Apply(pol) => {
+            let rev = pol.policy_revision;
+            (rev, Some(*pol), false, Some(rev))
+        }
+    };
     let meta_req = SyncWorkspaceMetadataRequest {
         workspace_id: ws.workspace_id.clone(),
         epoch: ws.current_epoch,
@@ -1900,7 +1949,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
         force_reanchor,
         rebuild_t2_memory,
         prune_recent_delivery_keys,
-        governance_policy_revision: ws.governance_policy_revision,
+        governance_policy_revision,
         effective_governance_policy,
         clear_governance_policy,
     };
@@ -1921,14 +1970,14 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
     {
         Ok(resp) if resp.status().is_success() => {
             match resp.json::<SyncWorkspaceMetadataResponse>().await {
-                Ok(parsed) => Some(parsed),
+                Ok(parsed) => (Some(parsed), synced_rev),
                 Err(err) => {
                     tracing::warn!(
                         workspace_id = %ws.workspace_id,
                         error = %err.without_url(),
                         "workspace metadata/sync response JSON decode failed"
                     );
-                    None
+                    (None, None)
                 }
             }
         }
@@ -1941,7 +1990,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
                 body = %body,
                 "best-effort workspace metadata/sync returned non-2xx"
             );
-            None
+            (None, None)
         }
         Err(err) => {
             tracing::warn!(
@@ -1949,7 +1998,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_with_gov(
                 error = %err,
                 "best-effort workspace metadata/sync push failed"
             );
-            None
+            (None, None)
         }
     }
 }
@@ -1983,12 +2032,18 @@ pub(crate) async fn push_workspace_metadata_sync(
     {
         return false;
     }
-    let effective_gov = repo
-        .compile_effective_governance_policy(&ws.workspace_id)
-        .await
-        .ok()
-        .flatten();
-    send_workspace_metadata_sync_to_endpoint_with_gov(
+    let gov_update = match resolve_governance_sync_update(repo, &ws).await {
+        Ok(up) => up,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "compile_effective_governance_policy failed on push_workspace_metadata_sync; skipping governance sync payload"
+            );
+            GovernanceSyncUpdate::Skip
+        }
+    };
+    let (sync_resp, synced_gov_rev) = send_workspace_metadata_sync_to_endpoint_with_gov(
         http,
         cluster_token,
         &node.node.endpoint,
@@ -1996,10 +2051,19 @@ pub(crate) async fn push_workspace_metadata_sync(
         false,
         false,
         vec![],
-        effective_gov,
+        gov_update,
     )
-    .await
-    .is_some()
+    .await;
+    if sync_resp.is_some() {
+        if let Some(rev) = synced_gov_rev {
+            let _ = repo
+                .mark_workspace_governance_synced(&ws.workspace_id, rev)
+                .await;
+        }
+        true
+    } else {
+        false
+    }
 }
 
 async fn delete_workspace(
@@ -5743,6 +5807,7 @@ fn completed_draft_has_unsynced_own_data_delivery(
 
 fn evaluate_outcome_integrity_check(
     items: &[taskflow_proto::TaskItem],
+    p2_as_info: bool,
     level: &mut HarvestAuditLevel,
 ) -> HarvestAuditCheckItem {
     let mut latest_by_task: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
@@ -5786,7 +5851,15 @@ fn evaluate_outcome_integrity_check(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_uppercase();
-            let has_open = th.open_items.iter().any(|s| !s.trim().is_empty());
+            let filtered_open = taskflow_proto::filter_p2_info_open_items(
+                th.open_items
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                p2_as_info,
+            );
+            let has_open = !filtered_open.is_empty();
             if !matches!(ga.as_str(), "PARTIAL" | "BLOCKED") && !has_open {
                 Some(tid)
             } else {
@@ -5840,11 +5913,15 @@ fn evaluate_outcome_integrity_check(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_uppercase();
-            let open_count = th
-                .open_items
-                .iter()
-                .filter(|s| !s.trim().is_empty())
-                .count();
+            let filtered_open = taskflow_proto::filter_p2_info_open_items(
+                th.open_items
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                p2_as_info,
+            );
+            let open_count = filtered_open.len();
             if !is_superseded && ga == "BLOCKED" {
                 has_blocked = true;
             }
@@ -6207,12 +6284,21 @@ async fn get_workspace_harvest_audit(
         .await
         .unwrap_or_default();
 
+    let ws_gov_res = lease.get_workspace_governance(&ws_id).await;
+    let p2_as_info = ws_gov_res
+        .as_ref()
+        .ok()
+        .and_then(|g| g.effective_policy.as_ref())
+        .is_some_and(|p| p.review_policy.p2_as_info);
+
     let mut level = HarvestAuditLevel::Healthy;
-    let mut checks = Vec::with_capacity(5);
+    let mut checks = Vec::with_capacity(6);
     let mut any_live_probe_failed = false;
 
     // 1. outcome_integrity
-    checks.push(evaluate_outcome_integrity_check(&items, &mut level));
+    checks.push(evaluate_outcome_integrity_check(
+        &items, p2_as_info, &mut level,
+    ));
 
     // 3. data_repo_anchor_parity (live probed first so draft_action_sync knows live HEAD & dirty state)
     let mut live_data_head_sha: Option<String> = None;
@@ -6822,38 +6908,85 @@ async fn get_workspace_harvest_audit(
     }
 
     // 6. governance_guards
-    match lease.get_workspace_governance(&ws_id).await {
+    match ws_gov_res {
         Ok(gov) => {
             let active_bindings: Vec<_> = gov
                 .bindings
                 .iter()
                 .filter(|b| b.enabled && b.profile_enabled)
                 .collect();
-            let required_failures: Vec<_> = gov
+            let active_rules_map: std::collections::HashMap<
+                String,
+                &taskflow_proto::EffectiveGuardRule,
+            > = gov
+                .effective_policy
+                .as_ref()
+                .map(|p| {
+                    p.guard_rules
+                        .iter()
+                        .map(|r| (r.rule_id.trim().to_ascii_lowercase(), r))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let active_guard_runs: Vec<(
+                &taskflow_proto::GuardRunEvidence,
+                taskflow_proto::GuardEnforcementMode,
+            )> = gov
                 .latest_guard_runs
                 .iter()
-                .filter(|g| {
-                    g.enforcement == GuardEnforcementMode::Required && g.status.is_failure()
+                .filter_map(|g| {
+                    active_rules_map
+                        .get(&g.rule_id.trim().to_ascii_lowercase())
+                        .map(|rule| (g, rule.enforcement))
                 })
                 .collect();
-            let advisory_failures: Vec<_> = gov
-                .latest_guard_runs
+            let required_failures: Vec<_> = active_guard_runs
                 .iter()
-                .filter(|g| {
-                    g.enforcement == GuardEnforcementMode::Advisory && g.status.is_failure()
-                })
+                .filter(|(g, enf)| *enf == GuardEnforcementMode::Required && g.status.is_failure())
+                .map(|(g, _)| *g)
+                .collect();
+            let advisory_failures: Vec<_> = active_guard_runs
+                .iter()
+                .filter(|(g, enf)| *enf == GuardEnforcementMode::Advisory && g.status.is_failure())
+                .map(|(g, _)| *g)
                 .collect();
             let pinned_updates: Vec<_> =
                 gov.bindings.iter().filter(|b| b.update_available).collect();
+            let mut sync_notes: Vec<String> = Vec::new();
+            for b in &pinned_updates {
+                sync_notes.push(format!(
+                    "锁定规程 `{}` 当前为 rev.{}，库中已有新版 rev.{}",
+                    b.profile_slug, b.effective_revision, b.latest_revision
+                ));
+            }
+            if gov.pending_sync {
+                sync_notes.push(format!(
+                    "节点规程同步滞后：已同步 rev.{} < 策略 rev.{}",
+                    gov.node_synced_governance_revision, gov.governance_policy_revision
+                ));
+            }
 
             if gov.bindings.is_empty() {
-                checks.push(HarvestAuditCheckItem {
-                    key: "governance_guards".into(),
-                    title: "共享规程与托管门禁".into(),
-                    status: "OK".into(),
-                    summary: "未挂载共享工程规程（按默认基线运行）".into(),
-                    details: Vec::new(),
-                });
+                if gov.pending_sync {
+                    checks.push(HarvestAuditCheckItem {
+                        key: "governance_guards".into(),
+                        title: "共享规程与托管门禁".into(),
+                        status: "INFO".into(),
+                        summary: format!(
+                            "已清空共享规程（等待节点同步 rev.{}）",
+                            gov.governance_policy_revision
+                        ),
+                        details: sync_notes,
+                    });
+                } else {
+                    checks.push(HarvestAuditCheckItem {
+                        key: "governance_guards".into(),
+                        title: "共享规程与托管门禁".into(),
+                        status: "OK".into(),
+                        summary: "未挂载共享工程规程（按默认基线运行）".into(),
+                        details: Vec::new(),
+                    });
+                }
             } else if !required_failures.is_empty() {
                 escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
                 let mut details = Vec::new();
@@ -6866,6 +6999,7 @@ async fn get_workspace_harvest_audit(
                         g.exit_code
                     ));
                 }
+                details.extend(sync_notes);
                 checks.push(HarvestAuditCheckItem {
                     key: "governance_guards".into(),
                     title: "共享规程与托管门禁".into(),
@@ -6876,8 +7010,22 @@ async fn get_workspace_harvest_audit(
                     ),
                     details,
                 });
-            } else if !advisory_failures.is_empty() || !pinned_updates.is_empty() {
-                // Advisory alerts & outdated pinned revisions report INFO without escalating overall_level.
+            } else if active_bindings.is_empty() {
+                checks.push(HarvestAuditCheckItem {
+                    key: "governance_guards".into(),
+                    title: "共享规程与托管门禁".into(),
+                    status: "INFO".into(),
+                    summary: format!(
+                        "已挂载 {} 项规程，但当前均处于停用/禁用状态（按默认基线运行）",
+                        gov.bindings.len()
+                    ),
+                    details: sync_notes,
+                });
+            } else if !advisory_failures.is_empty()
+                || !pinned_updates.is_empty()
+                || gov.pending_sync
+            {
+                // Advisory alerts, outdated pinned revisions & sync lag report INFO without escalating overall_level.
                 let mut details = Vec::new();
                 for g in &advisory_failures {
                     details.push(format!(
@@ -6888,32 +7036,28 @@ async fn get_workspace_harvest_audit(
                         g.exit_code
                     ));
                 }
-                for b in &pinned_updates {
-                    details.push(format!(
-                        "锁定规程 `{}` 当前为 rev.{}，库中已有新版 rev.{}",
-                        b.profile_slug, b.effective_revision, b.latest_revision
-                    ));
-                }
+                details.extend(sync_notes);
                 checks.push(HarvestAuditCheckItem {
                     key: "governance_guards".into(),
                     title: "共享规程与托管门禁".into(),
                     status: "INFO".into(),
                     summary: format!(
-                        "已挂载 {} 项规程（policy_rev={}；{} 条建议告警 / {} 项可升级锁定版本）",
+                        "已挂载 {} 项规程（policy_rev={}；{} 条建议告警 / {} 项可升级锁定版本{}）",
                         active_bindings.len(),
                         gov.governance_policy_revision,
                         advisory_failures.len(),
-                        pinned_updates.len()
+                        pinned_updates.len(),
+                        if gov.pending_sync { " / 待同步" } else { "" }
                     ),
                     details,
                 });
             } else {
-                let guard_note = if gov.latest_guard_runs.is_empty() {
-                    "尚未触发托管门禁".to_string()
+                let guard_note = if active_guard_runs.is_empty() {
+                    "尚未触发当前生效托管门禁".to_string()
                 } else {
                     format!(
-                        "最近 {} 条门禁全部通过或未改动跳过",
-                        gov.latest_guard_runs.len()
+                        "最近 {} 条有效门禁全部通过或未改动跳过",
+                        active_guard_runs.len()
                     )
                 };
                 checks.push(HarvestAuditCheckItem {
@@ -9581,6 +9725,7 @@ async fn get_recovery_context(
         resolved_resources,
         orchestrator_token,
         effective_gov,
+        gov_policy_rev,
     ) = {
         let lease = s
             .repo_handle
@@ -9636,14 +9781,16 @@ async fn get_recovery_context(
         } else {
             None
         };
-        let effective_gov = if is_assigned_requester {
-            lease
+        let (effective_gov, gov_policy_rev) = if is_assigned_requester {
+            let compiled = lease
                 .compile_effective_governance_policy(&ws.workspace_id)
-                .await
-                .ok()
-                .flatten()
+                .await?;
+            let rev = compiled
+                .as_ref()
+                .map_or(ws.governance_policy_revision, |p| p.policy_revision);
+            (compiled, rev)
         } else {
-            None
+            (None, ws.governance_policy_revision)
         };
         let orch_tok =
             is_assigned_requester.then(|| lease.derive_orchestrator_token(&ws.workspace_id));
@@ -9654,6 +9801,7 @@ async fn get_recovery_context(
             resolved_res,
             orch_tok,
             effective_gov,
+            gov_policy_rev,
         )
     };
 
@@ -9679,7 +9827,7 @@ async fn get_recovery_context(
         retention_policy: Some(ws.retention_policy),
         context_manifest: ws.context_manifest,
         metadata_version: ws.metadata_version,
-        governance_policy_revision: ws.governance_policy_revision,
+        governance_policy_revision: gov_policy_rev,
         effective_governance_policy: effective_gov,
     }))
 }
@@ -10209,6 +10357,17 @@ async fn delete_governance_profile(
             format!("governance profile '{profile_id}' not found"),
         )
         .into()),
+        taskflow_storage::DeleteGovernanceProfileOutcome::BuiltinProtected => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "BUILTIN_PROFILE_PROTECTED",
+                "message": format!(
+                    "built-in governance profile '{}' cannot be deleted; disable it via toggle instead",
+                    profile_id
+                ),
+            })),
+        )
+            .into_response()),
         taskflow_storage::DeleteGovernanceProfileOutcome::InUse(bound_workspaces) => Ok((
             StatusCode::CONFLICT,
             Json(json!({
@@ -10248,6 +10407,17 @@ async fn promote_governance_lesson(
                     &follow_ws_ids,
                 )
                 .await;
+            } else if !follow_ws_ids.is_empty() {
+                resp.synced_workspaces = follow_ws_ids
+                    .into_iter()
+                    .map(
+                        |workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
+                            workspace_id,
+                            status: "PENDING_OFFLINE".to_string(),
+                            detail: Some("auto_sync disabled".to_string()),
+                        },
+                    )
+                    .collect();
             }
             Ok(Json(resp))
         }
@@ -10355,13 +10525,25 @@ async fn post_run_workspace_guards(
         ))
         .into());
     }
-    let effective_governance_policy = lease
+    let Some(effective_governance_policy) = lease
         .compile_effective_governance_policy(&ws.workspace_id)
-        .await?;
+        .await?
+    else {
+        return Ok(Json(RunWorkspaceGuardsResponse {
+            workspace_id: ws.workspace_id,
+            policy_revision: ws.governance_policy_revision,
+            changed_files: Vec::new(),
+            guard_runs: Vec::new(),
+            total_duration_ms: 0,
+        }));
+    };
+    let rule_ids_copy = rule_ids.clone();
     let agent_req = RunWorkspaceGuardsRequest {
         workspace_id: ws.workspace_id.clone(),
+        epoch: ws.current_epoch.max(0) as u64,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
         rule_ids,
-        effective_governance_policy,
+        effective_governance_policy: Some(effective_governance_policy),
     };
     let url_path = format!("/agent/v1/workspaces/{}/guards/run", ws.workspace_id);
     let resp = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
@@ -10395,6 +10577,21 @@ async fn post_run_workspace_guards(
     }
     let parsed: RunWorkspaceGuardsResponse = serde_json::from_slice(&bytes)
         .map_err(|e| TaskFlowError::Internal(format!("decode guards/run response: {e}")))?;
+    let executed_at = parsed
+        .guard_runs
+        .first()
+        .map(|g| g.executed_at.as_str())
+        .unwrap_or("");
+    if !parsed.guard_runs.is_empty() || rule_ids_copy.is_empty() {
+        lease
+            .record_manual_workspace_guard_runs(
+                &ws.workspace_id,
+                &parsed.guard_runs,
+                &rule_ids_copy,
+                executed_at,
+            )
+            .await?;
+    }
     Ok(Json(parsed))
 }
 
@@ -10978,8 +11175,11 @@ mod tests {
             ..Default::default()
         });
         let mut lvl_a = HarvestAuditLevel::Healthy;
-        let chk_a =
-            super::evaluate_outcome_integrity_check(&[old_pass.clone(), new_blocked], &mut lvl_a);
+        let chk_a = super::evaluate_outcome_integrity_check(
+            &[old_pass.clone(), new_blocked],
+            false,
+            &mut lvl_a,
+        );
         assert_eq!(lvl_a, HarvestAuditLevel::Drift);
         assert_eq!(chk_a.title, "轮次交付汇总");
         assert_eq!(chk_a.status, "WARN");
@@ -10999,16 +11199,33 @@ mod tests {
             ..Default::default()
         });
         let mut lvl_b = HarvestAuditLevel::Healthy;
-        let chk_b =
-            super::evaluate_outcome_integrity_check(&[old_missing.clone(), newer_pass], &mut lvl_b);
+        let chk_b = super::evaluate_outcome_integrity_check(
+            &[old_missing.clone(), newer_pass],
+            false,
+            &mut lvl_b,
+        );
         assert_eq!(lvl_b, HarvestAuditLevel::Healthy);
         assert_eq!(chk_b.status, "OK");
 
         // Case C: legacy missing TurnHarvest (with structured_outcome) emits INFO without escalating level
         let mut lvl_c = HarvestAuditLevel::Healthy;
-        let chk_c = super::evaluate_outcome_integrity_check(&[old_missing], &mut lvl_c);
+        let chk_c = super::evaluate_outcome_integrity_check(&[old_missing], false, &mut lvl_c);
         assert_eq!(lvl_c, HarvestAuditLevel::Healthy);
         assert_eq!(chk_c.status, "INFO");
+
+        // Case D: P2/INFO open_items do not trigger WARN when p2_as_info=true
+        let mut p2_only = mk_item("ITM-P2", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        p2_only.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        p2_only.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("PASS".into()),
+            open_items: vec!["[P2] minor formatting nit".into()],
+            ..Default::default()
+        });
+        let mut lvl_d = HarvestAuditLevel::Healthy;
+        let chk_d = super::evaluate_outcome_integrity_check(&[p2_only], true, &mut lvl_d);
+        assert_eq!(lvl_d, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_d.status, "OK");
 
         // Completed drafts whose OWN item/harvest produced data changes and lack bound commit/tag
         // surface non-escalating INFO; doc-only completed drafts whose data SHA never advanced

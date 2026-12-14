@@ -1282,9 +1282,10 @@ impl TaskFlowRepo {
                 i64,
                 i64,
                 i64,
+                i64,
             );
             let ws_info: Option<WsHeartbeatRow> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq, metadata_version, governance_policy_revision FROM workspaces WHERE workspace_id = ?",
+                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq, metadata_version, governance_policy_revision, node_synced_governance_revision FROM workspaces WHERE workspace_id = ?",
             )
             .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
@@ -1302,6 +1303,7 @@ impl TaskFlowRepo {
                 raw_runtime_seq,
                 db_metadata_version,
                 db_governance_policy_revision,
+                db_node_synced_governance_revision,
             )) = ws_info
             else {
                 fenced_workspace_ids.push(report.workspace_id.clone());
@@ -1411,6 +1413,9 @@ impl TaskFlowRepo {
                 (reported.clone(), true)
             };
 
+            let reported_gov_rev = report.governance_policy_revision;
+            let gov_synced_changed =
+                reported_gov_rev.is_some_and(|r| r != db_node_synced_governance_revision);
             if report.active_data_dir.is_some()
                 || report.data_repo_head_sha.is_some()
                 || report.data_repo_branch.is_some()
@@ -1418,6 +1423,7 @@ impl TaskFlowRepo {
                 || report.synced_commit_sha.is_some()
                 || &effective_synced_digest != db_synced
                 || report.runtime_seq > db_runtime_seq
+                || gov_synced_changed
             {
                 let report_seq_i64 = report.runtime_seq.min(i64::MAX as u64) as i64;
                 let report_repos_json = (!report.data_repos_state.is_empty())
@@ -1431,12 +1437,14 @@ impl TaskFlowRepo {
                               OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
                               OR ? IS NOT data_repo_dirty_count
                               OR (? IS NOT NULL AND ? IS NOT data_repos_state_json)
+                              OR (? IS NOT NULL AND ? != node_synced_governance_revision)
                             THEN NULL ELSE last_harvest_audit_json END,
                         last_harvest_audited_at = CASE
                             WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
                               OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
                               OR ? IS NOT data_repo_dirty_count
                               OR (? IS NOT NULL AND ? IS NOT data_repos_state_json)
+                              OR (? IS NOT NULL AND ? != node_synced_governance_revision)
                             THEN NULL ELSE last_harvest_audited_at END,
                         active_data_dir = COALESCE(?, active_data_dir),
                         data_repo_branch = COALESCE(?, data_repo_branch),
@@ -1446,7 +1454,8 @@ impl TaskFlowRepo {
                         data_repos_state_json = COALESCE(?, data_repos_state_json),
                         node_synced_commit_sha = COALESCE(?, node_synced_commit_sha),
                         node_synced_resource_digest = ?,
-                        runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END
+                        runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
+                        node_synced_governance_revision = COALESCE(?, node_synced_governance_revision)
                     WHERE workspace_id = ?
                     "#,
                 )
@@ -1455,11 +1464,15 @@ impl TaskFlowRepo {
                 .bind(report.data_repo_dirty_count as i64)
                 .bind(&report_repos_json)
                 .bind(&report_repos_json)
+                .bind(reported_gov_rev)
+                .bind(reported_gov_rev)
                 .bind(&report.data_repo_branch)
                 .bind(&report.data_repo_head_sha)
                 .bind(report.data_repo_dirty_count as i64)
                 .bind(&report_repos_json)
                 .bind(&report_repos_json)
+                .bind(reported_gov_rev)
+                .bind(reported_gov_rev)
                 .bind(&report.active_data_dir)
                 .bind(&report.data_repo_branch)
                 .bind(&report.data_repo_head_sha)
@@ -1470,6 +1483,7 @@ impl TaskFlowRepo {
                 .bind(&effective_synced_digest)
                 .bind(report_seq_i64)
                 .bind(report_seq_i64)
+                .bind(reported_gov_rev)
                 .bind(&report.workspace_id)
                 .execute(&mut *tx)
                 .await
@@ -5757,6 +5771,7 @@ impl TaskFlowRepo {
                 || req.item_progress_pct.is_some()
                 || req.structured_outcome.is_some()
                 || req.item_error.is_some()
+                || !req.guard_runs.is_empty()
             {
                 let cur_item_row: Option<(String,)> = sqlx::query_as(
                     "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
@@ -5832,17 +5847,18 @@ impl TaskFlowRepo {
                 let guard_runs_json: Option<String> = if allow_meta_enrichment {
                     if !req.guard_runs.is_empty() {
                         serde_json::to_string(&req.guard_runs).ok()
-                    } else {
-                        req.structured_outcome
-                            .as_ref()
-                            .and_then(|v| v.get("guard_runs"))
-                            .and_then(|gv| {
-                                serde_json::from_value::<Vec<taskflow_proto::GuardRunEvidence>>(
-                                    gv.clone(),
-                                )
-                                .ok()
-                            })
+                    } else if let Some(gv) = req
+                        .structured_outcome
+                        .as_ref()
+                        .and_then(|v| v.get("guard_runs"))
+                    {
+                        serde_json::from_value::<Vec<taskflow_proto::GuardRunEvidence>>(gv.clone())
+                            .ok()
                             .and_then(|v| serde_json::to_string(&v).ok())
+                    } else if outcome_json.is_some() {
+                        Some("[]".to_string())
+                    } else {
+                        None
                     }
                 } else {
                     None
