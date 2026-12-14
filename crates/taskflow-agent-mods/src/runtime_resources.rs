@@ -721,9 +721,8 @@ fn set_readonly_playbook_permissions(path: &Path) -> TaskFlowResult<()> {
         .map_err(|e| TaskFlowError::Internal(format!("stat {}: {e}", path.display())))?
         .permissions();
     perms.set_readonly(true);
-    std::fs::set_permissions(path, perms).map_err(|e| {
-        TaskFlowError::Internal(format!("set readonly on {}: {e}", path.display()))
-    })
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| TaskFlowError::Internal(format!("set readonly on {}: {e}", path.display())))
 }
 
 #[cfg(unix)]
@@ -820,10 +819,7 @@ fn is_blocked_runtime_rel_path_with_bases(rel_path: &str, bases: &[&str]) -> boo
         .trim_end_matches('/')
         .to_ascii_lowercase();
     for base in bases {
-        if lower == *base
-            || lower == format!("{base}/ssh")
-            || lower == format!("{base}/profiles")
-        {
+        if lower == *base || lower == format!("{base}/ssh") || lower == format!("{base}/profiles") {
             return false;
         }
         if let Some(rest) = lower.strip_prefix(&format!("{base}/")) {

@@ -1915,17 +1915,18 @@ pub(crate) async fn apply_workspace_context_refresh(
         .flatten();
     let (agent_sync_status, checkpoint_triggered, reanchor_scheduled, pruned_delivery_count) =
         if let Some(ref ep) = online_node_ep {
-            if let Some(sync_resp) = crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
-                &s.int_http,
-                &s.cluster_token,
-                ep,
-                &updated,
-                req.force_reanchor,
-                req.rebuild_t2_memory,
-                req.prune_recent_delivery_keys,
-                effective_governance_policy,
-            )
-            .await
+            if let Some(sync_resp) =
+                crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
+                    &s.int_http,
+                    &s.cluster_token,
+                    ep,
+                    &updated,
+                    req.force_reanchor,
+                    req.rebuild_t2_memory,
+                    req.prune_recent_delivery_keys,
+                    effective_governance_policy,
+                )
+                .await
             {
                 let status_str = if sync_resp.checkpoint_triggered {
                     if let Ok(fresh_ws) = lease.get_workspace(ws_id).await {

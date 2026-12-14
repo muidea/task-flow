@@ -2,18 +2,19 @@ use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
 use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::{HashMap, HashSet};
 use taskflow_proto::{
-    CreateGovernanceProfileRequest, EffectiveGovernancePolicy,
+    CreateGovernanceProfileRequest, EffectiveGovernancePolicy, GOVERNANCE_DEFAULT_ANCHOR_BUDGET,
+    GOVERNANCE_EXPANDED_ANCHOR_BUDGET, GOVERNANCE_T0_ANCHOR_MAX_CHARS,
     GovernanceAffectedWorkspacePreview, GovernanceBoundWorkspaceSummary, GovernanceGuardRule,
     GovernanceGuardRuleSummary, GovernanceProfile, GovernanceProfileCategory,
     GovernanceProfileDetailResponse, GovernanceProfileRevision, GovernanceProfileSpec,
     GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope, GuardEnforcementMode,
     GuardRunEvidence, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
     PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
-    PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult, ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
+    PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult,
+    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGovernanceResponse,
-    compile_effective_governance_policy_pure, GOVERNANCE_DEFAULT_ANCHOR_BUDGET,
-    GOVERNANCE_EXPANDED_ANCHOR_BUDGET, GOVERNANCE_T0_ANCHOR_MAX_CHARS,
-    validate_extra_charter_rules, validate_governance_profile_spec, validate_governance_slug,
+    compile_effective_governance_policy_pure, validate_extra_charter_rules,
+    validate_governance_profile_spec, validate_governance_slug,
 };
 use uuid::Uuid;
 
@@ -503,8 +504,8 @@ impl TaskFlowRepo {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let mode =
-                GovernanceVersionMode::parse(&row.version_mode).unwrap_or(GovernanceVersionMode::FollowLatest);
+            let mode = GovernanceVersionMode::parse(&row.version_mode)
+                .unwrap_or(GovernanceVersionMode::FollowLatest);
             let effective_revision = match mode {
                 GovernanceVersionMode::FollowLatest => row.latest_revision,
                 GovernanceVersionMode::PinnedRevision => {
@@ -1162,7 +1163,9 @@ impl TaskFlowRepo {
                     continue;
                 }
                 let lower = clean.to_ascii_lowercase();
-                if !valid_rule_ids.contains(&lower) && inp.version_mode == GovernanceVersionMode::FollowLatest {
+                if !valid_rule_ids.contains(&lower)
+                    && inp.version_mode == GovernanceVersionMode::FollowLatest
+                {
                     return Err(TaskFlowError::InvalidRequest(format!(
                         "disabled_guard_rule_id '{}' does not exist in profile '{}'",
                         clean, pid
@@ -1183,7 +1186,10 @@ impl TaskFlowRepo {
                 .map_err(|e| TaskFlowError::Internal(format!("serialize disabled rules: {e}")))?;
             let extras_json = serde_json::to_string(&clean_extras)
                 .map_err(|e| TaskFlowError::Internal(format!("serialize extra charter: {e}")))?;
-            let binding_id = format!("GBND-{}", &Uuid::new_v4().simple().to_string()[..10].to_uppercase());
+            let binding_id = format!(
+                "GBND-{}",
+                Uuid::new_v4().simple().to_string()[..10].to_uppercase()
+            );
             let sort_order = if inp.sort_order == 0 {
                 (idx as i32) + 1
             } else {
@@ -1252,12 +1258,13 @@ impl TaskFlowRepo {
         tx: &mut Transaction<'_, Sqlite>,
         workspace_id: &str,
     ) -> TaskFlowResult<(i64, Vec<WorkspaceBindingJoinRow>)> {
-        let ws_rev: Option<(i64,)> =
-            sqlx::query_as("SELECT governance_policy_revision FROM workspaces WHERE workspace_id = ?")
-                .bind(workspace_id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(db_err)?;
+        let ws_rev: Option<(i64,)> = sqlx::query_as(
+            "SELECT governance_policy_revision FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
         let Some((policy_rev,)) = ws_rev else {
             return Err(TaskFlowError::NotFound(format!(
                 "workspace {} not found",
@@ -1323,12 +1330,13 @@ impl TaskFlowRepo {
                 .unwrap_or(GovernanceVersionMode::FollowLatest);
             let latest_spec: GovernanceProfileSpec =
                 serde_json::from_str(&row.profile_spec_json).unwrap_or_default();
-            let resolved_spec: GovernanceProfileSpec = match (mode, &row.resolved_revision_spec_json) {
-                (GovernanceVersionMode::PinnedRevision, Some(rev_json)) => {
-                    serde_json::from_str(rev_json).unwrap_or_else(|_| latest_spec.clone())
-                }
-                _ => latest_spec.clone(),
-            };
+            let resolved_spec: GovernanceProfileSpec =
+                match (mode, &row.resolved_revision_spec_json) {
+                    (GovernanceVersionMode::PinnedRevision, Some(rev_json)) => {
+                        serde_json::from_str(rev_json).unwrap_or_else(|_| latest_spec.clone())
+                    }
+                    _ => latest_spec.clone(),
+                };
             let effective_revision = match mode {
                 GovernanceVersionMode::FollowLatest => row.profile_latest_revision,
                 GovernanceVersionMode::PinnedRevision => {
@@ -1647,7 +1655,10 @@ mod tests {
         GitRepoSource, InteractionTimeoutPolicy, TaskPriority, WorkspaceRetentionPolicy,
     };
 
-    fn dummy_ws_req(id: &str, bindings: Vec<WorkspaceGovernanceBindingInput>) -> taskflow_proto::CreateWorkspaceRequest {
+    fn dummy_ws_req(
+        id: &str,
+        bindings: Vec<WorkspaceGovernanceBindingInput>,
+    ) -> taskflow_proto::CreateWorkspaceRequest {
         taskflow_proto::CreateWorkspaceRequest {
             workspace_id: Some(id.to_string()),
             name: format!("Workspace {id}"),
@@ -1677,11 +1688,22 @@ mod tests {
     #[tokio::test]
     async fn builtin_seed_preserves_edits_and_supports_pinned_vs_follow_latest() {
         let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
-        let profiles = repo.list_governance_profiles(None, None, None).await.unwrap();
+        let profiles = repo
+            .list_governance_profiles(None, None, None)
+            .await
+            .unwrap();
         assert_eq!(profiles.len(), 3);
-        assert!(profiles.iter().any(|p| p.profile_id == "gov-core-engineering"));
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p.profile_id == "gov-core-engineering")
+        );
         assert!(profiles.iter().any(|p| p.profile_id == "gov-frontend-web"));
-        assert!(profiles.iter().any(|p| p.profile_id == "gov-rust-workspace"));
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p.profile_id == "gov-rust-workspace")
+        );
 
         // Edit built-in profile -> rev 2, then re-seed idempotently -> keeps rev 2.
         let mut core = profiles
@@ -1811,7 +1833,10 @@ mod tests {
         assert_eq!(follow_ids, vec!["WS-GOV-FOLLOW".to_string()]);
 
         // Verify FOLLOW workspace policy updated while PINNED stays rev 1 with update_available=true.
-        let follow_gov = repo.get_workspace_governance("WS-GOV-FOLLOW").await.unwrap();
+        let follow_gov = repo
+            .get_workspace_governance("WS-GOV-FOLLOW")
+            .await
+            .unwrap();
         assert_eq!(follow_gov.governance_policy_revision, 2);
         assert!(
             follow_gov
@@ -1823,7 +1848,10 @@ mod tests {
                 .any(|r| r == "晋升经验规则")
         );
 
-        let pinned_gov = repo.get_workspace_governance("WS-GOV-PINNED").await.unwrap();
+        let pinned_gov = repo
+            .get_workspace_governance("WS-GOV-PINNED")
+            .await
+            .unwrap();
         assert_eq!(pinned_gov.governance_policy_revision, 1);
         assert!(pinned_gov.bindings[0].update_available);
         assert_eq!(pinned_gov.bindings[0].effective_revision, 1);

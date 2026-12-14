@@ -791,8 +791,7 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
             return Err(format!("duplicate guard rule_id '{}'", rule.rule_id));
         }
         let name_trimmed = rule.name.trim();
-        if name_trimmed.is_empty()
-            || name_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_NAME_CHARS
+        if name_trimmed.is_empty() || name_trimmed.chars().count() > GOVERNANCE_MAX_GUARD_NAME_CHARS
         {
             return Err(format!(
                 "guard '{}' name must be 1..={} chars",
@@ -831,10 +830,7 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
                 ));
             }
             globset::Glob::new(g).map_err(|err| {
-                format!(
-                    "guard '{}' has invalid glob '{}': {}",
-                    rule.rule_id, g, err
-                )
+                format!("guard '{}' has invalid glob '{}': {}", rule.rule_id, g, err)
             })?;
         }
         for plat in &rule.platforms {
@@ -877,10 +873,8 @@ pub fn compile_effective_governance_policy_pure(
     policy_revision: i64,
     inputs: &[ResolvedGovernanceBinding],
 ) -> Option<EffectiveGovernancePolicy> {
-    let mut ordered: Vec<&ResolvedGovernanceBinding> = inputs
-        .iter()
-        .filter(|b| b.profile.enabled)
-        .collect();
+    let mut ordered: Vec<&ResolvedGovernanceBinding> =
+        inputs.iter().filter(|b| b.profile.enabled).collect();
     if ordered.is_empty() {
         return None;
     }
@@ -1049,7 +1043,11 @@ fn build_t0_compiled_anchor(
         .iter()
         .map(|s| s.slug.trim_end_matches("-engineering").to_string())
         .collect();
-    let header = format!("[T0 Policy (rev={} · {})]", policy_revision, slugs.join(","));
+    let header = format!(
+        "[T0 Policy (rev={} · {})]",
+        policy_revision,
+        slugs.join(",")
+    );
 
     let mut check_items: Vec<String> = Vec::new();
     for (idx, item) in charter_rules
@@ -1103,7 +1101,8 @@ fn build_t0_compiled_anchor(
     let essential = format!("{header}{stop_rule}{guard_part}");
     let essential_len = essential.chars().count();
     if essential_len + 18 <= GOVERNANCE_T0_ANCHOR_MAX_CHARS && !check_items.is_empty() {
-        let remain = GOVERNANCE_T0_ANCHOR_MAX_CHARS - essential_len - " SelfCheck: ".chars().count();
+        let remain =
+            GOVERNANCE_T0_ANCHOR_MAX_CHARS - essential_len - " SelfCheck: ".chars().count();
         let trimmed_check = truncate_chars_clean(&check_items.join(" "), remain);
         return format!("{header} SelfCheck: {trimmed_check}{stop_rule}{guard_part}");
     }
@@ -1283,7 +1282,12 @@ pub fn filter_p2_info_open_items(items: Vec<String>, p2_as_info: bool) -> Vec<St
 mod tests {
     use super::*;
 
-    fn mk_profile(id: &str, slug: &str, name: &str, spec: GovernanceProfileSpec) -> GovernanceProfile {
+    fn mk_profile(
+        id: &str,
+        slug: &str,
+        name: &str,
+        spec: GovernanceProfileSpec,
+    ) -> GovernanceProfile {
         GovernanceProfile {
             profile_id: id.to_string(),
             slug: slug.to_string(),
@@ -1309,8 +1313,10 @@ mod tests {
         assert!(validate_governance_slug("UpperCase").is_err());
         assert!(validate_governance_slug("a").is_err());
 
-        let mut spec = GovernanceProfileSpec::default();
-        spec.charter_rules = vec!["line1\nline2".to_string()];
+        let mut spec = GovernanceProfileSpec {
+            charter_rules: vec!["line1\nline2".to_string()],
+            ..Default::default()
+        };
         assert!(validate_governance_profile_spec(&spec).is_err());
 
         spec.charter_rules = vec!["Rule A".to_string()];

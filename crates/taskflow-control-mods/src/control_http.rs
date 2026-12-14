@@ -68,12 +68,10 @@ use taskflow_proto::{
     PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
-    RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
-    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
-    WorkspaceGovernanceResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
     RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
     ReviewManagedSubsessionResponse, RotateCredentialRequest, RotateCredentialResponse,
+    RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
     RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
     SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
     SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
@@ -81,16 +79,17 @@ use taskflow_proto::{
     SyncDeliveryStateResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
     SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesApiRequest,
     TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
-    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
-    UpdateJob, UpdateRole, UpdateStatusResponse, UploadChatAttachmentsResponse,
-    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
-    WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
-    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    ToggleGovernanceProfileRequest, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
+    TurnAttachmentRef, UpdateCheckRequest, UpdateGovernanceProfileRequest, UpdateJob, UpdateRole,
+    UpdateStatusResponse, UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest,
+    WorkTask, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceActionRequest,
+    WorkspaceContextFile, WorkspaceDetailResponse, WorkspaceFileConflictResponse,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileEntry, WorkspaceFileMutationResponse, WorkspaceFileScope,
+    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
-    WorkspaceGitStatusResponse, WorkspaceHarvestAuditReport, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
+    WorkspaceGitStatusResponse, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
     WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
     WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
     classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
@@ -6825,23 +6824,27 @@ async fn get_workspace_harvest_audit(
     // 6. governance_guards
     match lease.get_workspace_governance(&ws_id).await {
         Ok(gov) => {
-            let active_bindings: Vec<_> =
-                gov.bindings.iter().filter(|b| b.enabled && b.profile_enabled).collect();
+            let active_bindings: Vec<_> = gov
+                .bindings
+                .iter()
+                .filter(|b| b.enabled && b.profile_enabled)
+                .collect();
             let required_failures: Vec<_> = gov
                 .latest_guard_runs
                 .iter()
-                .filter(|g| g.enforcement == GuardEnforcementMode::Required && g.status.is_failure())
+                .filter(|g| {
+                    g.enforcement == GuardEnforcementMode::Required && g.status.is_failure()
+                })
                 .collect();
             let advisory_failures: Vec<_> = gov
                 .latest_guard_runs
                 .iter()
-                .filter(|g| g.enforcement == GuardEnforcementMode::Advisory && g.status.is_failure())
+                .filter(|g| {
+                    g.enforcement == GuardEnforcementMode::Advisory && g.status.is_failure()
+                })
                 .collect();
-            let pinned_updates: Vec<_> = gov
-                .bindings
-                .iter()
-                .filter(|b| b.update_available)
-                .collect();
+            let pinned_updates: Vec<_> =
+                gov.bindings.iter().filter(|b| b.update_available).collect();
 
             if gov.bindings.is_empty() {
                 checks.push(HarvestAuditCheckItem {
@@ -6908,7 +6911,10 @@ async fn get_workspace_harvest_audit(
                 let guard_note = if gov.latest_guard_runs.is_empty() {
                     "尚未触发托管门禁".to_string()
                 } else {
-                    format!("最近 {} 条门禁全部通过或未改动跳过", gov.latest_guard_runs.len())
+                    format!(
+                        "最近 {} 条门禁全部通过或未改动跳过",
+                        gov.latest_guard_runs.len()
+                    )
                 };
                 checks.push(HarvestAuditCheckItem {
                     key: "governance_guards".into(),
@@ -10065,11 +10071,7 @@ async fn list_governance_profiles(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let profiles = lease
-        .list_governance_profiles(
-            query.category.as_deref(),
-            query.enabled,
-            query.q.as_deref(),
-        )
+        .list_governance_profiles(query.category.as_deref(), query.enabled, query.q.as_deref())
         .await?;
     Ok(Json(profiles))
 }
@@ -10132,11 +10134,13 @@ async fn update_governance_profile(
     } else {
         follow_ws_ids
             .into_iter()
-            .map(|workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
-                workspace_id,
-                status: "PENDING_OFFLINE".to_string(),
-                detail: Some("auto_sync disabled".to_string()),
-            })
+            .map(
+                |workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
+                    workspace_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some("auto_sync disabled".to_string()),
+                },
+            )
             .collect()
     };
     Ok(Json(GovernanceProfileMutationResponse {
@@ -10171,11 +10175,13 @@ async fn toggle_governance_profile(
     } else {
         affected_ws_ids
             .into_iter()
-            .map(|workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
-                workspace_id,
-                status: "PENDING_OFFLINE".to_string(),
-                detail: Some("auto_sync disabled".to_string()),
-            })
+            .map(
+                |workspace_id| taskflow_proto::GovernanceSyncWorkspaceResult {
+                    workspace_id,
+                    status: "PENDING_OFFLINE".to_string(),
+                    detail: Some("auto_sync disabled".to_string()),
+                },
+            )
             .collect()
     };
     Ok(Json(GovernanceProfileMutationResponse {
@@ -10235,14 +10241,13 @@ async fn promote_governance_lesson(
         taskflow_storage::PromoteGovernanceLessonOutcome::Preview(resp) => Ok(Json(resp)),
         taskflow_storage::PromoteGovernanceLessonOutcome::Applied(mut resp, follow_ws_ids) => {
             if auto_sync && !follow_ws_ids.is_empty() {
-                resp.synced_workspaces =
-                    crate::resource_sync::broadcast_governance_policy_updates(
-                        &lease,
-                        &s.int_http,
-                        &s.cluster_token,
-                        &follow_ws_ids,
-                    )
-                    .await;
+                resp.synced_workspaces = crate::resource_sync::broadcast_governance_policy_updates(
+                    &lease,
+                    &s.int_http,
+                    &s.cluster_token,
+                    &follow_ws_ids,
+                )
+                .await;
             }
             Ok(Json(resp))
         }

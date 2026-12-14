@@ -5810,7 +5810,13 @@ impl GitWorkspaceService {
             .run_git_raw_with_timeout(
                 dir,
                 &[],
-                &["--no-optional-locks", "status", "--porcelain=v1", "-uall", "-z"],
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v1",
+                    "-uall",
+                    "-z",
+                ],
                 LOCAL_GIT_TIMEOUT,
             )
             .await

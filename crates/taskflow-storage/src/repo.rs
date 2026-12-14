@@ -568,22 +568,20 @@ impl TaskItemRow {
                     .and_then(|v| v.get("turn_harvest"))
                     .and_then(|v| serde_json::from_value::<TurnHarvestRecord>(v.clone()).ok())
             });
-        let guard_runs: Vec<taskflow_proto::GuardRunEvidence> =
-            serde_json::from_str::<Vec<taskflow_proto::GuardRunEvidence>>(&self.guard_runs_json)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .or_else(|| {
-                    structured_outcome
-                        .as_ref()
-                        .and_then(|v| v.get("guard_runs"))
-                        .and_then(|v| {
-                            serde_json::from_value::<Vec<taskflow_proto::GuardRunEvidence>>(
-                                v.clone(),
-                            )
-                            .ok()
-                        })
+        let guard_runs: Vec<taskflow_proto::GuardRunEvidence> = serde_json::from_str::<
+            Vec<taskflow_proto::GuardRunEvidence>,
+        >(&self.guard_runs_json)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            structured_outcome
+                .as_ref()
+                .and_then(|v| v.get("guard_runs"))
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<taskflow_proto::GuardRunEvidence>>(v.clone()).ok()
                 })
-                .unwrap_or_default();
+        })
+        .unwrap_or_default();
         Ok(TaskItem {
             item_id: self.item_id,
             task_id: self.task_id,

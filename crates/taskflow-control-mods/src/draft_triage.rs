@@ -7,10 +7,10 @@ use taskflow_proto::{
     AgentTriageRequest, AgentTriageResponse, AgentTriageWorkspaceDigest, CredentialSecretPayload,
     DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftMatchCandidate, DraftStatus,
     DraftTriageMode, DraftTriageSettings, DraftTriageStatus, GovernanceReviewPolicy,
-    GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus, NodeHealthStatus,
-    SharedResourceSpec, TaskFlowError, TaskFlowResult, TaskItem, TaskPriority,
-    TestDraftTriageSettingsResponse, UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace,
-    WorkspaceListQuery, filter_p2_info_open_items,
+    GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus, NodeHealthStatus, SharedResourceSpec,
+    TaskFlowError, TaskFlowResult, TaskItem, TaskPriority, TestDraftTriageSettingsResponse,
+    UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace, WorkspaceListQuery,
+    filter_p2_info_open_items,
 };
 use taskflow_storage::{DraftTriageUpdate, TaskFlowRepo};
 use taskflow_updater::resolve_outbound_proxy;
@@ -2716,9 +2716,7 @@ fn find_required_guard_failures(guard_runs: &[GuardRunEvidence]) -> Vec<&GuardRu
         .collect()
 }
 
-fn build_guard_failure_details(
-    failures: &[&GuardRunEvidence],
-) -> (Vec<String>, String, String) {
+fn build_guard_failure_details(failures: &[&GuardRunEvidence]) -> (Vec<String>, String, String) {
     let mut missing = Vec::new();
     let mut lines = Vec::new();
     for g in failures.iter().take(6) {
@@ -3116,9 +3114,7 @@ pub fn run_rules_execution_review_with_evidence(
                 "BLOCKED" | "NEEDS_FIX"
             )
         });
-        let severity_blocked = th
-            .severity_counts
-            .is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+        let severity_blocked = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
 
         let mut all_open: Vec<String> = Vec::new();
         for s in &th.open_items {
@@ -3574,12 +3570,14 @@ fn parse_llm_execution_review_with_evidence(
         harvest_alignment.as_deref(),
         Some("PASS") | Some("INTENTIONAL_CHANGE")
     );
-    let verdict_blocked = effective_harvest.and_then(|th| th.review_verdict.as_deref()).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_uppercase().as_str(),
-            "BLOCKED" | "NEEDS_FIX"
-        )
-    });
+    let verdict_blocked = effective_harvest
+        .and_then(|th| th.review_verdict.as_deref())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_uppercase().as_str(),
+                "BLOCKED" | "NEEDS_FIX"
+            )
+        });
     let severity_blocked = effective_harvest
         .and_then(|th| th.severity_counts)
         .is_some_and(|c| c.p0 > 0 || c.p1 > 0);
@@ -3624,13 +3622,17 @@ fn parse_llm_execution_review_with_evidence(
         {
             missing_points.push(format!("TurnHarvest 目标对齐为 {ga}（尚未完全对齐）"));
         }
-        if severity_blocked && let Some(counts) = effective_harvest.and_then(|th| th.severity_counts) {
+        if severity_blocked
+            && let Some(counts) = effective_harvest.and_then(|th| th.severity_counts)
+        {
             missing_points.push(format!(
                 "TurnHarvest 存在阻断级缺陷（P0={}, P1={}）",
                 counts.p0, counts.p1
             ));
         }
-        if verdict_blocked && let Some(rv) = effective_harvest.and_then(|th| th.review_verdict.as_deref()) {
+        if verdict_blocked
+            && let Some(rv) = effective_harvest.and_then(|th| th.review_verdict.as_deref())
+        {
             missing_points.push(format!("TurnHarvest review_verdict 为 {}", rv.trim()));
         }
         for item in &actionable_open_items {

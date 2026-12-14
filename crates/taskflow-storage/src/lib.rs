@@ -10,7 +10,6 @@ pub mod resources_repo;
 pub mod subsessions_repo;
 
 pub use crypto::MasterKey;
-pub use governance_repo::{DeleteGovernanceProfileOutcome, PromoteGovernanceLessonOutcome};
 pub use drafts_repo::{
     AtomicAcpTurnDispatchResult, AtomicAcpTurnDraftDispatch, AtomicDraftDispatchResult,
     AtomicDraftFollowupInput, AtomicDraftFollowupResult, AtomicWorkTaskDraftDispatch,
@@ -19,6 +18,7 @@ pub use drafts_repo::{
     MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64, MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord,
     PreparedMergePlan,
 };
+pub use governance_repo::{DeleteGovernanceProfileOutcome, PromoteGovernanceLessonOutcome};
 pub use initiator::{StorageFactory, StorageInitiator};
 pub use repo::{
     CompletedMigrationGc, HealthTransition, HeartbeatOutcome, TaskFlowRepo,

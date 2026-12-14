@@ -55,8 +55,7 @@ use taskflow_proto::{
     TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord, WorkTask, WorkspaceAction,
     WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
-    WorkspaceStatus, filter_p2_info_open_items, sanitize_git_url_for_display,
-    sanitize_session_key,
+    WorkspaceStatus, filter_p2_info_open_items, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -1337,8 +1336,7 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_RUN_GUARDS => {
                 let msg = message.payload::<WorkspaceRunGuardsMsg>()?;
-                let res =
-                    handle_run_workspace_guards(&self.workspaces, &git_lease, &msg.0).await;
+                let res = handle_run_workspace_guards(&self.workspaces, &git_lease, &msg.0).await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
@@ -2429,8 +2427,11 @@ async fn handle_sync_workspace_metadata(
             false
         };
         let governance_changed = gov_rev_advanced || gov_policy_changed;
-        let any_field_changed =
-            name_changed || goal_field_changed || retention_changed || manifest_changed || governance_changed;
+        let any_field_changed = name_changed
+            || goal_field_changed
+            || retention_changed
+            || manifest_changed
+            || governance_changed;
         let force_ops_requested = req.force_reanchor
             || req.rebuild_t2_memory
             || !req.prune_recent_delivery_keys.is_empty();
@@ -2527,8 +2528,8 @@ async fn handle_sync_workspace_metadata(
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
             && !g.is_busy_for_new_execution()
             && !g.git_repo_url.trim().is_empty();
-        let gov_sync = governance_changed
-            .then(|| (g.tmp_dir.clone(), g.effective_governance_policy.clone()));
+        let gov_sync =
+            governance_changed.then(|| (g.tmp_dir.clone(), g.effective_governance_policy.clone()));
         (
             g.epoch,
             g.instance_token.clone(),
@@ -2677,10 +2678,7 @@ async fn handle_run_workspace_guards(
     })
     .await;
 
-    let total_duration_ms = started
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
+    let total_duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
     Ok(RunWorkspaceGuardsResponse {
         workspace_id: req.workspace_id.clone(),
@@ -7676,7 +7674,12 @@ fn compose_budgeted_goal_anchor_with_meta(
 
     let t0_policy_line = inp
         .effective_governance_policy
-        .map(|p| clip_chars_budget(&p.t0_compiled_anchor, taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS))
+        .map(|p| {
+            clip_chars_budget(
+                &p.t0_compiled_anchor,
+                taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS,
+            )
+        })
         .filter(|s| !s.is_empty());
 
     let header = "[TaskFlow Goal & Contract Anchor]";
@@ -9572,28 +9575,32 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         _ => {}
     }
 
-    let review_verdict = map.get("review_verdict").and_then(Value::as_str).and_then(|s| {
-        match s.trim().to_ascii_uppercase().as_str() {
+    let review_verdict = map
+        .get("review_verdict")
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_uppercase().as_str() {
             "LGTM" => Some("LGTM".to_string()),
             "NEEDS_FIX" => Some("NEEDS_FIX".to_string()),
             "BLOCKED" => Some("BLOCKED".to_string()),
             _ => None,
-        }
-    });
-    let severity_counts = map.get("severity_counts").and_then(Value::as_object).map(|obj| {
-        let get_u32 = |k: &str| -> u32 {
-            obj.get(k)
-                .or_else(|| obj.get(&k.to_ascii_uppercase()))
-                .and_then(Value::as_u64)
-                .map(|n| n.min(u32::MAX as u64) as u32)
-                .unwrap_or(0)
-        };
-        ReviewSeverityCounts {
-            p0: get_u32("p0"),
-            p1: get_u32("p1"),
-            p2: get_u32("p2"),
-        }
-    });
+        });
+    let severity_counts = map
+        .get("severity_counts")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            let get_u32 = |k: &str| -> u32 {
+                obj.get(k)
+                    .or_else(|| obj.get(&k.to_ascii_uppercase()))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+                    .unwrap_or(0)
+            };
+            ReviewSeverityCounts {
+                p0: get_u32("p0"),
+                p1: get_u32("p1"),
+                p2: get_u32("p2"),
+            }
+        });
 
     Some(TurnHarvestRecord {
         scope,
@@ -20728,13 +20735,8 @@ while True:
             .expect("T2 memory must stay preserved with >= MIN_T2_RESERVED=160");
         assert!(t2_line.contains("TSK-5390CFDF"));
 
-        let fp_none = super::compute_t0_fingerprint_for_manifest_with_gov(
-            ws_dir,
-            &manifest,
-            "Goal",
-            1,
-            None,
-        );
+        let fp_none =
+            super::compute_t0_fingerprint_for_manifest_with_gov(ws_dir, &manifest, "Goal", 1, None);
         let fp_gov1 = super::compute_t0_fingerprint_for_manifest_with_gov(
             ws_dir,
             &manifest,
@@ -20773,9 +20775,14 @@ while True:
         assert_eq!(parsed.review_verdict.as_deref(), Some("LGTM"));
         assert_eq!(
             parsed.severity_counts,
-            Some(taskflow_proto::ReviewSeverityCounts { p0: 0, p1: 0, p2: 2 })
+            Some(taskflow_proto::ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 2
+            })
         );
-        let filtered = taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items.clone(), true);
+        let filtered =
+            taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items.clone(), true);
         assert_eq!(filtered, vec!["[P1] Real blocker if present".to_string()]);
         let kept = taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items, false);
         assert_eq!(kept.len(), 3);

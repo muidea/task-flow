@@ -117,33 +117,37 @@ fn resolve_rule_targets(
     rule: &EffectiveGuardRule,
     globset: Option<&GlobSet>,
     ctx: &GuardExecutionContext<'_>,
-) -> Result<Vec<TargetInvocation>, GuardRunEvidence> {
+) -> Result<Vec<TargetInvocation>, Box<GuardRunEvidence>> {
     let all_changed_empty = ctx.ws_changed_files.is_empty() && ctx.data_changed_files.is_empty();
-    let mk_skip = |reason: &str| GuardRunEvidence {
-        rule_id: rule.rule_id.clone(),
-        rule_name: rule.name.clone(),
-        source_profile_slug: rule.source_profile_slug.clone(),
-        enforcement: rule.enforcement,
-        status: GuardRunStatus::SkippedNoMatch,
-        exit_code: None,
-        duration_ms: 0,
-        matched_files: vec![],
-        repo_id: None,
-        output_tail_redacted: reason.to_string(),
-        executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    let mk_skip = |reason: &str| {
+        Box::new(GuardRunEvidence {
+            rule_id: rule.rule_id.clone(),
+            rule_name: rule.name.clone(),
+            source_profile_slug: rule.source_profile_slug.clone(),
+            enforcement: rule.enforcement,
+            status: GuardRunStatus::SkippedNoMatch,
+            exit_code: None,
+            duration_ms: 0,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: reason.to_string(),
+            executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        })
     };
-    let mk_err = |msg: String| GuardRunEvidence {
-        rule_id: rule.rule_id.clone(),
-        rule_name: rule.name.clone(),
-        source_profile_slug: rule.source_profile_slug.clone(),
-        enforcement: rule.enforcement,
-        status: GuardRunStatus::Error,
-        exit_code: None,
-        duration_ms: 0,
-        matched_files: vec![],
-        repo_id: None,
-        output_tail_redacted: msg,
-        executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    let mk_err = |msg: String| {
+        Box::new(GuardRunEvidence {
+            rule_id: rule.rule_id.clone(),
+            rule_name: rule.name.clone(),
+            source_profile_slug: rule.source_profile_slug.clone(),
+            enforcement: rule.enforcement,
+            status: GuardRunStatus::Error,
+            exit_code: None,
+            duration_ms: 0,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: msg,
+            executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        })
     };
 
     match rule.cwd_scope {
@@ -262,9 +266,7 @@ fn resolve_rule_targets(
                         .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                         .collect(),
                 };
-                if globset.is_some()
-                    && matched.is_empty()
-                    && !(ctx.manual_run && all_changed_empty)
+                if globset.is_some() && matched.is_empty() && !(ctx.manual_run && all_changed_empty)
                 {
                     return Err(mk_skip("no single-root data files matched file_globs"));
                 }
@@ -318,9 +320,7 @@ fn resolve_rule_targets(
                         .map(|s| (*s).to_string())
                         .collect(),
                 };
-                if globset.is_some()
-                    && matched.is_empty()
-                    && !(ctx.manual_run && all_changed_empty)
+                if globset.is_some() && matched.is_empty() && !(ctx.manual_run && all_changed_empty)
                 {
                     continue;
                 }
@@ -420,7 +420,7 @@ pub(crate) async fn run_governance_guards_with_limits(
         let targets = match resolve_rule_targets(rule, globset.as_ref(), ctx) {
             Ok(t) => t,
             Err(ev) => {
-                out.push(ev);
+                out.push(*ev);
                 continue;
             }
         };
@@ -543,14 +543,12 @@ pub(crate) async fn run_governance_guards_with_limits(
 
             let mut combined = Vec::new();
             if let Some(t) = stdout_task
-                && let Ok(Ok(bytes)) =
-                    tokio::time::timeout(Duration::from_secs(2), t).await
+                && let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), t).await
             {
                 combined.extend_from_slice(&bytes);
             }
             if let Some(t) = stderr_task
-                && let Ok(Ok(bytes)) =
-                    tokio::time::timeout(Duration::from_secs(2), t).await
+                && let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), t).await
             {
                 if !combined.is_empty() && !bytes.is_empty() {
                     combined.push(b'\n');
@@ -560,10 +558,7 @@ pub(crate) async fn run_governance_guards_with_limits(
 
             let mut tail = truncate_utf8_tail_and_redact(&combined, ctx.secret_redactor);
             if status == GuardRunStatus::TimedOut {
-                let notice = format!(
-                    "[TIMED_OUT after {}s]",
-                    effective_timeout.as_secs().max(1)
-                );
+                let notice = format!("[TIMED_OUT after {}s]", effective_timeout.as_secs().max(1));
                 tail = if tail.is_empty() {
                     notice
                 } else {
@@ -758,10 +753,16 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].status, GuardRunStatus::Passed);
         assert_eq!(results[0].repo_id.as_deref(), Some("api"));
-        assert!(!results[0].output_tail_redacted.contains("super_secret_token_xyz"));
-        assert!(results[0]
-            .output_tail_redacted
-            .contains("[REDACTED:api_tok]"));
+        assert!(
+            !results[0]
+                .output_tail_redacted
+                .contains("super_secret_token_xyz")
+        );
+        assert!(
+            results[0]
+                .output_tail_redacted
+                .contains("[REDACTED:api_tok]")
+        );
         assert!(results[0].output_tail_redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES + 32);
     }
 

@@ -27,10 +27,10 @@ use taskflow_proto::{
     PromoteGovernanceLessonResponse, PromoteGovernanceLessonSection,
     PutWorkspaceGovernanceBindingsRequest, PutWorkspaceGovernanceBindingsResponse,
     ResourceBindingTarget, RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsResponse, TaskItem,
-    TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest,
-    UpdateDraftTriageSettingsRequest, UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView,
-    Workspace, WorkspaceGovernanceBindingInput, WorkspaceGovernanceResponse,
-    WorkspaceHarvestAuditReport, WorkspaceResourceBindingInput, WorkspaceRetentionPolicy,
+    TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest, UpdateDraftTriageSettingsRequest,
+    UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView, Workspace,
+    WorkspaceGovernanceBindingInput, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
+    WorkspaceResourceBindingInput, WorkspaceRetentionPolicy,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -797,7 +797,9 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
     // 8. Unbind both workspaces -> DELETE succeeds with 204 No Content.
     for ws_id in [&ws_follow.workspace_id, &ws_pinned.workspace_id] {
         let _: PutWorkspaceGovernanceBindingsResponse = client
-            .put(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/governance/bindings"))
+            .put(format!(
+                "{ctrl_url}/api/v1/workspaces/{ws_id}/governance/bindings"
+            ))
             .bearer_auth(adm)
             .json(&PutWorkspaceGovernanceBindingsRequest {
                 bindings: vec![],
@@ -1028,8 +1030,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     file_globs: vec![],
                     cwd_scope: GuardCwdScope::Workspace,
                     repo_selector: None,
-                    command: "sh -c 'echo missing required token=gov_secret_xyz_123_secret; exit 1'"
-                        .into(),
+                    command:
+                        "sh -c 'echo missing required token=gov_secret_xyz_123_secret; exit 1'"
+                            .into(),
                     enforcement: GuardEnforcementMode::Required,
                     auto_run: true,
                     timeout_secs: 30,
@@ -1402,7 +1405,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if cur.status == TaskItemStatus::Completed {
             assert_eq!(cur.guard_runs.len(), 1);
             assert_eq!(cur.guard_runs[0].status, GuardRunStatus::Failed);
-            assert!(!cur.guard_runs[0].output_tail_redacted.contains("gov_secret_xyz_123_secret"));
+            assert!(
+                !cur.guard_runs[0]
+                    .output_tail_redacted
+                    .contains("gov_secret_xyz_123_secret")
+            );
             break;
         }
         assert!(tokio::time::Instant::now() < pty_deadline);
