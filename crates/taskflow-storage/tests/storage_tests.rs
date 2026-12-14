@@ -15504,3 +15504,516 @@ async fn pause_active_pty_item_clears_active_item_and_returns_workspace_to_idle(
         Some(pty_item.item_id.as_str())
     );
 }
+
+#[tokio::test]
+async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_version_once() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-blk-scope".into()),
+        name: "Blocked Scope Node".into(),
+        endpoint: "http://127.0.0.1:9199".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into(), "Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let (ws_created, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-BLK-SCOPE".into()),
+                name: "Blocked Scope Test".into(),
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws_created.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-blk-scope".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind node".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws_created.workspace_id,
+            &order.order_id,
+            Some("n-blk-scope"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+
+    let t_hist = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Historical Task".into(),
+                goal_description: "older task".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let old_failed_single = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &t_hist.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-OLD-FAIL".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Older Failed Draft".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-old",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "old"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let dep_on_old = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &t_hist.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-DEP-OLD".into()),
+                step_index: Some(2),
+                depends_on: vec![old_failed_single.item_id.clone()],
+                name: "Depends On Older Failed".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo dep".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (t_main, item_main, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "run main",
+        )
+        .await
+        .unwrap();
+
+    let tok = ws.instance_token.clone().unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: "ws/WS-BLK-SCOPE/epoch-1".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(t_hist.task_id.clone()),
+            trigger_item_id: Some(old_failed_single.item_id.clone()),
+            active_item_cursor: json!({ "done": false }),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-blk-scope".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(50),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: Some("older draft failed".into()),
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 0,
+            item_status_already_reported: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let ws_blk = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok,
+                status: Some(WorkspaceStatus::Blocked),
+                active_task_id: Some(t_main.task_id.clone()),
+                active_item_id: Some(item_main.item_id.clone()),
+                item_status: Some(TaskItemStatus::Failed),
+                item_progress_pct: Some(10),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: Some("ACP timeout".into()),
+                disk_quota_exceeded: false,
+                runtime_seq: 2,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_blk.status, WorkspaceStatus::Blocked);
+    let ver_before = ws_blk.version;
+
+    let recovered = repo
+        .apply_workspace_action(
+            &ws.workspace_id,
+            WorkspaceAction::Start,
+            Some(ver_before),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.status, WorkspaceStatus::Idle);
+    assert!(recovered.last_error.is_none());
+    assert_eq!(
+        recovered.version,
+        ver_before + 1,
+        "BLOCKED -> START must bump version cleanly once"
+    );
+
+    let main_after = repo.get_task_item(&item_main.item_id).await.unwrap();
+    assert_eq!(main_after.status, TaskItemStatus::SessionIdle);
+
+    let old_after = repo
+        .get_task_item(&old_failed_single.item_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        old_after.status,
+        TaskItemStatus::Paused,
+        "unrelated historical failed item must be quarantined to PAUSED, not resurrected to READY"
+    );
+    assert_eq!(old_after.last_error.as_deref(), Some("older draft failed"));
+
+    let dep_after = repo.get_task_item(&dep_on_old.item_id).await.unwrap();
+    assert_eq!(
+        dep_after.status,
+        TaskItemStatus::Pending,
+        "dependent of quarantined PAUSED item must remain PENDING"
+    );
+
+    // Ensure non-default task ('主执行序列') FAILED MultiTurn item is also reused when sending a turn.
+    let (ws_def_created, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-DEF-MULTITURN".into()),
+                name: "Default Task Fail Recovery".into(),
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order_def = repo
+        .create_migration_order(
+            &ws_def_created.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-blk-scope".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind def".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_def, _) = repo
+        .atomic_handover_epoch(
+            &ws_def_created.workspace_id,
+            &order_def.order_id,
+            Some("n-blk-scope"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let t_def = repo
+        .create_work_task(
+            &ws_def.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "主执行序列".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    repo.create_task_item(
+        &ws_def.workspace_id,
+        &t_def.task_id,
+        CreateTaskItemRequest {
+            item_id: Some("ITM-DEF-MAIN".into()),
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Primary ACP".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "prompt": "init"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+        },
+    )
+    .await
+    .unwrap();
+    let def_tok = ws_def.instance_token.clone().unwrap();
+    repo.report_workspace_status(
+        &ws_def.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_def.current_epoch,
+            instance_token: def_tok,
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(t_def.task_id.clone()),
+            active_item_id: Some("ITM-DEF-MAIN".into()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(20),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("acp failed".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, reused_item, reused_idle) = repo
+        .ensure_session_turn_item(
+            &ws_def.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "retry on main",
+        )
+        .await
+        .unwrap();
+    assert!(!reused_idle);
+    assert_eq!(reused_item.item_id, "ITM-DEF-MAIN");
+    assert_eq!(reused_item.status, TaskItemStatus::Ready);
+    let ws_reused = repo.get_workspace(&ws_def.workspace_id).await.unwrap();
+    assert!(ws_reused.last_error.is_none());
+}
+
+#[tokio::test]
+async fn heartbeat_heals_phantom_active_when_no_running_items() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-phantom".into()),
+        name: "Phantom Heal Node".into(),
+        endpoint: "http://127.0.0.1:9200".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let (ws_created, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PHANTOM".into()),
+                name: "Phantom Active".into(),
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws_created.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-phantom".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind phantom".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws_created.workspace_id,
+            &order.order_id,
+            Some("n-phantom"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let t_seq = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Seq".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    repo.create_task_item(
+        &ws.workspace_id,
+        &t_seq.task_id,
+        CreateTaskItemRequest {
+            item_id: Some("ITM-MANUAL".into()),
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Manual Only Item".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "auto_dispatch": false })),
+            exec_command: "echo manual".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Manually starting an IDLE workspace with only auto_dispatch=false leaves it Active in apply_workspace_action
+    let active_ws = repo
+        .apply_workspace_action(&ws.workspace_id, WorkspaceAction::Start, None, None)
+        .await
+        .unwrap();
+    assert_eq!(active_ws.status, WorkspaceStatus::Active);
+
+    // Heartbeat reporting Idle + has_active_execution=false must heal phantom ACTIVE -> IDLE
+    repo.record_heartbeat(
+        "n-phantom",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: active_ws.current_epoch,
+                instance_token: active_ws.instance_token.clone().unwrap(),
+                status: WorkspaceStatus::Idle,
+                active_item_id: None,
+                local_context_revision: 1,
+                local_head_sha: None,
+                has_active_execution: false,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let healed = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(healed.status, WorkspaceStatus::Idle);
+}

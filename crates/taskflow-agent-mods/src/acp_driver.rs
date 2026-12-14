@@ -6,9 +6,9 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use taskflow_proto::{
     AcpConfigOptionChoice, AcpPermissionMode, SessionUpdateKind, TaskFlowError, TaskFlowResult,
@@ -160,10 +160,77 @@ impl TerminalBuffer {
 
 pub type SharedRedactor = Arc<std::sync::RwLock<Arc<crate::runtime_resources::SecretRedactor>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpPromptTimeoutConfig {
+    pub idle_timeout: Duration,
+    pub max_total_timeout: Option<Duration>,
+    pub cancel_grace: Duration,
+}
+
+impl Default for AcpPromptTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(1800),
+            max_total_timeout: Some(Duration::from_secs(21600)),
+            cancel_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+impl AcpPromptTimeoutConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("TASKFLOW_ACP_PROMPT_IDLE_TIMEOUT_SECS")
+            && let Ok(secs) = raw.trim().parse::<u64>()
+            && secs >= 1
+        {
+            cfg.idle_timeout = Duration::from_secs(secs);
+        }
+        if let Ok(raw) = std::env::var("TASKFLOW_ACP_PROMPT_MAX_TIMEOUT_SECS")
+            && let Ok(secs) = raw.trim().parse::<u64>()
+        {
+            cfg.max_total_timeout = if secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(secs))
+            };
+        }
+        if let Ok(raw) = std::env::var("TASKFLOW_ACP_PROMPT_CANCEL_GRACE_SECS")
+            && let Ok(secs) = raw.trim().parse::<u64>()
+            && secs >= 1
+        {
+            cfg.cancel_grace = Duration::from_secs(secs.clamp(1, 60));
+        }
+        cfg
+    }
+}
+
+fn touch_activity(started_at: Instant, last_activity_ms: &AtomicU64) {
+    let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    last_activity_ms.store(elapsed_ms, Ordering::Release);
+}
+
+struct PermissionWaitGuard {
+    counter: Arc<AtomicUsize>,
+    started_at: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl Drop for PermissionWaitGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        touch_activity(self.started_at, &self.last_activity_ms);
+    }
+}
+
 pub struct AcpProcessClient {
     command: String,
     workspace_dir: PathBuf,
     sandboxed: bool,
+    started_at: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    waiting_permissions: Arc<AtomicUsize>,
+    unhealthy: Arc<AtomicBool>,
     writer_tx: tokio::sync::mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     pending: PendingMap,
@@ -178,6 +245,7 @@ pub struct AcpProcessClient {
 
 impl Drop for AcpProcessClient {
     fn drop(&mut self) {
+        self.unhealthy.store(true, Ordering::Release);
         self.reader_task.abort();
         self.stderr_task.abort();
         self.writer_task.abort();
@@ -185,8 +253,7 @@ impl Drop for AcpProcessClient {
             && let Some(mut c) = guard.take()
         {
             #[cfg(unix)]
-            if self.sandboxed
-                && let Some(pid) = c.id()
+            if let Some(pid) = c.id()
                 && pid > 1
             {
                 let pgid = format!("-{pid}");
@@ -271,8 +338,6 @@ impl AcpProcessClient {
             for tmp_key in ["TMPDIR", "TEMP", "TMP"] {
                 cmd.env(tmp_key, &tmp_env_dir);
             }
-            #[cfg(unix)]
-            cmd.process_group(0);
         } else {
             for key in [
                 "TASKFLOW_DATA_DIR",
@@ -288,6 +353,8 @@ impl AcpProcessClient {
                 }
             }
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -308,6 +375,10 @@ impl AcpProcessClient {
             .take()
             .ok_or_else(|| TaskFlowError::Internal("ACP child missing stderr".into()))?;
 
+        let started_at = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let waiting_permissions = Arc::new(AtomicUsize::new(0));
+        let unhealthy = Arc::new(AtomicBool::new(false));
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let bridge: BridgeSlot = Arc::new(RwLock::new(None));
@@ -316,9 +387,11 @@ impl AcpProcessClient {
             crate::runtime_resources::SecretRedactor::empty(),
         )));
 
+        let writer_activity = last_activity_ms.clone();
         let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = writer_rx.recv().await {
+                touch_activity(started_at, &writer_activity);
                 if stdin.write_all(line.as_bytes()).await.is_err() {
                     break;
                 }
@@ -330,9 +403,11 @@ impl AcpProcessClient {
         });
 
         let stderr_bridge = bridge.clone();
+        let stderr_activity = last_activity_ms.clone();
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                touch_activity(started_at, &stderr_activity);
                 if let Some(ref b) = *stderr_bridge.read().await {
                     let _ = b.stderr_tx.send(line);
                 }
@@ -346,6 +421,8 @@ impl AcpProcessClient {
         let reader_env = env.clone();
         let reader_terms = terminals.clone();
         let reader_redactor = redactor.clone();
+        let reader_activity = last_activity_ms.clone();
+        let reader_wait_perms = waiting_permissions.clone();
 
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -354,6 +431,7 @@ impl AcpProcessClient {
                 if trimmed.is_empty() {
                     continue;
                 }
+                touch_activity(started_at, &reader_activity);
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                     if let Some(ref b) = *reader_bridge.read().await {
                         let _ = b.stderr_tx.send(format!("[acp non-json] {trimmed}"));
@@ -397,7 +475,18 @@ impl AcpProcessClient {
                         let env_map = reader_env.clone();
                         let terms = reader_terms.clone();
                         let red = reader_redactor.clone();
+                        let perm_guard = if m_owned == "session/request_permission" {
+                            reader_wait_perms.fetch_add(1, Ordering::AcqRel);
+                            Some(PermissionWaitGuard {
+                                counter: reader_wait_perms.clone(),
+                                started_at,
+                                last_activity_ms: reader_activity.clone(),
+                            })
+                        } else {
+                            None
+                        };
                         tokio::spawn(async move {
+                            let _perm_guard = perm_guard;
                             let reply = if sandboxed {
                                 Err((
                                     -32001,
@@ -444,6 +533,10 @@ impl AcpProcessClient {
             command: command.to_string(),
             workspace_dir: workspace_dir.to_path_buf(),
             sandboxed,
+            started_at,
+            last_activity_ms,
+            waiting_permissions,
+            unhealthy,
             writer_tx,
             next_id: AtomicU64::new(1),
             pending,
@@ -467,7 +560,18 @@ impl AcpProcessClient {
         *self.bridge.write().await = active;
     }
 
+    pub fn mark_unhealthy(&self) {
+        self.unhealthy.store(true, Ordering::Release);
+    }
+
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::Acquire)
+    }
+
     pub async fn is_alive(&self) -> bool {
+        if self.is_unhealthy() {
+            return false;
+        }
         let mut guard = self.child.lock().await;
         match guard.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -705,19 +809,118 @@ impl AcpProcessClient {
         acp_session_id: &str,
         blocks: Vec<Value>,
     ) -> TaskFlowResult<String> {
+        let cfg = AcpPromptTimeoutConfig::from_env();
+        self.session_prompt_blocks_with_timeouts(
+            acp_session_id,
+            blocks,
+            cfg.idle_timeout,
+            cfg.max_total_timeout,
+            cfg.cancel_grace,
+        )
+        .await
+    }
+
+    pub async fn session_prompt_blocks_with_timeouts(
+        &self,
+        acp_session_id: &str,
+        blocks: Vec<Value>,
+        idle_timeout: Duration,
+        max_total_timeout: Option<Duration>,
+        cancel_grace: Duration,
+    ) -> TaskFlowResult<String> {
         let params = json!({
             "sessionId": acp_session_id,
             "prompt": blocks,
         });
-        let res = self
-            .call("session/prompt", params, Duration::from_secs(3600))
-            .await?;
-        Ok(res
-            .get("stopReason")
-            .or_else(|| res.get("stop_reason"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("end_turn")
-            .to_string())
+        touch_activity(self.started_at, &self.last_activity_ms);
+        let prompt_started = Instant::now();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": params,
+        });
+        let text = serde_json::to_string(&payload).map_err(|e| {
+            TaskFlowError::Internal(format!("encode ACP request 'session/prompt': {e}"))
+        })?;
+        if self.writer_tx.send(text).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(TaskFlowError::Internal(format!(
+                "ACP process '{}' closed stdin before 'session/prompt'",
+                self.command
+            )));
+        }
+
+        let poll_step = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
+        tokio::pin!(rx);
+        let timeout_reason: String;
+
+        loop {
+            tokio::select! {
+                res = &mut rx => {
+                    match res {
+                        Ok(Ok(val)) => {
+                            return Ok(val
+                                .get("stopReason")
+                                .or_else(|| val.get("stop_reason"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("end_turn")
+                                .to_string());
+                        }
+                        Ok(Err(err_val)) => {
+                            let msg = err_val
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| err_val.to_string());
+                            return Err(TaskFlowError::Internal(format!(
+                                "ACP 'session/prompt' error: {msg}"
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(TaskFlowError::Internal(
+                                "ACP 'session/prompt' cancelled unexpectedly".into(),
+                            ));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(poll_step) => {
+                    if let Some(max_dur) = max_total_timeout
+                        && prompt_started.elapsed() >= max_dur
+                    {
+                        timeout_reason = format!(
+                            "ACP 'session/prompt' exceeded max duration of {}s",
+                            max_dur.as_secs()
+                        );
+                        break;
+                    }
+                    if self.waiting_permissions.load(Ordering::Acquire) == 0 {
+                        let now_ms = u64::try_from(self.started_at.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+                        let idle_ms = now_ms.saturating_sub(last_ms);
+                        if Duration::from_millis(idle_ms) >= idle_timeout {
+                            timeout_reason = format!(
+                                "ACP 'session/prompt' timed out after {}s of inactivity",
+                                idle_timeout.as_secs()
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.mark_unhealthy();
+        let _ = self.session_cancel(acp_session_id);
+        let _ = tokio::time::timeout(cancel_grace, &mut rx).await;
+        self.pending.lock().await.remove(&id);
+        self.terminate().await;
+        Err(TaskFlowError::Internal(timeout_reason))
     }
 
     pub fn session_cancel(&self, acp_session_id: &str) -> TaskFlowResult<()> {
@@ -725,6 +928,7 @@ impl AcpProcessClient {
     }
 
     pub async fn terminate(&self) {
+        self.mark_unhealthy();
         self.set_turn_bridge(None).await;
         let term_handles: Vec<Arc<Mutex<ManagedTerminal>>> = {
             let mut guard = self.terminals.lock().await;
@@ -736,8 +940,7 @@ impl AcpProcessClient {
         }
         if let Some(mut c) = self.child.lock().await.take() {
             #[cfg(unix)]
-            if self.sandboxed
-                && let Some(pid) = c.id()
+            if let Some(pid) = c.id()
                 && pid > 1
             {
                 let pgid = format!("-{pid}");
@@ -2433,5 +2636,348 @@ mod tests {
             "unexpected error: {}",
             err_manifest.1
         );
+    }
+
+    fn find_python_bin_for_test() -> String {
+        ["python3", "python"]
+            .into_iter()
+            .find(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .expect("python3 or python must be available for mock ACP driver tests")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_activity_heartbeat_extends_past_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_heartbeat.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-hb"}}), flush=True)
+    elif m == "session/prompt":
+        for i in range(6):
+            time.sleep(0.12)
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": f"step-{i}"}}
+            }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let py = find_python_bin_for_test();
+        let env = BTreeMap::new();
+        let client = AcpProcessClient::spawn(
+            &py,
+            &[script.to_string_lossy().to_string()],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let _ = client.initialize().await.unwrap();
+        let sid = client.session_new().await.unwrap();
+
+        let stop = client
+            .session_prompt_blocks_with_timeouts(
+                &sid,
+                vec![json!({"type": "text", "text": "work long with updates"})],
+                Duration::from_millis(350),
+                Some(Duration::from_secs(10)),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("continuous session/update activity must extend prompt past 350ms idle window");
+        assert_eq!(stop, "end_turn");
+        assert!(client.is_alive().await);
+        client.terminate().await;
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_idle_timeout_cancels_terminates_process_group_and_marks_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel_marker = dir.path().join("cancel_received.flag");
+        let gc_pid_file = dir.path().join("grandchild.pid");
+        let script = dir.path().join("mock_hang.py");
+        let cancel_lit =
+            serde_json::to_string(&cancel_marker.to_string_lossy().to_string()).unwrap();
+        let gc_lit = serde_json::to_string(&gc_pid_file.to_string_lossy().to_string()).unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                r#"import sys, json, time, subprocess
+CANCEL_FILE = {cancel_lit}
+GC_PID_FILE = {gc_lit}
+children = []
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-hang"}}}}), flush=True)
+    elif m == "session/cancel":
+        with open(CANCEL_FILE, "w") as f:
+            f.write("cancelled")
+    elif m == "session/prompt":
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        children.append(p)
+        with open(GC_PID_FILE, "w") as f:
+            f.write(str(p.pid))
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "stalling"}}}}
+        }}), flush=True)
+"#
+            ),
+        )
+        .unwrap();
+
+        let py = find_python_bin_for_test();
+        let env = BTreeMap::new();
+        let client = AcpProcessClient::spawn(
+            &py,
+            &[script.to_string_lossy().to_string()],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let child_pid = client.pid().unwrap();
+        let _ = client.initialize().await.unwrap();
+        let sid = client.session_new().await.unwrap();
+
+        let err = client
+            .session_prompt_blocks_with_timeouts(
+                &sid,
+                vec![json!({"type": "text", "text": "hang silently"})],
+                Duration::from_millis(250),
+                Some(Duration::from_secs(10)),
+                Duration::from_millis(150),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("timed out after"), "unexpected error: {msg}");
+        assert!(msg.contains("inactivity"), "unexpected error: {msg}");
+        assert!(client.is_unhealthy());
+        assert!(!client.is_alive().await);
+        assert!(
+            cancel_marker.exists(),
+            "session/cancel notification must be sent before termination"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(gc_pid_file.exists(), "grandchild pid file must exist");
+            let gc_pid: u32 = std::fs::read_to_string(&gc_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut dead = false;
+            for _ in 0..20 {
+                let child_alive = std::process::Command::new("kill")
+                    .args(["-0", &child_pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let gc_alive = std::process::Command::new("kill")
+                    .args(["-0", &gc_pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !child_alive && !gc_alive {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                dead,
+                "both non-sandboxed ACP child ({child_pid}) and grandchild ({gc_pid}) must be terminated via process group"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = child_pid;
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_waiting_permission_exempts_from_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_perm.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-perm"}})
+    elif m == "session/prompt":
+        prompt_rid = rid
+        send({
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"toolCallId": "tc-1", "title": "Approve tool", "kind": "execute"},
+                "options": [{"optionId": "allow_once", "name": "Allow Once", "kind": "allow_once"}]
+            }
+        })
+        reply_line = sys.stdin.readline().strip()
+        reply = json.loads(reply_line)
+        outcome = ((reply.get("result") or {}).get("outcome") or {}).get("optionId")
+        send({"jsonrpc": "2.0", "id": prompt_rid, "result": {"stopReason": "end_turn" if outcome == "allow_once" else "error"}})
+"#,
+        )
+        .unwrap();
+
+        let py = find_python_bin_for_test();
+        let env = BTreeMap::new();
+        let client = Arc::new(
+            AcpProcessClient::spawn(
+                &py,
+                &[script.to_string_lossy().to_string()],
+                dir.path(),
+                &env,
+            )
+            .await
+            .unwrap(),
+        );
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stderr_tx, _stderr_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (perm_tx, mut perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        client
+            .set_turn_bridge(Some(Arc::new(ActiveTurnBridge {
+                permission_mode: AcpPermissionMode::ApproveAll,
+                allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+                event_tx,
+                stderr_tx,
+                permission_tx: perm_tx,
+            })))
+            .await;
+
+        let _ = client.initialize().await.unwrap();
+        let sid = client.session_new().await.unwrap();
+
+        let approver = tokio::spawn(async move {
+            let (_prompt, _opts, reply_tx) =
+                perm_rx.recv().await.expect("expected permission request");
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = reply_tx.send(Some("allow_once".to_string()));
+        });
+
+        let stop = client
+            .session_prompt_blocks_with_timeouts(
+                &sid,
+                vec![json!({"type": "text", "text": "needs permission"})],
+                Duration::from_millis(220),
+                Some(Duration::from_secs(10)),
+                Duration::from_millis(150),
+            )
+            .await
+            .expect("human permission wait longer than idle_timeout must not trigger idle timeout");
+        approver.await.unwrap();
+        assert_eq!(stop, "end_turn");
+        assert!(client.is_alive().await);
+        client.terminate().await;
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_max_total_timeout_bounds_runaway_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_runaway.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-run"}}), flush=True)
+    elif m == "session/prompt":
+        for _ in range(100):
+            time.sleep(0.04)
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "loop"}}
+            }), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let py = find_python_bin_for_test();
+        let env = BTreeMap::new();
+        let client = AcpProcessClient::spawn(
+            &py,
+            &[script.to_string_lossy().to_string()],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let _ = client.initialize().await.unwrap();
+        let sid = client.session_new().await.unwrap();
+
+        let err = client
+            .session_prompt_blocks_with_timeouts(
+                &sid,
+                vec![json!({"type": "text", "text": "loop forever"})],
+                Duration::from_millis(600),
+                Some(Duration::from_millis(280)),
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded max duration"),
+            "unexpected error: {err}"
+        );
+        assert!(client.is_unhealthy());
+        assert!(!client.is_alive().await);
     }
 }

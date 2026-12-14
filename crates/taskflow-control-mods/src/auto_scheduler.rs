@@ -543,12 +543,15 @@ impl SerialHandler for AutoSchedulerHandler {
                     if let Ok(hosted) = lease
                         .list_workspaces(&WorkspaceListQuery {
                             node_id: Some(ev.node_id.clone()),
-                            status: Some("IDLE".to_string()),
                             ..Default::default()
                         })
                         .await
                     {
                         for ws in hosted {
+                            if !matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
+                            {
+                                continue;
+                            }
                             self.idle_dispatch_cooldowns.remove(&ws.workspace_id);
                             let _ = ctx.event_hub.publish(
                                 WORKSPACE_SCHEDULABLE,
@@ -585,6 +588,7 @@ impl SerialHandler for AutoSchedulerHandler {
                                     ws.status,
                                     WorkspaceStatus::Completed
                                         | WorkspaceStatus::Paused
+                                        | WorkspaceStatus::Blocked
                                         | WorkspaceStatus::Unbound
                                         | WorkspaceStatus::Migrating
                                 ) {
@@ -605,35 +609,46 @@ impl SerialHandler for AutoSchedulerHandler {
                                     })
                                     .and_then(|i| i.acp_driver_config().map(|c| c.agent_profile));
 
-                                if let Some(target) = nodes.iter().find(|n| {
-                                    let dst_os =
-                                        TaskFlowRepo::normalize_os_family(&n.node.host_info);
-                                    let os_ok = if needs_same_os {
-                                        match (&src_os, &dst_os) {
-                                            (Some(s), Some(d)) => s == d,
-                                            _ => true,
-                                        }
-                                    } else {
-                                        true
-                                    };
-                                    let acp_ok = required_acp_profile
-                                        .as_deref()
-                                        .is_none_or(|p| node_supports_acp_profile(n, p));
-                                    os_ok
-                                        && acp_ok
-                                        && n.node.node_id != ev.node_id
-                                        && n.node.admin_status == NodeAdminStatus::Online
-                                        && n.node.health_status == NodeHealthStatus::Healthy
-                                        && (!is_tunnel_endpoint(&n.node.endpoint)
-                                            || connected_tunnels.contains(&n.node.node_id))
-                                        && n.available_slots >= ws.required_slots as i32
-                                        && n.disk_free_mb >= ws.disk_quota_mb as i64
-                                        && node_satisfies_process_data_store(
-                                            n,
-                                            ws.process_data_store.as_ref(),
-                                        )
-                                        .is_ok()
-                                }) {
+                                if let Some(target) = nodes
+                                    .iter()
+                                    .filter(|n| {
+                                        let dst_os =
+                                            TaskFlowRepo::normalize_os_family(&n.node.host_info);
+                                        let os_ok = if needs_same_os {
+                                            match (&src_os, &dst_os) {
+                                                (Some(s), Some(d)) => s == d,
+                                                _ => true,
+                                            }
+                                        } else {
+                                            true
+                                        };
+                                        let acp_ok = required_acp_profile
+                                            .as_deref()
+                                            .is_none_or(|p| node_supports_acp_profile(n, p));
+                                        os_ok
+                                            && acp_ok
+                                            && n.node.node_id != ev.node_id
+                                            && n.node.admin_status == NodeAdminStatus::Online
+                                            && n.node.health_status == NodeHealthStatus::Healthy
+                                            && (!is_tunnel_endpoint(&n.node.endpoint)
+                                                || connected_tunnels.contains(&n.node.node_id))
+                                            && n.available_slots >= ws.required_slots as i32
+                                            && n.disk_free_mb >= ws.disk_quota_mb as i64
+                                            && node_satisfies_process_data_store(
+                                                n,
+                                                ws.process_data_store.as_ref(),
+                                            )
+                                            .is_ok()
+                                    })
+                                    .max_by_key(|n| {
+                                        let tag_hits = ws
+                                            .affinity_tags
+                                            .iter()
+                                            .filter(|t| n.node.capability_tags.contains(t))
+                                            .count();
+                                        (tag_hits, n.available_slots)
+                                    })
+                                {
                                     let _ = ctx.event_hub.command(
                                         MIGRATION_EXECUTE,
                                         Destination::Component(ComponentRef::module(

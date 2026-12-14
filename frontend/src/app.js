@@ -228,6 +228,7 @@ const state = {
   updateRoleFilter: 'all',
   updateStatusFilter: 'all',
   updateBannerDismissed: false,
+  _wsActionInFlight: {},
   liveConsole: {
     open: false,
     wsId: null,
@@ -4865,12 +4866,19 @@ function buildWsRowMenuHtml(w) {
   items.push(`<button type="button" role="menuitem" data-action="open-console" data-id="${idAttr}" class="ws-menu-item"><span>${consoleLabel}</span></button>`);
   items.push('<div class="ws-menu-divider"></div>');
   items.push('<div class="ws-menu-header">生命周期与调度</div>');
+  const inFlightAct = state._wsActionInFlight?.[w.workspace_id] || '';
   if (w.status === 'IDLE' || w.status === 'BLOCKED') {
-    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" class="ws-menu-item"><span>启动运行</span></button>`);
+    const busy = Boolean(inFlightAct);
+    const label = inFlightAct === 'START' ? '启动中...' : '启动运行';
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''} class="ws-menu-item disabled:opacity-50"><span>${label}</span></button>`);
   } else if (w.status === 'ACTIVE' || w.status === 'AWAITING_INPUT') {
-    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="ws-menu-item"><span>暂停工作区</span></button>`);
+    const busy = Boolean(inFlightAct);
+    const label = inFlightAct === 'PAUSE' ? '暂停中...' : '暂停工作区';
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''} class="ws-menu-item disabled:opacity-50"><span>${label}</span></button>`);
   } else if (w.status === 'PAUSED') {
-    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" class="ws-menu-item"><span>恢复工作区</span></button>`);
+    const busy = Boolean(inFlightAct);
+    const label = inFlightAct === 'RESUME' ? '恢复中...' : '恢复工作区';
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" ${busy ? 'disabled' : ''} class="ws-menu-item disabled:opacity-50"><span>${label}</span></button>`);
   }
   const migrateText = w.status === 'UNBOUND' ? '派发到节点' : '迁移与解绑';
   items.push(`<button type="button" role="menuitem" data-action="open-migrate" data-id="${idAttr}" class="ws-menu-item"><span>${migrateText}</span></button>`);
@@ -7803,6 +7811,8 @@ function ensureSessionBucket(sessionKey) {
     lc.turnsBySession[key] = {
       turns: {},
       turnOrder: [],
+      _activeTurnSlotByIndex: {},
+      metaTurnCount: 0,
       seenSeqs: new Set(),
       seenContentKeys: new Set(),
       events: [],
@@ -8980,7 +8990,8 @@ function ingestSessionUpdate(rec, opts = {}) {
   const payload = rec.payload || {};
   if (kind === 'CONFIG_OPTION_UPDATE') {
     const turnIdx = Number(rec.turn_index || 0);
-    const existingTurn = turnIdx > 0 ? bucket.turns[turnIdx] || null : null;
+    const slotKey = turnIdx > 0 ? (bucket._activeTurnSlotByIndex?.[turnIdx] ?? turnIdx) : 0;
+    const existingTurn = slotKey > 0 ? bucket.turns[slotKey] || null : null;
     const isFullSnapshot =
       Array.isArray(payload.configOptions) ||
       Array.isArray(payload.config_options) ||
@@ -9003,7 +9014,8 @@ function ingestSessionUpdate(rec, opts = {}) {
       bucket.destroyed = true;
     }
     const turnIdx = Number(rec.turn_index || 0);
-    const existingTurn = turnIdx > 0 ? bucket.turns[turnIdx] || null : null;
+    const slotKey = turnIdx > 0 ? (bucket._activeTurnSlotByIndex?.[turnIdx] ?? turnIdx) : 0;
+    const existingTurn = slotKey > 0 ? bucket.turns[slotKey] || null : null;
     if (existingTurn) {
       existingTurn.completed = true;
       existingTurn.hasCompletionEvent = true;
@@ -9033,8 +9045,54 @@ function ingestSessionUpdate(rec, opts = {}) {
   }
 
   const turnIdx = Number(rec.turn_index || 1);
-  if (!bucket.turns[turnIdx]) {
-    bucket.turns[turnIdx] = {
+  bucket._activeTurnSlotByIndex = bucket._activeTurnSlotByIndex || {};
+  let slotKey = bucket._activeTurnSlotByIndex[turnIdx] ?? turnIdx;
+  let parsedUserPrompt = null;
+  const incomingSeq = Number(rec.seq || 0);
+  const incomingTs = String(rec.timestamp || '');
+  let splitSlotAllocated = false;
+  if (kind === 'USER_PROMPT') {
+    parsedUserPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
+    const incomingUserText = parsedUserPrompt.userText || '';
+    const existingKeysForIdx = bucket.turnOrder.filter(
+      k => k === turnIdx || bucket.turns[k]?.turnIndex === turnIdx
+    );
+    const matchedSlotKey = existingKeysForIdx.find(k => {
+      const slot = bucket.turns[k];
+      if (!slot) return false;
+      if (incomingSeq > 0 && slot.userPromptSeq > 0) {
+        return slot.userPromptSeq === incomingSeq;
+      }
+      if (!incomingSeq && slot.userPromptTs && incomingTs) {
+        return slot.userPromptTs === incomingTs && slot.userText === incomingUserText;
+      }
+      return false;
+    });
+    const existingRecall = getTurnRecallInfo(lc, skey, turnIdx);
+    if (matchedSlotKey !== undefined) {
+      slotKey = matchedSlotKey;
+    } else {
+      const curKey =
+        bucket._activeTurnSlotByIndex[turnIdx] ?? (bucket.turns[turnIdx] ? turnIdx : null);
+      const curTurn = curKey != null ? bucket.turns[curKey] : null;
+      if (!existingRecall && curTurn && curTurn.hasCompletionEvent) {
+        let attempt = 2;
+        let candidate = Number((turnIdx + (attempt - 1) * 0.001).toFixed(3));
+        while (bucket.turns[candidate]) {
+          attempt += 1;
+          candidate = Number((turnIdx + (attempt - 1) * 0.001).toFixed(3));
+        }
+        slotKey = candidate;
+        splitSlotAllocated = true;
+      } else {
+        slotKey = curKey ?? turnIdx;
+      }
+    }
+    bucket._activeTurnSlotByIndex[turnIdx] = slotKey;
+  }
+  if (!bucket.turns[slotKey]) {
+    bucket.turns[slotKey] = {
+      slotKey,
       turnIndex: turnIdx,
       userText: '',
       thoughtText: '',
@@ -9053,11 +9111,15 @@ function ingestSessionUpdate(rec, opts = {}) {
       modelName: '',
       thoughtLevel: '',
       thoughtLevelName: '',
+      userPromptSeq: 0,
+      userPromptTs: '',
     };
-    bucket.turnOrder.push(turnIdx);
+    bucket.turnOrder.push(slotKey);
     bucket.turnOrder.sort((a, b) => a - b);
+  } else if (bucket.turns[slotKey].slotKey == null) {
+    bucket.turns[slotKey].slotKey = slotKey;
   }
-  const turn = bucket.turns[turnIdx];
+  const turn = bucket.turns[slotKey];
   if (rec.timestamp) {
     if (!turn.startedAt) turn.startedAt = rec.timestamp;
     turn.lastEventAt = rec.timestamp;
@@ -9112,6 +9174,22 @@ function ingestSessionUpdate(rec, opts = {}) {
         }
       }
     }
+    if (!fromHistory && splitSlotAllocated && rec.item_id) {
+      for (const n of [...bucket.turnOrder]) {
+        const gt = bucket.turns[n];
+        if (
+          n > turnIdx &&
+          gt &&
+          gt.itemId === rec.item_id &&
+          !gt.hasCompletionEvent &&
+          !gt.assistantText &&
+          !(gt.execIds && gt.execIds.length)
+        ) {
+          delete bucket.turns[n];
+          bucket.turnOrder = bucket.turnOrder.filter(x => x !== n);
+        }
+      }
+    }
     if (rec.item_id) {
       turn.itemId = rec.item_id;
     }
@@ -9133,7 +9211,10 @@ function ingestSessionUpdate(rec, opts = {}) {
       lc._localTurnEndedItemId = null;
     }
     if (rec.timestamp) turn.startedAt = rec.timestamp;
-    const parsedPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
+    if (incomingSeq > 0) turn.userPromptSeq = incomingSeq;
+    if (incomingTs) turn.userPromptTs = incomingTs;
+    const parsedPrompt =
+      parsedUserPrompt || splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
     turn.userText = parsedPrompt.userText || turn.userText;
     if (Array.isArray(payload?.attachments) && payload.attachments.length > 0) {
       turn.attachments = payload.attachments;
@@ -9409,14 +9490,19 @@ function syncWorkspaceConsoleHeaderMeta() {
   if (w) {
     const ver = w.version ?? 0;
     const idAttr = esc(w.workspace_id);
+    const inFlightAct = state._wsActionInFlight?.[w.workspace_id] || '';
+    const actionBusy = Boolean(inFlightAct);
     let lifeHtml = '';
     let pauseMenuHtml = '';
     if (st === 'PAUSED') {
-      lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">▶ 恢复运行</button>`;
+      const label = inFlightAct === 'RESUME' ? '恢复中...' : '▶ 恢复运行';
+      lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
     } else if (st === 'BLOCKED' || st === 'IDLE') {
-      lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">${st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动'}</button>`;
+      const label = inFlightAct === 'START' ? '启动中...' : st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动';
+      lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
     } else if (st === 'ACTIVE' || st === 'AWAITING_INPUT') {
-      pauseMenuHtml = `<button type="button" role="menuitem" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">暂停工作区</button>`;
+      const label = inFlightAct === 'PAUSE' ? '暂停中...' : '暂停工作区';
+      pauseMenuHtml = `<button type="button" role="menuitem" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 disabled:opacity-50 text-slate-700 font-medium">${label}</button>`;
     }
     if (lifeEl) setInnerHtmlIfChanged(lifeEl, lifeHtml);
     if (pauseSlotEl) setInnerHtmlIfChanged(pauseSlotEl, pauseMenuHtml);
@@ -10361,7 +10447,8 @@ function resolveSessionDisplayTurnCount(sessionKey) {
     ? lc.snapshot.sessions.find(s => s.session_key === sk)
     : null;
   const snapCount = Math.max(0, Number(snapSess?.turn_count || 0) - hiddenCount);
-  return Math.max(bucketCount, snapCount);
+  const metaCount = Math.max(0, Number(bucket?.metaTurnCount || 0) - hiddenCount);
+  return Math.max(bucketCount, snapCount, metaCount);
 }
 
 function syncAcpDefaultSelectPair(modelInputId, thoughtSelectId, initialModel = '', initialThought = '') {
@@ -11009,6 +11096,12 @@ function renderAcpStatusIndicators() {
               ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">中断中...</button>`
               : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
             : '';
+      const consoleWs = getConsoleWorkspace();
+      const wsActionFlight = consoleWs ? state._wsActionInFlight?.[consoleWs.workspace_id] || '' : '';
+      const retryBlockedBtn =
+        st.code === 'blocked' && consoleWs?.assigned_node_id
+          ? `<button type="button" data-action="ws-action" data-act="START" data-ver="${consoleWs.version ?? 0}" data-id="${esc(consoleWs.workspace_id)}" ${wsActionFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold">${wsActionFlight === 'START' ? '启动中...' : '▶ 重试启动'}</button>`
+          : '';
       const refreshBtn = `<button type="button" data-action="wc-refresh-status" ${lc._statusRefreshing ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">${lc._statusRefreshing ? '刷新中...' : '刷新状态'}</button>`;
 
       const headline =
@@ -11036,6 +11129,7 @@ function renderAcpStatusIndicators() {
           ${switchPtyBtn}
           ${switchSessBtn}
           ${reconnectBtn}
+          ${retryBlockedBtn}
           ${refreshBtn}
           ${stopBarBtn}
         </div>
@@ -11588,7 +11682,8 @@ function renderAcpTurnCard(turn) {
   const visibleOrder = bucketForTurn.turnOrder.filter(
     idx => !isTurnHiddenAsEmptyRecall(bucketForTurn.turns[idx], lc, lc.sessionKey)
   );
-  const isLatestOpenTurn = !turn.completed && turn.turnIndex === visibleOrder.at(-1);
+  const cardSlotKey = turn.slotKey ?? turn.turnIndex;
+  const isLatestOpenTurn = !turn.completed && cardSlotKey === visibleOrder.at(-1);
   const recallStatus = isLatestOpenTurn ? deriveAcpExecutionStatus() : null;
   const canRecallActive =
     isLatestOpenTurn &&
@@ -11604,7 +11699,7 @@ function renderAcpTurnCard(turn) {
         <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
           <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
           ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
-          ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${turn.turnIndex}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
+          ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
         </div>
         ${cleanUserText ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>` : ''}
         ${userAttsHtml}
@@ -12405,7 +12500,7 @@ function ensureLiveConsoleInteractive() {
 
 function syncLiveConsoleInteractiveState() {
   const lc = state.liveConsole;
-  const nonHostedStates = ['PAUSED', 'COMPLETED', 'UNBOUND', 'MIGRATING'];
+  const nonHostedStates = ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND', 'MIGRATING'];
   const st = lc.wsStatus || '';
   const isHosted = Boolean(lc.wsId) && !nonHostedStates.includes(st) && Boolean(getConsoleWorkspace()?.assigned_node_id || lc.snapshot?.node_id);
   lc.interactive = isHosted;
@@ -13320,6 +13415,10 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
   try {
     const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey);
     if (state.liveConsole.wsId !== wsId) return null;
+    if (hist?.meta?.turn_count != null) {
+      const bucket = ensureSessionBucket(sessionKey);
+      bucket.metaTurnCount = Number(hist.meta.turn_count) || 0;
+    }
     if (Array.isArray(hist?.events)) {
       hist.events.forEach(ev => ingestSessionUpdate(ev, { fromHistory: true }));
     }
@@ -13815,9 +13914,11 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     lastTurn.stopReason = '';
     lastTurn.optimisticFailed = false;
   } else {
-    nextLocalTurn = (lastIdx || 0) + 1;
+    const baseLastTurn = lastTurn ? Math.floor(Number(lastTurn.turnIndex || lastIdx || 0)) : 0;
+    nextLocalTurn = baseLastTurn + 1;
     if (!bucket.turns[nextLocalTurn]) {
       bucket.turns[nextLocalTurn] = {
+        slotKey: nextLocalTurn,
         turnIndex: nextLocalTurn,
         userText: txt,
         attachments,
@@ -13910,7 +14011,9 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     lc.driverMode = 'ACP_AGENT';
     lc.wsStatus = 'ACTIVE';
     lc.interactive = true;
+    let detailFetched = false;
     await api.getWorkspaceDetail(wsId).then(d => {
+      detailFetched = true;
       if (state.liveConsole === lc && state.liveConsole.wsId === wsId) {
         applyFetchedConsoleState(wsId, d, null);
       }
@@ -13918,7 +14021,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     scheduleRefreshData(200);
     if (state.liveConsole !== lc || state.liveConsole.wsId !== wsId) return;
     const curWs = getConsoleWorkspace();
-    if (curWs && ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(curWs.status)) {
+    if (detailFetched && curWs && ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(curWs.status)) {
       lc.wsStatus = curWs.status;
       reconcileConsoleWorkspaceState(curWs);
       syncLiveConsoleInteractiveState();
@@ -18142,13 +18245,104 @@ document.addEventListener('click', async e => {
     } else if (action === 'view-states') {
       await openStatesModal(btn.dataset.id);
     } else if (action === 'ws-action') {
+      const wsId = String(btn.dataset.id || '').trim();
+      const act = String(btn.dataset.act || '').trim();
+      if (!wsId || !act) return;
+      state._wsActionInFlight = state._wsActionInFlight || {};
+      if (state._wsActionInFlight[wsId]) return;
       setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
-      await api.postWorkspaceAction(btn.dataset.id, {
-        action: btn.dataset.act,
-        expected_version: Number(btn.dataset.ver),
-      });
-      toast('工作区操作已提交');
-      await refreshData();
+      state._wsActionInFlight[wsId] = act;
+      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+        syncWorkspaceConsoleHeaderMeta();
+        renderAcpStatusIndicators();
+      }
+      if (state.openRowMenuWsId === wsId) {
+        const menuEl = document.getElementById('ws-row-menu');
+        const curMenuWs =
+          (state.workspaces || []).find(w => w.workspace_id === wsId) ||
+          (state.allWorkspaces || []).find(w => w.workspace_id === wsId);
+        if (menuEl && curMenuWs && !menuEl.classList.contains('hidden')) {
+          menuEl.innerHTML = buildWsRowMenuHtml(curMenuWs);
+        }
+      }
+      let succeeded = false;
+      try {
+        const cachedWs =
+          (state.liveConsole.wsId === wsId ? getConsoleWorkspace() : null) ||
+          (state.allWorkspaces || []).find(w => w.workspace_id === wsId) ||
+          (state.workspaces || []).find(w => w.workspace_id === wsId);
+        const datasetVer = Number(btn.dataset.ver);
+        const initialVer = Number.isFinite(Number(cachedWs?.version))
+          ? Number(cachedWs.version)
+          : datasetVer;
+        const canRetryActOnStatus = (curStatus, targetAct) => {
+          if (targetAct === 'START') return curStatus === 'BLOCKED' || curStatus === 'IDLE';
+          if (targetAct === 'RESUME') return curStatus === 'PAUSED';
+          if (targetAct === 'PAUSE') return curStatus === 'ACTIVE' || curStatus === 'AWAITING_INPUT';
+          return false;
+        };
+        let updatedWs = null;
+        try {
+          updatedWs = await api.postWorkspaceAction(wsId, {
+            action: act,
+            expected_version: initialVer,
+          });
+        } catch (firstErr) {
+          const isVersionMismatch =
+            Number(firstErr?.status) === 409 &&
+            /optimistic lock mismatch|concurrent modification/i.test(String(firstErr?.message || ''));
+          if (!isVersionMismatch) throw firstErr;
+          const freshDetail = await api.getWorkspaceDetail(wsId);
+          const freshWs = freshDetail?.workspace;
+          if (!freshWs) throw firstErr;
+          syncWorkspaceRecordImmutably(freshWs);
+          if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+            applyFetchedConsoleState(wsId, freshDetail, null);
+          }
+          if (!canRetryActOnStatus(freshWs.status, act)) {
+            throw firstErr;
+          }
+          updatedWs = await api.postWorkspaceAction(wsId, {
+            action: act,
+            expected_version: Number(freshWs.version ?? 0),
+          });
+        }
+        succeeded = true;
+        if (updatedWs?.workspace_id) {
+          syncWorkspaceRecordImmutably(updatedWs);
+          if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+            if (state.liveConsole.detail) {
+              state.liveConsole.detail = { ...state.liveConsole.detail, workspace: updatedWs };
+            }
+            state.liveConsole.wsStatus = updatedWs.status;
+            reconcileConsoleWorkspaceState(updatedWs);
+            syncLiveConsoleInteractiveState();
+          }
+        }
+        toast(act === 'START' ? '工作区启动指令已生效' : '工作区操作已提交');
+        await refreshData();
+        if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+          await refreshConsoleRuntimeSnapshotAsync(wsId, {
+            reconnectSse: ['ACTIVE', 'IDLE', 'AWAITING_INPUT'].includes(updatedWs?.status),
+          });
+        }
+      } catch (actionErr) {
+        if (!succeeded) {
+          await refreshData().catch(() => {});
+          if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+            await refreshConsoleRuntimeSnapshotAsync(wsId, { reconnectSse: false }).catch(() => {});
+          }
+        }
+        throw actionErr;
+      } finally {
+        if (state._wsActionInFlight?.[wsId] === act) {
+          delete state._wsActionInFlight[wsId];
+        }
+        if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+          syncWorkspaceConsoleHeaderMeta();
+          renderAcpStatusIndicators();
+        }
+      }
     } else if (action === 'del-workspace') {
       const wsId = btn.dataset.id;
       openConfirm({

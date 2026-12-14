@@ -54,6 +54,14 @@ pub struct HealthTransition {
     pub new_health: NodeHealthStatus,
 }
 
+#[derive(Debug, Clone)]
+pub struct TaskItemRollbackSnapshot {
+    pub item_id: String,
+    pub status: TaskItemStatus,
+    pub last_error: Option<String>,
+    pub completed_at: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct TaskFlowRepo {
     pub(crate) pool: SqlitePool,
@@ -1540,7 +1548,7 @@ impl TaskFlowRepo {
                 .await
                 .map_err(db_err)?;
                 if has_inflight_migration.is_none() {
-                    self.recompute_rollup_tx(&mut tx, &report.workspace_id)
+                    self.recompute_rollup_tx_full(&mut tx, &report.workspace_id, true, true, true)
                         .await?;
                 }
             }
@@ -2621,20 +2629,37 @@ impl TaskFlowRepo {
                         )));
                     }
                 }
-                sqlx::query(
-                    r#"
-                    UPDATE task_items
-                    SET status = 'READY', updated_at = ?
-                    WHERE workspace_id = ?
-                      AND (status IN ('PAUSED', 'RUNNING', 'AWAITING_INPUT')
-                           OR (status = 'SESSION_IDLE' AND driver_mode != 'ACP_AGENT'))
-                    "#,
-                )
-                .bind(&now)
-                .bind(workspace_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                if ws.status == WorkspaceStatus::Paused {
+                    sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = 'READY', updated_at = ?
+                        WHERE workspace_id = ?
+                          AND (status IN ('PAUSED', 'RUNNING', 'AWAITING_INPUT')
+                               OR (status = 'SESSION_IDLE' AND driver_mode != 'ACP_AGENT'))
+                        "#,
+                    )
+                    .bind(&now)
+                    .bind(workspace_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                } else {
+                    sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = 'READY', updated_at = ?
+                        WHERE workspace_id = ?
+                          AND (status IN ('RUNNING', 'AWAITING_INPUT')
+                               OR (status = 'SESSION_IDLE' AND driver_mode != 'ACP_AGENT'))
+                        "#,
+                    )
+                    .bind(&now)
+                    .bind(workspace_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
 
                 if ws.status == WorkspaceStatus::Blocked {
                     let idle_rows: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -2665,6 +2690,7 @@ impl TaskFlowRepo {
                     .map_err(db_err)?;
 
                     let mut failed_multiturn_by_key: HashMap<String, Vec<String>> = HashMap::new();
+                    let mut failed_non_multiturn: Vec<String> = Vec::new();
                     for (item_id, driver_mode, driver_cfg_json) in failed_rows {
                         let multiturn_sk = if driver_mode == ExecutionDriverMode::AcpAgent.as_str()
                         {
@@ -2684,12 +2710,42 @@ impl TaskFlowRepo {
                         if let Some(sk) = multiturn_sk {
                             failed_multiturn_by_key.entry(sk).or_default().push(item_id);
                         } else {
+                            failed_non_multiturn.push(item_id);
+                        }
+                    }
+
+                    let retry_target_id: Option<&str> = ws
+                        .active_item_id
+                        .as_deref()
+                        .and_then(|aid| failed_non_multiturn.iter().find(|id| id.as_str() == aid))
+                        .map(String::as_str)
+                        .or_else(|| {
+                            if failed_multiturn_by_key.is_empty() {
+                                failed_non_multiturn.first().map(String::as_str)
+                            } else {
+                                None
+                            }
+                        });
+                    for item_id in &failed_non_multiturn {
+                        if Some(item_id.as_str()) == retry_target_id {
                             sqlx::query(
                                 "UPDATE task_items SET status = ?, last_error = NULL, completed_at = NULL, updated_at = ? WHERE item_id = ?",
                             )
                             .bind(TaskItemStatus::Ready.as_str())
                             .bind(&now)
-                            .bind(&item_id)
+                            .bind(item_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        } else {
+                            // Quarantine unrelated historical failed items to PAUSED instead of
+                            // resurrecting them for automatic re-execution on BLOCKED -> START.
+                            sqlx::query(
+                                "UPDATE task_items SET status = ?, updated_at = ? WHERE item_id = ?",
+                            )
+                            .bind(TaskItemStatus::Paused.as_str())
+                            .bind(&now)
+                            .bind(item_id)
                             .execute(&mut *tx)
                             .await
                             .map_err(db_err)?;
@@ -2816,7 +2872,8 @@ impl TaskFlowRepo {
         if ws.status == WorkspaceStatus::Blocked
             && matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume)
         {
-            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            self.recompute_rollup_tx_full(&mut tx, workspace_id, true, false, false)
+                .await?;
         } else if final_target_status == WorkspaceStatus::Completed {
             crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
                 .await?;
@@ -2825,6 +2882,115 @@ impl TaskFlowRepo {
 
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rollback_workspace_start_action(
+        &self,
+        workspace_id: &str,
+        restore_status: WorkspaceStatus,
+        expected_node_id: Option<&str>,
+        expected_epoch: Option<i64>,
+        expected_instance_token: Option<&str>,
+        err_msg: &str,
+        restore_items: &[TaskItemRollbackSnapshot],
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let cur_ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+        if !matches!(
+            cur_ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+        ) || expected_node_id.is_some_and(|n| cur_ws.assigned_node_id.as_deref() != Some(n))
+            || expected_epoch.is_some_and(|e| cur_ws.current_epoch != e)
+            || expected_instance_token.is_some_and(|t| cur_ws.instance_token.as_deref() != Some(t))
+        {
+            return Ok(());
+        }
+
+        for snap in restore_items {
+            sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = ?, last_error = ?, completed_at = ?, updated_at = ?
+                WHERE workspace_id = ? AND item_id = ?
+                "#,
+            )
+            .bind(snap.status.as_str())
+            .bind(&snap.last_error)
+            .bind(&snap.completed_at)
+            .bind(&now)
+            .bind(workspace_id)
+            .bind(&snap.item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let clear_synced_digest = matches!(
+            restore_status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+        );
+        if clear_synced_digest {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(restore_status.as_str())
+            .bind(err_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, updated_at = ?, version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(restore_status.as_str())
+            .bind(err_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        if !restore_items.is_empty() {
+            self.recompute_rollup_tx_full(&mut tx, workspace_id, true, false, false)
+                .await?;
+        }
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn reconcile_idle_if_no_active_items(
+        &self,
+        workspace_id: &str,
+        expected_node_id: &str,
+        expected_epoch: i64,
+        expected_instance_token: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+        if ws.status == WorkspaceStatus::Active
+            && ws.assigned_node_id.as_deref() == Some(expected_node_id)
+            && ws.current_epoch == expected_epoch
+            && expected_instance_token.is_none_or(|t| ws.instance_token.as_deref() == Some(t))
+        {
+            self.recompute_rollup_tx_full(&mut tx, workspace_id, false, true, true)
+                .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn set_workspace_status(
@@ -4402,7 +4568,8 @@ impl TaskFlowRepo {
                         it.status,
                         TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Failed
                     ) && it.depends_on.is_empty()
-                        && existing_session_task_id == Some(it.task_id.as_str())
+                        && (it.status == TaskItemStatus::Failed
+                            || existing_session_task_id == Some(it.task_id.as_str()))
                         && acp_cfg
                             .as_ref()
                             .is_some_and(|c| c.session_mode == SessionMode::MultiTurn)
@@ -4412,15 +4579,21 @@ impl TaskFlowRepo {
                             let cur_active = active_item_ref == Some(cur.item_id.as_str());
                             let it_non_failed = it.status != TaskItemStatus::Failed;
                             let cur_non_failed = cur.status != TaskItemStatus::Failed;
+                            let it_in_session_task =
+                                existing_session_task_id == Some(it.task_id.as_str());
+                            let cur_in_session_task =
+                                existing_session_task_id == Some(cur.task_id.as_str());
                             (
                                 it_active,
                                 it_non_failed,
+                                it_in_session_task,
                                 it.updated_at.as_str(),
                                 it.step_index,
                                 it.item_id.as_str(),
                             ) > (
                                 cur_active,
                                 cur_non_failed,
+                                cur_in_session_task,
                                 cur.updated_at.as_str(),
                                 cur.step_index,
                                 cur.item_id.as_str(),
@@ -5219,14 +5392,15 @@ impl TaskFlowRepo {
             .collect();
 
         Ok(items.iter().any(|item| {
-            let runnable_status = matches!(
-                item.status,
-                TaskItemStatus::Pending
-                    | TaskItemStatus::Ready
-                    | TaskItemStatus::Running
-                    | TaskItemStatus::AwaitingInput
-            ) || (item.status == TaskItemStatus::SessionIdle
-                && item.driver_mode != ExecutionDriverMode::AcpAgent);
+            let runnable_status =
+                (matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+                    && item.is_auto_dispatch_enabled())
+                    || matches!(
+                        item.status,
+                        TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                    )
+                    || (item.status == TaskItemStatus::SessionIdle
+                        && item.driver_mode != ExecutionDriverMode::AcpAgent);
             runnable_status
                 && item
                     .depends_on
@@ -5337,6 +5511,18 @@ impl TaskFlowRepo {
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
         allow_workspace_completed: bool,
+    ) -> TaskFlowResult<()> {
+        self.recompute_rollup_tx_full(tx, workspace_id, allow_workspace_completed, false, true)
+            .await
+    }
+
+    pub(crate) async fn recompute_rollup_tx_full(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        allow_workspace_completed: bool,
+        heal_idle_active: bool,
+        bump_version: bool,
     ) -> TaskFlowResult<()> {
         #[derive(FromRow)]
         struct RollupTaskRow {
@@ -5554,7 +5740,9 @@ impl TaskFlowRepo {
                         WorkspaceStatus::Completed
                     }
                 } else if assigned_node_id.is_some() {
-                    if matches!(cur, WorkspaceStatus::Completed | WorkspaceStatus::Blocked) {
+                    if matches!(cur, WorkspaceStatus::Completed | WorkspaceStatus::Blocked)
+                        || (heal_idle_active && cur == WorkspaceStatus::Active)
+                    {
                         WorkspaceStatus::Idle
                     } else {
                         cur
@@ -5564,15 +5752,27 @@ impl TaskFlowRepo {
                 };
 
                 if next_ws != cur {
-                    sqlx::query(
-                        "UPDATE workspaces SET status = ?, updated_at = ?, version = version + 1 WHERE workspace_id = ?",
-                    )
-                    .bind(next_ws.as_str())
-                    .bind(&now)
-                    .bind(workspace_id)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(db_err)?;
+                    if bump_version {
+                        sqlx::query(
+                            "UPDATE workspaces SET status = ?, updated_at = ?, version = version + 1 WHERE workspace_id = ?",
+                        )
+                        .bind(next_ws.as_str())
+                        .bind(&now)
+                        .bind(workspace_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE workspaces SET status = ?, updated_at = ? WHERE workspace_id = ?",
+                        )
+                        .bind(next_ws.as_str())
+                        .bind(&now)
+                        .bind(workspace_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(db_err)?;
+                    }
                 }
             }
         }

@@ -32,7 +32,7 @@ use taskflow_proto::{
         MIGRATION_EXECUTE, WORKSPACE_SCHEDULABLE,
     },
 };
-use taskflow_storage::TaskFlowRepo;
+use taskflow_storage::{TaskFlowRepo, TaskItemRollbackSnapshot};
 
 pub const CONTROL_WORKSPACES_CREATE: &str = "control/workspaces/create/v1";
 pub const CONTROL_WORKSPACES_DELETE: &str = "control/workspaces/delete/v1";
@@ -521,14 +521,36 @@ impl SerialHandler for StateLedgerHandler {
             }
             CONTROL_WORKSPACES_ACTION => {
                 let msg = extract_payload::<WorkspaceActionMsg>(&message)?;
+                let _dispatch_guard = if matches!(
+                    msg.req.action,
+                    WorkspaceAction::Start | WorkspaceAction::Resume
+                ) {
+                    Some(
+                        acquire_workspace_dispatch_lock(&self.dispatch_locks, &msg.workspace_id)
+                            .await,
+                    )
+                } else {
+                    None
+                };
                 let ws_before = match lease.get_workspace(&msg.workspace_id).await {
                     Ok(w) => w,
                     Err(e) => return reply_result::<serde_json::Value>(Err(e)),
                 };
+                let mut start_rollback_items: Vec<TaskItemRollbackSnapshot> = Vec::new();
                 if matches!(
                     msg.req.action,
                     WorkspaceAction::Start | WorkspaceAction::Resume
                 ) {
+                    if let Some(expected_ver) = msg.req.expected_version
+                        && ws_before.version != expected_ver
+                    {
+                        return reply_result::<taskflow_proto::Workspace>(Err(
+                            TaskFlowError::Conflict(format!(
+                                "optimistic lock mismatch for {}: expected {}, actual {}",
+                                msg.workspace_id, expected_ver, ws_before.version
+                            )),
+                        ));
+                    }
                     if let Some(ref node_id) = ws_before.assigned_node_id {
                         match lease
                             .get_active_update_job(UpdateRole::Agent, node_id)
@@ -546,6 +568,89 @@ impl SerialHandler for StateLedgerHandler {
                                 return reply_result::<taskflow_proto::Workspace>(Err(e));
                             }
                         }
+                        if let Ok(node_view) = lease.get_node(node_id).await
+                            && !node_view.node.endpoint.trim().starts_with("sim://")
+                            && !self
+                                .transport
+                                .is_node_schedulable_transport(&node_view.node)
+                                .await
+                        {
+                            return reply_result::<taskflow_proto::Workspace>(Err(
+                                TaskFlowError::NodeNotSchedulable(format!(
+                                    "node {node_id} reverse tunnel is offline; please wait for reconnection"
+                                )),
+                            ));
+                        }
+                    }
+                    if ws_before.status == WorkspaceStatus::Active
+                        && let Some(ref node_id) = ws_before.assigned_node_id
+                    {
+                        let has_active_item = lease
+                            .list_workspace_items(&msg.workspace_id)
+                            .await
+                            .map(|items| {
+                                items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+                            })
+                            .unwrap_or(true);
+                        if has_active_item {
+                            return reply_result(Ok(ws_before));
+                        }
+                        match dispatch_next_runnable_item_unlocked(
+                            &self.repo_handle,
+                            self.git_handle.as_ref(),
+                            &self.transport,
+                            self.config.control_advertise_url.as_deref(),
+                            &msg.workspace_id,
+                            msg.preferred_item_id.as_deref(),
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(DispatchAttempt::Dispatched | DispatchAttempt::Busy) => {}
+                            Ok(DispatchAttempt::IdleOrSkipped) => {
+                                let _ = lease
+                                    .reconcile_idle_if_no_active_items(
+                                        &msg.workspace_id,
+                                        node_id,
+                                        ws_before.current_epoch,
+                                        ws_before.instance_token.as_deref(),
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                return reply_result::<taskflow_proto::Workspace>(Err(err));
+                            }
+                        }
+                        let latest = lease
+                            .get_workspace(&msg.workspace_id)
+                            .await
+                            .unwrap_or(ws_before);
+                        return reply_result(Ok(latest));
+                    }
+                    if matches!(
+                        ws_before.status,
+                        WorkspaceStatus::Blocked | WorkspaceStatus::Paused
+                    ) && let Ok(items) = lease.list_workspace_items(&msg.workspace_id).await
+                    {
+                        start_rollback_items = items
+                            .into_iter()
+                            .filter(|it| {
+                                matches!(
+                                    it.status,
+                                    TaskItemStatus::Failed
+                                        | TaskItemStatus::Paused
+                                        | TaskItemStatus::Running
+                                        | TaskItemStatus::AwaitingInput
+                                        | TaskItemStatus::SessionIdle
+                                )
+                            })
+                            .map(|it| TaskItemRollbackSnapshot {
+                                item_id: it.item_id,
+                                status: it.status,
+                                last_error: it.last_error,
+                                completed_at: it.completed_at,
+                            })
+                            .collect();
                     }
                 }
                 let updated = match lease
@@ -648,57 +753,67 @@ impl SerialHandler for StateLedgerHandler {
                                                 )
                                                 .await;
                                             }
-                                            if let Err(err) = dispatch_next_runnable_item(
+                                            match dispatch_next_runnable_item_unlocked(
                                                 &self.repo_handle,
                                                 self.git_handle.as_ref(),
-                                                &self.dispatch_locks,
                                                 &self.transport,
                                                 advertise_url.as_deref(),
                                                 &ws_id,
                                                 preferred_item_id.as_deref(),
+                                                false,
                                             )
                                             .await
                                             {
-                                                if let Ok(cur_ws) =
-                                                    lease.get_workspace(&ws_id).await
-                                                {
-                                                    if cur_ws.status == WorkspaceStatus::Active
-                                                        && matches!(
-                                                            ws_before.status,
-                                                            WorkspaceStatus::Paused
-                                                                | WorkspaceStatus::Blocked
+                                                Ok(
+                                                    DispatchAttempt::Dispatched
+                                                    | DispatchAttempt::Busy,
+                                                ) => {}
+                                                Ok(DispatchAttempt::IdleOrSkipped) => {
+                                                    let _ = lease
+                                                        .reconcile_idle_if_no_active_items(
+                                                            &ws_id,
+                                                            node_id,
+                                                            updated.current_epoch,
+                                                            updated.instance_token.as_deref(),
                                                         )
-                                                    {
-                                                        let _ = lease
-                                                            .set_workspace_status(
-                                                                &ws_id,
-                                                                ws_before.status,
-                                                                Some(&err.to_string()),
-                                                            )
-                                                            .await;
-                                                    }
+                                                        .await;
                                                 }
-                                                return reply_result::<taskflow_proto::Workspace>(
-                                                    Err(err),
-                                                );
+                                                Err(err) => {
+                                                    let _ = lease
+                                                        .rollback_workspace_start_action(
+                                                            &ws_id,
+                                                            ws_before.status,
+                                                            Some(node_id),
+                                                            Some(updated.current_epoch),
+                                                            updated.instance_token.as_deref(),
+                                                            &err.to_string(),
+                                                            &start_rollback_items,
+                                                        )
+                                                        .await;
+                                                    return reply_result::<taskflow_proto::Workspace>(
+                                                        Err(err),
+                                                    );
+                                                }
                                             }
                                         }
                                         Ok(resp) if resp.status().as_u16() == 404 => {
-                                            if let Err(err) = reactivate_fenced_workspace(
-                                                &self.repo_handle,
-                                                &self.transport,
-                                                effective_adv.as_deref(),
-                                                &ep,
-                                                &ws_id,
-                                                node_id,
-                                                updated.current_epoch,
-                                                updated.instance_token.as_deref(),
-                                                repo_url,
-                                                base_ref,
-                                                scoped_tok,
-                                                preferred_item_id.as_deref(),
-                                            )
-                                            .await
+                                            if let Err(err) =
+                                                reactivate_fenced_workspace_with_rollback(
+                                                    &self.repo_handle,
+                                                    &self.transport,
+                                                    effective_adv.as_deref(),
+                                                    &ep,
+                                                    &ws_id,
+                                                    node_id,
+                                                    updated.current_epoch,
+                                                    updated.instance_token.as_deref(),
+                                                    repo_url,
+                                                    base_ref,
+                                                    scoped_tok,
+                                                    preferred_item_id.as_deref(),
+                                                    Some((ws_before.status, &start_rollback_items)),
+                                                )
+                                                .await
                                             {
                                                 return reply_result::<taskflow_proto::Workspace>(
                                                     Err(err),
@@ -716,15 +831,17 @@ impl SerialHandler for StateLedgerHandler {
                                                 error = %err_msg,
                                                 "agent workspace start/resume action failed"
                                             );
-                                            rollback_resume_to_paused(
-                                                &self.repo_handle,
-                                                &ws_id,
-                                                Some(node_id),
-                                                Some(updated.current_epoch),
-                                                updated.instance_token.as_deref(),
-                                                &err_msg,
-                                            )
-                                            .await;
+                                            let _ = lease
+                                                .rollback_workspace_start_action(
+                                                    &ws_id,
+                                                    ws_before.status,
+                                                    Some(node_id),
+                                                    Some(updated.current_epoch),
+                                                    updated.instance_token.as_deref(),
+                                                    &err_msg,
+                                                    &start_rollback_items,
+                                                )
+                                                .await;
                                             return reply_result::<taskflow_proto::Workspace>(Err(
                                                 decode_agent_http_error(st, &body, err_msg),
                                             ));
@@ -737,15 +854,17 @@ impl SerialHandler for StateLedgerHandler {
                                                 error = %err_msg,
                                                 "agent workspace start/resume action failed"
                                             );
-                                            rollback_resume_to_paused(
-                                                &self.repo_handle,
-                                                &ws_id,
-                                                Some(node_id),
-                                                Some(updated.current_epoch),
-                                                updated.instance_token.as_deref(),
-                                                &err_msg,
-                                            )
-                                            .await;
+                                            let _ = lease
+                                                .rollback_workspace_start_action(
+                                                    &ws_id,
+                                                    ws_before.status,
+                                                    Some(node_id),
+                                                    Some(updated.current_epoch),
+                                                    updated.instance_token.as_deref(),
+                                                    &err_msg,
+                                                    &start_rollback_items,
+                                                )
+                                                .await;
                                             return reply_result::<taskflow_proto::Workspace>(Err(
                                                 TaskFlowError::Conflict(err_msg),
                                             ));
@@ -1842,6 +1961,28 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     only_preferred: bool,
 ) -> Result<DispatchAttempt, TaskFlowError> {
     let _dispatch_guard = acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+    dispatch_next_runnable_item_unlocked(
+        repo_handle,
+        git_handle,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        preferred_item_id,
+        only_preferred,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_next_runnable_item_unlocked(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    preferred_item_id: Option<&str>,
+    only_preferred: bool,
+) -> Result<DispatchAttempt, TaskFlowError> {
     let Ok(lease) = repo_handle.acquire() else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
@@ -2050,30 +2191,6 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
             );
             Err(TaskFlowError::Conflict(err_msg))
         }
-    }
-}
-
-async fn rollback_resume_to_paused(
-    repo_handle: &ServiceHandle<TaskFlowRepo>,
-    workspace_id: &str,
-    expected_node_id: Option<&str>,
-    expected_epoch: Option<i64>,
-    expected_instance_token: Option<&str>,
-    err_msg: &str,
-) {
-    if let Ok(lease) = repo_handle.acquire()
-        && let Ok(cur_ws) = lease.get_workspace(workspace_id).await
-        && matches!(
-            cur_ws.status,
-            WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
-        )
-        && expected_node_id.is_none_or(|n| cur_ws.assigned_node_id.as_deref() == Some(n))
-        && expected_epoch.is_none_or(|e| cur_ws.current_epoch == e)
-        && expected_instance_token.is_none_or(|t| cur_ws.instance_token.as_deref() == Some(t))
-    {
-        let _ = lease
-            .set_workspace_status(workspace_id, WorkspaceStatus::Paused, Some(err_msg))
-            .await;
     }
 }
 
@@ -2456,6 +2573,40 @@ pub(crate) async fn reactivate_fenced_workspace(
     scoped_git_token: Option<String>,
     preferred_item_id: Option<&str>,
 ) -> Result<(), TaskFlowError> {
+    reactivate_fenced_workspace_with_rollback(
+        repo_handle,
+        transport,
+        control_advertise_url,
+        ep,
+        workspace_id,
+        expected_node_id,
+        expected_epoch,
+        expected_instance_token,
+        git_repo_url,
+        git_base_ref,
+        scoped_git_token,
+        preferred_item_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reactivate_fenced_workspace_with_rollback(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ep: &str,
+    workspace_id: &str,
+    expected_node_id: &str,
+    expected_epoch: i64,
+    expected_instance_token: Option<&str>,
+    git_repo_url: String,
+    git_base_ref: String,
+    scoped_git_token: Option<String>,
+    preferred_item_id: Option<&str>,
+    explicit_rollback: Option<(WorkspaceStatus, &[TaskItemRollbackSnapshot])>,
+) -> Result<(), TaskFlowError> {
     let Ok(lease) = repo_handle.acquire() else {
         return Err(TaskFlowError::Internal(
             "storage repo handle unavailable".into(),
@@ -2553,29 +2704,55 @@ pub(crate) async fn reactivate_fenced_workspace(
             let body = resp.text().await.unwrap_or_default();
             let err_msg = format!("reactivate workspace {ep}{act_path} returned {st}: {body}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
-            rollback_resume_to_paused(
-                repo_handle,
-                workspace_id,
-                Some(expected_node_id),
-                Some(expected_epoch),
-                expected_instance_token,
-                &err_msg,
-            )
-            .await;
+            let (restore_status, restore_items) = match explicit_rollback {
+                Some((restore_st, items)) => (restore_st, items),
+                None => (
+                    if ws.status == WorkspaceStatus::Paused {
+                        WorkspaceStatus::Paused
+                    } else {
+                        WorkspaceStatus::Blocked
+                    },
+                    &[][..],
+                ),
+            };
+            let _ = lease
+                .rollback_workspace_start_action(
+                    workspace_id,
+                    restore_status,
+                    Some(expected_node_id),
+                    Some(expected_epoch),
+                    expected_instance_token,
+                    &err_msg,
+                    restore_items,
+                )
+                .await;
             Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(e) => {
             let err_msg = format!("reactivate workspace {ep}{act_path}: {e}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
-            rollback_resume_to_paused(
-                repo_handle,
-                workspace_id,
-                Some(expected_node_id),
-                Some(expected_epoch),
-                expected_instance_token,
-                &err_msg,
-            )
-            .await;
+            let (restore_status, restore_items) = match explicit_rollback {
+                Some((restore_st, items)) => (restore_st, items),
+                None => (
+                    if ws.status == WorkspaceStatus::Paused {
+                        WorkspaceStatus::Paused
+                    } else {
+                        WorkspaceStatus::Blocked
+                    },
+                    &[][..],
+                ),
+            };
+            let _ = lease
+                .rollback_workspace_start_action(
+                    workspace_id,
+                    restore_status,
+                    Some(expected_node_id),
+                    Some(expected_epoch),
+                    expected_instance_token,
+                    &err_msg,
+                    restore_items,
+                )
+                .await;
             Err(TaskFlowError::Conflict(err_msg))
         }
     }

@@ -100,6 +100,8 @@ pub struct SessionSupervisorConfig {
     pub acp_http_proxy: Option<String>,
     #[serde(default)]
     pub agent_profiles: Vec<AgentProfileConfig>,
+    #[serde(skip)]
+    pub acp_prompt_timeout_override: Option<crate::acp_driver::AcpPromptTimeoutConfig>,
 }
 
 fn default_node_id() -> String {
@@ -137,6 +139,7 @@ impl Default for SessionSupervisorConfig {
             session_idle_ttl_secs: default_session_idle_ttl_secs(),
             acp_http_proxy: None,
             agent_profiles: Vec::new(),
+            acp_prompt_timeout_override: None,
         }
     }
 }
@@ -1513,6 +1516,15 @@ async fn activate_workspace_session(
             .with_orchestrator_token(req.runtime_spec.orchestrator_token.as_deref()),
     );
 
+    let persisted_session_summaries = scan_persisted_session_summaries(
+        &checkout.workspace_dir,
+        req.runtime_spec
+            .active_item
+            .as_ref()
+            .map(|i| i.item_id.as_str()),
+    )
+    .await;
+
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: req.workspace_id.clone(),
         name: req.runtime_spec.name.clone(),
@@ -1602,7 +1614,7 @@ async fn activate_workspace_session(
         dedup_keys: VecDeque::new(),
         active_run: None,
         sessions: HashMap::new(),
-        session_summaries: BTreeMap::new(),
+        session_summaries: persisted_session_summaries,
         active_acp_turn: None,
         pending_acp_permissions: HashMap::new(),
         pending_ephemeral_purge_commit: false,
@@ -5656,6 +5668,22 @@ async fn handle_workspace_action(
                 .ok_or_else(|| {
                     TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted"))
                 })?;
+            let sess_snapshot: Vec<(String, Arc<crate::acp_driver::AcpProcessClient>)> = {
+                let g = rt.lock().await;
+                g.sessions
+                    .iter()
+                    .map(|(k, s)| (k.clone(), s.client.clone()))
+                    .collect()
+            };
+            let mut unhealthy_sessions: Vec<(String, Arc<crate::acp_driver::AcpProcessClient>)> =
+                Vec::new();
+            for (sk, client) in sess_snapshot {
+                if !client.is_alive().await {
+                    unhealthy_sessions.push((sk, client));
+                }
+            }
+            let mut clients_to_terminate: Vec<Arc<crate::acp_driver::AcpProcessClient>> =
+                Vec::new();
             let (resp, tmp_dir, fs_lock, gov_policy_opt) = {
                 let mut g = rt.lock().await;
                 if g.epoch != req.epoch || g.instance_token != req.instance_token {
@@ -5678,12 +5706,53 @@ async fn handle_workspace_action(
                     g.scoped_git_token = Some(tok.clone());
                 }
                 g.quiescing = false;
+                for (sk, dead_client) in unhealthy_sessions {
+                    let matches_ptr = g
+                        .sessions
+                        .get(&sk)
+                        .is_some_and(|cur| Arc::ptr_eq(&cur.client, &dead_client));
+                    if matches_ptr {
+                        if let Some(removed) = g.sessions.remove(&sk) {
+                            clients_to_terminate.push(removed.client);
+                        }
+                        g.session_summaries.remove(&sk);
+                        g.session_anchor_cursors.remove(&sk);
+                    }
+                }
+                let cleared_failed_ids: Vec<String> = g
+                    .items_runtime_summary
+                    .iter()
+                    .filter(|(_, (st, _))| *st == TaskItemStatus::Failed)
+                    .map(|(iid, _)| iid.clone())
+                    .collect();
+                g.items_runtime_summary
+                    .retain(|_, (st, _)| *st != TaskItemStatus::Failed);
+                for failed_iid in cleared_failed_ids {
+                    let _ = g.next_item_runtime_seq(&failed_iid);
+                }
                 g.status = if g.has_active_execution() {
                     WorkspaceStatus::Active
                 } else {
                     WorkspaceStatus::Idle
                 };
                 let _ = g.next_runtime_seq();
+                let ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                let active_tid = g.active_task.as_ref().map(|t| t.task_id.clone());
+                let active_iid = g.active_item.as_ref().map(|i| i.item_id.clone());
+                let pct = g.live_progress_pct;
+                g.ring
+                    .lock()
+                    .unwrap()
+                    .broadcast_control_event(ConsoleStreamEvent::StateChanged {
+                        workspace_id: workspace_id.to_string(),
+                        epoch: g.epoch,
+                        workspace_status: g.status,
+                        active_task_id: active_tid,
+                        active_item_id: active_iid,
+                        item_status: None,
+                        progress_pct: pct,
+                        timestamp: ts,
+                    });
                 (
                     AgentWorkspaceActionResponse {
                         workspace_id: workspace_id.to_string(),
@@ -5696,6 +5765,9 @@ async fn handle_workspace_action(
                     g.effective_governance_policy.clone(),
                 )
             };
+            for dead_client in clients_to_terminate {
+                dead_client.terminate().await;
+            }
             if let Some(ref policy) = gov_policy_opt {
                 let _fs_guard = fs_lock.lock().await;
                 if let Err(err) = materialize_governance_profiles(&tmp_dir, Some(policy)) {
@@ -11817,9 +11889,18 @@ async fn launch_acp_turn(
 
             let prompt_client = client.clone();
             let prompt_sid = acp_session_id.clone();
+            let prompt_timeout_cfg = config
+                .acp_prompt_timeout_override
+                .unwrap_or_else(crate::acp_driver::AcpPromptTimeoutConfig::from_env);
             let mut prompt_handle = tokio::spawn(async move {
                 prompt_client
-                    .session_prompt_blocks(&prompt_sid, prompt_blocks)
+                    .session_prompt_blocks_with_timeouts(
+                        &prompt_sid,
+                        prompt_blocks,
+                        prompt_timeout_cfg.idle_timeout,
+                        prompt_timeout_cfg.max_total_timeout,
+                        prompt_timeout_cfg.cancel_grace,
+                    )
                     .await
             });
 
@@ -12127,7 +12208,14 @@ async fn launch_acp_turn(
                 }),
             );
 
-            let alive = client.is_alive().await;
+            let timed_out_or_unhealthy = turn_res.as_ref().is_err_and(|e| {
+                let msg = e.to_string();
+                msg.contains("timed out") || msg.contains("exceeded max duration")
+            }) || client.is_unhealthy();
+            if timed_out_or_unhealthy {
+                client.mark_unhealthy();
+            }
+            let alive = !timed_out_or_unhealthy && client.is_alive().await;
             let now = Utc::now();
             let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
@@ -12270,25 +12358,30 @@ async fn launch_acp_turn(
                 }
 
                 let succeeded = turn_res.is_ok();
-                let mut tc = turn_index.saturating_sub(1);
+                let advance_turn_count = succeeded || !cancel_requested;
+                let mut tc = if advance_turn_count {
+                    turn_index
+                } else {
+                    turn_index.saturating_sub(1)
+                };
                 let mut next_summary: Option<HostedSessionSummary> = None;
                 let mut reclaimed_sess: Option<PersistentAcpSession> = None;
                 if close_single_turn_session {
                     if let Some(sess) = g.sessions.remove(&session_key) {
-                        tc = if succeeded {
+                        tc = if advance_turn_count {
                             sess.turn_count + 1
                         } else {
                             sess.turn_count
                         };
                         reclaimed_sess = Some(sess);
-                    } else if succeeded {
+                    } else if advance_turn_count {
                         tc = turn_index;
                     }
                     g.session_summaries.remove(&session_key);
                     g.session_anchor_cursors.remove(&session_key);
                 } else if alive {
                     if let Some(sess) = g.sessions.get_mut(&session_key) {
-                        if succeeded {
+                        if advance_turn_count {
                             sess.turn_count += 1;
                         }
                         sess.last_used_at = now;
@@ -12305,10 +12398,16 @@ async fn launch_acp_turn(
                         g.session_summaries.insert(session_key.clone(), summary);
                     }
                 } else {
-                    if succeeded {
+                    if let Some(sess) = g.sessions.remove(&session_key) {
+                        tc = if advance_turn_count {
+                            sess.turn_count + 1
+                        } else {
+                            sess.turn_count
+                        };
+                        reclaimed_sess = Some(sess);
+                    } else if advance_turn_count {
                         tc = turn_index;
                     }
-                    g.sessions.remove(&session_key);
                     g.session_summaries.remove(&session_key);
                     g.session_anchor_cursors.remove(&session_key);
                 }
@@ -12495,7 +12594,7 @@ async fn launch_acp_turn(
                 )
             };
 
-            if close_single_turn_session {
+            if close_single_turn_session || !alive {
                 if let Some(sess) = reclaimed_sess {
                     sess.client.terminate().await;
                 } else {
@@ -12526,8 +12625,9 @@ async fn launch_acp_turn(
             // Persist session metadata BEFORE emitting `TurnCompleted` / `SessionClosed` SSE so
             // any caller reacting immediately to `TurnCompleted` (e.g. CloseSession, CompleteSessionTurn,
             // or the idle reaper) never races with a stale `closed: false` overwrite.
-            let persisted_closed =
-                close_single_turn_session || !rt.lock().await.sessions.contains_key(&session_key);
+            // Persistent MultiTurn sessions that hit process exit/timeout keep `closed: false` so
+            // the next turn can cleanly respawn and resume via `acp_session_id`.
+            let persisted_closed = close_single_turn_session;
             let meta = PersistedSessionMeta {
                 session_key: session_key.clone(),
                 acp_session_id: acp_session_id.clone(),
@@ -12842,6 +12942,19 @@ async fn commit_acp_turn_outcome(
             &repo_anchors_for_ckpt,
             data_archive_warn.as_deref(),
         );
+        if outcome_val.is_none()
+            && let Some(ref warn) = data_archive_warn
+        {
+            let redacted_warn = {
+                let g = rt.lock().await;
+                g.ring.lock().unwrap().redactor().redact_str(warn)
+            };
+            let suffix = format!("data archive warning: {redacted_warn}");
+            item_err = Some(match item_err.take() {
+                Some(prev) if !prev.trim().is_empty() => format!("{prev}; {suffix}"),
+                _ => suffix,
+            });
+        }
         let data_repo_advanced = compute_data_repo_turn_advanced(
             data_auto_committed,
             anchor_for_ckpt.as_ref(),
@@ -13027,7 +13140,11 @@ async fn commit_acp_turn_outcome(
                         {
                             let fail_seq_opt = {
                                 let mut g = rt.lock().await;
-                                if g.epoch == epoch && g.instance_token == instance_token {
+                                if g.epoch == epoch
+                                    && g.instance_token == instance_token
+                                    && g.item_transition_seqs.get(item_id).copied()
+                                        == Some(expected_item_seq)
+                                {
                                     g.status = WorkspaceStatus::Blocked;
                                     g.items_runtime_summary.insert(
                                         item_id.to_string(),
@@ -13067,34 +13184,43 @@ async fn commit_acp_turn_outcome(
                 }
             } else if let Err(e) = checkpoint_res {
                 tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %e, "ACP checkpoint_push failed");
-                let fail_seq = {
+                let fail_seq_opt = {
                     let mut g = rt.lock().await;
-                    g.status = WorkspaceStatus::Blocked;
-                    g.items_runtime_summary
-                        .insert(item_id.to_string(), (TaskItemStatus::Failed, final_pct));
-                    g.next_item_runtime_seq(item_id)
+                    if g.epoch == epoch
+                        && g.instance_token == instance_token
+                        && g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq)
+                    {
+                        g.status = WorkspaceStatus::Blocked;
+                        g.items_runtime_summary
+                            .insert(item_id.to_string(), (TaskItemStatus::Failed, final_pct));
+                        Some(g.next_item_runtime_seq(item_id))
+                    } else {
+                        None
+                    }
                 };
-                let _ = post_workspace_status_report(
-                    http,
-                    config,
-                    ws_id,
-                    ReportWorkspaceStatusRequest {
-                        epoch,
-                        instance_token: instance_token.to_string(),
-                        status: Some(WorkspaceStatus::Blocked),
-                        active_task_id: Some(task_id.to_string()),
-                        active_item_id: Some(item_id.to_string()),
-                        item_status: Some(TaskItemStatus::Failed),
-                        item_progress_pct: Some(final_pct),
-                        pending_interaction: None,
-                        clear_pending_interaction: true,
-                        last_error: Some(e.to_string()),
-                        disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
-                        runtime_seq: fail_seq,
-                        pre_checkpoint: false,
-                    },
-                )
-                .await;
+                if let Some(fail_seq) = fail_seq_opt {
+                    let _ = post_workspace_status_report(
+                        http,
+                        config,
+                        ws_id,
+                        ReportWorkspaceStatusRequest {
+                            epoch,
+                            instance_token: instance_token.to_string(),
+                            status: Some(WorkspaceStatus::Blocked),
+                            active_task_id: Some(task_id.to_string()),
+                            active_item_id: Some(item_id.to_string()),
+                            item_status: Some(TaskItemStatus::Failed),
+                            item_progress_pct: Some(final_pct),
+                            pending_interaction: None,
+                            clear_pending_interaction: true,
+                            last_error: Some(e.to_string()),
+                            disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                            runtime_seq: fail_seq,
+                            pre_checkpoint: false,
+                        },
+                    )
+                    .await;
+                }
                 break;
             }
         }
@@ -21501,6 +21627,332 @@ while True:
             assert_eq!(g.status, WorkspaceStatus::Idle);
             assert!(!g.items_runtime_summary.contains_key("ITM-PTY-UNIT"));
         }
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_timeout_evicts_unhealthy_client_preserves_resumable_meta_and_advances_turn_count()
+     {
+        use super::{PersistedSessionMeta, handle_workspace_action, session_files_paths};
+        use crate::acp_driver::AcpPromptTimeoutConfig;
+        use taskflow_proto::{SessionUpdateKind, WorkspaceAction};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-TIMEOUT-UNIT");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = ["python3", "python"]
+            .into_iter()
+            .find(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .expect("python3 or python must be available")
+            .to_string();
+        let trace_file = tmp.path().join("timeout_trace.jsonl");
+        let trace_lit = serde_json::to_string(&trace_file.to_string_lossy().to_string()).unwrap();
+        let script_path = tmp.path().join("mock_timeout_once.py");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"import json, os, sys, time
+TRACE = {trace_lit}
+PID = os.getpid()
+
+def record(obj):
+    with open(TRACE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    if m == "initialize":
+        record({{"method": "initialize", "pid": PID}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{"loadSession": True, "sessionCapabilities": {{"resume": {{}}}}}}
+            }}
+        }})
+    elif m in ("session/new", "session/resume", "session/load"):
+        record({{"method": m, "pid": PID, "sid": params.get("sessionId")}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-timeout-1"}}}})
+    elif m == "session/prompt":
+        blocks = params.get("prompt") or []
+        txt = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        record({{"method": "session/prompt", "pid": PID, "text": txt}})
+        if "HANG_TURN_1" in txt:
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "thinking..."}}}}
+            }})
+            time.sleep(30)
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+            ),
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-TIMEOUT-UNIT",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "HANG_TURN_1".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-TIMEOUT-UNIT",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-timeout".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            acp_prompt_timeout_override: Some(AcpPromptTimeoutConfig {
+                idle_timeout: Duration::from_millis(250),
+                max_total_timeout: Some(Duration::from_secs(5)),
+                cancel_grace: Duration::from_millis(120),
+            }),
+            ..Default::default()
+        };
+        rt.lock().await.git_repo_url = format!("{}/git/ws.git", cfg.control_url);
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        // Launch Turn 1 (hangs until 250ms idle timeout).
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-TIMEOUT-UNIT",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("Turn 1 must start");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut turn1_done = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+                && update.turn_index == 1
+            {
+                assert_eq!(update.payload["stop_reason"], "error");
+                assert_eq!(update.payload["turn_count"], 1);
+                turn1_done = true;
+                break;
+            }
+        }
+        assert!(turn1_done, "timed out waiting for failed Turn #1");
+
+        // Timed-out unhealthy client must be evicted from runtime, items_runtime_summary stays Failed until Start.
+        for _ in 0..200 {
+            let g = rt.lock().await;
+            if g.status == WorkspaceStatus::Blocked
+                && !g.sessions.contains_key("main")
+                && g.committing_outcome_item_id().is_none()
+            {
+                break;
+            }
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let g = rt.lock().await;
+            assert!(
+                g.committing_outcome_item_id().is_none(),
+                "Turn 1 outcome commit guard must finish before retry Start"
+            );
+            assert_eq!(g.status, WorkspaceStatus::Blocked);
+            assert!(
+                !g.sessions.contains_key("main"),
+                "timed-out ACP client must be evicted from g.sessions"
+            );
+            assert!(
+                !g.session_summaries.contains_key("main"),
+                "timed-out session must not advertise IDLE live summary"
+            );
+            assert_eq!(
+                g.items_runtime_summary.get(&item1.item_id).map(|(s, _)| *s),
+                Some(TaskItemStatus::Failed)
+            );
+        }
+
+        // Persisted meta must preserve closed=false and monotonic turn_count=1 so next turn resumes cleanly at turn_index=2.
+        let (_, meta_path, _) = session_files_paths(&ws_dir, "main");
+        let meta: PersistedSessionMeta =
+            serde_json::from_slice(&tokio::fs::read(&meta_path).await.unwrap()).unwrap();
+        assert!(
+            !meta.closed,
+            "recycled MultiTurn meta must stay closed=false"
+        );
+        assert_eq!(
+            meta.turn_count, 1,
+            "failed non-cancelled turn must advance turn_count"
+        );
+
+        // Execute Start action on Agent -> clears Failed summary & emits StateChanged to Idle.
+        let start_resp = handle_workspace_action(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            "WS-ACP-TIMEOUT-UNIT",
+            &taskflow_proto::AgentWorkspaceActionRequest {
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                action: WorkspaceAction::Start,
+                retention_policy: None,
+                git_repo_url: None,
+                scoped_git_token: None,
+                process_data_store: None,
+                action_version: Some(2),
+                keep_workspace_active: false,
+            },
+        )
+        .await
+        .expect("Start after timeout must succeed");
+        assert_eq!(start_resp.status, WorkspaceStatus::Idle);
+        {
+            let g = rt.lock().await;
+            assert!(
+                g.items_runtime_summary.is_empty(),
+                "Start must clear stale Failed items_runtime_summary"
+            );
+        }
+        let mut saw_state_changed = false;
+        while let Ok(ev) = sub.rx.try_recv() {
+            if let ConsoleStreamEvent::StateChanged {
+                workspace_status: WorkspaceStatus::Idle,
+                item_status: None,
+                ..
+            } = ev
+            {
+                saw_state_changed = true;
+            }
+        }
+        assert!(
+            saw_state_changed,
+            "Agent Start/Resume must emit StateChanged SSE event"
+        );
+
+        // Turn 2 must spawn a fresh ACP PID, attempt resume, succeed, and use turn_index == 2!
+        let mut item2 = item1.clone();
+        item2.item_id = "ITM-TURN-2".to_string();
+        item2.exec_command = "RECOVER_TURN_2".to_string();
+        item2.driver_config = Some(json!({
+            "agent_profile": "mock-acp",
+            "session_key": "main",
+            "session_mode": "MULTI_TURN",
+            "prompt": "RECOVER_TURN_2"
+        }));
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-TIMEOUT-UNIT",
+            &task,
+            &item2,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("Turn 2 must start");
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut turn2_done = false;
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline2, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+                && update.turn_index == 2
+            {
+                assert_eq!(update.payload["stop_reason"], "end_turn");
+                assert_eq!(update.payload["turn_count"], 2);
+                turn2_done = true;
+                break;
+            }
+        }
+        assert!(turn2_done, "Turn 2 must complete cleanly at turn_index=2");
+
+        let trace_lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let prompt_pids: Vec<i64> = trace_lines
+            .iter()
+            .filter(|v| v["method"] == "session/prompt")
+            .filter_map(|v| v["pid"].as_i64())
+            .collect();
+        assert_eq!(prompt_pids.len(), 2);
+        assert_ne!(
+            prompt_pids[0], prompt_pids[1],
+            "Turn 2 must run in a brand-new ACP subprocess rather than reusing the timed-out child"
+        );
+        assert!(
+            trace_lines
+                .iter()
+                .any(|v| v["method"] == "session/resume"
+                    && v["pid"].as_i64() == Some(prompt_pids[1])),
+            "new ACP process should attempt session/resume from closed=false meta: {trace_lines:?}"
+        );
 
         drop(git_lease);
         let _ = app

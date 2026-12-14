@@ -22,6 +22,6 @@ pub use governance_repo::{DeleteGovernanceProfileOutcome, PromoteGovernanceLesso
 pub use initiator::{StorageFactory, StorageInitiator};
 pub use repo::{
     CompletedMigrationGc, HealthTransition, HeartbeatOutcome, TaskFlowRepo,
-    node_satisfies_process_data_store, validate_context_manifest,
+    TaskItemRollbackSnapshot, node_satisfies_process_data_store, validate_context_manifest,
 };
 pub use subsessions_repo::CreateManagedSubsessionRecord;
