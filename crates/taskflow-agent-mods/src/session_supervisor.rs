@@ -8249,18 +8249,18 @@ fn compose_budgeted_goal_anchor_with_meta(
 
     let header = "[TaskFlow Goal & Contract Anchor]";
     let stop_hint = if inp.effective_governance_policy.is_some() {
-        ", review_verdict: LGTM|NEEDS_FIX|BLOCKED, severity_counts: {p0,p1,p2}"
+        ", review_verdict: LGTM|NEEDS_FIX|BLOCKED, severity_counts: {p0,p1,p2} (NEEDS_FIX/P0/P1=>PARTIAL|BLOCKED)"
     } else {
         ""
     };
     let footer = if inp.is_multi_repo {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — gaps only, not user approval).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
             inp.task_id
         )
     } else {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — gaps only, not user approval).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
             inp.task_id
         )
     };
@@ -10298,10 +10298,15 @@ fn try_extract_structured_harvest_block(
     }
     parsed.summary = clip_chars_budget(parsed.summary.trim(), 1200);
     parsed.scope = parsed.scope.map(|s| clip_chars_budget(&s, 120));
-    parsed.goal_alignment = parsed
+    let normalized_ga = parsed
         .goal_alignment
         .as_deref()
         .and_then(normalize_goal_alignment_str);
+    parsed.goal_alignment = taskflow_proto::reconcile_harvest_goal_alignment(
+        normalized_ga.as_deref(),
+        parsed.review_verdict.as_deref(),
+        parsed.severity_counts,
+    );
     parsed.deliverables.workspace_docs.truncate(12);
     if parsed.deliverables.data_repo_commits.len() > 16 {
         parsed.deliverables.data_repo_commits = parsed
@@ -22242,6 +22247,7 @@ while True:
                 auto_run: true,
                 timeout_secs: 60,
                 platforms: Vec::new(),
+                required_tools: Vec::new(),
             }],
             materializations: Vec::new(),
         };
@@ -22337,6 +22343,62 @@ while True:
         assert_eq!(filtered, vec!["[P1] Real blocker if present".to_string()]);
         let kept = taskflow_proto::governance::filter_p2_info_open_items(parsed.open_items, false);
         assert_eq!(kept.len(), 3);
+
+        // Contradictory PASS + NEEDS_FIX (and PASS + p1 > 0, or PASS + BLOCKED) must be reconciled.
+        let redactor = crate::runtime_resources::SecretRedactor::empty();
+        let contradictory_needs_fix = r#"Done.
+```taskflow-harvest
+{
+  "scope": "TSK-5390CFDF",
+  "goal_alignment": "PASS",
+  "review_verdict": "NEEDS_FIX",
+  "severity_counts": { "p0": 0, "p1": 1, "p2": 4 },
+  "summary": "Review found 1 P1.",
+  "deliverables": { "workspace_docs": [], "data_repo_commit": null, "release_tag": null },
+  "verification": [],
+  "open_items": [
+    "4 P2 items (INFO): formatting nits",
+    "[P1] Fix missing check"
+  ]
+}
+```"#;
+        let extracted = super::extract_turn_harvest(
+            &[contradictory_needs_fix.to_string()],
+            contradictory_needs_fix,
+            &redactor,
+            "TSK-5390CFDF",
+            "ITM-1",
+            &[],
+            "main",
+        );
+        assert_eq!(extracted.goal_alignment.as_deref(), Some("PARTIAL"));
+        let filtered_summary =
+            taskflow_proto::filter_p2_info_open_items(extracted.open_items, true);
+        assert_eq!(filtered_summary, vec!["[P1] Fix missing check".to_string()]);
+
+        let contradictory_blocked = r#"Blocked.
+```taskflow-harvest
+{
+  "scope": "TSK-5390CFDF",
+  "goal_alignment": "PASS",
+  "review_verdict": "BLOCKED",
+  "severity_counts": { "p0": 1, "p1": 0, "p2": 0 },
+  "summary": "Blocked by P0.",
+  "deliverables": { "workspace_docs": [], "data_repo_commit": null, "release_tag": null },
+  "verification": [],
+  "open_items": []
+}
+```"#;
+        let extracted_blocked = super::extract_turn_harvest(
+            &[contradictory_blocked.to_string()],
+            contradictory_blocked,
+            &redactor,
+            "TSK-5390CFDF",
+            "ITM-2",
+            &[],
+            "main",
+        );
+        assert_eq!(extracted_blocked.goal_alignment.as_deref(), Some("BLOCKED"));
     }
 
     #[tokio::test]
@@ -23202,6 +23264,7 @@ for raw in sys.stdin:
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: Vec::new(),
+                    required_tools: Vec::new(),
                 }],
                 materializations: Vec::new(),
             });

@@ -31335,6 +31335,7 @@ function syncPwGovBindingFromCatalog(row, nextRev = null) {
         repo_selector: g.repo_selector ?? null,
         timeout_secs: g.timeout_secs ?? 120,
         platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
+        required_tools: Array.isArray(g.required_tools) ? [...g.required_tools] : [],
       }));
       const validIds = new Set(row.available_guard_rules.map(g => String(g.rule_id || '').toLowerCase()));
       row.disabled_guard_rule_ids = (row.disabled_guard_rule_ids || []).filter(id =>
@@ -31451,9 +31452,10 @@ function renderGovEditorGuardRows() {
           <button type="button" data-gp-g-remove="${idx}" class="sm:col-span-1 px-2 py-1 rounded border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px]">移除</button>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-          <input type="number" min="10" max="600" data-gp-g-field="timeout_secs" data-gp-g-idx="${idx}" value="${esc(g.timeout_secs ?? 120)}" placeholder="超时秒 (10~600)" title="超时秒数 (10~600)" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
-          <input data-gp-g-field="repo_selector" data-gp-g-idx="${idx}" value="${esc(g.repo_selector || '')}" placeholder="子仓 selector (仅 DATA_REPO 可选)" class="sm:col-span-4 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
-          <input data-gp-g-field="platforms" data-gp-g-idx="${idx}" value="${esc((g.platforms || []).join(','))}" placeholder="平台限制 (可选: linux,macos,windows)" class="sm:col-span-5 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input type="number" min="10" max="600" data-gp-g-field="timeout_secs" data-gp-g-idx="${idx}" value="${esc(g.timeout_secs ?? 120)}" placeholder="超时秒 (10~600)" title="超时秒数 (10~600)" class="sm:col-span-2 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="repo_selector" data-gp-g-idx="${idx}" value="${esc(g.repo_selector || '')}" placeholder="子仓 selector (仅 DATA_REPO 可选)" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="platforms" data-gp-g-idx="${idx}" value="${esc((g.platforms || []).join(','))}" placeholder="平台限制 (可选: linux,macos,windows)" class="sm:col-span-3 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          <input data-gp-g-field="required_tools" data-gp-g-idx="${idx}" value="${esc((g.required_tools || []).join(','))}" placeholder="隐式依赖工具 (可选，逗号分隔，如 go,node)" title="供 Makefile/脚本包装命令显式声明需预检的外部工具" class="sm:col-span-4 px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
         </div>
       </div>
     `)
@@ -31518,6 +31520,7 @@ async function openGovernanceProfileModal(profileId = null) {
         ...g,
         file_globs: Array.isArray(g.file_globs) ? [...g.file_globs] : [],
         platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
+        required_tools: Array.isArray(g.required_tools) ? [...g.required_tools] : [],
       }))
     : [];
   renderGovEditorGuardRows();
@@ -32050,6 +32053,7 @@ function buildGovPromotePayload(dryRun) {
             auto_run: true,
             timeout_secs: 120,
             platforms: [],
+            required_tools: [],
           }
         : null,
       change_note: document.getElementById('gpm-change-note')?.value.trim() || '',
@@ -32138,6 +32142,7 @@ document.getElementById('gp-add-guard-btn')?.addEventListener('click', () => {
     auto_run: true,
     timeout_secs: 120,
     platforms: [],
+    required_tools: [],
   });
   renderGovEditorGuardRows();
 });
@@ -32157,7 +32162,7 @@ function handleGovEditorGuardFieldChange(t, isCommit = false) {
   const idx = Number(t?.getAttribute?.('data-gp-g-idx'));
   if (!field || !Number.isInteger(idx) || !state.govEditorState.guards[idx]) return;
   const row = state.govEditorState.guards[idx];
-  if (field === 'file_globs' || field === 'platforms') {
+  if (field === 'file_globs' || field === 'platforms' || field === 'required_tools') {
     row[field] = splitCsv(t.value);
   } else if (field === 'auto_run') {
     row.auto_run = Boolean(t.checked);
@@ -32251,6 +32256,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
       auto_run: g.auto_run !== false,
       timeout_secs: timeoutSecs,
       platforms: Array.isArray(g.platforms) ? g.platforms : [],
+      required_tools: Array.isArray(g.required_tools) ? g.required_tools : [],
     });
   }
   const existingProfile =
@@ -32377,6 +32383,7 @@ document.getElementById('pw-gov-add-btn')?.addEventListener('click', () => {
       repo_selector: g.repo_selector ?? null,
       timeout_secs: g.timeout_secs ?? 120,
       platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
+      required_tools: Array.isArray(g.required_tools) ? [...g.required_tools] : [],
     })),
     sort_order: state.pwGovBindings.length + 1,
   });

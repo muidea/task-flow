@@ -581,7 +581,11 @@ pub(crate) async fn run_governance_guards_with_limits(
             let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
             host_snapshot.inject_into_env(&mut env);
 
-            let required_cmds = crate::host_env::extract_required_executables(&rule.command);
+            let required_cmds = crate::host_env::merge_required_executables(
+                crate::host_env::extract_required_executables(&rule.command),
+                &rule.required_tools,
+                true,
+            );
             if !required_cmds.is_empty() {
                 let mut did_refresh_host_env = false;
                 let mut missing_cmds: Vec<String> = required_cmds
@@ -865,6 +869,7 @@ mod tests {
             auto_run: true,
             timeout_secs: 30,
             platforms: vec![],
+            required_tools: vec![],
         }
     }
 
@@ -1418,5 +1423,60 @@ mod tests {
             truncate_utf8_tail_and_redact_with_prefix(b"tail output ok", &redactor, Some(&prefix));
         assert!(!out.contains(secret));
         assert!(out.contains("tail output ok"));
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_missing_explicit_required_tools_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cache =
+            crate::host_env::HostEnvCache::with_static_snapshot(crate::host_env::HostEnvSnapshot {
+                path: dir.path().to_string_lossy().to_string(),
+                inherited_vars: BTreeMap::new(),
+                source: "test_static".to_string(),
+                warning: None,
+                captured_at: Instant::now(),
+            });
+        let mut rule = mk_rule(
+            "make-wrapped-rule",
+            vec![],
+            GuardCwdScope::Workspace,
+            "echo ok",
+            GuardEnforcementMode::Required,
+        );
+        rule.required_tools = vec!["definitely_missing_tool_99999".to_string()];
+        let policy = mk_policy(vec![rule]);
+        let redactor = SecretRedactor::empty();
+
+        let res = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            host_env: Some(&cache),
+        })
+        .await;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, GuardRunStatus::Error);
+        assert_eq!(res[0].exit_code, None);
+        assert!(
+            res[0]
+                .output_tail_redacted
+                .contains(crate::host_env::PREFLIGHT_MISSING_DEPENDENCY_TAG)
+        );
+        assert!(
+            res[0]
+                .output_tail_redacted
+                .contains("definitely_missing_tool_99999")
+        );
     }
 }

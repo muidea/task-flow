@@ -5957,12 +5957,12 @@ fn evaluate_outcome_integrity_check(
         .iter()
         .filter_map(|(&tid, it)| {
             let th = it.turn_harvest.as_ref()?;
-            let ga = th
-                .goal_alignment
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
+            let ga = taskflow_proto::reconcile_harvest_goal_alignment(
+                th.goal_alignment.as_deref(),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
+            )
+            .unwrap_or_default();
             let filtered_open = taskflow_proto::filter_p2_info_open_items(
                 th.open_items
                     .iter()
@@ -6019,12 +6019,12 @@ fn evaluate_outcome_integrity_check(
                     ) > (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
                 });
         if let Some(ref th) = it.turn_harvest {
-            let ga = th
-                .goal_alignment
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
+            let ga = taskflow_proto::reconcile_harvest_goal_alignment(
+                th.goal_alignment.as_deref(),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
+            )
+            .unwrap_or_default();
             let filtered_open = taskflow_proto::filter_p2_info_open_items(
                 th.open_items
                     .iter()
@@ -11817,6 +11817,7 @@ async fn probe_workspace_governance_preflight(
                 name: r.name.clone(),
                 command: r.command.clone(),
                 platforms: r.platforms.clone(),
+                required_tools: r.required_tools.clone(),
             })
             .collect(),
         extra_tools: Vec::new(),

@@ -7,6 +7,8 @@ pub const GOVERNANCE_MAX_CHARTER_RULE_CHARS: usize = 120;
 pub const GOVERNANCE_MAX_PREFLIGHT_ITEMS: usize = 10;
 pub const GOVERNANCE_MAX_PREFLIGHT_ITEM_CHARS: usize = 180;
 pub const GOVERNANCE_MAX_GUARD_RULES: usize = 12;
+pub const GOVERNANCE_MAX_GUARD_REQUIRED_TOOLS: usize = 16;
+pub const GOVERNANCE_MAX_REQUIRED_TOOL_CHARS: usize = 128;
 pub const GOVERNANCE_MAX_GUARD_NAME_CHARS: usize = 80;
 pub const GOVERNANCE_MAX_GUARD_COMMAND_CHARS: usize = 512;
 pub const GOVERNANCE_MAX_PLAYBOOK_BYTES: usize = 16 * 1024;
@@ -207,6 +209,8 @@ pub struct GovernanceGuardRule {
     pub timeout_secs: u64,
     #[serde(default)]
     pub platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -304,6 +308,8 @@ pub struct GovernanceGuardRuleSummary {
     #[serde(default)]
     pub file_globs: Vec<String>,
     pub cwd_scope: GuardCwdScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +372,8 @@ pub struct EffectiveGuardRule {
     pub timeout_secs: u64,
     #[serde(default)]
     pub platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -608,6 +616,8 @@ pub struct PreflightCommandCheckItem {
     pub command: String,
     #[serde(default)]
     pub platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -676,6 +686,57 @@ fn has_control_or_newline(s: &str) -> bool {
         .any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_control())
 }
 
+pub fn normalize_required_tools_list(tools: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in tools {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn validate_required_tools_list(rule_id: &str, tools: &[String]) -> Result<(), String> {
+    if tools.len() > GOVERNANCE_MAX_GUARD_REQUIRED_TOOLS {
+        return Err(format!(
+            "guard '{}' required_tools count {} exceeds limit of {}",
+            rule_id,
+            tools.len(),
+            GOVERNANCE_MAX_GUARD_REQUIRED_TOOLS
+        ));
+    }
+    for tool in tools {
+        if has_control_or_newline(tool) {
+            return Err(format!(
+                "guard '{}' required_tools entry cannot contain newlines or control characters",
+                rule_id
+            ));
+        }
+        let trimmed = tool.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > GOVERNANCE_MAX_REQUIRED_TOOL_CHARS {
+            return Err(format!(
+                "guard '{}' required_tools entry must be 1..={} chars",
+                rule_id, GOVERNANCE_MAX_REQUIRED_TOOL_CHARS
+            ));
+        }
+        if trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '&' | '|' | '$' | '`' | '>' | '<' | '(' | ')' | '"' | '\''
+                )
+        }) {
+            return Err(format!(
+                "guard '{}' required_tools entry '{}' cannot contain whitespace or shell metacharacters",
+                rule_id, trimmed
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_governance_profile_name(name: &str) -> Result<(), String> {
     if has_control_or_newline(name) {
         return Err("profile name cannot contain newlines or control characters".to_string());
@@ -728,6 +789,7 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
             .map(|p| p.trim().to_ascii_lowercase())
             .filter(|p| !p.is_empty())
             .collect();
+        rule.required_tools = normalize_required_tools_list(&rule.required_tools);
     }
     spec.playbook_markdown = spec.playbook_markdown.trim().to_string();
 }
@@ -986,6 +1048,7 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
                 ));
             }
         }
+        validate_required_tools_list(&rule.rule_id, &rule.required_tools)?;
     }
 
     if spec.playbook_markdown.len() > GOVERNANCE_MAX_PLAYBOOK_BYTES {
@@ -1121,6 +1184,7 @@ pub fn compile_effective_governance_policy_pure(
                         .map(|p| p.trim().to_ascii_lowercase())
                         .filter(|p| !p.is_empty())
                         .collect(),
+                    required_tools: normalize_required_tools_list(&rule.required_tools),
                 });
             }
         }
@@ -1341,8 +1405,13 @@ fn build_runtime_materializations(
             } else {
                 rule.file_globs.join(", ")
             };
+            let tools_suffix = if rule.required_tools.is_empty() {
+                String::new()
+            } else {
+                format!(", required_tools: [{}]", rule.required_tools.join(", "))
+            };
             effective_md.push_str(&format!(
-                "- `{}` [{}] (profile: `{}`, scope: {}, globs: `{}`): `{}`\n",
+                "- `{}` [{}] (profile: `{}`, scope: {}, globs: `{}`{tools_suffix}): `{}`\n",
                 rule.rule_id,
                 rule.enforcement.as_str(),
                 rule.source_profile_slug,
@@ -1412,6 +1481,59 @@ fn compute_effective_policy_hash(policy: &EffectiveGovernancePolicy) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn contains_ascii_word_ci(haystack_upper: &str, needle_upper: &str) -> bool {
+    if needle_upper.is_empty() {
+        return false;
+    }
+    let h = haystack_upper.as_bytes();
+    let n = needle_upper.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_upper[start..].find(needle_upper) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !h[idx - 1].is_ascii_alphanumeric();
+        let end = idx + n.len();
+        let after_ok = end == h.len() || !h[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Reconciles `goal_alignment` with objective `review_verdict` and `severity_counts` so
+/// contradictory `"PASS"` + `"NEEDS_FIX"` (or `p0 > 0 || p1 > 0`) cannot be emitted silently.
+pub fn reconcile_harvest_goal_alignment(
+    goal_alignment: Option<&str>,
+    review_verdict: Option<&str>,
+    severity_counts: Option<ReviewSeverityCounts>,
+) -> Option<String> {
+    let raw = goal_alignment?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = match raw.to_ascii_uppercase().as_str() {
+        "PASS" => "PASS",
+        "INTENTIONAL_CHANGE" => "INTENTIONAL_CHANGE",
+        "PARTIAL" => "PARTIAL",
+        "BLOCKED" => "BLOCKED",
+        _ => return None,
+    };
+    let verdict_upper = review_verdict.map(|v| v.trim().to_ascii_uppercase());
+    let verdict_blocked = verdict_upper.as_deref() == Some("BLOCKED");
+    let verdict_needs_fix = verdict_upper.as_deref() == Some("NEEDS_FIX");
+    let has_blocking_sev = severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+    if normalized == "PASS" {
+        if verdict_blocked {
+            return Some("BLOCKED".to_string());
+        }
+        if verdict_needs_fix || has_blocking_sev {
+            return Some("PARTIAL".to_string());
+        }
+    }
+    Some(normalized.to_string())
+}
+
 pub fn is_p2_or_info_open_item(item: &str) -> bool {
     let trimmed = item.trim();
     if trimmed.is_empty() {
@@ -1419,16 +1541,10 @@ pub fn is_p2_or_info_open_item(item: &str) -> bool {
     }
     let upper = trimmed.to_ascii_uppercase();
     // Never discard any item that also mentions P0 or P1 severity.
-    if upper.contains("[P0]")
-        || upper.contains("[P1]")
-        || upper.contains("P0:")
-        || upper.contains("P1:")
-        || upper.starts_with("P0 ")
-        || upper.starts_with("P1 ")
-    {
+    if contains_ascii_word_ci(&upper, "P0") || contains_ascii_word_ci(&upper, "P1") {
         return false;
     }
-    upper.starts_with("[P2]")
+    if upper.starts_with("[P2]")
         || upper.starts_with("P2:")
         || upper.starts_with("P2：")
         || upper.starts_with("P2-")
@@ -1439,6 +1555,15 @@ pub fn is_p2_or_info_open_item(item: &str) -> bool {
         || upper.starts_with("[INFO]")
         || upper.starts_with("INFO:")
         || upper.starts_with("INFO：")
+    {
+        return true;
+    }
+    contains_ascii_word_ci(&upper, "P2")
+        && (contains_ascii_word_ci(&upper, "INFO")
+            || trimmed.contains("仅参考")
+            || trimmed.contains("非阻断")
+            || trimmed.contains("非阻塞")
+            || trimmed.contains("信息性"))
 }
 
 pub fn filter_p2_info_open_items(items: Vec<String>, p2_as_info: bool) -> Vec<String> {
@@ -1512,10 +1637,23 @@ mod tests {
             auto_run: true,
             timeout_secs: 120,
             platforms: vec!["linux".to_string()],
+            required_tools: vec![],
         }];
         assert!(validate_governance_profile_spec(&spec).is_err());
 
         spec.guard_rules[0].file_globs = vec!["frontend/**".to_string()];
+        assert!(validate_governance_profile_spec(&spec).is_ok());
+
+        spec.guard_rules[0].required_tools = vec!["go; rm -rf /".to_string()];
+        assert!(validate_governance_profile_spec(&spec).is_err());
+
+        spec.guard_rules[0].required_tools = (0..=GOVERNANCE_MAX_GUARD_REQUIRED_TOOLS)
+            .map(|i| format!("tool-{i}"))
+            .collect();
+        assert!(validate_governance_profile_spec(&spec).is_err());
+
+        spec.guard_rules[0].required_tools =
+            vec!["  go  ".to_string(), "node".to_string(), "go".to_string()];
         assert!(validate_governance_profile_spec(&spec).is_ok());
     }
 
@@ -1559,6 +1697,7 @@ mod tests {
                         auto_run: true,
                         timeout_secs: 120,
                         platforms: vec![],
+                        required_tools: vec!["node".to_string()],
                     },
                     GovernanceGuardRule {
                         rule_id: "fe-visual".to_string(),
@@ -1571,6 +1710,7 @@ mod tests {
                         auto_run: true,
                         timeout_secs: 60,
                         platforms: vec![],
+                        required_tools: vec![],
                     },
                 ],
                 playbook_markdown: "# FE".to_string(),
@@ -1603,6 +1743,7 @@ mod tests {
                                 auto_run: true,
                                 timeout_secs: 120,
                                 platforms: vec![],
+                                required_tools: vec!["node".to_string()],
                             },
                             GovernanceGuardRule {
                                 rule_id: "fe-visual".to_string(),
@@ -1615,6 +1756,7 @@ mod tests {
                                 auto_run: true,
                                 timeout_secs: 60,
                                 platforms: vec![],
+                                required_tools: vec![],
                             },
                         ],
                         playbook_markdown: "# FE".to_string(),
@@ -1659,6 +1801,10 @@ mod tests {
             "[P2] Consider extracting helper".to_string(),
             "P2: Minor CSS spacing".to_string(),
             "[INFO] Note on style".to_string(),
+            "12 P2 items (INFO): pure summary line".to_string(),
+            "剩余 3 项 P2（仅参考，不阻塞交付）".to_string(),
+            "1 P1 + 12 P2 items (INFO): still blocks".to_string(),
+            "修复 HTTP2 info 超时重连".to_string(),
             "[P0] Security leak".to_string(),
         ];
         let filtered = filter_p2_info_open_items(raw.clone(), true);
@@ -1666,11 +1812,59 @@ mod tests {
             filtered,
             vec![
                 "[P1] Missing error check".to_string(),
+                "1 P1 + 12 P2 items (INFO): still blocks".to_string(),
+                "修复 HTTP2 info 超时重连".to_string(),
                 "[P0] Security leak".to_string()
             ]
         );
         let unfiltered = filter_p2_info_open_items(raw.clone(), false);
-        assert_eq!(unfiltered.len(), 5);
+        assert_eq!(unfiltered.len(), 9);
+    }
+
+    #[test]
+    fn reconcile_goal_alignment_enforces_verdict_and_severity_consistency() {
+        assert_eq!(
+            reconcile_harvest_goal_alignment(Some("PASS"), Some("NEEDS_FIX"), None).as_deref(),
+            Some("PARTIAL")
+        );
+        assert_eq!(
+            reconcile_harvest_goal_alignment(
+                Some("PASS"),
+                Some("LGTM"),
+                Some(ReviewSeverityCounts {
+                    p0: 0,
+                    p1: 2,
+                    p2: 0
+                })
+            )
+            .as_deref(),
+            Some("PARTIAL")
+        );
+        assert_eq!(
+            reconcile_harvest_goal_alignment(Some("PASS"), Some("BLOCKED"), None).as_deref(),
+            Some("BLOCKED")
+        );
+        assert_eq!(
+            reconcile_harvest_goal_alignment(Some("BLOCKED"), Some("NEEDS_FIX"), None).as_deref(),
+            Some("BLOCKED")
+        );
+        assert_eq!(
+            reconcile_harvest_goal_alignment(
+                Some("PASS"),
+                Some("LGTM"),
+                Some(ReviewSeverityCounts {
+                    p0: 0,
+                    p1: 0,
+                    p2: 5
+                })
+            )
+            .as_deref(),
+            Some("PASS")
+        );
+        assert_eq!(
+            reconcile_harvest_goal_alignment(None, Some("NEEDS_FIX"), None),
+            None
+        );
     }
 
     #[test]
@@ -1699,6 +1893,7 @@ mod tests {
                 auto_run: true,
                 timeout_secs: 120,
                 platforms: vec!["  Linux  ".to_string()],
+                required_tools: vec!["  node  ".to_string(), "go".to_string(), "node".to_string()],
             }],
             playbook_markdown: "  # Playbook  ".to_string(),
         };
@@ -1708,6 +1903,10 @@ mod tests {
         assert_eq!(spec.guard_rules[0].name, "Frontend Tests");
         assert_eq!(spec.guard_rules[0].repo_selector, None);
         assert_eq!(spec.guard_rules[0].platforms, vec!["linux".to_string()]);
+        assert_eq!(
+            spec.guard_rules[0].required_tools,
+            vec!["node".to_string(), "go".to_string()]
+        );
 
         // When essential exceeds 262 chars, StopRule and AutoGuards must still be preserved over SelfCheck.
         let guards: Vec<EffectiveGuardRule> = (1..=8)
@@ -1724,6 +1923,7 @@ mod tests {
                 auto_run: true,
                 timeout_secs: 120,
                 platforms: vec![],
+                required_tools: vec![],
             })
             .collect();
         let anchor = build_t0_compiled_anchor(

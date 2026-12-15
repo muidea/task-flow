@@ -59,6 +59,7 @@ function makeSeedProfiles() {
             auto_run: true,
             timeout_secs: 120,
             platforms: [],
+            required_tools: ['node', 'go'],
           },
         ],
         playbook_markdown: '# Core Playbook\nFollow strict verification.',
@@ -98,6 +99,7 @@ function makeSeedProfiles() {
             auto_run: true,
             timeout_secs: 120,
             platforms: [],
+            required_tools: ['node', 'go'],
           },
         ],
         playbook_markdown: '# Frontend Playbook',
@@ -972,7 +974,8 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   const timeoutInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="timeout_secs"]');
   const repoSelInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="repo_selector"]');
   const platInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="platforms"]');
-  assert.ok(cmdInp && timeoutInp && repoSelInp && platInp);
+  const reqToolsInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="required_tools"]');
+  assert.ok(cmdInp && timeoutInp && repoSelInp && platInp && reqToolsInp);
   cmdInp.value = 'cargo test --lib';
   await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: cmdInp });
   timeoutInp.value = '999';
@@ -982,6 +985,8 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: repoSelInp });
   platInp.value = 'linux,macos';
   await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: platInp });
+  reqToolsInp.value = 'go, node';
+  await domById.get('gp-guards-list').dispatchEvent({ type: 'input', target: reqToolsInp });
 
   await domById.get('gov-profile-form').dispatchEvent({ type: 'submit', target: domById.get('gov-profile-form') });
   assert.equal(calls.createGovernanceProfile.length, 1);
@@ -991,6 +996,7 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].timeout_secs, 600);
   assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].repo_selector, 'api');
   assert.deepEqual(plain(calls.createGovernanceProfile[0].spec.guard_rules[0].platforms), ['linux', 'macos']);
+  assert.deepEqual(plain(calls.createGovernanceProfile[0].spec.guard_rules[0].required_tools), ['go', 'node']);
   assert.equal(domById.get('gov-profile-modal').classList.contains('hidden'), true);
 
   // Edit existing profile + toggle + confirm-gated 409 delete conflict & BUILTIN_PROFILE_PROTECTED
@@ -998,6 +1004,8 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   assert.ok(editBtn);
   await grid.dispatchEvent({ type: 'click', target: editBtn });
   assert.equal(calls.getGovernanceProfile[0], 'gov-core-engineering');
+  const editReqToolsInp = domById.get('gp-guards-list').querySelector('[data-gp-g-field="required_tools"]');
+  assert.equal(editReqToolsInp?.value, 'node,go');
   assert.equal(domById.get('gp-slug').disabled, true);
   assert.ok(domById.get('gp-bound-ws-list').innerHTML.includes('Primary App'));
   assert.ok(domById.get('gp-revisions-list').innerHTML.includes('初始化内置模板'));

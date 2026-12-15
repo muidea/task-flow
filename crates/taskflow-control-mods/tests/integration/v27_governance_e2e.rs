@@ -520,6 +520,7 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: vec![],
+                    required_tools: vec![],
                 }],
                 playbook_markdown: "# QA Playbook\nAlways check results.".into(),
             },
@@ -1190,6 +1191,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: vec![],
+                    required_tools: vec![],
                 }],
                 playbook_markdown: String::new(),
             },
@@ -1243,6 +1245,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: vec![],
+                    required_tools: vec![],
                 }],
                 playbook_markdown: String::new(),
             },
@@ -1692,6 +1695,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: vec![],
+                    required_tools: vec![],
                 }],
                 playbook_markdown: String::new(),
             },
@@ -1828,6 +1832,7 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: vec![],
+                    required_tools: vec![],
                 }],
                 playbook_markdown: String::new(),
             },
@@ -2038,6 +2043,7 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
                     auto_run: true,
                     timeout_secs: 30,
                     platforms: vec![],
+                    required_tools: vec!["cargo".into()],
                 }],
                 playbook_markdown: String::new(),
             },
@@ -2083,6 +2089,10 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
     assert!(pf_ok.ok, "expected git to pass preflight: {pf_ok:?}");
     assert!(pf_ok.missing.is_empty());
     assert!(pf_ok.checked_tools.iter().any(|t| t == "git"));
+    assert!(
+        pf_ok.checked_tools.iter().any(|t| t == "cargo"),
+        "explicit required_tools must flow into checked_tools: {pf_ok:?}"
+    );
 
     let audit_ok: WorkspaceHarvestAuditReport = client
         .get(format!(

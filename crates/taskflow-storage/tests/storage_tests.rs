@@ -28,6 +28,26 @@ fn sha256_hex(ch: char) -> String {
     std::iter::repeat_n(ch, 64).collect()
 }
 
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
@@ -1234,9 +1254,8 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
 
 #[tokio::test]
 async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
-    let dir = std::env::temp_dir().join(format!("tf-wal-test-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("taskflow_wal_test.db");
+    let tmp_dir = TempDirGuard::new("tf-wal-test");
+    let db_path = tmp_dir.path().join("taskflow_wal_test.db");
     let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
     let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
 
@@ -1615,7 +1634,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
     assert_eq!(final_ws.status, WorkspaceStatus::Completed);
     assert!(final_ws.last_error.is_none());
 
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(repo);
 }
 
 #[tokio::test]
@@ -16584,13 +16603,8 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
     use taskflow_proto::WorkspaceQueuedTurnStatus;
     use taskflow_storage::{EnqueueWorkspaceQueuedTurnInput, MAX_QUEUED_TURNS_PER_WORKSPACE};
 
-    let db_path = std::env::temp_dir().join(format!(
-        "taskflow-queued-turns-unit-{}.db",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp_dir = TempDirGuard::new("taskflow-queued-turns-unit");
+    let db_path = tmp_dir.path().join("queued_turns.db");
     let db_url = format!(
         "sqlite://{}?mode=rwc",
         db_path.to_string_lossy().replace('\\', "/")
@@ -16870,17 +16884,12 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
             .is_empty()
     );
     drop(repo_reopened);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 #[tokio::test]
 async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "taskflow_queued_turns_hardening_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let db_path = tmp_dir.join("hardening.db");
+    let tmp_dir = TempDirGuard::new("taskflow_queued_turns_hardening");
+    let db_path = tmp_dir.path().join("hardening.db");
     let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
 
     let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
@@ -17384,5 +17393,4 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
 
     drop(pool);
     drop(repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

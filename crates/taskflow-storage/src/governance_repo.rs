@@ -233,6 +233,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         auto_run: true,
                         timeout_secs: 120,
                         platforms: vec![],
+                        required_tools: vec![],
                     },
                     GovernanceGuardRule {
                         rule_id: "fe-csp-inline-scan".to_string(),
@@ -248,6 +249,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         auto_run: true,
                         timeout_secs: 60,
                         platforms: vec![],
+                        required_tools: vec![],
                     },
                 ],
                 playbook_markdown: [
@@ -288,6 +290,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         auto_run: true,
                         timeout_secs: 120,
                         platforms: vec![],
+                        required_tools: vec![],
                     },
                     GovernanceGuardRule {
                         rule_id: "rust-clippy".to_string(),
@@ -300,6 +303,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         auto_run: true,
                         timeout_secs: 300,
                         platforms: vec![],
+                        required_tools: vec![],
                     },
                     GovernanceGuardRule {
                         rule_id: "rust-lib-unit".to_string(),
@@ -307,11 +311,12 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         file_globs: vec!["**/*.rs".to_string(), "**/Cargo.toml".to_string()],
                         cwd_scope: GuardCwdScope::DataRoot,
                         repo_selector: None,
-                        command: "cargo test --workspace --lib --locked".to_string(),
+                        command: "cargo test --workspace --lib --locked -- --test-threads=4".to_string(),
                         enforcement: GuardEnforcementMode::Advisory,
                         auto_run: true,
                         timeout_secs: 240,
                         platforms: vec![],
+                        required_tools: vec![],
                     },
                 ],
                 playbook_markdown: [
@@ -1463,6 +1468,7 @@ impl TaskFlowRepo {
                     auto_run: r.auto_run,
                     file_globs: r.file_globs.clone(),
                     cwd_scope: r.cwd_scope,
+                    required_tools: r.required_tools.clone(),
                 })
                 .collect();
 
@@ -2229,6 +2235,7 @@ mod tests {
                         auto_run: true,
                         timeout_secs: 60,
                         platforms: vec![],
+                        required_tools: vec!["go".to_string()],
                     }],
                     ..Default::default()
                 },
@@ -2257,6 +2264,7 @@ mod tests {
                             auto_run: true,
                             timeout_secs: 60,
                             platforms: vec![],
+                            required_tools: vec![],
                         }],
                         ..Default::default()
                     },
@@ -2348,6 +2356,36 @@ mod tests {
             )
             .await
             .is_err()
+        );
+
+        let rev1_gov = repo
+            .preview_effective_governance_policy(PreviewEffectiveGovernanceRequest {
+                workspace_id: None,
+                bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: custom.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::PinnedRevision,
+                    pinned_revision: Some(1),
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    sort_order: 1,
+                }],
+            })
+            .await
+            .unwrap()
+            .effective_policy
+            .unwrap();
+        assert_eq!(
+            rev1_gov.guard_rules[0].required_tools,
+            vec!["go".to_string()]
+        );
+        let ws_gov_active = repo
+            .get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_gov_active.bindings[0].available_guard_rules[0].required_tools,
+            vec!["go".to_string()]
         );
 
         // P1-2: PUT update changing `enabled: false` must bump PINNED workspace revision too.

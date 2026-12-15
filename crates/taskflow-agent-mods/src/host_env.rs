@@ -760,6 +760,50 @@ pub fn extract_bare_or_abs_executables(command_line: &str) -> Vec<String> {
     extract_required_executables_inner(command_line, false)
 }
 
+/// Merges shell-extracted executables with explicitly declared `required_tools` (e.g. tools
+/// invoked indirectly inside a `Makefile` or script), preserving order and platform-consistent
+/// deduplication. Relative path entries are omitted when `include_relative_paths` is false.
+pub fn merge_required_executables(
+    extracted: Vec<String>,
+    declared: &[String],
+    include_relative_paths: bool,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(extracted.len() + declared.len());
+    let mut seen = HashSet::new();
+    let push_unique = |raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let has_sep = trimmed.contains('/') || (cfg!(windows) && trimmed.contains('\\'));
+        if has_sep && !Path::new(trimmed).is_absolute() && !include_relative_paths {
+            return;
+        }
+        let key = if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    };
+    for cmd in &extracted {
+        let key = if cfg!(windows) {
+            cmd.to_ascii_lowercase()
+        } else {
+            cmd.clone()
+        };
+        if seen.insert(key) {
+            out.push(cmd.clone());
+        }
+    }
+    for tool in declared {
+        push_unique(tool, &mut out, &mut seen);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentConnector {
     Start,
@@ -1617,7 +1661,11 @@ pub async fn preflight_tools_request(
         } else {
             format!("{} ({})", rule.name.trim(), rule.id.trim())
         };
-        for cmd in extract_bare_or_abs_executables(&rule.command) {
+        for cmd in merge_required_executables(
+            extract_bare_or_abs_executables(&rule.command),
+            &rule.required_tools,
+            false,
+        ) {
             let entry = tool_sources.entry(cmd).or_default();
             if !entry.contains(&label) {
                 entry.push(label.clone());
@@ -2906,6 +2954,7 @@ eval "$cmd"
                 name: "Late Tool Rule".to_string(),
                 command: "__tf_late_tool__ --check".to_string(),
                 platforms: vec![],
+                required_tools: vec![],
             }],
             extra_tools: vec![],
             refresh: false,
@@ -2950,5 +2999,47 @@ eval "$cmd"
         assert!(banner.contains("node"));
         assert!(banner.contains("无需重启 Agent"));
         assert!(banner.contains("shell:/bin/bash -lic"));
+    }
+
+    #[tokio::test]
+    async fn preflight_tools_checks_explicit_required_tools_for_makefile_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_str = dir.path().to_string_lossy().to_string();
+        let cache = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
+            path: path_str,
+            inherited_vars: BTreeMap::new(),
+            source: "test_static".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        });
+        let req = PreflightToolsRequest {
+            rules: vec![PreflightCommandCheckItem {
+                id: "make-web".to_string(),
+                name: "Web Check".to_string(),
+                command: "make --no-print-directory node-test".to_string(),
+                platforms: vec![],
+                required_tools: vec![
+                    "__tf_declared_indirect_tool__".to_string(),
+                    "./rel/ignored-script.sh".to_string(),
+                ],
+            }],
+            extra_tools: vec![],
+            refresh: false,
+        };
+        let resp = preflight_tools_request(&cache, "node-test", &req).await;
+        assert!(!resp.ok);
+        let miss = resp
+            .missing
+            .iter()
+            .find(|m| m.command == "__tf_declared_indirect_tool__")
+            .expect("explicit required_tools entry must be preflighted");
+        assert!(miss.required_by.iter().any(|r| r.contains("make-web")));
+        assert!(
+            !resp
+                .checked_tools
+                .iter()
+                .any(|t| t == "./rel/ignored-script.sh"),
+            "relative paths in required_tools must stay omitted from abstract node preflight"
+        );
     }
 }
