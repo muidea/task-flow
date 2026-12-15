@@ -16728,9 +16728,17 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
     ));
 
     // Release q2 with last_error -> reverts to QUEUED
-    repo.release_workspace_queued_turn(&q2.queue_id, Some("transient 409"))
-        .await
-        .unwrap();
+    assert!(
+        repo.release_workspace_queued_turn(&q2.queue_id, Some("transient 409"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .release_workspace_queued_turn(&q2.queue_id, Some("duplicate release"))
+            .await
+            .unwrap()
+    );
     let listed = repo
         .list_workspace_queued_turns(&ws.workspace_id)
         .await
@@ -16738,6 +16746,31 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
     let q2_released = listed.iter().find(|q| q.queue_id == q2.queue_id).unwrap();
     assert_eq!(q2_released.status, WorkspaceQueuedTurnStatus::Queued);
     assert_eq!(q2_released.last_error.as_deref(), Some("transient 409"));
+    // Releasing with last_error = None preserves existing last_error (COALESCE semantics)
+    let claimed_preserve = repo
+        .claim_next_workspace_queued_turn(&ws.workspace_id, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_preserve.queue_id, q2.queue_id);
+    assert!(
+        repo.release_workspace_queued_turn(&q2.queue_id, None)
+            .await
+            .unwrap()
+    );
+    let listed_preserve = repo
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_preserve
+            .iter()
+            .find(|q| q.queue_id == q2.queue_id)
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("transient 409")
+    );
 
     // Claim q2 again, close repo and reopen via TaskFlowRepo::connect ->
     // connect() must NOT silently mutate DISPATCHING; explicit startup recovery recovers it.
@@ -17276,6 +17309,26 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
         )
         .await
         .unwrap();
+    assert!(
+        !repo
+            .has_dispatching_workspace_queued_turn(&ws.workspace_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.claim_workspace_queued_turn_by_id(&ws.workspace_id, "QTN-MISSING")
+            .await
+            .unwrap()
+            .is_none(),
+        "claim_workspace_queued_turn_by_id must return None for missing queue_id"
+    );
+    assert!(
+        repo.claim_workspace_queued_turn_by_id(&ws.workspace_id, &q1.queue_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "claim_workspace_queued_turn_by_id must return None for non-QUEUED row"
+    );
     let claimed_exact = repo
         .claim_workspace_queued_turn_by_id(&ws.workspace_id, &ca.queue_id)
         .await
@@ -17284,15 +17337,28 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
     assert_eq!(claimed_exact.queue_id, ca.queue_id);
     assert_eq!(claimed_exact.status, WorkspaceQueuedTurnStatus::Dispatching);
     assert!(
+        repo.has_dispatching_workspace_queued_turn(&ws.workspace_id)
+            .await
+            .unwrap()
+    );
+    assert!(
         repo.claim_workspace_queued_turn_by_id(&ws.workspace_id, &cb.queue_id)
             .await
             .unwrap()
             .is_none(),
         "must refuse claiming second row while DISPATCHING exists"
     );
-    repo.release_workspace_queued_turn(&ca.queue_id, None)
-        .await
-        .unwrap();
+    assert!(
+        repo.release_workspace_queued_turn(&ca.queue_id, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .has_dispatching_workspace_queued_turn(&ws.workspace_id)
+            .await
+            .unwrap()
+    );
     let list_after_rel = repo
         .list_workspace_queued_turns(&ws.workspace_id)
         .await
@@ -17303,6 +17369,18 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
         .unwrap();
     assert_eq!(ca_after.status, WorkspaceQueuedTurnStatus::Queued);
     assert!(ca_after.last_error.is_none());
+
+    // Promoting FAILED/QUEUED turn inside a COMPLETED workspace must return Conflict
+    sqlx::query("UPDATE workspaces SET status = 'COMPLETED' WHERE workspace_id = ?")
+        .bind(&ws.workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.promote_workspace_queued_turn(&ws.workspace_id, &ca.queue_id)
+            .await,
+        Err(TaskFlowError::Conflict(_))
+    ));
 
     drop(pool);
     drop(repo);

@@ -628,14 +628,21 @@ impl AcpProcessClient {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(res))) => Ok(res),
             Ok(Ok(Err(err_val))) => {
+                let code_opt = err_val.get("code").and_then(|v| v.as_i64());
                 let msg = err_val
                     .get("message")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .unwrap_or_else(|| err_val.to_string());
-                Err(TaskFlowError::Internal(format!(
-                    "ACP '{method}' error: {msg}"
-                )))
+                if code_opt == Some(-32601) && !msg.contains("-32601") {
+                    Err(TaskFlowError::Internal(format!(
+                        "ACP '{method}' error (-32601): {msg}"
+                    )))
+                } else {
+                    Err(TaskFlowError::Internal(format!(
+                        "ACP '{method}' error: {msg}"
+                    )))
+                }
             }
             Ok(Err(_)) => Err(TaskFlowError::Internal(format!(
                 "ACP '{method}' cancelled unexpectedly"
@@ -860,6 +867,26 @@ impl AcpProcessClient {
         max_total_timeout: Option<Duration>,
         cancel_grace: Duration,
     ) -> TaskFlowResult<String> {
+        self.session_prompt_blocks_with_timeouts_and_signal(
+            acp_session_id,
+            blocks,
+            idle_timeout,
+            max_total_timeout,
+            cancel_grace,
+            None,
+        )
+        .await
+    }
+
+    pub async fn session_prompt_blocks_with_timeouts_and_signal(
+        &self,
+        acp_session_id: &str,
+        blocks: Vec<Value>,
+        idle_timeout: Duration,
+        max_total_timeout: Option<Duration>,
+        cancel_grace: Duration,
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> TaskFlowResult<String> {
         let params = json!({
             "sessionId": acp_session_id,
             "prompt": blocks,
@@ -881,10 +908,14 @@ impl AcpProcessClient {
         })?;
         if self.writer_tx.send(text).is_err() {
             self.pending.lock().await.remove(&id);
+            drop(on_enqueued);
             return Err(TaskFlowError::Internal(format!(
                 "ACP process '{}' closed stdin before 'session/prompt'",
                 self.command
             )));
+        }
+        if let Some(tx) = on_enqueued {
+            let _ = tx.send(());
         }
 
         let poll_step = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
@@ -1380,18 +1411,20 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
             .and_then(|s| s.get("supported"))
             .and_then(|v| v.as_bool())
             == Some(true);
-    let concurrent_prompt_supported = caps
+    let explicit_concurrent = caps
+        .and_then(|c| c.get("_meta"))
+        .and_then(|m| m.get("concurrentPrompt"))
+        .and_then(|v| v.as_bool());
+    let meta_antigravity = caps
         .and_then(|c| c.get("_meta"))
         .and_then(|m| m.get("antigravity"))
-        .is_some()
-        || caps
-            .and_then(|c| c.get("_meta"))
-            .and_then(|m| m.get("concurrentPrompt"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        || server_name
-            .as_deref()
-            .is_some_and(|n| n.to_ascii_lowercase().contains("antigravity"));
+        .is_some_and(|v| v.is_object() || v.as_bool() == Some(true));
+    let concurrent_prompt_supported = explicit_concurrent.unwrap_or_else(|| {
+        meta_antigravity
+            || server_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("antigravity"))
+    });
     let mid_turn_append = if steering_supported {
         AcpMidTurnAppendMode::SteeringExtension
     } else if concurrent_prompt_supported {
@@ -3179,6 +3212,42 @@ for line in sys.stdin:
         });
         assert_eq!(
             parse_init_info(&generic).mid_turn_append,
+            AcpMidTurnAppendMode::Unsupported
+        );
+
+        let false_or_null_meta = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Generic ACP", "version": "0.1" },
+            "agentCapabilities": {
+                "_meta": { "antigravity": false }
+            }
+        });
+        assert_eq!(
+            parse_init_info(&false_or_null_meta).mid_turn_append,
+            AcpMidTurnAppendMode::Unsupported
+        );
+
+        let null_meta = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Generic ACP", "version": "0.1" },
+            "agentCapabilities": {
+                "_meta": { "antigravity": null }
+            }
+        });
+        assert_eq!(
+            parse_init_info(&null_meta).mid_turn_append,
+            AcpMidTurnAppendMode::Unsupported
+        );
+
+        let explicit_opt_out = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+            "agentCapabilities": {
+                "_meta": { "antigravity": true, "concurrentPrompt": false }
+            }
+        });
+        assert_eq!(
+            parse_init_info(&explicit_opt_out).mid_turn_append,
             AcpMidTurnAppendMode::Unsupported
         );
     }

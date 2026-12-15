@@ -8612,6 +8612,12 @@ impl TaskFlowRepo {
         queue_id: &str,
     ) -> TaskFlowResult<WorkspaceQueuedTurn> {
         let mut tx = self.begin_write().await?;
+        let ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+        if ws.status == WorkspaceStatus::Completed {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is COMPLETED and cannot promote queued turns"
+            )));
+        }
         let row: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(
             r#"
             SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
@@ -8844,14 +8850,14 @@ impl TaskFlowRepo {
         &self,
         queue_id: &str,
         last_error: Option<&str>,
-    ) -> TaskFlowResult<()> {
+    ) -> TaskFlowResult<bool> {
         let now = now_utc_str();
         let clean_err = last_error
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(500).collect::<String>());
         let mut tx = self.begin_write().await?;
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE workspace_queued_turns
             SET status = 'QUEUED',
@@ -8867,7 +8873,21 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn has_dispatching_workspace_queued_turn(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status = 'DISPATCHING' LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.is_some())
     }
 
     pub async fn has_workspace_queued_turns(

@@ -560,6 +560,11 @@ impl HostingProxyService {
             }
         };
         if taskflow_proto::is_sim_endpoint(&node.node.endpoint) {
+            if matches!(cmd.payload, WorkspaceInputPayload::AppendTurn { .. }) {
+                return Err(TaskFlowError::Conflict(
+                    "ACP agent does not support mid-turn append on simulated node".into(),
+                ));
+            }
             return Ok(WorkspaceInputAck {
                 accepted: true,
                 deduplicated: false,
@@ -569,7 +574,16 @@ impl HostingProxyService {
         }
 
         let path = format!("/agent/v1/workspaces/{workspace_id}/input");
-        let resp = match self.transport.post_json(node_id, &path, &cmd, None).await {
+        let req_timeout = if matches!(cmd.payload, WorkspaceInputPayload::AppendTurn { .. }) {
+            Some(Duration::from_secs(18))
+        } else {
+            None
+        };
+        let resp = match self
+            .transport
+            .post_json(node_id, &path, &cmd, req_timeout)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 if let Some(ref pi) = restored_interaction {
@@ -609,9 +623,16 @@ impl HostingProxyService {
                     ws.status.as_str()
                 )));
             }
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "agent input returned {status}: {text}"
-            )));
+            if status == StatusCode::UNPROCESSABLE_ENTITY {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "agent input returned 422: {text}"
+                )));
+            }
+            return Err(crate::messages::decode_agent_http_error(
+                status,
+                &text,
+                format!("agent input returned {status}: {text}"),
+            ));
         }
         let mut ack: WorkspaceInputAck = resp
             .json()

@@ -447,8 +447,15 @@ impl SerialHandler for AutoSchedulerHandler {
                     {
                         return Ok(Arc::new(()));
                     }
+                    if lease
+                        .has_dispatching_workspace_queued_turn(&ws.workspace_id)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return Ok(Arc::new(()));
+                    }
                     let preferred_item_id = if lease
-                        .has_workspace_queued_turns(&ws.workspace_id, true, false)
+                        .has_workspace_queued_turns(&ws.workspace_id, true, true)
                         .await
                         .unwrap_or(false)
                     {
@@ -458,7 +465,7 @@ impl SerialHandler for AutoSchedulerHandler {
                             Ok(Some((_, next_item))) => Some(next_item.item_id),
                             _ => {
                                 if lease
-                                    .has_workspace_queued_turns(&ws.workspace_id, false, false)
+                                    .has_workspace_queued_turns(&ws.workspace_id, false, true)
                                     .await
                                     .unwrap_or(false)
                                 {

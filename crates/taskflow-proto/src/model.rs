@@ -2191,4 +2191,67 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn workspace_input_payload_append_turn_serde_roundtrip() {
+        let full = WorkspaceInputPayload::AppendTurn {
+            session_key: "main".to_string(),
+            item_id: Some("ITM-123".to_string()),
+            prompt: "follow up note".to_string(),
+            attachments: vec![TurnAttachmentRef {
+                attachment_id: "att-1".to_string(),
+                rel_path: "chat-attachments/a.png".to_string(),
+                filename: "a.png".to_string(),
+                mime_type: "image/png".to_string(),
+                size_bytes: 42,
+                sha256: "deadbeef".to_string(),
+            }],
+            turn_id: Some("QTN-1".to_string()),
+        };
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(json["action"], "APPEND_TURN");
+        assert_eq!(json["session_key"], "main");
+        assert_eq!(json["item_id"], "ITM-123");
+        assert_eq!(json["prompt"], "follow up note");
+        assert_eq!(json["turn_id"], "QTN-1");
+        assert_eq!(json["attachments"].as_array().unwrap().len(), 1);
+        let roundtrip: WorkspaceInputPayload = serde_json::from_value(json).unwrap();
+        match roundtrip {
+            WorkspaceInputPayload::AppendTurn {
+                session_key,
+                item_id,
+                prompt,
+                attachments,
+                turn_id,
+            } => {
+                assert_eq!(session_key, "main");
+                assert_eq!(item_id.as_deref(), Some("ITM-123"));
+                assert_eq!(prompt, "follow up note");
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(turn_id.as_deref(), Some("QTN-1"));
+            }
+            other => panic!("expected AppendTurn, got {other:?}"),
+        }
+
+        let minimal: WorkspaceInputPayload = serde_json::from_str(
+            r#"{"action":"APPEND_TURN","session_key":"main","prompt":"short"}"#,
+        )
+        .unwrap();
+        match minimal {
+            WorkspaceInputPayload::AppendTurn {
+                session_key,
+                item_id,
+                prompt,
+                attachments,
+                turn_id,
+            } => {
+                assert_eq!(session_key, "main");
+                assert!(item_id.is_none());
+                assert_eq!(prompt, "short");
+                assert!(attachments.is_empty());
+                assert!(turn_id.is_none());
+            }
+            other => panic!("expected AppendTurn, got {other:?}"),
+        }
+    }
 }

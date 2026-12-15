@@ -314,6 +314,7 @@ const state = {
   _queuedTurnsInFlightWs: {},
   _queuedTurnsPendingWs: {},
   _queuedTurnsSeqByWs: {},
+  _promotingQueueByWs: {},
   migrations: [],
   resources: [],
   credentials: [],
@@ -6948,6 +6949,7 @@ function syncConsoleQueuedTurnsFromServer(wsId, serverRows, opts = {}) {
   }
   const lc = state.liveConsole;
   if (lc && lc.wsId === wsId) {
+    lc._urgentInterrupting = false;
     lc.queuedPrompts = getMergedQueuedPromptsForWs(wsId);
     for (const q of lc.queuedPrompts) {
       const sk = normalizeQueuedPromptItem(q).sessionKey;
@@ -7583,7 +7585,15 @@ async function recallActiveAcpTurn(turnNum) {
   if (!turn || turn.completed || turn._recalling || getTurnRecallInfo(lc, skey, turnNum)) return;
 
   const { userText: cleanText } = splitAcpUserPrompt(turn.userText, turn.systemContext);
-  const attRefs = Array.isArray(turn.attachments) ? turn.attachments : [];
+  const appendedItems = Array.isArray(turn.appendedPrompts) ? turn.appendedPrompts : [];
+  const restoredText = [cleanText, ...appendedItems.map(a => a?.text || '')]
+    .map(s => String(s || '').trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const attRefs = [
+    ...(Array.isArray(turn.attachments) ? turn.attachments : []),
+    ...appendedItems.flatMap(a => (Array.isArray(a?.attachments) ? a.attachments : [])),
+  ];
   const hadSideFx = turnHasSubstantiveOutputOrTools(turn);
 
   const activeReq = lc._activeSubmitReq;
@@ -7615,7 +7625,7 @@ async function recallActiveAcpTurn(turnNum) {
     if (lc.interactive) {
       sendConsoleCommand({ action: 'INTERRUPT', item_id: lc.activeItemId || null }).catch(() => {});
     }
-    restorePromptIntoComposer(cleanText, uploadedRefsToPendingAtts(attRefs));
+    restorePromptIntoComposer(restoredText, uploadedRefsToPendingAtts(attRefs));
     renderWorkspaceConsoleControls();
     renderConsoleOutput();
     toast(
@@ -7666,7 +7676,7 @@ async function recallActiveAcpTurn(turnNum) {
   if (state.liveConsole !== lc || !lc.open || lc.wsId !== startWsId || lc.sessionKey !== skey) {
     return;
   }
-  restorePromptIntoComposer(cleanText, uploadedRefsToPendingAtts(attRefs));
+  restorePromptIntoComposer(restoredText, uploadedRefsToPendingAtts(attRefs));
   renderWorkspaceConsoleControls();
   renderConsoleOutput();
   toast(
@@ -7726,10 +7736,20 @@ function drainQueuedAcpPromptIfReady() {
   }
 }
 
+function toastForConsoleWorkspace(wsId, lc, msg, isErr = false) {
+  if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
+    toast(msg, isErr);
+  } else if (isErr) {
+    toast(`[${wsId}] ${msg}`, true);
+  }
+}
+
 async function promoteOrUrgentQueueEntry(btn) {
   const lc = state.liveConsole;
   const wsId = lc.wsId;
   if (!wsId) return;
+  if (!state._promotingQueueByWs) state._promotingQueueByWs = {};
+  if (state._promotingQueueByWs[wsId]) return;
   const { origIdx, item, norm } = resolveQueueTargetFromBtn(btn, lc);
   if (origIdx < 0 || !item || !norm) {
     if (btn?.dataset?.queueId) {
@@ -7747,6 +7767,9 @@ async function promoteOrUrgentQueueEntry(btn) {
   }
   if (norm.queueId && typeof api.promoteWorkspaceQueuedTurn === 'function') {
     if (!ensureLiveConsoleInteractive()) return;
+    state._promotingQueueByWs[wsId] = { queueId: norm.queueId, mode: 'APPEND_ACTIVE' };
+    renderConsolePromptQueueBar();
+    renderConsoleOutput();
     try {
       const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, {
         delivery_mode: 'APPEND_ACTIVE',
@@ -7758,22 +7781,43 @@ async function promoteOrUrgentQueueEntry(btn) {
       }
       if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
         lc.selectedQueueIdx = 0;
+        if (res?.action === 'PROMOTED_AND_DISPATCHED') {
+          lc.wsStatus = 'ACTIVE';
+          lc.driverMode = 'ACP_AGENT';
+          void refreshConsoleRuntimeSnapshotAsync(wsId, {
+            reloadHistory: false,
+            reconnectSse: true,
+          });
+          scheduleConsoleDetailRefresh(wsId, 250);
+        }
         renderConsoleOutput();
       }
       if (res?.action === 'PROMOTED_AND_APPENDED') {
-        toast('已追加到当前执行轮');
+        toastForConsoleWorkspace(wsId, lc, '已追加到当前执行轮');
       } else if (res?.action === 'PROMOTED_AND_DISPATCHED') {
-        toast('已置顶并开始执行');
+        toastForConsoleWorkspace(wsId, lc, '已置顶并开始执行');
       } else if (res?.action === 'PROMOTED_FALLBACK_QUEUED') {
-        toast(res?.fallback_reason || '当前无法轮中追加，已置顶待本轮结束后优先执行');
+        toastForConsoleWorkspace(
+          wsId,
+          lc,
+          res?.fallback_reason || '当前无法轮中追加，已置顶待本轮结束后优先执行'
+        );
       } else {
-        toast('已置顶到队首，当前轮结束后将优先执行');
+        toastForConsoleWorkspace(wsId, lc, '已置顶到队首，当前轮结束后将优先执行');
       }
     } catch (err) {
       if (state.liveConsole === lc && lc.wsId === wsId) {
         void refreshConsoleQueuedTurnsAsync(wsId);
       }
-      toast(`立即提交排队指令失败: ${err?.message || err}`, true);
+      toastForConsoleWorkspace(wsId, lc, `立即提交排队指令失败: ${err?.message || err}`, true);
+    } finally {
+      if (state._promotingQueueByWs?.[wsId]?.queueId === norm.queueId) {
+        delete state._promotingQueueByWs[wsId];
+      }
+      if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
+        renderConsolePromptQueueBar();
+        renderConsoleOutput();
+      }
     }
     return;
   }
@@ -7788,6 +7832,9 @@ async function promoteOrUrgentQueueEntry(btn) {
   }
   if (!ensureLiveConsoleInteractive()) return;
   if (!st.isBusy) {
+    if (lc._pendingSubmit) {
+      cancelPendingAcpSubmit({ restore: false, silent: true });
+    }
     if (Array.isArray(lc.queuedPrompts) && origIdx >= 0 && origIdx < lc.queuedPrompts.length) {
       lc.queuedPrompts.splice(origIdx, 1);
       lc.selectedQueueIdx = Math.max(0, Math.min(lc.selectedQueueIdx || 0, lc.queuedPrompts.length - 1));
@@ -7898,90 +7945,6 @@ async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) 
   }
   renderConsoleOutput();
   toast(restored ? '已撤回该排队指令到输入框' : '已撤销该排队指令');
-}
-
-async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
-  const lc = state.liveConsole;
-  if (lc._pendingSubmit) {
-    cancelPendingAcpSubmit({ restore: false, silent: false });
-  }
-  const wsId = lc.wsId;
-  const norm = normalizeQueuedPromptItem(promptItem);
-  const txt = norm.text.trim();
-  const atts = norm.attachments || [];
-  if (!wsId) return;
-  if (!txt && atts.length === 0) {
-    document.getElementById('wc-composer-input')?.focus();
-    toast('请先输入要立即发送的紧急指令', true);
-    return;
-  }
-
-  const st = deriveAcpExecutionStatus();
-  if (st.code === 'migrating') {
-    toast('工作区正在迁移中，请稍候', true);
-    return;
-  }
-  if (st.code === 'busy_other_item') {
-    toast('当前工作区正在运行非 ACP 任务项，请在下方状态栏点击「结束终端」或「停止任务」后再发起 ACP 对话', true);
-    return;
-  }
-  if (!ensureLiveConsoleInteractive()) return;
-
-  const spliceFromQueue = () => {
-    if (
-      typeof opts.fromQueueIdx === 'number' &&
-      opts.fromQueueIdx >= 0 &&
-      Array.isArray(lc.queuedPrompts) &&
-      opts.fromQueueIdx < lc.queuedPrompts.length
-    ) {
-      lc.queuedPrompts.splice(opts.fromQueueIdx, 1);
-    }
-  };
-
-  if (!st.isBusy) {
-    spliceFromQueue();
-    await submitAcpWorkspaceTurn(txt, { attachments: atts, urgent: true });
-    return;
-  }
-
-  lc.channel = 'acp';
-  lc.queuedPrompts = lc.queuedPrompts || [];
-  spliceFromQueue();
-  lc.queuedPrompts.unshift(atts.length ? { text: txt, attachments: atts } : txt);
-  lc.selectedQueueIdx = 0;
-  lc._urgentInterrupting = true;
-  const seq = (lc._urgentSeq = (lc._urgentSeq || 0) + 1);
-  lc.autoFollow = true;
-  renderConsoleOutput();
-
-  try {
-    await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || lc.activeItemId });
-  } catch (err) {
-    if (state.liveConsole.wsId === wsId && state.liveConsole._urgentSeq === seq) {
-      state.liveConsole._urgentInterrupting = false;
-      renderConsoleOutput();
-    }
-    toast(`中断当前轮失败（指令已保留在队首）: ${err.message}`, true);
-    return;
-  }
-
-  toast('已发送中断信号，当前轮停止后将立即发送紧急指令');
-  for (const delayMs of [700, 1800, 3500, 6000, 8500, 11000]) {
-    setTimeout(() => {
-      const cur = state.liveConsole;
-      if (
-        cur.open &&
-        cur.wsId === wsId &&
-        cur._urgentSeq === seq &&
-        cur._urgentInterrupting
-      ) {
-        refreshConsoleRuntimeSnapshotAsync(wsId, {
-          reloadHistory: false,
-          reconnectSse: false,
-        });
-      }
-    }, delayMs);
-  }
 }
 
 const ACP_STALLED_SILENCE_SEC = 180;
@@ -9380,7 +9343,11 @@ function ingestSessionUpdate(rec, opts = {}) {
   if (rec.workspace_id && lc?.wsId && rec.workspace_id !== lc.wsId) return;
   const skey = rec.session_key || lc.sessionKey || 'main';
   const bucket = ensureSessionBucket(skey);
-  const contentKey = `${rec.turn_index ?? 0}:${rec.kind || ''}:${rec.seq ?? 0}:${rec.timestamp || ''}`;
+  const isUnseqUserPrompt = !(Number(rec.seq) > 0) && String(rec.kind || '') === 'USER_PROMPT';
+  const unseqExtra = isUnseqUserPrompt
+    ? `:${rec.payload?.appended ? 'app' : 'base'}:${String(rec.payload?.append_id || '')}:${fnv1a32Hex(extractAcpText(rec.payload || {}) || '')}:${(Array.isArray(rec.payload?.attachments) ? rec.payload.attachments.map(a => a?.rel_path || '').join('|') : '')}`
+    : '';
+  const contentKey = `${rec.turn_index ?? 0}:${rec.kind || ''}:${rec.seq ?? 0}:${rec.timestamp || ''}${unseqExtra}`;
   if (bucket.seenContentKeys.has(contentKey)) return;
   bucket.seenContentKeys.add(contentKey);
 
@@ -9557,10 +9524,16 @@ function ingestSessionUpdate(rec, opts = {}) {
       parsedUserPrompt || splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
     const appText = parsedAppended.userText || '';
     const appAtts = Array.isArray(payload?.attachments) ? payload.attachments : [];
+    const incomingAppendId = String(payload?.append_id || '').trim();
+    const incomingAttKey = appAtts.map(a => `${a?.rel_path || ''}:${a?.filename || ''}`).join('|');
     turn.appendedPrompts = Array.isArray(turn.appendedPrompts) ? turn.appendedPrompts : [];
     const dupAppended = turn.appendedPrompts.some(a => {
+      if (incomingAppendId && a.appendId) return a.appendId === incomingAppendId;
       if (incomingSeq > 0 && a.seq > 0) return a.seq === incomingSeq;
-      return a.timestamp === incomingTs && a.text === appText;
+      const aAttKey = (Array.isArray(a.attachments) ? a.attachments : [])
+        .map(x => `${x?.rel_path || ''}:${x?.filename || ''}`)
+        .join('|');
+      return a.timestamp === incomingTs && a.text === appText && aAttKey === incomingAttKey;
     });
     if (!dupAppended && (appText || appAtts.length > 0)) {
       turn.appendedPrompts.push({
@@ -9568,9 +9541,11 @@ function ingestSessionUpdate(rec, opts = {}) {
         attachments: appAtts,
         timestamp: incomingTs,
         seq: incomingSeq,
+        appendId: incomingAppendId,
       });
     }
-    if (!fromHistory && !turn.hasCompletionEvent) {
+    const recallInfoForAppend = getTurnRecallInfo(lc, skey, turnIdx);
+    if (!fromHistory && !turn.hasCompletionEvent && !recallInfoForAppend) {
       turn.completed = false;
     }
     if (!fromHistory && rec.item_id) {
@@ -9581,7 +9556,7 @@ function ingestSessionUpdate(rec, opts = {}) {
         scheduleConsoleDetailRefresh(lc.wsId, 300);
       }
     }
-    if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
+    if (!fromHistory && !recallInfoForAppend && skey === lc.sessionKey && rec.seq > 0) {
       lc.turnStreaming = true;
     }
     if (!fromHistory && skey !== 'main') {
@@ -9603,6 +9578,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (isReusedTurnSlot && lc._recalledTurnsBySession?.[skey]) {
       delete lc._recalledTurnsBySession[skey][turnIdx];
       delete lc._recalledTurnsBySession[skey][String(turnIdx)];
+      turn.appendedPrompts = [];
       turn.thoughtText = '';
       turn.assistantText = '';
       turn.planEntries = [];
@@ -12062,7 +12038,10 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     .map(a => `${a.rel_path || ''}:${a.filename || ''}:${a.size_bytes || 0}`)
     .join(',');
   const appendedSig = (turn.appendedPrompts || [])
-    .map(a => `${a.seq || 0}:${(a.text || '').length}:${(a.attachments || []).length}`)
+    .map(
+      a =>
+        `${a.seq || 0}:${a.appendId || ''}:${a.timestamp || ''}:${fnv1a32Hex(a.text || '')}:${(a.attachments || []).map(x => `${x.rel_path || ''}:${x.filename || ''}:${x.size_bytes || 0}`).join('|')}`
+    )
     .join(',');
   const planSig = (turn.planEntries || [])
     .map(p => `${p.status || ''}:${p.content || p.title || ''}`)
@@ -12459,9 +12438,18 @@ function getConsoleInputHistoryList(wsId) {
     if (bucket && Array.isArray(bucket.turnOrder)) {
       const seeded = [];
       for (const idx of bucket.turnOrder) {
-        const txt = String(bucket.turns?.[idx]?.userText || '').trim();
+        const turn = bucket.turns?.[idx];
+        const txt = String(turn?.userText || '').trim();
         if (txt && seeded[seeded.length - 1] !== txt) {
           seeded.push(txt);
+        }
+        if (Array.isArray(turn?.appendedPrompts)) {
+          for (const a of turn.appendedPrompts) {
+            const appTxt = String(a?.text || '').trim();
+            if (appTxt && seeded[seeded.length - 1] !== appTxt) {
+              seeded.push(appTxt);
+            }
+          }
         }
       }
       if (seeded.length > 0) return seeded.slice(-CONSOLE_INPUT_HISTORY_MAX);
@@ -12559,20 +12547,22 @@ function renderConsolePromptQueueBar() {
   const canPromoteBase = Boolean(
     lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item'
   );
+  const promotingEntry = state._promotingQueueByWs?.[lc.wsId] || null;
+  const promotingThisWs = Boolean(promotingEntry);
   const selItem = visible.find(v => v.origIdx === lc.selectedQueueIdx) || visible[0];
   const selDisplayPos = visible.indexOf(selItem);
   const selIsDispatching = selItem.norm.status === 'DISPATCHING';
-  const selIsUrgentHead =
-    selDisplayPos === 0 && (Boolean(lc._urgentInterrupting) || selIsDispatching);
-  const canPromoteSelected = canPromoteBase && !selIsUrgentHead && !selIsDispatching && !lc._sendingTurn;
+  const canPromoteSelected =
+    canPromoteBase && !selIsDispatching && !lc._sendingTurn && !promotingThisWs;
 
   const rowsHtml = visible.map(({ raw, norm, origIdx }, visIdx) => {
     const isDispatching = norm.status === 'DISPATCHING';
     const isFailed = norm.status === 'FAILED';
-    const isUrgentHead = visIdx === 0 && Boolean(lc._urgentInterrupting);
+    const isPromotingRow = Boolean(norm.queueId && promotingEntry?.queueId === norm.queueId);
     const isSelected = origIdx === lc.selectedQueueIdx;
-    const canPromoteRow = canPromoteBase && !isUrgentHead && !isDispatching && !lc._sendingTurn;
+    const canPromoteRow = canPromoteBase && !isDispatching && !lc._sendingTurn;
     const canPinRow = Boolean(norm.queueId && !isDispatching && (visIdx > 0 || isFailed));
+    const rowLocked = isDispatching || isPromotingRow;
     const preview = formatQueuedPromptSummary(raw);
     const titleRaw = norm.text || preview;
     const tooltipTitle = isFailed && norm.lastError ? `${titleRaw} — ${norm.lastError}` : titleRaw;
@@ -12592,21 +12582,21 @@ function renderConsolePromptQueueBar() {
       .join('');
     return `
       <div data-action="wc-select-queue" data-idx="${origIdx}" ${qidAttr} class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
-        isUrgentHead || isDispatching || isFailed
+        isDispatching || isFailed
           ? 'border-rose-200 bg-rose-50 text-rose-900'
           : isSelected
             ? 'border-indigo-400 bg-white ring-1 ring-indigo-200 text-slate-900'
             : 'border-indigo-100 bg-white/75 hover:bg-white text-slate-700'
       }">
         <input type="radio" name="wc-queue-sel" ${isSelected ? 'checked' : ''} tabindex="-1" class="accent-indigo-600 shrink-0 pointer-events-none" />
-        <span class="badge-mono text-[10px] font-bold shrink-0 ${isUrgentHead || isDispatching || isFailed ? 'text-rose-700' : 'text-indigo-700'}">#${visIdx + 1}</span>
+        <span class="badge-mono text-[10px] font-bold shrink-0 ${isDispatching || isFailed ? 'text-rose-700' : 'text-indigo-700'}">#${visIdx + 1}</span>
         ${badges}
-        <span class="flex-1 min-w-0 truncate" title="${esc(tooltipTitle)}">${isUrgentHead ? '⚡ 正在中断当前轮并立即提交：' : ''}${esc(preview)}</span>
+        <span class="flex-1 min-w-0 truncate" title="${esc(tooltipTitle)}">${esc(preview)}</span>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[10px]">立即提交</button>` : ''}
-          ${canPinRow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-indigo-50 text-indigo-700 text-[10px]">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
-          <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">↩ 撤回编辑</button>
-          <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 disabled:opacity-45 disabled:cursor-not-allowed text-rose-600 text-[10px]">撤销</button>
+          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
+          ${canPinRow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-indigo-50 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
+          <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">↩ 撤回编辑</button>
+          <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 disabled:opacity-45 disabled:cursor-not-allowed text-rose-600 text-[10px]">撤销</button>
         </div>
       </div>
     `;
@@ -12623,7 +12613,7 @@ function renderConsolePromptQueueBar() {
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
         <button type="button" data-action="wc-send-selected-queue-now" ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
-          ${selIsUrgentHead ? (selIsDispatching ? '派发中...' : '中断并提交中...') : `⚡ 立即提交所选 (#${selDisplayPos + 1})`}
+          ${selIsDispatching ? '派发中...' : `⚡ 立即提交所选 (#${selDisplayPos + 1})`}
         </button>
       </div>
     </div>
@@ -12822,37 +12812,37 @@ function renderConsoleOutput() {
           `;
         }
         const acpSt = queuedList.length > 0 ? deriveAcpExecutionStatus() : null;
+        const promotingEntry = state._promotingQueueByWs?.[lc.wsId] || null;
+        const promotingThisWs = Boolean(promotingEntry);
         const queuedHtml = queuedList.map(({ raw, norm, origIdx }, visIdx) => {
           const isDispatching = norm.status === 'DISPATCHING';
           const isFailed = norm.status === 'FAILED';
-          const isUrgentHead = visIdx === 0 && Boolean(lc._urgentInterrupting);
+          const isPromotingRow = Boolean(norm.queueId && promotingEntry?.queueId === norm.queueId);
           const canPromoteNow =
-            !isUrgentHead &&
             !isDispatching &&
             !lc._sendingTurn &&
             lc.interactive &&
             acpSt?.code !== 'migrating' &&
             acpSt?.code !== 'busy_other_item';
           const canPinNow = Boolean(norm.queueId && !isDispatching && (visIdx > 0 || isFailed));
+          const rowLocked = isDispatching || isPromotingRow;
           const qidAttr = norm.queueId ? `data-queue-id="${esc(norm.queueId)}"` : '';
-          const statusLabel = isUrgentHead
-            ? '⚡ 紧急插队 · 正在中断当前轮并立即提交...'
-            : isDispatching
-              ? `⚡ 正在派发 (#${visIdx + 1})...`
-              : isFailed
-                ? `⚠ 派发失败 (#${visIdx + 1})`
-                : `${norm.urgent ? '⚡ 优先队列' : '已进入提交队列'} (#${visIdx + 1})`;
+          const statusLabel = isDispatching
+            ? `⚡ 正在派发 (#${visIdx + 1})...`
+            : isFailed
+              ? `⚠ 派发失败 (#${visIdx + 1})`
+              : `${norm.urgent ? '⚡ 优先队列' : '已进入提交队列'} (#${visIdx + 1})`;
           return `
           <div class="flex justify-end">
             <div class="max-w-[80%] space-y-1">
-              <div class="flex items-center justify-end gap-2 text-[10px] ${isUrgentHead || isDispatching || isFailed ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
+              <div class="flex items-center justify-end gap-2 text-[10px] ${isDispatching || isFailed ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
                 <span>${statusLabel}</span>
-                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} class="text-rose-600 font-semibold hover:underline">立即提交</button>` : ''}
-                ${canPinNow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} class="text-indigo-700 hover:underline">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
-                <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">↩ 撤回编辑</button>
-                <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="text-rose-600 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">撤销</button>
+                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="text-rose-600 font-semibold hover:underline disabled:opacity-45 disabled:cursor-not-allowed">立即提交</button>` : ''}
+                ${canPinNow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
+                <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">↩ 撤回编辑</button>
+                <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="text-rose-600 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">撤销</button>
               </div>
-              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead || isDispatching || isFailed ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(formatQueuedPromptSummary(raw))}${isFailed && norm.lastError ? `<div class="mt-1 text-[11px] text-rose-700 break-all">${esc(norm.lastError)}</div>` : ''}</div>
+              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isDispatching || isFailed ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(formatQueuedPromptSummary(raw))}${isFailed && norm.lastError ? `<div class="mt-1 text-[11px] text-rose-700 break-all">${esc(norm.lastError)}</div>` : ''}</div>
             </div>
           </div>
         `;
@@ -13083,6 +13073,9 @@ function scheduleSubSessionDetailRefresh(wsId) {
         lc._lastDetailFetchedAt = Date.now();
         if (detail.workspace) {
           lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
+        }
+        if (Array.isArray(detail.queued_turns)) {
+          syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns, { skipRender: true });
         }
       }
       if (snap) lc.snapshot = snap;
@@ -14579,7 +14572,6 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     const shouldHoldForInFlight = Boolean(lc._sendingTurn);
     if (opts.urgent || opts.fromQueue) {
       state._pendingWireQueueByWs[wsId].unshift(wireEntry);
-      if (opts.urgent) lc._urgentInterrupting = true;
     } else {
       state._pendingWireQueueByWs[wsId].push(wireEntry);
     }
@@ -14648,6 +14640,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     nextLocalTurn = lastIdx;
     lastTurn.userText = txt;
     lastTurn.attachments = attachments;
+    lastTurn.appendedPrompts = [];
     lastTurn.thoughtText = '';
     lastTurn.assistantText = '';
     lastTurn.planEntries = [];
@@ -14670,6 +14663,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         turnIndex: nextLocalTurn,
         userText: txt,
         attachments,
+        appendedPrompts: [],
         thoughtText: '',
         assistantText: '',
         planEntries: [],
@@ -14883,9 +14877,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         _postingStarted: true,
       };
       state._pendingWireQueueByWs[wsId].unshift(fallbackWire);
-      if (opts.urgent) {
-        lc._urgentInterrupting = true;
-      } else if (!opts.fromQueue) {
+      if (!opts.fromQueue) {
         toast('当前工作区已有执行中的 ACP 任务，已自动加入排队队列');
       }
       syncConsoleQueuedTurnsFromServer(wsId, null);
@@ -18957,11 +18949,17 @@ document.addEventListener('click', async e => {
           void refreshConsoleQueuedTurnsAsync(wsId);
         }
       } else if (wsId && norm.queueId && typeof api.promoteWorkspaceQueuedTurn === 'function') {
+        if (!state._promotingQueueByWs) state._promotingQueueByWs = {};
         if (norm.status === 'DISPATCHING') {
           toast('该排队指令正在派发中，请稍候', true);
-        } else {
+        } else if (!state._promotingQueueByWs[wsId]) {
+          state._promotingQueueByWs[wsId] = { queueId: norm.queueId, mode: 'PIN_ONLY' };
+          renderConsolePromptQueueBar();
+          renderConsoleOutput();
           try {
-            const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, { interrupt_active: false });
+            const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, {
+              delivery_mode: 'PIN_ONLY',
+            });
             if (Array.isArray(res?.queued_turns)) {
               syncConsoleQueuedTurnsFromServer(wsId, res.queued_turns);
             } else {
@@ -18969,14 +18967,35 @@ document.addEventListener('click', async e => {
             }
             if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
               lc.selectedQueueIdx = 0;
+              if (res?.action === 'PROMOTED_AND_DISPATCHED') {
+                lc.wsStatus = 'ACTIVE';
+                lc.driverMode = 'ACP_AGENT';
+                void refreshConsoleRuntimeSnapshotAsync(wsId, {
+                  reloadHistory: false,
+                  reconnectSse: true,
+                });
+                scheduleConsoleDetailRefresh(wsId, 250);
+              }
               renderConsoleOutput();
             }
-            toast(res?.action === 'PROMOTED_AND_DISPATCHED' ? '已置顶并开始执行' : '已置顶该排队指令');
+            toastForConsoleWorkspace(
+              wsId,
+              lc,
+              res?.action === 'PROMOTED_AND_DISPATCHED' ? '已置顶并开始执行' : '已置顶该排队指令'
+            );
           } catch (err) {
             if (state.liveConsole === lc && lc.wsId === wsId) {
               void refreshConsoleQueuedTurnsAsync(wsId);
             }
-            toast(`置顶排队指令失败: ${err?.message || err}`, true);
+            toastForConsoleWorkspace(wsId, lc, `置顶排队指令失败: ${err?.message || err}`, true);
+          } finally {
+            if (state._promotingQueueByWs?.[wsId]?.queueId === norm.queueId) {
+              delete state._promotingQueueByWs[wsId];
+            }
+            if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
+              renderConsolePromptQueueBar();
+              renderConsoleOutput();
+            }
           }
         }
       }

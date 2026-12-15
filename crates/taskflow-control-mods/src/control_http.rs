@@ -7530,6 +7530,28 @@ async fn post_workspace_input(
     Json(cmd): Json<WorkspaceInputCommand>,
 ) -> Result<Json<WorkspaceInputAck>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let is_append_turn = matches!(cmd.payload, WorkspaceInputPayload::AppendTurn { .. });
+    if let WorkspaceInputPayload::AppendTurn {
+        ref prompt,
+        ref attachments,
+        ..
+    } = cmd.payload
+    {
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "AppendTurn requires a non-empty prompt or at least one attachment".into(),
+            )
+            .into());
+        }
+        if prompt.trim().len() > taskflow_proto::MAX_QUEUED_TURN_PROMPT_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "AppendTurn prompt exceeds {} bytes",
+                taskflow_proto::MAX_QUEUED_TURN_PROMPT_BYTES
+            ))
+            .into());
+        }
+        taskflow_proto::validate_turn_attachments(attachments)?;
+    }
     if let WorkspaceInputPayload::Interrupt { ref item_id } = cmd.payload {
         tracing::info!(
             workspace_id = %ws_id,
@@ -7575,7 +7597,11 @@ async fn post_workspace_input(
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(15))
+        .wait(if is_append_turn {
+            Duration::from_secs(22)
+        } else {
+            Duration::from_secs(15)
+        })
         .await
         .map_err(map_hub_err)?;
     let ack: WorkspaceInputAck = decode_reply(reply)?;
@@ -7694,6 +7720,7 @@ async fn delete_workspace_queued_turn(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _dispatch_guard = lease.acquire_workspace_dispatch_lock(&ws_id).await;
     let _ = lease.get_workspace(&ws_id).await?;
     let queued_turn = lease
         .delete_workspace_queued_turn(&ws_id, &queue_id)
@@ -7728,11 +7755,15 @@ async fn try_dispatch_next_queued_turn_rpc(s: &HttpState, ws_id: &str) -> bool {
     false
 }
 
-fn check_append_active_eligibility(
+fn norm_opt_str(val: &Option<String>) -> Option<&str> {
+    val.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn check_append_active_eligibility<'a>(
     ws: &taskflow_proto::Workspace,
-    active_item: &TaskItem,
+    active_item: Option<&'a TaskItem>,
     promoted: &taskflow_proto::WorkspaceQueuedTurn,
-) -> Result<(), String> {
+) -> Result<&'a TaskItem, String> {
     match ws.status {
         WorkspaceStatus::Active => {}
         WorkspaceStatus::AwaitingInput => {
@@ -7754,13 +7785,30 @@ fn check_append_active_eligibility(
             return Err("工作区当前不处于执行中，已置顶待本轮结束后优先执行".to_string());
         }
     }
+    if ws.pending_interaction.is_some() {
+        return Err(
+            "当前工作区存在待处理的交互或审批请求，暂无法轮中追加，已置顶待确认后优先执行"
+                .to_string(),
+        );
+    }
+    let Some(active_item) = active_item else {
+        return Err("当前工作区暂无可追加的活跃执行任务，已置顶待优先执行".to_string());
+    };
+    if active_item.status != taskflow_proto::TaskItemStatus::Running {
+        return Err(
+            "当前活跃任务并非运行中状态，暂无法轮中追加，已置顶待本轮结束后优先执行".to_string(),
+        );
+    }
     if ws.assigned_node_id.is_none() {
         return Err("工作区尚未绑定执行节点，已置顶待节点就绪后优先执行".to_string());
     }
     if let Some(target_nid) = promoted.target_node_id.as_deref()
         && ws.assigned_node_id.as_deref() != Some(target_nid)
     {
-        return Err("目标执行节点与当前托管节点不一致，已置顶待调度切换后优先执行".to_string());
+        return Err(
+            "目标执行节点与当前托管节点不一致，无法追加到当前节点会话，已置顶待节点匹配或人工调整后处理"
+                .to_string(),
+        );
     }
     if active_item.driver_mode != ExecutionDriverMode::AcpAgent {
         return Err(
@@ -7776,6 +7824,12 @@ fn check_append_active_eligibility(
     if active_cfg.session_mode != SessionMode::MultiTurn {
         return Err(
             "当前处于单轮非对话任务执行中，不支持轮中追加，已置顶待本轮结束后优先执行".to_string(),
+        );
+    }
+    if active_cfg.turn_id.is_some() {
+        return Err(
+            "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
+                .to_string(),
         );
     }
     let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
@@ -7795,27 +7849,142 @@ fn check_append_active_eligibility(
             "排队指令绑定的智能体与当前运行会话不一致，已置顶待本轮结束后优先执行".to_string(),
         );
     }
-    Ok(())
+    if promoted.permission_mode != active_cfg.permission_mode {
+        return Err(
+            "排队指令的权限审批模式与当前运行会话不一致，为保障审批边界已置顶待本轮结束后优先执行"
+                .to_string(),
+        );
+    }
+    let ws_def_model = norm_opt_str(&ws.default_acp_model);
+    let active_cfg_model = norm_opt_str(&active_cfg.model);
+    let active_model = active_cfg_model.or(ws_def_model);
+    let promoted_model = norm_opt_str(&promoted.model);
+    let model_mismatch = match (promoted_model, active_cfg_model) {
+        (Some(pm), _) => active_model != Some(pm),
+        (None, Some(am)) => ws_def_model != Some(am),
+        (None, None) => false,
+    };
+    if model_mismatch {
+        return Err(
+            "排队指令指定的模型与当前运行会话不一致，无法轮中追加，已置顶待本轮结束后优先执行"
+                .to_string(),
+        );
+    }
+    let ws_def_thought = norm_opt_str(&ws.default_acp_thought_level);
+    let active_cfg_thought = norm_opt_str(&active_cfg.thought_level);
+    let active_thought = active_cfg_thought.or(ws_def_thought);
+    let promoted_thought = norm_opt_str(&promoted.thought_level);
+    let thought_mismatch = match (promoted_thought, active_cfg_thought) {
+        (Some(pt), _) => active_thought != Some(pt),
+        (None, Some(at)) => ws_def_thought != Some(at),
+        (None, None) => false,
+    };
+    if thought_mismatch {
+        return Err(
+            "排队指令指定的思考等级与当前运行会话不一致，无法轮中追加，已置顶待本轮结束后优先执行"
+                .to_string(),
+        );
+    }
+    Ok(active_item)
+}
+
+fn is_definitive_append_pre_execution_rejection(err: &TaskFlowError) -> bool {
+    match err {
+        TaskFlowError::Conflict(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !lower.contains("timeout") && !lower.contains("timed out")
+        }
+        TaskFlowError::EpochFenced(_)
+        | TaskFlowError::NodeBusy(_)
+        | TaskFlowError::NodeNotSchedulable(_) => true,
+        TaskFlowError::InvalidRequest(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            msg.contains("422")
+                || lower.contains("unknown variant")
+                || msg.contains("AppendTurn requires")
+        }
+        _ => false,
+    }
 }
 
 fn map_append_turn_error_reason(err_msg: &str) -> String {
     let lower = err_msg.to_ascii_lowercase();
     if lower.contains("awaiting user interaction") || lower.contains("permission approval") {
         "当前会话正在等待审批或交互输入，无法轮中追加，已置顶待确认后优先执行".to_string()
+    } else if lower.contains("automated subsession") {
+        "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
+            .to_string()
     } else if lower.contains("paused") || lower.contains("quiescing") {
         "工作区处于暂停或停机整理中，无法轮中追加，已置顶待恢复后优先执行".to_string()
-    } else if lower.contains("does not support mid-turn append") {
+    } else if lower.contains("does not support mid-turn append")
+        || lower.contains("method not found")
+        || lower.contains("-32601")
+    {
         "当前 ACP 智能体不支持轮中追加，已置顶待本轮结束后优先执行".to_string()
-    } else if lower.contains("initializing") || lower.contains("finalizing") {
+    } else if lower.contains("initializing")
+        || lower.contains("finalizing")
+        || lower.contains("finalized")
+    {
         "当前会话仍在启动或收尾中，暂无法追加，已置顶待就绪后优先执行".to_string()
-    } else if lower.contains("multiturn") || lower.contains("does not match requested session") {
+    } else if lower.contains("multiturn")
+        || lower.contains("does not match requested session")
+        || lower.contains("not the active acp item")
+    {
         "当前会话形态或活跃会话不匹配，无法轮中追加，已置顶待本轮结束后优先执行".to_string()
-    } else if lower.contains("stopping") || lower.contains("cancelled") {
+    } else if lower.contains("migrating") {
+        "工作区正在迁移中，已置顶待迁移完成后优先执行".to_string()
+    } else if lower.contains("upgrading") {
+        "托管节点正在升级中，已置顶待升级完成后优先执行".to_string()
+    } else if lower.contains("tunnel") && lower.contains("offline") {
+        "托管节点反向隧道离线，暂无法轮中追加，已置顶待重连后优先执行".to_string()
+    } else if lower.contains("stopping")
+        || lower.contains("cancelled")
+        || lower.contains("unhealthy")
+        || lower.contains("closed before")
+        || lower.contains("ended before")
+        || lower.contains("no active acp turn")
+    {
         "当前轮正在结束，已置顶待下一轮优先执行".to_string()
-    } else if lower.contains("timed out") {
+    } else if lower.contains("timed out") || lower.contains("timeout") {
         "等待会话接收追加指令超时，已置顶待本轮结束后优先执行".to_string()
     } else {
         "当前无法轮中追加，已置顶待本轮结束后优先执行".to_string()
+    }
+}
+
+async fn release_queued_turn_with_retry(
+    lease: &taskflow_storage::TaskFlowRepo,
+    ws_id: &str,
+    queue_id: &str,
+) -> taskflow_proto::TaskFlowResult<()> {
+    match lease.release_workspace_queued_turn(queue_id, None).await {
+        Ok(released) => {
+            if !released {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    queue_id = %queue_id,
+                    "release_workspace_queued_turn affected 0 rows while releasing DISPATCHING turn"
+                );
+            }
+            Ok(())
+        }
+        Err(first_err) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                queue_id = %queue_id,
+                error = %first_err,
+                "release_workspace_queued_turn failed; retrying once"
+            );
+            let released = lease.release_workspace_queued_turn(queue_id, None).await?;
+            if !released {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    queue_id = %queue_id,
+                    "release_workspace_queued_turn retry affected 0 rows"
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -7869,16 +8038,14 @@ async fn promote_workspace_queued_turn(
             MessageOptions::default(),
             PublishPolicy::DropNewest,
         );
-    } else if delivery_mode == PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive
-        && let Some(active) = active_item
-    {
-        match check_append_active_eligibility(&ws, &active, &promoted) {
+    } else if delivery_mode == PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive {
+        match check_append_active_eligibility(&ws, active_item.as_ref(), &promoted) {
             Err(reason) => {
                 let _ = dispatch_guard.take();
                 action = "PROMOTED_FALLBACK_QUEUED".to_string();
                 fallback_reason = Some(reason);
             }
-            Ok(()) => {
+            Ok(active) => {
                 let claimed = lease
                     .claim_workspace_queued_turn_by_id(&ws_id, &queue_id)
                     .await?;
@@ -7888,6 +8055,14 @@ async fn promote_workspace_queued_turn(
                     fallback_reason =
                         Some("当前已有排队指令正在派发中，已置顶待随后优先执行".to_string());
                     let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
+                    tracing::info!(
+                        workspace_id = %ws_id,
+                        queue_id = %queue_id,
+                        ?delivery_mode,
+                        action = %action,
+                        fallback_reason = ?fallback_reason,
+                        "promoted queued turn fallback before claim"
+                    );
                     return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
                         workspace_id: ws_id,
                         queue_id,
@@ -7905,7 +8080,7 @@ async fn promote_workspace_queued_turn(
                         item_id: Some(active.item_id.clone()),
                         prompt: claimed.prompt.clone(),
                         attachments: claimed.attachments.clone(),
-                        turn_id: None,
+                        turn_id: Some(claimed.queue_id.clone()),
                     },
                 };
                 let rpc_res = match s.external.request::<_, Value>(
@@ -7917,7 +8092,7 @@ async fn promote_workspace_queued_turn(
                     },
                     MessageOptions::default(),
                 ) {
-                    Ok(h) => match h.wait(Duration::from_secs(15)).await {
+                    Ok(h) => match h.wait(Duration::from_secs(22)).await {
                         Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
                         Err(e) => Err(map_hub_err(e)),
                     },
@@ -7925,39 +8100,83 @@ async fn promote_workspace_queued_turn(
                 };
                 match rpc_res {
                     Ok(ack) if ack.accepted => {
-                        let _ = lease.complete_workspace_queued_turn(&queue_id).await?;
+                        if !lease.complete_workspace_queued_turn(&queue_id).await? {
+                            tracing::error!(
+                                workspace_id = %ws_id,
+                                queue_id = %queue_id,
+                                "complete_workspace_queued_turn affected 0 rows after accepted AppendTurn; deleting row to prevent duplicate execution"
+                            );
+                            let _ = lease.delete_workspace_queued_turn(&ws_id, &queue_id).await;
+                        }
                         action = "PROMOTED_AND_APPENDED".to_string();
                     }
                     Ok(_) => {
-                        let _ = lease.release_workspace_queued_turn(&queue_id, None).await;
+                        release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await?;
                         action = "PROMOTED_FALLBACK_QUEUED".to_string();
                         fallback_reason =
                             Some("当前无法轮中追加，已置顶待本轮结束后优先执行".to_string());
                     }
                     Err(err) => {
-                        let _ = lease.release_workspace_queued_turn(&queue_id, None).await;
-                        let reason = map_append_turn_error_reason(&err.to_string());
-                        let post_ws = lease.get_workspace(&ws_id).await?;
-                        let post_active = if post_ws.status != WorkspaceStatus::Paused {
-                            lease
-                                .list_workspace_items(&ws_id)
-                                .await?
-                                .into_iter()
-                                .any(|it| it.is_blocking_serial_dispatch())
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            queue_id = %queue_id,
+                            error = %err_str,
+                            "AppendTurn RPC returned error during queued turn promote"
+                        );
+                        if is_definitive_append_pre_execution_rejection(&err) {
+                            release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await?;
+                            let reason = map_append_turn_error_reason(&err_str);
+                            let post_ws = lease.get_workspace(&ws_id).await?;
+                            let post_active = if post_ws.status != WorkspaceStatus::Paused {
+                                lease
+                                    .list_workspace_items(&ws_id)
+                                    .await?
+                                    .into_iter()
+                                    .any(|it| it.is_blocking_serial_dispatch())
+                            } else {
+                                false
+                            };
+                            if !post_active
+                                && matches!(
+                                    post_ws.status,
+                                    WorkspaceStatus::Idle | WorkspaceStatus::Active
+                                )
+                                && try_dispatch_next_queued_turn_rpc(&s, &ws_id).await
+                            {
+                                action = "PROMOTED_AND_DISPATCHED".to_string();
+                            } else {
+                                action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                                fallback_reason = Some(reason);
+                            }
                         } else {
-                            false
-                        };
-                        if !post_active
-                            && matches!(
-                                post_ws.status,
-                                WorkspaceStatus::Idle | WorkspaceStatus::Active
-                            )
-                            && try_dispatch_next_queued_turn_rpc(&s, &ws_id).await
-                        {
-                            action = "PROMOTED_AND_DISPATCHED".to_string();
-                        } else {
+                            const AMBIGUOUS_ERR_MSG: &str = "追加指令投递结果未确认（通信超时或链路中断），为防重复执行已标记为派发失败，请核查当前会话后再决定重试或撤销";
+                            match lease
+                                .fail_workspace_queued_turn(&queue_id, AMBIGUOUS_ERR_MSG)
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    tracing::error!(
+                                        workspace_id = %ws_id,
+                                        queue_id = %queue_id,
+                                        "fail_workspace_queued_turn affected 0 rows after ambiguous AppendTurn error"
+                                    );
+                                }
+                                Err(first_fail_err) => {
+                                    tracing::warn!(
+                                        workspace_id = %ws_id,
+                                        queue_id = %queue_id,
+                                        error = %first_fail_err,
+                                        "fail_workspace_queued_turn failed after ambiguous AppendTurn error; retrying once"
+                                    );
+                                    let _ = lease
+                                        .fail_workspace_queued_turn(&queue_id, AMBIGUOUS_ERR_MSG)
+                                        .await;
+                                }
+                            }
                             action = "PROMOTED_FALLBACK_QUEUED".to_string();
-                            fallback_reason = Some(reason);
+                            fallback_reason = Some(AMBIGUOUS_ERR_MSG.to_string());
                         }
                     }
                 }
@@ -7996,6 +8215,33 @@ async fn promote_workspace_queued_turn(
 
     drop(dispatch_guard);
     let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
+    if action == "PROMOTED_AND_DISPATCHED"
+        && let Some(still_present) = queued_turns.iter().find(|q| q.queue_id == queue_id)
+    {
+        if still_present.status == taskflow_proto::WorkspaceQueuedTurnStatus::Failed {
+            action = "PROMOTED_FALLBACK_QUEUED".to_string();
+            fallback_reason = still_present
+                .last_error
+                .clone()
+                .or(fallback_reason)
+                .or_else(|| Some("该排队指令派发失败，请检查错误信息后重试或撤销".to_string()));
+        } else if delivery_mode == PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive {
+            action = "PROMOTED_FALLBACK_QUEUED".to_string();
+            fallback_reason = fallback_reason
+                .or_else(|| Some("当前已改由其他任务优先执行，该指令已保留在队首等待".to_string()));
+        } else {
+            action = "PROMOTED".to_string();
+        }
+    }
+    tracing::info!(
+        workspace_id = %ws_id,
+        queue_id = %queue_id,
+        ?delivery_mode,
+        action = %action,
+        fallback_reason = ?fallback_reason,
+        remaining_queue_len = queued_turns.len(),
+        "completed queued turn promote request"
+    );
     Ok(Json(PromoteWorkspaceQueuedTurnResponse {
         workspace_id: ws_id,
         queue_id,
@@ -9197,7 +9443,9 @@ async fn finish_workspace_turn_preflight(
         ))
         .into());
     }
-    if !req.urgent && lease.has_workspace_queued_turns(ws_id, false, true).await? {
+    if lease.has_dispatching_workspace_queued_turn(ws_id).await?
+        || (!req.urgent && lease.has_workspace_queued_turns(ws_id, false, true).await?)
+    {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {ws_id} has queued turns waiting in FIFO order"
         ))
@@ -9776,10 +10024,11 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .await?
                 .into_iter()
                 .any(|it| it.is_blocking_serial_dispatch());
-        let has_existing_queue = !req.urgent
-            && lease
-                .has_workspace_queued_turns(&ws_id, false, true)
-                .await?;
+        let has_existing_queue = lease.has_dispatching_workspace_queued_turn(&ws_id).await?
+            || (!req.urgent
+                && lease
+                    .has_workspace_queued_turns(&ws_id, false, true)
+                    .await?);
         if has_active_item || has_existing_queue {
             validate_acp_profile_for_queue_or_turn(
                 &lease,

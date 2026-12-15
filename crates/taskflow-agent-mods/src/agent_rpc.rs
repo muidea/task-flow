@@ -1036,16 +1036,21 @@ async fn post_input(
         WorkspaceInputPayload::CloseSession { .. }
             | WorkspaceInputPayload::CompleteSessionTurn { .. }
     );
+    let is_append_turn = matches!(cmd.payload, WorkspaceInputPayload::AppendTurn { .. });
     let is_send_turn = matches!(cmd.payload, WorkspaceInputPayload::SendTurn { .. });
-    // `AppendTurn` shares the per-workspace lane with a 15s timeout (matching `Interrupt` and the
-    // 12s supervisor ack window) so active turns can acknowledge mid-turn appends cleanly.
+    // Isolate `AppendTurn` onto its own per-workspace lane so a mid-turn append waiting for
+    // steering/ack never head-of-line blocks `Interrupt`, `AnswerInteraction`, or lifecycle actions.
     let lane_key = if is_lifecycle_close {
         format!("input-lifecycle:{ws_id}")
+    } else if is_append_turn {
+        format!("input-append:{ws_id}")
     } else {
         ws_id.clone()
     };
     let wait_timeout = if is_lifecycle_close || is_send_turn {
         Duration::from_secs(30)
+    } else if is_append_turn {
+        Duration::from_secs(14)
     } else {
         Duration::from_secs(15)
     };

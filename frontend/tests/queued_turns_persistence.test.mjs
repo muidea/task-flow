@@ -24,6 +24,10 @@ function loadAppSource() {
   drainQueuedAcpPromptIfReady,
   ingestSessionUpdate,
   renderAcpTurnCard,
+  computeAcpTurnRenderSig,
+  recallActiveAcpTurn,
+  scheduleSubSessionDetailRefresh,
+  getConsoleInputHistoryList,
   syncConsoleQueuedTurnsFromServer,
   refreshConsoleQueuedTurnsAsync,
   normalizeQueuedPromptItem,
@@ -355,6 +359,10 @@ function createQueuedTurnsHarness(opts = {}) {
       };
     },
     postWorkspaceInput: async (wsId, payload) => {
+      apiCalls.push({ op: 'input', wsId, payload });
+      return { accepted: true, deduplicated: false, epoch: 1, created_item_ids: [] };
+    },
+    sendWorkspaceInput: async (wsId, payload) => {
       apiCalls.push({ op: 'input', wsId, payload });
       return { accepted: true, deduplicated: false, epoch: 1, created_item_ids: [] };
     },
@@ -965,4 +973,272 @@ test('Mid-turn append keeps button labels, sends APPEND_ACTIVE without INTERRUPT
   assert.ok(cardHtml.includes('data-action="wc-open-turn-att"'));
   assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(cardHtml), 'rendered turn card must remain strictly CSP-safe');
   assert.equal(h.apiCalls.filter(c => c.op === 'input').length, 0, 'append flow must never call INTERRUPT input');
+});
+
+test('Mid-turn append hardening: single-flight lock, ws-switch toast isolation, recall/slot-reuse cleanup, seq=0 dedup & sub-* queue sync', async () => {
+  let resolveSlowPromote = null;
+  let promoteCalls = [];
+  let runtimeCalls = [];
+  let h;
+  h = createQueuedTurnsHarness({
+    initialQueueA: [
+      {
+        queue_id: 'QTN-H1',
+        workspace_id: 'WS-A',
+        session_key: 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: '单飞锁测试项',
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      },
+      {
+        queue_id: 'QTN-H2',
+        workspace_id: 'WS-A',
+        session_key: 'sub-1',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: '子会话排队项',
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      },
+    ],
+    onPromote: async (wsId, queueId, payload) => {
+      promoteCalls.push({ wsId, queueId, payload });
+      if (queueId === 'QTN-H1') {
+        return await new Promise(res => {
+          resolveSlowPromote = res;
+        });
+      }
+      const wsRec = h.store[wsId];
+      const idx = wsRec.queued_turns.findIndex(q => q.queue_id === queueId);
+      const [moved] = wsRec.queued_turns.splice(idx, 1);
+      moved.urgent = true;
+      wsRec.queued_turns.unshift(moved);
+      const action = payload?.delivery_mode === 'PIN_ONLY' ? 'PROMOTED_AND_DISPATCHED' : 'PROMOTED';
+      if (action === 'PROMOTED_AND_DISPATCHED') {
+        wsRec.ws.status = 'ACTIVE';
+      }
+      return {
+        workspace_id: wsId,
+        queue_id: queueId,
+        action,
+        queued_turns: [...wsRec.queued_turns],
+      };
+    },
+  });
+
+  // Track getWorkspaceRuntime calls
+  const origGetRuntime = h.qt.state ? null : null;
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  // 1. Single-flight lock on rapid double-click keeps exact T0 labels and prevents duplicate API calls
+  const slowClickPromise = h.clickAction('wc-send-queued-now', { idx: '0', queueId: 'QTN-H1' });
+  await new Promise(r => setImmediate(r));
+  assert.ok(h.qt.state._promotingQueueByWs['WS-A'], '_promotingQueueByWs must be set while RPC is in flight');
+  const lockedBarHtml = h.domById.get('wc-prompt-queue-bar').innerHTML;
+  assert.ok(lockedBarHtml.includes('立即提交') && !lockedBarHtml.includes('中断并提交中...'));
+  assert.ok(lockedBarHtml.includes('data-action="wc-send-queued-now"'), 'row promote button stays present');
+  assert.ok(lockedBarHtml.includes('disabled'), 'in-flight promote disables queue buttons');
+
+  // Second click on same or another item in WS-A is ignored while in-flight
+  await h.clickAction('wc-send-queued-now', { idx: '0', queueId: 'QTN-H1' });
+  await h.clickAction('wc-promote-queue', { idx: '0', queueId: 'QTN-H1' });
+  assert.equal(promoteCalls.length, 1, 'duplicate clicks must NOT issue second promote RPC');
+
+  // Switch to WS-B before WS-A promote settles -> background success toast must NOT bleed onto WS-B!
+  await h.qt.openLiveConsole('WS-B', { sessionKey: 'main', channel: 'acp' });
+  h.toasts.length = 0;
+  h.store['WS-A'].queued_turns.shift();
+  resolveSlowPromote({
+    workspace_id: 'WS-A',
+    queue_id: 'QTN-H1',
+    action: 'PROMOTED_AND_APPENDED',
+    queued_turns: [...h.store['WS-A'].queued_turns],
+  });
+  await slowClickPromise;
+  assert.equal(h.qt.state._promotingQueueByWs['WS-A'], undefined, 'in-flight lock must clear in finally');
+  assert.equal(
+    h.toasts.filter(t => !t.isError && t.msg.includes('已追加到当前执行轮')).length,
+    0,
+    'background WS-A promote success must NOT leak toast onto WS-B view'
+  );
+
+  // 2. wc-promote-queue sends explicit { delivery_mode: 'PIN_ONLY' } & syncs on PROMOTED_AND_DISPATCHED
+  h.store['WS-A'].queued_turns = [
+    {
+      queue_id: 'QTN-PIN-1',
+      workspace_id: 'WS-A',
+      session_key: 'main',
+      agent_profile: 'agy',
+      permission_mode: 'AUTO_IN_WORKSPACE',
+      prompt: '显式置顶派发',
+      attachments: [],
+      urgent: false,
+      status: 'QUEUED',
+    },
+  ];
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+  h.store['WS-A'].ws.status = 'IDLE';
+  await h.clickAction('wc-promote-queue', { idx: '0', queueId: 'QTN-PIN-1' });
+  const pinCall = promoteCalls.find(c => c.queueId === 'QTN-PIN-1');
+  assert.equal(pinCall?.payload?.delivery_mode, 'PIN_ONLY');
+  assert.equal(pinCall?.payload?.interrupt_active, undefined);
+  assert.equal(h.qt.state.liveConsole.wsStatus, 'ACTIVE');
+  assert.equal(h.qt.state.liveConsole.driverMode, 'ACP_AGENT');
+
+  // 3. Local-only !isBusy + 409 fallback never locks _urgentInterrupting
+  h.store['WS-A'].ws.status = 'ACTIVE';
+  h.store['WS-A'].items = [{ item_id: 'ITM-A1', status: 'RUNNING', driver_mode: 'ACP_AGENT', driver_config: { session_key: 'main', agent_profile: 'agy' } }];
+  h.qt.state.liveConsole.queuedPrompts = [{ text: '本地空闲竞争', sessionKey: 'main' }];
+  await h.clickAction('wc-send-queued-now', { idx: '0' });
+  assert.equal(h.qt.state.liveConsole._urgentInterrupting, false);
+
+  // 4. seq === 0 same-second distinct text & attachment-only dedup + append_id + render sig + input history
+  const lc = h.qt.state.liveConsole;
+  lc.activeItemId = 'ITM-A1';
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 0,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:00Z',
+      payload: { prompt: '主提示' },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  // Same-second appended text #1 (seq=0)
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 0,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:00Z',
+      payload: { prompt: '同秒追加正文A', appended: true, append_id: 'AID-1' },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  // Duplicate replay by append_id (even with different seq) is deduped
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 99,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:00Z',
+      payload: { prompt: '同秒追加正文A', appended: true, append_id: 'AID-1' },
+    },
+    { fromHistory: true, expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  // Same-second attachment-only #2 and #3 (different rel_path, seq=0, empty prompt) must both survive
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 0,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:00Z',
+      payload: {
+        prompt: '',
+        appended: true,
+        attachments: [{ rel_path: 'chat-attachments/t5/img1.png', filename: 'img1.png', mime_type: 'image/png', size_bytes: 10 }],
+      },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 0,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:00Z',
+      payload: {
+        prompt: '',
+        appended: true,
+        attachments: [{ rel_path: 'chat-attachments/t5/img2.png', filename: 'img2.png', mime_type: 'image/png', size_bytes: 20 }],
+      },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+
+  const turn5 = lc.turnsBySession.main.turns[5];
+  assert.equal(turn5.appendedPrompts.length, 3, 'seq=0 same-second text & attachment-only appends must not collide');
+  turn5.completed = true;
+  const sigBefore = h.qt.computeAcpTurnRenderSig(turn5, lc, h.store['WS-A'].ws, new Map());
+  turn5.appendedPrompts[0].text = '同秒追加正文B';
+  const sigAfter = h.qt.computeAcpTurnRenderSig(turn5, lc, h.store['WS-A'].ws, new Map());
+  assert.notEqual(sigBefore, sigAfter, 'render sig must detect same-length appended text edits');
+  turn5.completed = false;
+
+  const seededHist = h.qt.getConsoleInputHistoryList('WS-A');
+  assert.ok(seededHist.includes('主提示'));
+  assert.ok(seededHist.includes('同秒追加正文B'));
+
+  // 5. Recall restores base + appended text/attachments, blocks late SSE resurrection, and slot reuse clears old appendedPrompts
+  await h.qt.recallActiveAcpTurn(5);
+  const composerVal = h.domById.get('wc-composer-input').value;
+  assert.ok(composerVal.includes('主提示') && composerVal.includes('同秒追加正文B'), `expected restored appended prompt in composer, got: ${composerVal}`);
+
+  // Late SSE appended prompt arriving while turn 5 is recalled must NOT flip completed=false or turnStreaming=true
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 105,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:02Z',
+      payload: { prompt: '迟到追加包', appended: true, append_id: 'AID-LATE' },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  assert.equal(turn5.completed, true);
+  assert.equal(lc.turnStreaming, false);
+
+  // Reused turn slot (same turn_index=5 with new item_id) must wipe old appendedPrompts
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 106,
+      turn_index: 5,
+      session_key: 'main',
+      item_id: 'ITM-A2-NEW',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T10:00:05Z',
+      payload: { prompt: '重开第5轮主指令' },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  assert.equal(turn5.userText, '重开第5轮主指令');
+  assert.equal((turn5.appendedPrompts || []).length, 0, 'reused turn slot must clear prior recalled appendedPrompts');
+
+  // 6. scheduleSubSessionDetailRefresh syncs detail.queued_turns
+  h.store['WS-A'].queued_turns = [
+    {
+      queue_id: 'QTN-SUB-NEW',
+      workspace_id: 'WS-A',
+      session_key: 'sub-1',
+      agent_profile: 'agy',
+      permission_mode: 'AUTO_IN_WORKSPACE',
+      prompt: '子会话实时刷新同步',
+      attachments: [],
+      urgent: false,
+      status: 'QUEUED',
+    },
+  ];
+  h.qt.scheduleSubSessionDetailRefresh('WS-A');
+  await new Promise(r => setTimeout(r, 420));
+  assert.ok(
+    (h.qt.state._serverQueuedTurnsByWs['WS-A'] || []).some(q => q.queueId === 'QTN-SUB-NEW'),
+    'sub-session detail refresh must sync queued_turns'
+  );
 });

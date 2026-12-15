@@ -372,11 +372,19 @@ async fn spawn_mock_acp_agent_tunnel(
                 prompt,
                 ..
             } => {
+                if prompt.contains("[SIM_APPEND_500]") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(
+                            json!({ "code": "ERR_INTERNAL", "message": "simulated agent 500 during append" }),
+                        ),
+                    );
+                }
                 if prompt.contains("[SIM_NO_APPEND]") {
                     return (
                         StatusCode::CONFLICT,
                         Json(
-                            json!({ "error": { "code": "CONFLICT", "message": "ACP agent does not support mid-turn append" } }),
+                            json!({ "code": "ERR_CONFLICT", "message": "conflict: ACP agent does not support mid-turn append" }),
                         ),
                     );
                 }
@@ -1876,6 +1884,475 @@ async fn queued_turns_e2e_append_active_delivery_and_graceful_fallback_without_i
         "expected approval wait reason: {await_reason}"
     );
     assert_eq!(rec1.interrupt_count(), 0);
+
+    guard1.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec1, guard1) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-app2").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Append Guards E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "mid-turn append guards".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: Some("model-alpha".into()),
+            default_acp_thought_level: Some("high".into()),
+            context_manifest: None,
+            governance_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Start active ACP turn (AUTO_IN_WORKSPACE, model-alpha, high)
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "base-turn".into(),
+            session_key: Some("main".into()),
+            permission_mode: Some(taskflow_proto::AcpPermissionMode::AutoInWorkspace),
+            model: Some("model-alpha".into()),
+            thought_level: Some("high".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_prompt_count(&rec1, 1).await;
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+
+    // 1. Mismatched permission_mode, model, thought_level, and ambiguous 500 turn
+    let cases = [
+        (
+            "perm-diff",
+            Some(taskflow_proto::AcpPermissionMode::ApproveAll),
+            Some("model-alpha"),
+            Some("high"),
+        ),
+        (
+            "model-diff",
+            Some(taskflow_proto::AcpPermissionMode::AutoInWorkspace),
+            Some("model-beta"),
+            Some("high"),
+        ),
+        (
+            "thought-diff",
+            Some(taskflow_proto::AcpPermissionMode::AutoInWorkspace),
+            Some("model-alpha"),
+            Some("low"),
+        ),
+        (
+            "[SIM_APPEND_500] ambiguous",
+            Some(taskflow_proto::AcpPermissionMode::AutoInWorkspace),
+            Some("model-alpha"),
+            Some("high"),
+        ),
+    ];
+    let mut qids = std::collections::HashMap::new();
+    for (p, perm, m, t) in cases {
+        let sub: SubmitWorkspaceTurnResponse = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: p.into(),
+                session_key: Some("main".into()),
+                permission_mode: perm,
+                model: m.map(str::to_string),
+                thought_level: t.map(str::to_string),
+                queue_if_busy: true,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        qids.insert(p, sub.queued_turn.unwrap().queue_id);
+    }
+
+    for (key, expected_fragment) in [
+        ("perm-diff", "权限审批模式"),
+        ("model-diff", "模型"),
+        ("thought-diff", "思考等级"),
+    ] {
+        let qid = &qids[key];
+        let resp: PromoteWorkspaceQueuedTurnResponse = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{qid}/promote",
+                ws.workspace_id
+            ))
+            .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp.action, "PROMOTED_FALLBACK_QUEUED");
+        assert!(
+            resp.fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(expected_fragment),
+            "unexpected reason for {key}: {:?}",
+            resp.fallback_reason
+        );
+    }
+    assert!(
+        rec1.append_prompts().is_empty(),
+        "eligibility mismatches must never reach Agent AppendTurn"
+    );
+
+    // Ambiguous 500 must mark row FAILED (NOT QUEUED) so it never double-executes
+    let q500 = &qids["[SIM_APPEND_500] ambiguous"];
+    let r500: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q500}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r500.action, "PROMOTED_FALLBACK_QUEUED");
+    let failed_500 = r500
+        .queued_turns
+        .iter()
+        .find(|q| q.queue_id == *q500)
+        .expect("500 row must stay visible as FAILED");
+    assert_eq!(failed_500.status, WorkspaceQueuedTurnStatus::Failed);
+    assert!(
+        failed_500
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("未确认"))
+    );
+
+    // Pause workspace -> APPEND_ACTIVE must fall back with explicit Paused reason
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("test pause fallback".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let q_perm = &qids["perm-diff"];
+    let r_paused: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_perm}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_paused.action, "PROMOTED_FALLBACK_QUEUED");
+    assert!(
+        r_paused
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("暂停"),
+        "expected Paused reason, got: {:?}",
+        r_paused.fallback_reason
+    );
+
+    // Resume and drive workspace to Blocked (item Failed) -> APPEND_ACTIVE must fall back with Blocked reason
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Resume,
+            expected_version: None,
+            reason: Some("resume then fail".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+    let detail_run: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_item = detail_run
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail_run.workspace.current_epoch,
+            instance_token: detail_run.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(run_item.task_id.clone()),
+            active_item_id: Some(run_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: Some("simulated turn failure".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: detail_run.workspace.runtime_seq + 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let q_blocked = &qids["model-diff"];
+    let r_blocked: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_blocked}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_blocked.action, "PROMOTED_FALLBACK_QUEUED");
+    assert!(
+        r_blocked
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("受阻"),
+        "expected Blocked reason, got: {:?}",
+        r_blocked.fallback_reason
+    );
+
+    // Automated trv_* reclaim turn on separate workspace rejects APPEND_ACTIVE without contacting Agent
+    let ws_trv: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "TRV Guard E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "trv guard".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trv_task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_trv.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "Reclaim task".into(),
+            goal_description: "reclaim".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _trv_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_trv.workspace_id, trv_task.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: None,
+            depends_on: Vec::new(),
+            name: "Reclaim ACP".into(),
+            exec_type: "ACP".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "permission_mode": "AUTO_IN_WORKSPACE",
+                "prompt": "automated reclaim",
+                "turn_id": "trv_e2e_1"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_trv.workspace_id
+        ))
+        .json(&json!({
+            "target_node_id": "node-app2",
+            "mode": "LIVE_CHECKPOINT",
+            "operator": "qa",
+            "reason": "bind for trv turn",
+            "force_takeover": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_item_running(&client, &ctrl_url, &ws_trv.workspace_id).await;
+    let trv_sub: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_trv.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "user-prompt-during-trv".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_trv = trv_sub.queued_turn.unwrap().queue_id;
+    let r_trv: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_trv}/promote",
+            ws_trv.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_trv.action, "PROMOTED_FALLBACK_QUEUED");
+    assert!(
+        r_trv
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("自动化子会话"),
+        "expected trv_ fallback reason, got: {:?}",
+        r_trv.fallback_reason
+    );
 
     guard1.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

@@ -1370,7 +1370,7 @@ impl SerialHandler for StateLedgerHandler {
 
                     let mut deferred_pref = None;
                     let has_urgent_queued = lease
-                        .has_workspace_queued_turns(&msg.workspace_id, true, false)
+                        .has_workspace_queued_turns(&msg.workspace_id, true, true)
                         .await
                         .unwrap_or(false);
                     if (item_done || item_session_idle) && !has_urgent_queued {
@@ -2117,7 +2117,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
             WorkspaceStatus::Active | WorkspaceStatus::Idle
         )
         && lease
-            .has_workspace_queued_turns(workspace_id, true, false)
+            .has_workspace_queued_turns(workspace_id, true, true)
             .await
             .unwrap_or(false)
     {
@@ -2136,6 +2136,15 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         if matches!(attempt, DispatchAttempt::Dispatched | DispatchAttempt::Busy) {
             return Ok(attempt);
         }
+    }
+    if !only_preferred
+        && preferred_item_id.is_none()
+        && lease
+            .has_dispatching_workspace_queued_turn(workspace_id)
+            .await
+            .unwrap_or(false)
+    {
+        return Ok(DispatchAttempt::Busy);
     }
     let next_candidate = if preferred_item_id.is_some() {
         lease
@@ -2157,7 +2166,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 WorkspaceStatus::Active | WorkspaceStatus::Idle
             )
             && lease
-                .has_workspace_queued_turns(workspace_id, false, false)
+                .has_workspace_queued_turns(workspace_id, false, true)
                 .await
                 .unwrap_or(false)
         {
@@ -2393,6 +2402,13 @@ async fn dispatch_next_queued_turn_unlocked(
             .claim_next_workspace_queued_turn(workspace_id, urgent_only)
             .await?
         else {
+            if lease
+                .has_dispatching_workspace_queued_turn(workspace_id)
+                .await
+                .unwrap_or(false)
+            {
+                return Ok(DispatchAttempt::Busy);
+            }
             return Ok(DispatchAttempt::IdleOrSkipped);
         };
 

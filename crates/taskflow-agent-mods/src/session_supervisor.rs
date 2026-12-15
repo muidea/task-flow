@@ -471,12 +471,15 @@ impl PersistentAcpSession {
 struct PendingAppendTurn {
     prompt: String,
     attachments: Vec<TurnAttachmentRef>,
+    append_id: Option<String>,
+    caller_deadline: tokio::time::Instant,
     reply_tx: oneshot::Sender<TaskFlowResult<()>>,
 }
 
 struct PendingConcurrentAppendAck {
     prompt: String,
     attachments: Vec<TurnAttachmentRef>,
+    append_id: Option<String>,
     ack_deadline: tokio::time::Instant,
     reply_tx: oneshot::Sender<TaskFlowResult<()>>,
 }
@@ -484,6 +487,7 @@ struct PendingConcurrentAppendAck {
 struct SteeringTaskOutcome {
     prompt: String,
     attachments: Vec<TurnAttachmentRef>,
+    append_id: Option<String>,
     reply_tx: oneshot::Sender<TaskFlowResult<()>>,
     result: TaskFlowResult<Value>,
 }
@@ -493,6 +497,7 @@ struct ActiveAcpTurn {
     acp_session_id: Option<String>,
     client: Option<Arc<AcpProcessClient>>,
     session_mode: SessionMode,
+    turn_id: Option<String>,
     stop_tx: Option<tokio::sync::mpsc::UnboundedSender<StopReason>>,
     append_tx: Option<tokio::sync::mpsc::UnboundedSender<PendingAppendTurn>>,
     finished_rx: Option<oneshot::Receiver<()>>,
@@ -4891,6 +4896,7 @@ async fn quiesce_workspace_inner_impl(
                 acp_session_id: turn.acp_session_id,
                 client: turn.client,
                 session_mode: turn.session_mode,
+                turn_id: turn.turn_id,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -5589,6 +5595,7 @@ async fn stop_active_item_keep_hosted(
                 acp_session_id: turn.acp_session_id,
                 client: turn.client,
                 session_mode: turn.session_mode,
+                turn_id: turn.turn_id,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -5974,7 +5981,7 @@ async fn handle_workspace_input(
             item_id,
             prompt,
             attachments,
-            turn_id: _,
+            turn_id,
         } => {
             handle_acp_append_turn(
                 &rt,
@@ -5984,6 +5991,7 @@ async fn handle_workspace_input(
                 item_id.as_deref(),
                 prompt,
                 attachments,
+                turn_id.as_deref(),
             )
             .await
         }
@@ -11020,6 +11028,7 @@ async fn launch_acp_turn(
             acp_session_id: None,
             client: None,
             session_mode,
+            turn_id: resolve_acp_item_config(&item).turn_id,
             stop_tx: Some(stop_tx),
             append_tx: None,
             finished_rx: Some(finished_rx),
@@ -12077,25 +12086,18 @@ async fn launch_acp_turn(
             let (append_tx, mut append_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PendingAppendTurn>();
             let mut append_rx_open = session_mode == SessionMode::MultiTurn;
-            if append_rx_open {
-                let mut g = rt.lock().await;
-                if g.epoch == epoch
-                    && let Some(ref mut active_turn) = g.active_acp_turn
-                    && active_turn.session_key == session_key
-                {
-                    active_turn.append_tx = Some(append_tx);
-                }
-            }
+            let mut mid_turn_append_mode = mid_turn_append_mode;
 
             let prompt_timeout_cfg = config
                 .acp_prompt_timeout_override
                 .unwrap_or_else(crate::acp_driver::AcpPromptTimeoutConfig::from_env);
             let mut in_flight_prompts: tokio::task::JoinSet<(u64, TaskFlowResult<String>)> =
                 tokio::task::JoinSet::new();
+            let mut prompt_task_seq_by_id: HashMap<tokio::task::Id, u64> = HashMap::new();
             let mut steering_tasks: tokio::task::JoinSet<SteeringTaskOutcome> =
                 tokio::task::JoinSet::new();
             let mut next_prompt_seq: u64 = 1;
-            {
+            let p1_enqueued = {
                 let pseq = next_prompt_seq;
                 next_prompt_seq += 1;
                 let prompt_client = client.clone();
@@ -12103,18 +12105,36 @@ async fn launch_acp_turn(
                 let idle_t = prompt_timeout_cfg.idle_timeout;
                 let max_t = prompt_timeout_cfg.max_total_timeout;
                 let grace_t = prompt_timeout_cfg.cancel_grace;
-                in_flight_prompts.spawn(async move {
+                let (p1_sent_tx, p1_sent_rx) = oneshot::channel::<()>();
+                let ab = in_flight_prompts.spawn(async move {
                     let res = prompt_client
-                        .session_prompt_blocks_with_timeouts(
+                        .session_prompt_blocks_with_timeouts_and_signal(
                             &prompt_sid,
                             prompt_blocks,
                             idle_t,
                             max_t,
                             grace_t,
+                            Some(p1_sent_tx),
                         )
                         .await;
                     (pseq, res)
                 });
+                prompt_task_seq_by_id.insert(ab.id(), pseq);
+                p1_sent_rx.await.is_ok()
+            };
+            if append_rx_open && p1_enqueued {
+                let mut g = rt.lock().await;
+                if g.epoch == epoch
+                    && let Some(ref mut active_turn) = g.active_acp_turn
+                    && active_turn.session_key == session_key
+                {
+                    active_turn.append_tx = Some(append_tx);
+                } else {
+                    append_rx_open = false;
+                }
+            } else {
+                append_rx_open = false;
+                append_rx.close();
             }
 
             let safepoint_period = Duration::from_secs(config.safepoint_interval_secs.max(2));
@@ -12136,7 +12156,7 @@ async fn launch_acp_turn(
             let mut cancel_deadline: Option<tokio::time::Instant> = None;
             let mut stop_rx_open = true;
             let mut pending_append_acks: HashMap<u64, PendingConcurrentAppendAck> = HashMap::new();
-            let mut latest_prompt_result: Option<(u64, TaskFlowResult<String>)> = None;
+            let mut final_prompt_result: Option<TaskFlowResult<String>> = None;
             let mut assistant_chunks = String::new();
             let mut text_ring = AssistantTextRing::default();
             let mut msg_redact = RedactorStreamState::default();
@@ -12182,6 +12202,13 @@ async fn launch_acp_turn(
                                     let _ = perm.reply_tx.send(None);
                                 }
                             }
+                            append_rx.close();
+                            while let Ok(rem) = append_rx.try_recv() {
+                                let _ = rem.reply_tx.send(Err(TaskFlowError::Conflict(
+                                    "ACP turn is stopping or cancelled".into(),
+                                )));
+                            }
+                            steering_tasks.abort_all();
                             fail_pending_append_acks(
                                 &mut pending_append_acks,
                                 "ACP turn cancelled before append could be acknowledged",
@@ -12194,9 +12221,20 @@ async fn launch_acp_turn(
                             append_rx_open = false;
                             continue;
                         };
+                        if pending.reply_tx.is_closed()
+                            || tokio::time::Instant::now() >= pending.caller_deadline
+                        {
+                            continue;
+                        }
                         if cancel_requested || stopped_reason.is_some() {
                             let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
                                 "ACP turn is stopping or cancelled".into(),
+                            )));
+                            continue;
+                        }
+                        if client.is_unhealthy() {
+                            let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                "ACP session is unhealthy or stopping".into(),
                             )));
                             continue;
                         }
@@ -12227,6 +12265,17 @@ async fn launch_acp_turn(
                             supports_embedded,
                         )
                         .await;
+                        if pending.reply_tx.is_closed()
+                            || tokio::time::Instant::now() >= pending.caller_deadline
+                        {
+                            continue;
+                        }
+                        if cancel_requested || stopped_reason.is_some() || client.is_unhealthy() {
+                            let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                "ACP session is unhealthy or stopping".into(),
+                            )));
+                            continue;
+                        }
                         match mid_turn_append_mode {
                             AcpMidTurnAppendMode::Unsupported => {
                                 let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
@@ -12234,22 +12283,34 @@ async fn launch_acp_turn(
                                 )));
                             }
                             AcpMidTurnAppendMode::SteeringExtension => {
+                                let steer_timeout = pending
+                                    .caller_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .min(Duration::from_secs(8));
+                                if steer_timeout.is_zero() {
+                                    let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                        "timed out waiting for ACP session to accept mid-turn append".into(),
+                                    )));
+                                    continue;
+                                }
                                 let steer_client = client.clone();
                                 let steer_sid = acp_session_id.clone();
                                 let app_prompt = pending.prompt;
                                 let app_atts = pending.attachments;
+                                let append_id = pending.append_id;
                                 let reply_tx = pending.reply_tx;
                                 steering_tasks.spawn(async move {
                                     let res = steer_client
                                         .session_steer_blocks(
                                             &steer_sid,
                                             app_blocks,
-                                            Duration::from_secs(10),
+                                            steer_timeout,
                                         )
                                         .await;
                                     SteeringTaskOutcome {
                                         prompt: app_prompt,
                                         attachments: app_atts,
+                                        append_id,
                                         reply_tx,
                                         result: res,
                                     }
@@ -12263,6 +12324,7 @@ async fn launch_acp_turn(
                                     PendingConcurrentAppendAck {
                                         prompt: pending.prompt,
                                         attachments: pending.attachments,
+                                        append_id: pending.append_id,
                                         ack_deadline: tokio::time::Instant::now()
                                             + Duration::from_millis(250),
                                         reply_tx: pending.reply_tx,
@@ -12273,7 +12335,7 @@ async fn launch_acp_turn(
                                 let idle_t = prompt_timeout_cfg.idle_timeout;
                                 let max_t = prompt_timeout_cfg.max_total_timeout;
                                 let grace_t = prompt_timeout_cfg.cancel_grace;
-                                in_flight_prompts.spawn(async move {
+                                let ab = in_flight_prompts.spawn(async move {
                                     let res = prompt_client
                                         .session_prompt_blocks_with_timeouts(
                                             &prompt_sid,
@@ -12285,6 +12347,7 @@ async fn launch_acp_turn(
                                         .await;
                                     (pseq, res)
                                 });
+                                prompt_task_seq_by_id.insert(ab.id(), pseq);
                             }
                         }
                     }
@@ -12295,32 +12358,44 @@ async fn launch_acp_turn(
                             std::future::pending::<()>().await;
                         }
                     }, if next_append_ack_deadline.is_some() => {
-                        let now = tokio::time::Instant::now();
-                        let mut due_keys: Vec<u64> = pending_append_acks
-                            .iter()
-                            .filter(|(_, a)| a.ack_deadline <= now)
-                            .map(|(k, _)| *k)
-                            .collect();
-                        due_keys.sort_unstable();
-                        for k in due_keys {
-                            if let Some(ack) = pending_append_acks.remove(&k) {
-                                emit_appended_user_prompt(
-                                    &rt,
-                                    &ring,
-                                    &mut jsonl_batcher,
-                                    &jsonl_path,
-                                    &ws_id,
-                                    &task.task_id,
-                                    &item.item_id,
-                                    &session_key,
-                                    turn_index,
-                                    &current_runtime_meta,
-                                    &mut raw_user_prompt,
-                                    &ack.prompt,
-                                    &ack.attachments,
-                                )
-                                .await;
-                                let _ = ack.reply_tx.send(Ok(()));
+                        if cancel_requested || stopped_reason.is_some() || client.is_unhealthy() {
+                            fail_pending_append_acks(
+                                &mut pending_append_acks,
+                                "ACP session is unhealthy or stopping",
+                            );
+                        } else {
+                            let now = tokio::time::Instant::now();
+                            let mut due_keys: Vec<u64> = pending_append_acks
+                                .iter()
+                                .filter(|(_, a)| a.ack_deadline <= now)
+                                .map(|(k, _)| *k)
+                                .collect();
+                            due_keys.sort_unstable();
+                            for k in due_keys {
+                                if let Some(ack) = pending_append_acks.remove(&k) {
+                                    emit_appended_user_prompt(
+                                        &rt,
+                                        &ring,
+                                        &mut jsonl_batcher,
+                                        &jsonl_path,
+                                        &ws_id,
+                                        &task.task_id,
+                                        &item.item_id,
+                                        &session_key,
+                                        turn_index,
+                                        &current_runtime_meta,
+                                        &mut raw_user_prompt,
+                                        &mut msg_redact,
+                                        &mut thought_redact,
+                                        &mut assistant_chunks,
+                                        &mut text_ring,
+                                        &ack.prompt,
+                                        &ack.attachments,
+                                        ack.append_id.as_deref(),
+                                    )
+                                    .await;
+                                    let _ = ack.reply_tx.send(Ok(()));
+                                }
                             }
                         }
                     }
@@ -12339,14 +12414,11 @@ async fn launch_acp_turn(
                         in_flight_prompts.abort_all();
                         steering_tasks.abort_all();
                         client.terminate().await;
-                        latest_prompt_result = Some((
-                            next_prompt_seq,
-                            if session_mode == SessionMode::MultiTurn {
-                                Ok("cancelled".to_string())
-                            } else {
-                                Err(TaskFlowError::Internal("ACP turn cancelled".into()))
-                            },
-                        ));
+                        final_prompt_result = Some(if session_mode == SessionMode::MultiTurn {
+                            Ok("cancelled".to_string())
+                        } else {
+                            Err(TaskFlowError::Internal("ACP turn cancelled".into()))
+                        });
                         break;
                     }
                     Some(mut ev) = event_rx.recv() => {
@@ -12440,25 +12512,28 @@ async fn launch_acp_turn(
                             g.next_item_runtime_seq(&item.item_id)
                         };
                         jsonl_batcher.flush().await;
-                        let _ = post_workspace_status_report(
-                            &http,
-                            &config,
-                            &ws_id,
-                            ReportWorkspaceStatusRequest {
-                                epoch,
-                                instance_token: instance_token.clone(),
-                                status: Some(WorkspaceStatus::AwaitingInput),
-                                active_task_id: Some(task.task_id.clone()),
-                                active_item_id: Some(item.item_id.clone()),
-                                item_status: Some(TaskItemStatus::AwaitingInput),
-                                item_progress_pct: None,
-                                pending_interaction: Some(interaction),
-                                clear_pending_interaction: false,
-                                last_error: None,
-                                disk_quota_exceeded: false,
-                                runtime_seq: perm_seq,
-                                pre_checkpoint: false,
-                            },
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            post_workspace_status_report(
+                                &http,
+                                &config,
+                                &ws_id,
+                                ReportWorkspaceStatusRequest {
+                                    epoch,
+                                    instance_token: instance_token.clone(),
+                                    status: Some(WorkspaceStatus::AwaitingInput),
+                                    active_task_id: Some(task.task_id.clone()),
+                                    active_item_id: Some(item.item_id.clone()),
+                                    item_status: Some(TaskItemStatus::AwaitingInput),
+                                    item_progress_pct: None,
+                                    pending_interaction: Some(interaction),
+                                    clear_pending_interaction: false,
+                                    last_error: None,
+                                    disk_quota_exceeded: false,
+                                    runtime_seq: perm_seq,
+                                    pre_checkpoint: false,
+                                },
+                            ),
                         )
                         .await;
                     }
@@ -12467,33 +12542,74 @@ async fn launch_acp_turn(
                             Ok(SteeringTaskOutcome {
                                 prompt: app_prompt,
                                 attachments: app_atts,
+                                append_id,
                                 reply_tx,
-                                result: Ok(_),
+                                result: Ok(val),
                             }) => {
-                                emit_appended_user_prompt(
-                                    &rt,
-                                    &ring,
-                                    &mut jsonl_batcher,
-                                    &jsonl_path,
-                                    &ws_id,
-                                    &task.task_id,
-                                    &item.item_id,
-                                    &session_key,
-                                    turn_index,
-                                    &current_runtime_meta,
-                                    &mut raw_user_prompt,
-                                    &app_prompt,
-                                    &app_atts,
-                                )
-                                .await;
-                                let _ = reply_tx.send(Ok(()));
+                                if cancel_requested
+                                    || stopped_reason.is_some()
+                                    || in_flight_prompts.is_empty()
+                                    || client.is_unhealthy()
+                                {
+                                    let _ = reply_tx.send(Err(TaskFlowError::Conflict(
+                                        "ACP turn ended or cancelled before steering could apply".into(),
+                                    )));
+                                } else if val.get("accepted").and_then(Value::as_bool) == Some(false)
+                                    || val.get("ok").and_then(Value::as_bool) == Some(false)
+                                {
+                                    let reason = val
+                                        .get("reason")
+                                        .or_else(|| val.get("message"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("ACP agent rejected steering request");
+                                    let _ = reply_tx.send(Err(TaskFlowError::Conflict(reason.to_string())));
+                                } else {
+                                    emit_appended_user_prompt(
+                                        &rt,
+                                        &ring,
+                                        &mut jsonl_batcher,
+                                        &jsonl_path,
+                                        &ws_id,
+                                        &task.task_id,
+                                        &item.item_id,
+                                        &session_key,
+                                        turn_index,
+                                        &current_runtime_meta,
+                                        &mut raw_user_prompt,
+                                        &mut msg_redact,
+                                        &mut thought_redact,
+                                        &mut assistant_chunks,
+                                        &mut text_ring,
+                                        &app_prompt,
+                                        &app_atts,
+                                        append_id.as_deref(),
+                                    )
+                                    .await;
+                                    let _ = reply_tx.send(Ok(()));
+                                }
                             }
                             Ok(SteeringTaskOutcome {
                                 reply_tx,
                                 result: Err(e),
                                 ..
                             }) => {
-                                let _ = reply_tx.send(Err(e));
+                                let raw_msg = e.to_string();
+                                let lower = raw_msg.to_ascii_lowercase();
+                                let conflict_msg = if lower.contains("-32601")
+                                    || lower.contains("method not found")
+                                {
+                                    mid_turn_append_mode = AcpMidTurnAppendMode::Unsupported;
+                                    let mut g = rt.lock().await;
+                                    if let Some(sess) = g.sessions.get_mut(&session_key) {
+                                        sess.mid_turn_append = AcpMidTurnAppendMode::Unsupported;
+                                    }
+                                    "ACP agent does not support mid-turn append".to_string()
+                                } else {
+                                    raw_msg
+                                };
+                                let _ = reply_tx.send(Err(TaskFlowError::Conflict(conflict_msg)));
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -12510,55 +12626,31 @@ async fn launch_acp_turn(
                     }
                     Some(join_res) = in_flight_prompts.join_next(), if !in_flight_prompts.is_empty() => {
                         let (finished_seq, res) = match join_res {
-                            Ok(pair) => pair,
-                            Err(e) => (
-                                next_prompt_seq,
-                                Err(TaskFlowError::Internal(format!(
-                                    "ACP prompt task panicked: {e}"
-                                ))),
-                            ),
+                            Ok(pair) => {
+                                prompt_task_seq_by_id.retain(|_, v| *v != pair.0);
+                                pair
+                            }
+                            Err(e) => {
+                                let seq = prompt_task_seq_by_id.remove(&e.id()).unwrap_or(0);
+                                (
+                                    seq,
+                                    Err(TaskFlowError::Internal(format!(
+                                        "ACP prompt task panicked: {e}"
+                                    ))),
+                                )
+                            }
                         };
                         if let Some(pending_ack) = pending_append_acks.remove(&finished_seq) {
                             match res {
                                 Ok(stop_reason) => {
-                                    emit_appended_user_prompt(
-                                        &rt,
-                                        &ring,
-                                        &mut jsonl_batcher,
-                                        &jsonl_path,
-                                        &ws_id,
-                                        &task.task_id,
-                                        &item.item_id,
-                                        &session_key,
-                                        turn_index,
-                                        &current_runtime_meta,
-                                        &mut raw_user_prompt,
-                                        &pending_ack.prompt,
-                                        &pending_ack.attachments,
-                                    )
-                                    .await;
-                                    let _ = pending_ack.reply_tx.send(Ok(()));
-                                    if latest_prompt_result
-                                        .as_ref()
-                                        .is_none_or(|(prev_seq, _)| finished_seq >= *prev_seq)
-                                    {
-                                        latest_prompt_result = Some((finished_seq, Ok(stop_reason)));
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = pending_ack.reply_tx.send(Err(e));
-                                }
-                            }
-                        } else {
-                            if res.is_ok() {
-                                let mut handoff_keys: Vec<u64> = pending_append_acks
-                                    .keys()
-                                    .copied()
-                                    .filter(|k| *k > finished_seq)
-                                    .collect();
-                                handoff_keys.sort_unstable();
-                                for k in handoff_keys {
-                                    if let Some(ack) = pending_append_acks.remove(&k) {
+                                    if cancel_requested || stopped_reason.is_some() || client.is_unhealthy() {
+                                        let _ = pending_ack.reply_tx.send(Err(TaskFlowError::Conflict(
+                                            "ACP session is unhealthy or stopping".into(),
+                                        )));
+                                        if cancel_requested && final_prompt_result.is_none() {
+                                            final_prompt_result = Some(Ok("cancelled".to_string()));
+                                        }
+                                    } else {
                                         emit_appended_user_prompt(
                                             &rt,
                                             &ring,
@@ -12571,22 +12663,58 @@ async fn launch_acp_turn(
                                             turn_index,
                                             &current_runtime_meta,
                                             &mut raw_user_prompt,
-                                            &ack.prompt,
-                                            &ack.attachments,
+                                            &mut msg_redact,
+                                            &mut thought_redact,
+                                            &mut assistant_chunks,
+                                            &mut text_ring,
+                                            &pending_ack.prompt,
+                                            &pending_ack.attachments,
+                                            pending_ack.append_id.as_deref(),
                                         )
                                         .await;
-                                        let _ = ack.reply_tx.send(Ok(()));
+                                        let _ = pending_ack.reply_tx.send(Ok(()));
+                                        if !(client.is_unhealthy()
+                                            && matches!(final_prompt_result, Some(Err(_))))
+                                        {
+                                            final_prompt_result = Some(Ok(stop_reason));
+                                        }
                                     }
                                 }
+                                Err(e) => {
+                                    let _ = pending_ack
+                                        .reply_tx
+                                        .send(Err(TaskFlowError::Conflict(e.to_string())));
+                                }
                             }
-                            if latest_prompt_result
-                                .as_ref()
-                                .is_none_or(|(prev_seq, _)| finished_seq >= *prev_seq)
-                            {
-                                latest_prompt_result = Some((finished_seq, res));
+                        } else {
+                            match res {
+                                Ok(stop_reason) => {
+                                    if !(client.is_unhealthy()
+                                        && matches!(final_prompt_result, Some(Err(_))))
+                                    {
+                                        if cancel_requested && stop_reason != "cancelled" {
+                                            if final_prompt_result.is_none() {
+                                                final_prompt_result =
+                                                    Some(Ok("cancelled".to_string()));
+                                            }
+                                        } else {
+                                            final_prompt_result = Some(Ok(stop_reason));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    final_prompt_result = Some(Err(e));
+                                }
                             }
                         }
-                        if in_flight_prompts.is_empty() && steering_tasks.is_empty() {
+                        if in_flight_prompts.is_empty() {
+                            {
+                                let mut g = rt.lock().await;
+                                if let Some(ref mut turn) = g.active_acp_turn {
+                                    turn.append_tx.take();
+                                }
+                            }
+                            steering_tasks.abort_all();
                             break;
                         }
                     }
@@ -12604,7 +12732,11 @@ async fn launch_acp_turn(
                         .await
                         {
                             jsonl_batcher.flush().await;
-                            let _ = post_workspace_status_report(&http, &config, &ws_id, report).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                post_workspace_status_report(&http, &config, &ws_id, report),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -12626,7 +12758,7 @@ async fn launch_acp_turn(
                 &mut pending_append_acks,
                 "ACP turn finalized before append could be acknowledged",
             );
-            let prompt_result = latest_prompt_result.map(|(_, r)| r);
+            let prompt_result = final_prompt_result;
 
             client.set_turn_bridge(None).await;
             while let Ok(mut ev) = event_rx.try_recv() {
@@ -14060,14 +14192,37 @@ async fn emit_appended_user_prompt(
     turn_index: u32,
     runtime_meta: &AcpSessionRuntimeMeta,
     raw_user_prompt: &mut String,
+    msg_redact: &mut RedactorStreamState,
+    thought_redact: &mut RedactorStreamState,
+    assistant_chunks: &mut String,
+    text_ring: &mut AssistantTextRing,
     app_prompt: &str,
     app_attachments: &[TurnAttachmentRef],
+    append_id: Option<&str>,
 ) {
-    jsonl_batcher.flush().await;
+    flush_acp_text_redaction(
+        ring,
+        jsonl_batcher,
+        ws_id,
+        task_id,
+        item_id,
+        session_key,
+        turn_index,
+        msg_redact,
+        thought_redact,
+        assistant_chunks,
+        text_ring,
+    )
+    .await;
     let mut user_payload = json!({
         "prompt": app_prompt,
         "appended": true,
     });
+    if let Some(aid) = append_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = user_payload.as_object_mut()
+    {
+        obj.insert("append_id".to_string(), json!(aid));
+    }
     if !app_attachments.is_empty()
         && let Some(obj) = user_payload.as_object_mut()
     {
@@ -14077,7 +14232,8 @@ async fn emit_appended_user_prompt(
         );
     }
     attach_runtime_meta_fields(&mut user_payload, runtime_meta);
-    let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let now_utc = Utc::now();
+    let now_str = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut user_rec = SessionUpdateRecord {
         seq: 0,
         workspace_id: ws_id.to_string(),
@@ -14103,9 +14259,20 @@ async fn emit_appended_user_prompt(
         raw_user_prompt.push_str(app_prompt);
     }
     let mut g = rt.lock().await;
-    g.last_activity_at = now_str;
+    g.last_activity_at = now_str.clone();
+    let updated_summary = if let Some(sess) = g.sessions.get_mut(session_key) {
+        sess.last_used_at = now_utc;
+        sess.last_prompt_at = Some(now_str);
+        Some(sess.summary("RUNNING", Some(item_id.to_string())))
+    } else {
+        None
+    };
+    if let Some(summary) = updated_summary {
+        g.session_summaries.insert(session_key.to_string(), summary);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_acp_append_turn(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     workspace_id: &str,
@@ -14114,12 +14281,20 @@ async fn handle_acp_append_turn(
     expected_item_id: Option<&str>,
     prompt: &str,
     attachments: &[TurnAttachmentRef],
+    turn_id: Option<&str>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
             "AppendTurn requires a non-empty prompt or at least one attachment".into(),
         ));
     }
+    if prompt.trim().len() > taskflow_proto::MAX_QUEUED_TURN_PROMPT_BYTES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "AppendTurn prompt exceeds {} bytes",
+            taskflow_proto::MAX_QUEUED_TURN_PROMPT_BYTES
+        )));
+    }
+    taskflow_proto::validate_turn_attachments(attachments)?;
     let clean_sk = sanitize_session_key(session_key);
     let (epoch, append_tx) = {
         let g = rt.lock().await;
@@ -14150,6 +14325,20 @@ async fn handle_acp_append_turn(
         if active_turn.session_mode != SessionMode::MultiTurn {
             return Err(TaskFlowError::Conflict(
                 "mid-turn append is only supported for MultiTurn ACP sessions".into(),
+            ));
+        }
+        if active_turn.turn_id.is_some() {
+            return Err(TaskFlowError::Conflict(
+                "cannot append into an automated subsession review/reclaim turn".into(),
+            ));
+        }
+        if active_turn
+            .client
+            .as_ref()
+            .is_some_and(|c| c.is_unhealthy())
+        {
+            return Err(TaskFlowError::Conflict(
+                "ACP session is unhealthy or stopping".into(),
             ));
         }
         if active_turn.session_key != clean_sk {
@@ -14183,11 +14372,17 @@ async fn handle_acp_append_turn(
         (g.epoch, tx)
     };
 
+    let caller_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let (reply_tx, reply_rx) = oneshot::channel();
     if append_tx
         .send(PendingAppendTurn {
             prompt: prompt.to_string(),
             attachments: attachments.to_vec(),
+            append_id: turn_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            caller_deadline,
             reply_tx,
         })
         .is_err()
@@ -14197,7 +14392,7 @@ async fn handle_acp_append_turn(
         ));
     }
 
-    match tokio::time::timeout(Duration::from_secs(12), reply_rx).await {
+    match tokio::time::timeout_at(caller_deadline, reply_rx).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => return Err(e),
         Ok(Err(_)) => {
@@ -14212,21 +14407,18 @@ async fn handle_acp_append_turn(
         }
     }
 
-    {
+    let final_epoch = {
         let mut g = rt.lock().await;
-        if g.epoch != epoch {
-            return Err(TaskFlowError::EpochFenced(format!(
-                "workspace {workspace_id} moved to epoch {}, expected {epoch}",
-                g.epoch
-            )));
+        if g.epoch == epoch {
+            commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
         }
-        commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
-    }
+        g.epoch
+    };
 
     Ok(WorkspaceInputAck {
         accepted: true,
         deduplicated: false,
-        epoch,
+        epoch: final_epoch,
         created_item_ids: Vec::new(),
     })
 }
@@ -22795,6 +22987,67 @@ for raw in sys.stdin:
         std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
 
         let (app, deps) = start_test_harness(&ws_root).await;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "qa@example.com"],
+            vec!["config", "user.name", "QA"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&ws_dir)
+                .status()
+                .expect("git init for guard test");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let bare = tmp.path().join("bare-conc.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_init = std::process::Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .current_dir(&bare)
+            .status()
+            .unwrap();
+        assert!(bare_init.success());
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let init_ctx = taskflow_proto::WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-ACP-APPEND-CONC".into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "test conc append".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: serde_json::json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-15T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &init_ctx)
+            .await
+            .unwrap();
+        std::fs::write(ws_dir.join("seed.txt"), "seed\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "init"],
+            vec!["branch", "-M", "ws/WS-ACP-APPEND-CONC/epoch-1"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?} failed");
+        }
+        let remote_ok = std::process::Command::new("git")
+            .args(["remote", "add", "origin", &bare.to_string_lossy()])
+            .current_dir(&ws_dir)
+            .status()
+            .unwrap();
+        assert!(remote_ok.success());
+
         let py_bin = test_python_bin();
         let trace_file = tmp.path().join("append_conc_trace.jsonl");
         let trace_lit = serde_json::to_string(&trace_file.to_string_lossy().to_string()).unwrap();
@@ -22825,6 +23078,11 @@ def run_p1(rid):
         "method": "session/update",
         "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "starting p1..."}}}}
     }})
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "```rust\nlet token = \"sk_live_append_secret_987654\";"}}}}
+    }})
     p2_arrived.wait(timeout=8.0)
 
 def run_p2(rid):
@@ -22834,10 +23092,19 @@ def run_p2(rid):
         "method": "session/update",
         "params": {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "echo tool", "status": "completed"}}
     }})
+    harvest_msg = (
+        "P1_AND_P2_MERGED\n```taskflow-harvest\n"
+        "{{\"scope\":[\"TASK-UNIT-1\",\"DRF-20261215-AA0001\",\"DRF-20261215-BB0002\"],"
+        "\"goal_alignment\":\"PASS\","
+        "\"summary\":\"Merged P1 and P2 deliverables cleanly\","
+        "\"deliverables\":{{\"workspace_docs\":[\"artifacts/report.md\"],\"data_repo_commit\":null,\"release_tag\":null}},"
+        "\"verification\":[\"echo GUARD_PASSED_ONCE\"],"
+        "\"open_items\":[]}}\n```"
+    )
     send({{
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "P1_AND_P2_MERGED"}}}}
+        "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": harvest_msg}}}}
     }})
     time.sleep(0.04)
     send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
@@ -22899,6 +23166,42 @@ for raw in sys.stdin:
             Some(item1.clone()),
             WorkspaceStatus::Active,
         );
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+            let red = Arc::new(crate::runtime_resources::SecretRedactor::from_entries(&[
+                taskflow_proto::ResolvedSecretEntry {
+                    alias: "unit_secret".to_string(),
+                    value: "sk_live_append_secret_987654".to_string(),
+                },
+            ]));
+            g.ring.lock().unwrap().set_redactor(red);
+            g.effective_governance_policy = Some(taskflow_proto::EffectiveGovernancePolicy {
+                workspace_id: "WS-ACP-APPEND-CONC".to_string(),
+                policy_revision: 1,
+                compiled_hash: "hash-conc-1".to_string(),
+                t0_compiled_anchor: "[T0 Policy] rev=1".to_string(),
+                source_profiles: Vec::new(),
+                charter_rules: Vec::new(),
+                preflight_checklist: Vec::new(),
+                review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+                guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                    rule_id: "echo-guard".to_string(),
+                    name: "Echo Guard".to_string(),
+                    source_profile_id: "prof-1".to_string(),
+                    source_profile_slug: "gov-core".to_string(),
+                    file_globs: Vec::new(),
+                    cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "echo GUARD_PASSED_ONCE".to_string(),
+                    enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: Vec::new(),
+                }],
+                materializations: Vec::new(),
+            });
+        }
         let mut sub = rt
             .lock()
             .await
@@ -22907,9 +23210,36 @@ for raw in sys.stdin:
             .unwrap()
             .subscribe_with_backfill(0);
 
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        let captured_states: Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let states_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(
+                    |State(st): State<
+                        Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
+                    >,
+                     Json(body): Json<taskflow_proto::CommitWorkspaceStateRequest>| async move {
+                        st.lock().unwrap().push(body);
+                        (StatusCode::OK, "{}")
+                    },
+                ),
+            )
+            .with_state(captured_states.clone());
+        let state_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state_addr = state_listener.local_addr().unwrap();
+        let state_server = tokio::spawn(async move {
+            let _ = axum::serve(state_listener, states_router).await;
+        });
+
         let cfg = SessionSupervisorConfig {
             node_id: "node-conc".to_string(),
-            control_url: fast_refuse_control_url(),
+            control_url: format!("http://{state_addr}"),
             auto_detect_acp_agents: false,
             ..Default::default()
         };
@@ -22938,28 +23268,34 @@ for raw in sys.stdin:
         .await
         .expect("Turn 1 must start");
 
-        // Wait until append_tx is registered AND P1 has emitted initial chunk
-        for _ in 0..100 {
+        // Wait until append_tx is registered AND P1 has emitted initial message chunk
+        let mut conc_ready = false;
+        for _ in 0..120 {
             let ready = {
                 let g = rt.lock().await;
                 let has_tx = g
                     .active_acp_turn
                     .as_ref()
                     .is_some_and(|t| t.append_tx.is_some());
-                let has_thought = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                let has_msg = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
                     matches!(
                         ev,
                         ConsoleStreamEvent::SessionUpdate { update }
-                            if update.kind == SessionUpdateKind::AgentThoughtChunk
+                            if update.kind == SessionUpdateKind::AgentMessageChunk
                     )
                 });
-                has_tx && has_thought
+                has_tx && has_msg
             };
             if ready {
+                conc_ready = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(
+            conc_ready,
+            "Turn 1 must publish append_tx and emit P1 chunk"
+        );
 
         let ack = super::handle_workspace_input(
             &workspaces,
@@ -22978,7 +23314,7 @@ for raw in sys.stdin:
                     item_id: Some(item1.item_id.clone()),
                     prompt: "P2_FOLLOW_UP DRF-20261215-BB0002".into(),
                     attachments: Vec::new(),
-                    turn_id: None,
+                    turn_id: Some("QTN-TEST-1".into()),
                 },
             },
         )
@@ -22990,6 +23326,7 @@ for raw in sys.stdin:
         let mut completed_count = 0usize;
         let mut saw_appended_user = false;
         let mut saw_merged_msg = false;
+        let mut completed_payload: Option<serde_json::Value> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
@@ -23002,6 +23339,7 @@ for raw in sys.stdin:
                             == Some(true)
                     {
                         assert_eq!(update.turn_index, 1);
+                        assert_eq!(update.payload["append_id"], "QTN-TEST-1");
                         assert!(
                             update.payload["prompt"]
                                 .as_str()
@@ -23022,6 +23360,7 @@ for raw in sys.stdin:
                         assert_eq!(update.turn_index, 1);
                         assert_eq!(update.payload["stop_reason"], "end_turn");
                         assert_eq!(update.payload["turn_count"], 1);
+                        completed_payload = Some(update.payload.clone());
                         break;
                     }
                 }
@@ -23042,6 +23381,55 @@ for raw in sys.stdin:
             completed_count, 1,
             "unified P1+P2 turn must emit TurnCompleted strictly once after P2 completes"
         );
+        let done_payload = completed_payload.expect("must capture TurnCompleted payload");
+        assert_eq!(done_payload["stop_reason"], "end_turn");
+
+        let mut captured_outcome_req: Option<taskflow_proto::CommitWorkspaceStateRequest> = None;
+        for _ in 0..160 {
+            if let Some(found) = captured_states
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|req| req.structured_outcome.is_some())
+                .cloned()
+            {
+                captured_outcome_req = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let outcome_req = captured_outcome_req
+            .expect("must capture CommitWorkspaceStateRequest with structured_outcome");
+        let outcome_doc = outcome_req
+            .structured_outcome
+            .as_ref()
+            .expect("structured_outcome must be present");
+        let guard_runs = outcome_doc["guard_runs"]
+            .as_array()
+            .expect("guard_runs array must be present in structured_outcome");
+        assert_eq!(
+            guard_runs.len(),
+            1,
+            "Guard Runner must run strictly once across P1+P2: {guard_runs:?}"
+        );
+        assert_eq!(
+            outcome_req.guard_runs.len(),
+            1,
+            "CommitWorkspaceStateRequest.guard_runs must contain strictly 1 run"
+        );
+        assert_eq!(guard_runs[0]["status"], "PASSED");
+        assert_eq!(
+            outcome_doc["turn_harvest"]["source_kind"],
+            "STRUCTURED_BLOCK"
+        );
+        let scope_str = outcome_doc["turn_harvest"]["scope"].as_str().unwrap_or("");
+        assert!(
+            scope_str.contains("TASK-UNIT-1")
+                && scope_str.contains("DRF-20261215-AA0001")
+                && scope_str.contains("DRF-20261215-BB0002"),
+            "unified TurnHarvest scope must include task and drafts from both P1 and P2: {scope_str:?}"
+        );
+        state_server.abort();
 
         let trace_lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace_file)
             .unwrap()
@@ -23058,6 +23446,19 @@ for raw in sys.stdin:
         assert!(jsonl_raw.contains("P1_CONCURRENT_START"));
         assert!(jsonl_raw.contains("P2_FOLLOW_UP"));
         assert!(jsonl_raw.contains("\"appended\":true"));
+        assert!(jsonl_raw.contains("\"append_id\":\"QTN-TEST-1\""));
+        assert!(
+            !jsonl_raw.contains("sk_live_append_secret_987654"),
+            "secret must be redacted across append boundary flush"
+        );
+        assert!(
+            rt.lock()
+                .await
+                .sessions
+                .get("main")
+                .is_some_and(|s| s.last_prompt_at.is_some()),
+            "session last_prompt_at must stay populated after append"
+        );
 
         drop(git_lease);
         let _ = app
@@ -23104,8 +23505,10 @@ def run_p1(rid):
     }})
     steer_ok_event.wait(timeout=6.0)
     reject_done_event.wait(timeout=6.0)
+    method_not_found_event.wait(timeout=6.0)
     send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
 
+method_not_found_event = threading.Event()
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -23130,9 +23533,12 @@ for raw in sys.stdin:
     elif m == "_session/steering":
         blocks = params.get("prompt") or []
         txt = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if "[REJECT_STEER]" in txt:
-            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "busy rejecting steer"}}}})
+        if "[REJECT_FALSE]" in txt:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"accepted": False, "reason": "server busy"}}}})
             reject_done_event.set()
+        elif "[METHOD_NOT_FOUND]" in txt:
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32601, "message": "unknown rpc method"}}}})
+            method_not_found_event.set()
         else:
             send({{"jsonrpc": "2.0", "id": rid, "result": {{"accepted": True}}}})
             steer_ok_event.set()
@@ -23192,18 +23598,33 @@ for raw in sys.stdin:
         .await
         .expect("turn must start");
 
+        let mut steer_ready = false;
         for _ in 0..100 {
-            if rt
-                .lock()
-                .await
-                .active_acp_turn
-                .as_ref()
-                .is_some_and(|t| t.append_tx.is_some())
-            {
+            let ok = {
+                let g = rt.lock().await;
+                let has_tx = g
+                    .active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.append_tx.is_some());
+                let has_thought = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                    matches!(
+                        ev,
+                        ConsoleStreamEvent::SessionUpdate { update }
+                            if update.kind == SessionUpdateKind::AgentThoughtChunk
+                    )
+                });
+                has_tx && has_thought
+            };
+            if ok {
+                steer_ready = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(
+            steer_ready,
+            "Turn must publish append_tx and emit initial P1 thought"
+        );
 
         // 1. Steering succeeds -> accepted=true & appended emitted
         let ack = super::handle_workspace_input(
@@ -23231,7 +23652,7 @@ for raw in sys.stdin:
         .expect("steering append must succeed");
         assert!(ack.accepted);
 
-        // 2. Steering rejected (-32603) -> returns Err, keeps P1 alive, does NOT poison dedup_keys
+        // 2. Steering returns {accepted: false} -> Conflict("server busy"), NOT silent success or dedup poison
         let rej_err = super::handle_workspace_input(
             &workspaces,
             &deps.git_handle,
@@ -23247,7 +23668,7 @@ for raw in sys.stdin:
                 payload: WorkspaceInputPayload::AppendTurn {
                     session_key: "main".into(),
                     item_id: None,
-                    prompt: "[REJECT_STEER]".into(),
+                    prompt: "[REJECT_FALSE]".into(),
                     attachments: Vec::new(),
                     turn_id: None,
                 },
@@ -23256,33 +23677,69 @@ for raw in sys.stdin:
         .await
         .unwrap_err();
         assert!(
-            matches!(
-                rej_err,
-                TaskFlowError::Internal(_) | TaskFlowError::Conflict(_)
-            ),
-            "unexpected rejection error: {rej_err:?}"
+            matches!(rej_err, TaskFlowError::Conflict(ref m) if m.contains("server busy")),
+            "expected Conflict('server busy'), got: {rej_err:?}"
         );
 
-        // Wait for P1 completion and confirm dedup & ring/trace invariants
+        // 3. Steering returns JSON-RPC -32601 -> downgrades mid_turn_append to Unsupported
+        let mnf_err = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-STEER",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "steer-fail-mnf".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: None,
+                    prompt: "[METHOD_NOT_FOUND]".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(mnf_err, TaskFlowError::Conflict(ref m) if m.contains("does not support mid-turn append")),
+            "expected Conflict unsupported, got: {mnf_err:?}"
+        );
+
+        // Wait for P1 completion and confirm dedup & downgrade invariants
+        let mut steer_done = false;
         for _ in 0..100 {
             let done = {
                 let g = rt.lock().await;
                 g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none()
             };
             if done {
+                steer_done = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(steer_done, "steer turn must converge to Idle");
         {
             let g = rt.lock().await;
             assert_eq!(g.status, WorkspaceStatus::Idle);
+            assert_eq!(
+                g.sessions.get("main").map(|s| s.mid_turn_append),
+                Some(crate::acp_driver::AcpMidTurnAppendMode::Unsupported),
+                "-32601 must downgrade session mid_turn_append mode to Unsupported"
+            );
             assert!(
                 g.dedup_keys.iter().any(|(k, _)| k == "steer-ok-1"),
                 "accepted append dedup key must be committed"
             );
             assert!(
-                !g.dedup_keys.iter().any(|(k, _)| k == "steer-fail-1"),
+                !g.dedup_keys
+                    .iter()
+                    .any(|(k, _)| k == "steer-fail-1" || k == "steer-fail-mnf"),
                 "rejected append must NOT poison dedup_keys"
             );
             let rejected_emitted = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
@@ -23292,7 +23749,11 @@ for raw in sys.stdin:
                         if update.payload["prompt"]
                             .as_str()
                             .unwrap_or("")
-                            .contains("[REJECT_STEER]")
+                            .contains("[REJECT_FALSE]")
+                            || update.payload["prompt"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("[METHOD_NOT_FOUND]")
                 )
             });
             assert!(
@@ -23506,6 +23967,564 @@ for raw in sys.stdin:
         assert_eq!(rt.lock().await.status, WorkspaceStatus::Idle);
 
         drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_append_preserves_p1_error_when_p2_completes_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-P04");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let script_path = tmp.path().join("mock_p2_first_p1_fail.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, sys, threading, time
+out_lock = threading.Lock()
+p1_rid = None
+p2_done = threading.Event()
+
+def send(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_p1(rid):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "p1 active"}}})
+    p2_done.wait(timeout=8.0)
+    time.sleep(0.05)
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "P1 fatal runtime crash"}})
+
+def run_p2(rid):
+    time.sleep(0.05)
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    p2_done.set()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.30"},
+                "agentCapabilities": {"_meta": {"antigravity": {"tier": True}}}
+            }
+        })
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-p04"}})
+    elif m == "session/prompt":
+        blocks = params.get("prompt") or []
+        txt = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "P1_FAIL_LATER" in txt:
+            p1_rid = rid
+            threading.Thread(target=run_p1, args=(rid,), daemon=True).start()
+        elif "P2_FINISH_FIRST" in txt:
+            threading.Thread(target=run_p2, args=(rid,), daemon=True).start()
+"#,
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-P04",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "P1_FAIL_LATER".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-P04",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-p04".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-P04",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .unwrap();
+
+        let mut ready = false;
+        for _ in 0..100 {
+            let ok = {
+                let g = rt.lock().await;
+                g.active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.append_tx.is_some())
+            };
+            if ok {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        let ack = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-P04",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "p04-app".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "P2_FINISH_FIRST".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ack.accepted);
+
+        let (_, _, jsonl_p04) = super::session_files_paths(&ws_dir, "main");
+        let mut finished = false;
+        let mut ring_has_err = false;
+        let mut jsonl_raw_p04 = String::new();
+        for _ in 0..160 {
+            let g = rt.lock().await;
+            let ring_err = g
+                .ring
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|(_, _, ev)| format!("{ev:?}").contains("P1 fatal runtime crash"));
+            let idle_blocked = g.active_acp_turn.is_none() && g.status == WorkspaceStatus::Blocked;
+            drop(g);
+            jsonl_raw_p04 = std::fs::read_to_string(&jsonl_p04).unwrap_or_default();
+            if idle_blocked && ring_err && jsonl_raw_p04.contains("P1 fatal runtime crash") {
+                finished = true;
+                ring_has_err = ring_err;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            finished,
+            "P1 fatal crash after P2 end_turn must NOT be swallowed (ring_has_err={ring_has_err})"
+        );
+        let g = rt.lock().await;
+        assert_eq!(g.status, WorkspaceStatus::Blocked);
+        assert_eq!(
+            g.items_runtime_summary
+                .get(&item1.item_id)
+                .map(|(st, _)| *st),
+            Some(TaskItemStatus::Failed)
+        );
+        assert!(
+            ring_has_err && jsonl_raw_p04.contains("P1 fatal runtime crash"),
+            "expected preserved P1 error in ring and JSONL (ring_has_err={ring_has_err})"
+        );
+        drop(g);
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_append_cancel_and_end_abort_steering_without_sigkill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-STEER-ABORT");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let script_path = tmp.path().join("mock_hang_steer.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, sys, threading
+out_lock = threading.Lock()
+p1_rid = None
+
+def send(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"_meta": {"steering": {"supported": True}}}
+            }
+        })
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-steer-abort"}})
+    elif m == "session/prompt":
+        p1_rid = rid
+    elif m == "_session/steering":
+        # Intentionally never reply to simulate in-flight steering when cancel arrives
+        pass
+    elif m == "session/cancel" and p1_rid is not None:
+        send({"jsonrpc": "2.0", "id": p1_rid, "result": {"stopReason": "cancelled"}})
+        p1_rid = None
+"#,
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-STEER-ABORT",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "HANG_STEER_CANCEL".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-STEER-ABORT",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-sabort".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-STEER-ABORT",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .unwrap();
+
+        let mut ready = false;
+        for _ in 0..100 {
+            if rt
+                .lock()
+                .await
+                .active_acp_turn
+                .as_ref()
+                .is_some_and(|t| t.append_tx.is_some())
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        // Fire hung steering append in background
+        let ws_map_clone = workspaces.clone();
+        let git_clone = deps.git_handle.clone();
+        let tasks_clone = deps.tasks.clone();
+        let http_clone = http.clone();
+        let hub_clone = deps.hub.clone();
+        let cfg_clone = cfg.clone();
+        let prof_clone = profile_registry.clone();
+        let item_id_c = item1.item_id.clone();
+        let append_fut = tokio::spawn(async move {
+            super::handle_workspace_input(
+                &ws_map_clone,
+                &git_clone,
+                &tasks_clone,
+                &http_clone,
+                &hub_clone,
+                &cfg_clone,
+                &prof_clone,
+                "WS-ACP-STEER-ABORT",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "steer-hung-1".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item_id_c),
+                        prompt: "STEER_WHILE_CANCEL".into(),
+                        attachments: Vec::new(),
+                        turn_id: None,
+                    },
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let started_cancel = tokio::time::Instant::now();
+        super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-STEER-ABORT",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "cancel-turn-1".into(),
+                payload: WorkspaceInputPayload::Interrupt {
+                    item_id: Some(item1.item_id.clone()),
+                },
+            },
+        )
+        .await
+        .expect("Interrupt must succeed");
+
+        let append_err = tokio::time::timeout(Duration::from_secs(2), append_fut)
+            .await
+            .expect("hung steering append must abort immediately on cancel without 5s kill")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(append_err, TaskFlowError::Conflict(_)));
+        assert!(
+            started_cancel.elapsed() < Duration::from_secs(2),
+            "cancellation must complete well before 5s cancel_deadline"
+        );
+
+        let mut idle_done = false;
+        for _ in 0..80 {
+            let g = rt.lock().await;
+            if g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none() {
+                idle_done = true;
+                break;
+            }
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(idle_done);
+        let sess_alive = {
+            let g = rt.lock().await;
+            g.sessions
+                .get("main")
+                .is_some_and(|s| !s.client.is_unhealthy())
+        };
+        assert!(
+            sess_alive,
+            "healthy ACP session must NOT be SIGKILLed when steering hangs during cancel"
+        );
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_append_validation_unhealthy_and_reclaim_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-GUARDS");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let script_path = tmp.path().join("mock_dummy_guard.py");
+        std::fs::write(&script_path, "import sys\n").unwrap();
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-GUARDS",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-GUARDS",
+            &ws_dir,
+            Some(task),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-guards".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // 1. Oversized prompt -> InvalidRequest
+        let oversize = "a".repeat(taskflow_proto::MAX_QUEUED_TURN_PROMPT_BYTES + 1);
+        let err_size = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-GUARDS",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "guard-size".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: None,
+                    prompt: oversize,
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_size, TaskFlowError::InvalidRequest(_)));
+
+        // 2. Traversal attachment -> InvalidRequest
+        let err_att = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-GUARDS",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "guard-att".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: None,
+                    prompt: "hi".into(),
+                    attachments: vec![taskflow_proto::TurnAttachmentRef {
+                        attachment_id: "att-bad".into(),
+                        rel_path: "../etc/passwd".into(),
+                        filename: "passwd".into(),
+                        mime_type: "text/plain".into(),
+                        size_bytes: 10,
+                        sha256: "0".repeat(64),
+                    }],
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_att, TaskFlowError::InvalidRequest(_)));
+
+        // 3. Automated trv_* reclaim turn -> Conflict
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut g = rt.lock().await;
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".to_string(),
+                acp_session_id: Some("sid-g".to_string()),
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: Some("trv_reclaim_1".to_string()),
+                stop_tx: None,
+                append_tx: Some(tx),
+                finished_rx: None,
+            });
+        }
+        let err_trv = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-GUARDS",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "guard-trv".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: None,
+                    prompt: "cannot append to reclaim".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_trv, TaskFlowError::Conflict(ref m) if m.contains("automated subsession"))
+        );
+
         let _ = app
             .shutdown_checked(modorch::ShutdownOptions::default())
             .await;
