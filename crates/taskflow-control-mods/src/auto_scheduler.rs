@@ -186,6 +186,15 @@ impl Module for AutoSchedulerModule {
                     let Ok(lease) = repo_handle.acquire() else {
                         return Ok(());
                     };
+                    if let Ok(recovered) =
+                        lease.recover_stale_dispatching_workspace_queued_turns(120).await
+                        && recovered > 0
+                    {
+                        tracing::warn!(
+                            recovered_queued_turns = recovered,
+                            "recovered stale DISPATCHING workspace queued turns back to QUEUED during periodic scan"
+                        );
+                    }
                     let should_audit_consistency = {
                         let now = Utc::now();
                         let mut guard = last_audit.lock().unwrap_or_else(|e| e.into_inner());
@@ -438,7 +447,13 @@ impl SerialHandler for AutoSchedulerHandler {
                     {
                         return Ok(Arc::new(()));
                     }
-                    let preferred_item_id =
+                    let preferred_item_id = if lease
+                        .has_workspace_queued_turns(&ws.workspace_id, true, false)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        None
+                    } else {
                         match lease.next_auto_dispatchable_item(&ws.workspace_id).await {
                             Ok(Some((_, next_item))) => Some(next_item.item_id),
                             _ => {
@@ -452,7 +467,8 @@ impl SerialHandler for AutoSchedulerHandler {
                                     return Ok(Arc::new(()));
                                 }
                             }
-                        };
+                        }
+                    };
                     self.idle_dispatch_cooldowns.insert(
                         ws.workspace_id.clone(),
                         now + ChronoDuration::seconds(IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS),
@@ -482,19 +498,26 @@ impl SerialHandler for AutoSchedulerHandler {
                 if ws.status != WorkspaceStatus::Unbound {
                     return Ok(Arc::new(()));
                 }
-                let required_acp_profile = if let Ok(Some((_, next_item))) =
+                let next_qt = lease
+                    .peek_next_workspace_queued_turn(&ws.workspace_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let (required_acp_profile, required_target_node_id) = if let Some(ref q) = next_qt
+                    && q.urgent
+                {
+                    (Some(q.agent_profile.clone()), q.target_node_id.clone())
+                } else if let Ok(Some((_, next_item))) =
                     lease.next_auto_dispatchable_item(&ws.workspace_id).await
                 {
-                    if next_item.driver_mode == ExecutionDriverMode::AcpAgent {
+                    let prof = if next_item.driver_mode == ExecutionDriverMode::AcpAgent {
                         next_item.acp_driver_config().map(|c| c.agent_profile)
                     } else {
                         None
-                    }
-                } else if let Ok(Some(qt)) = lease
-                    .peek_next_workspace_queued_turn(&ws.workspace_id)
-                    .await
-                {
-                    Some(qt.agent_profile)
+                    };
+                    (prof, None)
+                } else if let Some(q) = next_qt {
+                    (Some(q.agent_profile), q.target_node_id)
                 } else {
                     return Ok(Arc::new(()));
                 };
@@ -518,6 +541,9 @@ impl SerialHandler for AutoSchedulerHandler {
                                 && required_acp_profile
                                     .as_deref()
                                     .is_none_or(|p| node_supports_acp_profile(n, p))
+                                && required_target_node_id
+                                    .as_deref()
+                                    .is_none_or(|t| n.node.node_id == t)
                         })
                         .max_by_key(|n| {
                             let tag_hits = ws
@@ -614,13 +640,21 @@ impl SerialHandler for AutoSchedulerHandler {
                                 let needs_same_os = items.iter().any(|i| {
                                     !i.status.is_satisfied_dependency() && !i.cross_platform
                                 });
-                                let required_acp_profile = items
+                                let mut required_acp_profile = items
                                     .iter()
                                     .find(|i| {
                                         !i.status.is_satisfied_dependency()
                                             && i.driver_mode == ExecutionDriverMode::AcpAgent
                                     })
                                     .and_then(|i| i.acp_driver_config().map(|c| c.agent_profile));
+                                if required_acp_profile.is_none() {
+                                    required_acp_profile = lease
+                                        .peek_next_workspace_queued_turn(&ws.workspace_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|q| q.agent_profile);
+                                }
 
                                 if let Some(target) = nodes
                                     .iter()

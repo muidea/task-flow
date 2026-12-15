@@ -2313,6 +2313,12 @@ async fn dispatch_draft_inner(
                 "draft ACP_TURN dispatch committed atomically before live execution RPC"
             );
 
+            let mut draft_dispatch_guard = Some(
+                lease
+                    .acquire_workspace_dispatch_lock(&ws.workspace_id)
+                    .await,
+            );
+            let mut draft_did_pause_resume = false;
             let exec_res = execute_prepared_workspace_turn(
                 s,
                 &lease,
@@ -2327,8 +2333,12 @@ async fn dispatch_draft_inner(
                     draft.draft_id, draft.reopen_count
                 )),
                 main_system_context,
+                &mut draft_dispatch_guard,
+                None,
+                &mut draft_did_pause_resume,
             )
             .await;
+            drop(draft_dispatch_guard);
 
             let dispatch_warning = match exec_res {
                 Ok(_) => None,

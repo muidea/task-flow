@@ -7,33 +7,31 @@ use axum::{
     routing::{get, post},
 };
 use modorch::{
-    ApplicationBuilder, ApplicationHandle, ComponentConfig, ComponentDescriptor, ComponentRef,
-    DependencyResolution, ExecutionPolicy, FailurePolicy, FrameworkResult, HandlerRegistration,
-    Lifecycle, Module, ModuleFactory, ServiceHandle, SetupContext, ShutdownContext,
-    ShutdownOptions, config::CompositionConfig, prelude::async_trait,
+    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
+    config::CompositionConfig,
 };
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use taskflow_agent_mods::agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop};
 use taskflow_control_mods::{
-    AgentTunnelFactory, AgentTunnelHub, AutoSchedulerFactory, BuiltinGitFactory,
-    ControlHttpFactory, HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory,
-    RuntimeHealthSlot, StateLedgerFactory,
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
 };
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest,
-    AgentWorkspaceActionResponse, CommitReason, CommitWorkspaceStateRequest,
-    CreateWorkspaceRequest, DeleteWorkspaceQueuedTurnResponse, ExecuteWorkspaceItemRequest,
-    ExecutionDriverMode, GitRepoSource, HostedWorkspaceSnapshot, ListWorkspaceQueuedTurnsResponse,
-    NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest, PromoteWorkspaceQueuedTurnResponse,
-    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemStatus, TaskPriority,
-    WorkerNodeView, WorkspaceAction, WorkspaceActionRequest, WorkspaceDetailResponse,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
-    WorkspaceStatus,
+    AgentWorkspaceActionResponse, CommitReason, CommitWorkspaceStateRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, DeleteWorkspaceQueuedTurnResponse,
+    ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRepoSource, HostedWorkspaceSnapshot,
+    ListWorkspaceQueuedTurnsResponse, NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest,
+    PromoteWorkspaceQueuedTurnResponse, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+    TaskItem, TaskItemStatus, TaskPriority, WorkTask, WorkerNodeView, WorkspaceAction,
+    WorkspaceActionRequest, WorkspaceDetailResponse, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -49,63 +47,6 @@ fn no_proxy_client() -> reqwest::Client {
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap()
-}
-
-struct TunnelSpyFactory(Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>);
-
-fn tunnel_spy_descriptor() -> ComponentDescriptor {
-    let mut desc = ComponentDescriptor::new(ComponentRef::module("tunnel-spy"));
-    desc.requires = vec![ComponentRef::initiator("agent-tunnel")];
-    desc.execution = ExecutionPolicy::Concurrent {
-        max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
-    };
-    desc.failure = FailurePolicy::FailFast;
-    desc
-}
-
-impl ModuleFactory for TunnelSpyFactory {
-    fn descriptor(&self) -> ComponentDescriptor {
-        tunnel_spy_descriptor()
-    }
-
-    fn validate_config(&self, _config: &ComponentConfig) -> FrameworkResult<()> {
-        Ok(())
-    }
-
-    fn create(&self, _config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
-        Ok(Box::new(TunnelSpyModule {
-            slot: self.0.clone(),
-        }))
-    }
-}
-
-struct TunnelSpyModule {
-    slot: Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
-}
-
-#[async_trait]
-impl Lifecycle for TunnelSpyModule {
-    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
-        let hub = ctx
-            .services
-            .get::<AgentTunnelHub>(&ComponentRef::initiator("agent-tunnel"), "agent-tunnel")?;
-        let _ = self.slot.set(hub);
-        Ok(())
-    }
-
-    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
-        Ok(())
-    }
-}
-
-impl Module for TunnelSpyModule {
-    fn descriptor(&self) -> ComponentDescriptor {
-        tunnel_spy_descriptor()
-    }
-
-    fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
-        Ok(None)
-    }
 }
 
 async fn start_control(root: &Path) -> (ApplicationHandle, String) {
@@ -137,9 +78,6 @@ keep_recent_epochs = 2
 default_token_ttl_secs = 3600
 
 [initiators.agent-tunnel]
-enabled = true
-
-[modules.tunnel-spy]
 enabled = true
 
 [modules.node-registry]
@@ -197,7 +135,6 @@ grace_period_secs = 15
     let runtime_health = RuntimeHealthSlot::new("taskflow-control-queued-turns-e2e");
     let http_factory = ControlHttpFactory::new(runtime_health.clone());
     let bound = http_factory.bound_addr.clone();
-    let tunnel_slot = Arc::new(OnceLock::new());
 
     let mut builder = ApplicationBuilder::new("taskflow-control-queued-turns-e2e");
     builder
@@ -206,8 +143,6 @@ grace_period_secs = 15
         .register_initiator(BuiltinGitFactory)
         .unwrap()
         .register_initiator(AgentTunnelFactory)
-        .unwrap()
-        .register_module(TunnelSpyFactory(tunnel_slot))
         .unwrap()
         .register_module(NodeRegistryFactory)
         .unwrap()
@@ -239,6 +174,9 @@ grace_period_secs = 15
 #[derive(Clone, Default)]
 struct MockAgentRecorder {
     events: Arc<Mutex<Vec<(String, String)>>>,
+    interrupts: Arc<Mutex<Vec<Option<String>>>>,
+    busy_once_execute: Arc<Mutex<bool>>,
+    execute_delay_ms: Arc<Mutex<u64>>,
 }
 
 impl MockAgentRecorder {
@@ -249,6 +187,10 @@ impl MockAgentRecorder {
             .iter()
             .map(|(_, p)| p.clone())
             .collect()
+    }
+
+    fn interrupt_count(&self) -> usize {
+        self.interrupts.lock().unwrap().len()
     }
 }
 
@@ -342,11 +284,35 @@ async fn spawn_mock_acp_agent_tunnel(
         AxumPath(_ws_id): AxumPath<String>,
         Json(req): Json<ExecuteWorkspaceItemRequest>,
     ) -> (StatusCode, Json<Value>) {
+        let delay = *rec.execute_delay_ms.lock().unwrap();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         let prompt = req
             .item
             .acp_driver_config()
             .map(|c| c.prompt)
             .unwrap_or_else(|| req.item.exec_command.clone());
+        if prompt.contains("[SIM_400]") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({ "error": { "code": "INVALID_REQUEST", "message": "simulated permanent 400" } }),
+                ),
+            );
+        }
+        {
+            let mut flag = rec.busy_once_execute.lock().unwrap();
+            if *flag {
+                *flag = false;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(
+                        json!({ "error": { "code": "CONFLICT", "message": "workspace already has a turn running" } }),
+                    ),
+                );
+            }
+        }
         rec.events
             .lock()
             .unwrap()
@@ -358,19 +324,65 @@ async fn spawn_mock_acp_agent_tunnel(
         AxumState(rec): AxumState<MockAgentRecorder>,
         AxumPath(_ws_id): AxumPath<String>,
         Json(cmd): Json<WorkspaceInputCommand>,
-    ) -> Json<WorkspaceInputAck> {
-        if let WorkspaceInputPayload::SendTurn { prompt, .. } = cmd.payload {
-            rec.events
-                .lock()
-                .unwrap()
-                .push(("send_turn".to_string(), prompt));
+    ) -> (StatusCode, Json<Value>) {
+        match cmd.payload {
+            WorkspaceInputPayload::SendTurn { prompt, .. } => {
+                if prompt.contains("[SIM_400]") {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(
+                            json!({ "error": { "code": "INVALID_REQUEST", "message": "simulated permanent 400" } }),
+                        ),
+                    );
+                }
+                let deduplicated = prompt.contains("[SIM_DEDUP]");
+                if !deduplicated {
+                    rec.events
+                        .lock()
+                        .unwrap()
+                        .push(("send_turn".to_string(), prompt));
+                }
+                (
+                    StatusCode::OK,
+                    Json(
+                        serde_json::to_value(WorkspaceInputAck {
+                            accepted: true,
+                            deduplicated,
+                            epoch: cmd.expected_epoch,
+                            created_item_ids: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                )
+            }
+            WorkspaceInputPayload::Interrupt { item_id } => {
+                rec.interrupts.lock().unwrap().push(item_id);
+                (
+                    StatusCode::OK,
+                    Json(
+                        serde_json::to_value(WorkspaceInputAck {
+                            accepted: true,
+                            deduplicated: false,
+                            epoch: cmd.expected_epoch,
+                            created_item_ids: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                )
+            }
+            _ => (
+                StatusCode::OK,
+                Json(
+                    serde_json::to_value(WorkspaceInputAck {
+                        accepted: true,
+                        deduplicated: false,
+                        epoch: cmd.expected_epoch,
+                        created_item_ids: Vec::new(),
+                    })
+                    .unwrap(),
+                ),
+            ),
         }
-        Json(WorkspaceInputAck {
-            accepted: true,
-            deduplicated: false,
-            epoch: cmd.expected_epoch,
-            created_item_ids: Vec::new(),
-        })
     }
 
     let handle_runtime = move |AxumPath(ws_id): AxumPath<String>| {
@@ -714,7 +726,8 @@ async fn queued_turns_persist_and_auto_drain_fifo_after_turn_completes() {
     assert_eq!(prompts, vec!["turn-1", "queued-1"]);
 
     // Wait for Q1 record deletion and confirm only queued-2 remains
-    for _ in 0..40 {
+    let mut saw_q2_only = false;
+    for _ in 0..80 {
         let cur: ListWorkspaceQueuedTurnsResponse = client
             .get(format!(
                 "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
@@ -727,17 +740,23 @@ async fn queued_turns_persist_and_auto_drain_fifo_after_turn_completes() {
             .await
             .unwrap();
         if cur.queued_turns.len() == 1 && cur.queued_turns[0].prompt == "queued-2" {
+            saw_q2_only = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        saw_q2_only,
+        "timed out waiting for Q1 record deletion leaving queued-2"
+    );
 
     // Complete Q1 -> Control automatically drains queued-2
     commit_active_item_session_idle(&client, &ctrl_url, &ws.workspace_id).await;
     let prompts = wait_for_prompt_count(&rec, 3).await;
     assert_eq!(prompts, vec!["turn-1", "queued-1", "queued-2"]);
 
-    for _ in 0..40 {
+    let mut drained_all = false;
+    for _ in 0..80 {
         let cur: ListWorkspaceQueuedTurnsResponse = client
             .get(format!(
                 "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
@@ -750,10 +769,12 @@ async fn queued_turns_persist_and_auto_drain_fifo_after_turn_completes() {
             .await
             .unwrap();
         if cur.queued_turns.is_empty() {
+            drained_all = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(drained_all, "timed out waiting for queued-2 deletion");
     let final_q: ListWorkspaceQueuedTurnsResponse = client
         .get(format!(
             "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
@@ -969,8 +990,8 @@ async fn queued_turns_promote_delete_legacy_409_and_paused_guard() {
         .error_for_status()
         .unwrap();
 
-    // Give scheduler a cycle to prove Paused does not auto-drain
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Give scheduler a full periodic scan cycle (> scan_interval_secs = 2s) to prove Paused does not auto-drain
+    tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(rec.prompts(), vec!["turn-1"]);
     let paused_q: ListWorkspaceQueuedTurnsResponse = client
         .get(format!(
@@ -1005,6 +1026,538 @@ async fn queued_turns_promote_delete_legacy_409_and_paused_guard() {
     let prompts = wait_for_prompt_count(&rec, 2).await;
     assert_eq!(prompts, vec!["turn-1", "q3"]);
 
+    // Wait for q3 RUNNING and commit it -> q2 must drain automatically right after q3!
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+    commit_active_item_session_idle(&client, &ctrl_url, &ws.workspace_id).await;
+    let prompts = wait_for_prompt_count(&rec, 3).await;
+    assert_eq!(prompts, vec!["turn-1", "q3", "q2"]);
+
     guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_promote_poison_and_target_node()
+ {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec1, guard1) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-h1").await;
+    let (rec2, guard2) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-h2").await;
+
+    let create_ws = |name: &str| CreateWorkspaceRequest {
+        workspace_id: None,
+        name: name.into(),
+        owner_group: "qa".into(),
+        common_goal: "e2e hardening".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "master".into(),
+        },
+        default_input_timeout: Default::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 256,
+        affinity_tags: vec!["Process".into()],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        governance_bindings: vec![],
+    };
+
+    // --- Part A: P1-3 Promote default interrupt_active=false + explicit interrupt_active=true + P0-1 deduplicated + P1-8 permanent 400 poison ---
+    let ws_a: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&create_ws("Hardening A"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Start turn-1 on node-h1
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_a.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "base-turn".into(),
+            target_node_id: Some("node-h1".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_prompt_count(&rec1, 1).await;
+    wait_for_item_running(&client, &ctrl_url, &ws_a.workspace_id).await;
+
+    // P1-10: Cross-node target_node_id rejected with 409 when busy on node-h1
+    let cross_node = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_a.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "wrong-node".into(),
+            target_node_id: Some("node-h2".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_node.status(), reqwest::StatusCode::CONFLICT);
+
+    // Enqueue dedup item, permanent 400 poison item, valid item, and promote target
+    for p in [
+        "[SIM_DEDUP]",
+        "[SIM_400] poison",
+        "valid-after-poison",
+        "promote-target",
+    ] {
+        client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws_a.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: p.into(),
+                queue_if_busy: true,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    let q_list: ListWorkspaceQueuedTurnsResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
+            ws_a.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let promote_qid = q_list
+        .queued_turns
+        .iter()
+        .find(|q| q.prompt == "promote-target")
+        .unwrap()
+        .queue_id
+        .clone();
+
+    // P1-3: Empty body and {} must NOT trigger Agent Interrupt
+    let p_empty: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{promote_qid}/promote",
+            ws_a.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p_empty.action, "PROMOTED");
+    assert_eq!(rec1.interrupt_count(), 0);
+
+    let p_braces: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{promote_qid}/promote",
+            ws_a.workspace_id
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p_braces.action, "PROMOTED");
+    assert_eq!(rec1.interrupt_count(), 0);
+
+    // Explicit interrupt_active=true DOES send Interrupt
+    let p_int: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{promote_qid}/promote",
+            ws_a.workspace_id
+        ))
+        .json(&json!({ "interrupt_active": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p_int.action, "PROMOTED_AND_INTERRUPTED");
+    assert_eq!(rec1.interrupt_count(), 1);
+
+    // Delete promote-target to keep remaining queue clean: [[SIM_DEDUP], [SIM_400] poison, valid-after-poison]
+    client
+        .delete(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{promote_qid}",
+            ws_a.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Complete base-turn to SESSION_IDLE -> Control dispatches [SIM_DEDUP] (ignored & cleaned),
+    // hits [SIM_400] poison (marked FAILED), and automatically advances to dispatch "valid-after-poison"!
+    commit_active_item_session_idle(&client, &ctrl_url, &ws_a.workspace_id).await;
+    let prompts = wait_for_prompt_count(&rec1, 2).await;
+    assert_eq!(prompts, vec!["base-turn", "valid-after-poison"]);
+
+    let mut saw_failed_poison = false;
+    for _ in 0..80 {
+        let cur: ListWorkspaceQueuedTurnsResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
+                ws_a.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.queued_turns.len() == 1
+            && cur.queued_turns[0].prompt == "[SIM_400] poison"
+            && cur.queued_turns[0].status == WorkspaceQueuedTurnStatus::Failed
+        {
+            saw_failed_poison = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_failed_poison,
+        "expected permanent 400 turn to be marked FAILED while valid-after-poison advanced"
+    );
+
+    // --- Part B: P0-2 Concurrent POST /turns on idle workspace loses neither turn ---
+    let ws_b: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&create_ws("Hardening B Concurrent"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_b.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "b-init".into(),
+            target_node_id: Some("node-h2".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_item_running(&client, &ctrl_url, &ws_b.workspace_id).await;
+    commit_active_item_session_idle(&client, &ctrl_url, &ws_b.workspace_id).await;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_b.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let c1 = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_b.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "concurrent-1".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send();
+    let c2 = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_b.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "concurrent-2".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send();
+    let (r1, r2) = tokio::join!(c1, c2);
+    let r1: SubmitWorkspaceTurnResponse = r1
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r2: SubmitWorkspaceTurnResponse = r2
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actions = [r1.dispatched_action.as_str(), r2.dispatched_action.as_str()];
+    assert!(actions.contains(&"SEND_TURN") || actions.contains(&"DISPATCH_ITEM"));
+    assert!(actions.contains(&"QUEUED"));
+
+    // --- Part C: P0-4 PTY completion keeps workspace IDLE and drains queued ACP turn; Unbound respects target_node_id ---
+    let ws_c: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&create_ws("Hardening C PTY + Queue"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t_c: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_c.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "PTY Task".into(),
+            goal_description: "test pty completion with queue".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _i_c: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_c.workspace_id, t_c.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: None,
+            name: "PTY Step".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({})),
+            exec_command: "echo done".into(),
+            resumable: false,
+            depends_on: Vec::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_c.workspace_id
+        ))
+        .json(&json!({
+            "target_node_id": "node-h1",
+            "mode": "LIVE_CHECKPOINT",
+            "operator": "qa",
+            "reason": "bind for pty",
+            "force_takeover": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_item_running(&client, &ctrl_url, &ws_c.workspace_id).await;
+
+    // Enqueue ACP turn while PTY is Running
+    let q_c: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_c.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "after-pty-completed".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_c.dispatched_action, "QUEUED");
+
+    // Complete PTY task item -> workspace MUST NOT become Completed; it must stay Active/Idle and drain queued ACP turn onto node-h1!
+    let detail_c: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_c.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pty_item = detail_c
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws_c.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: detail_c.workspace.current_epoch,
+            context_revision: detail_c.workspace.context_revision + 1,
+            instance_token: detail_c.workspace.instance_token.unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(pty_item.task_id.clone()),
+            trigger_item_id: Some(pty_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: detail_c.workspace.assigned_node_id,
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: detail_c.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let prompts_h1 = wait_for_prompt_count(&rec1, 3).await;
+    assert!(prompts_h1.iter().any(|p| p == "after-pty-completed"));
+
+    // --- Part D: P1-10 Unbound workspace target_node_id schedules explicitly to node-h2 (rec2) ---
+    let ws_d: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&create_ws("Hardening D TargetNode"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_rec2_count = rec2.prompts().len();
+    let d_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_d.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "pin-to-node-h2".into(),
+            target_node_id: Some("node-h2".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(d_resp.dispatched_action, "QUEUED");
+    let prompts_h2 = wait_for_prompt_count(&rec2, base_rec2_count + 1).await;
+    assert!(prompts_h2.iter().any(|p| p == "pin-to-node-h2"));
+    let d_detail: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_d.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        d_detail.workspace.assigned_node_id.as_deref(),
+        Some("node-h2")
+    );
+
+    guard1.shutdown().await;
+    guard2.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

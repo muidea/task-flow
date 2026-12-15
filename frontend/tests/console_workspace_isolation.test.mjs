@@ -26,6 +26,9 @@ function loadAppSource() {
   appendConsoleChunk,
   scheduleConsoleReconnect,
   renderConsoleOutput,
+  switchConsoleSession,
+  releaseWorkspaceHost,
+  stopOccupyingOtherItemForAcp,
 };`;
 }
 
@@ -236,6 +239,8 @@ function createIsolationHarness() {
     latest_output_seq: 0,
   });
   let historyImpl = async wsId => ({ events: wsHistory[wsId] || [], meta: { turn_count: (wsHistory[wsId] || []).length } });
+  let itemActionImpl = async () => ({});
+  let migrateImpl = async () => ({});
 
   const wsRecords = {
     'WS-A': {
@@ -284,6 +289,9 @@ function createIsolationHarness() {
     getWorkspaceRuntime: wsId => runtimeImpl(wsId),
     getWorkspaceSessionHistory: wsId => historyImpl(wsId),
     getWorkspaceQueuedTurns: async () => ({ queued_turns: [] }),
+    postTaskItemAction: (itemId, body) => itemActionImpl(itemId, body),
+    migrateWorkspace: (wsId, body) => migrateImpl(wsId, body),
+    triggerDraft: async () => ({ dispatch_state: 'RUNNING' }),
     issueStreamTicket: wsId => {
       ticketRequests.push(wsId);
       return issueTicketImpl(wsId);
@@ -319,6 +327,7 @@ function createIsolationHarness() {
     requestAnimationFrame: cb => { cb(); return 0; },
     cancelAnimationFrame: () => {},
     FormData: class {},
+    URLSearchParams,
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
     DOMParser: class { parseFromString() { return doc; } },
     fetch: async () => ({ ok: true, json: async () => ({}) }),
@@ -343,6 +352,14 @@ function createIsolationHarness() {
     return vp.children.map(c => c.innerHTML || '').join('\n');
   }
 
+  async function clickAction(action, extra = {}) {
+    const btn = createEl('button');
+    btn.dataset = { action, ...extra };
+    btn.closest = sel => (sel === '[data-action]' ? btn : null);
+    await doc.dispatchEvent({ type: 'click', target: btn });
+    await new Promise(r => setImmediate(r));
+  }
+
   return {
     iso,
     domById,
@@ -351,9 +368,12 @@ function createIsolationHarness() {
     pendingTimeouts,
     wsHistory,
     wsRecords,
+    clickAction,
     setIssueTicketImpl: fn => { issueTicketImpl = fn; },
     setDetailImpl: fn => { detailImpl = fn; },
     setHistoryImpl: fn => { historyImpl = fn; },
+    setItemActionImpl: fn => { itemActionImpl = fn; },
+    setMigrateImpl: fn => { migrateImpl = fn; },
     getViewportText,
   };
 }
@@ -406,7 +426,7 @@ test('Concurrent connectConsoleSse + stale WS-A events cannot bleed Turn #247 in
       item_id: 'ITM-A1',
       session_key: 'main',
       turn_index: 247,
-      kind: 'THOUGHT_CHUNK',
+      kind: 'AGENT_THOUGHT_CHUNK',
       payload: { text: '正在等待智能体响应（来自WS-A Turn 247）' },
       timestamp: '2026-12-15T06:01:00Z',
     },
@@ -615,4 +635,66 @@ test('Superseded connectConsoleSse settling first on same workspace preserves _s
   const openSources = h.esInstances.filter(es => !es.closed);
   assert.equal(openSources.length, 1);
   assert.ok(openSources[0].url.includes('tkt-fresh-2'));
+});
+
+test('P1-17 & P2-9: cross-workspace guards on async console actions and closeLiveConsole timer cleanup', async () => {
+  const h = createIsolationHarness();
+  await h.iso.openLiveConsole('WS-A', { channel: 'acp' });
+
+  // P2-9: closeLiveConsole clears _jumpBottomFallbackTimer and resets _opening
+  const fallbackTimerId = h.iso.state.liveConsole._jumpBottomFallbackTimer = setTimeout(() => {}, 10000);
+  h.iso.state.liveConsole._opening = true;
+  h.iso.closeLiveConsole();
+  assert.equal(h.iso.state.liveConsole._jumpBottomFallbackTimer, null);
+  assert.equal(h.iso.state.liveConsole._opening, false);
+  assert.equal(h.pendingTimeouts.has(fallbackTimerId), false);
+
+  // Re-open WS-A and capture liveConsole reference
+  await h.iso.openLiveConsole('WS-A', { channel: 'acp' });
+
+  // 1. In-flight wc-start-queued-item across WS-A -> WS-B switch
+  let resolveItemAct = null;
+  h.setItemActionImpl(() => new Promise(res => { resolveItemAct = res; }));
+  const startP = h.clickAction('wc-start-queued-item', { itemId: 'ITM-A-Q', itemStatus: 'PENDING' });
+  await new Promise(r => setImmediate(r));
+  await h.iso.openLiveConsole('WS-B', { channel: 'acp' });
+  const wsBRef = h.iso.state.liveConsole;
+  resolveItemAct({});
+  await startP;
+  assert.equal(h.iso.state.liveConsole, wsBRef);
+  assert.equal(h.iso.state.liveConsole.wsId, 'WS-B');
+
+  // 2. In-flight releaseWorkspaceHost across WS-B -> WS-A switch
+  let resolveMigrate = null;
+  h.setMigrateImpl(() => new Promise(res => { resolveMigrate = res; }));
+  const relP = h.iso.releaseWorkspaceHost();
+  await new Promise(r => setImmediate(r));
+  await h.iso.openLiveConsole('WS-A', { channel: 'acp' });
+  resolveMigrate({});
+  await relP;
+  assert.equal(h.iso.state.liveConsole.wsId, 'WS-A');
+  assert.equal(h.iso.state.liveConsole.channel, 'acp');
+
+  // 3. In-flight stopOccupyingOtherItemForAcp across WS-A -> WS-B switch
+  let resolveStop = null;
+  h.setItemActionImpl(() => new Promise(res => { resolveStop = res; }));
+  const stopP = h.iso.stopOccupyingOtherItemForAcp('ITM-PTY-A', { switchChannel: true });
+  await new Promise(r => setImmediate(r));
+  await h.iso.openLiveConsole('WS-B', { channel: 'pty' });
+  resolveStop({});
+  await stopP;
+  assert.equal(h.iso.state.liveConsole.wsId, 'WS-B');
+  assert.equal(h.iso.state.liveConsole.channel, 'pty');
+
+  // 4. In-flight wc-switch-running-session across WS-B -> WS-A switch
+  let resolveHist = null;
+  h.setHistoryImpl(() => new Promise(res => { resolveHist = res; }));
+  const swBtnP = h.clickAction('wc-switch-running-session', { session: 'sub-9' });
+  await new Promise(r => setImmediate(r));
+  h.setHistoryImpl(async () => ({ events: [], meta: { turn_count: 0 } }));
+  await h.iso.openLiveConsole('WS-A', { channel: 'acp', sessionKey: 'main' });
+  resolveHist({ events: [], meta: { turn_count: 1 } });
+  await swBtnP;
+  assert.equal(h.iso.state.liveConsole.wsId, 'WS-A');
+  assert.equal(h.iso.state.liveConsole.sessionKey, 'main');
 });

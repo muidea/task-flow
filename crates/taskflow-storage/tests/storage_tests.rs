@@ -7,16 +7,17 @@ use taskflow_proto::{
     DataRepoRuntimeState, DataRepoSyncPolicy, DataRootInfo, DataStoreLayoutMode, DiskPartitionInfo,
     DraftDispatchMode, DraftDomain, DraftKind, DraftSource, ExecutionDriverMode, GitRepoSource,
     HostInfo, HostedWorkspaceReport, HostingMode, InteractionPromptKind, InteractionTimeoutPolicy,
-    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, PatchNodeRequest, PatchWorkspaceRequest, PendingInteraction,
-    PlatformArtifacts, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
-    ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskItemAction, TaskItemStatus,
-    TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
-    WorkspaceRetentionPolicy, WorkspaceStatus,
+    MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES, MigrateWorkspaceRequest,
+    MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
+    PatchNodeRequest, PatchWorkspaceRequest, PendingInteraction, PlatformArtifacts,
+    ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
+    SessionMode, TaskFlowError, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus,
+    TurnAttachmentRef, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
+    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::{
     CreateDraftRecord, DeliveryMdClearTarget, DeliveryMdClearTargetEx, DraftDispatchRecord,
-    TaskFlowRepo,
+    EnqueueWorkspaceQueuedTurnInput, TaskFlowRepo,
 };
 
 fn sha1_hex(ch: char) -> String {
@@ -16738,7 +16739,8 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
     assert_eq!(q2_released.status, WorkspaceQueuedTurnStatus::Queued);
     assert_eq!(q2_released.last_error.as_deref(), Some("transient 409"));
 
-    // Claim q2 again, close repo and reopen SQLite -> DISPATCHING must auto-recover to QUEUED
+    // Claim q2 again, close repo and reopen via TaskFlowRepo::connect ->
+    // connect() must NOT silently mutate DISPATCHING; explicit startup recovery recovers it.
     let claimed2 = repo
         .claim_next_workspace_queued_turn(&ws.workspace_id, false)
         .await
@@ -16748,6 +16750,25 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
     drop(repo);
 
     let repo_reopened = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let still_disp = repo_reopened
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        still_disp
+            .iter()
+            .find(|q| q.queue_id == q2.queue_id)
+            .unwrap()
+            .status,
+        WorkspaceQueuedTurnStatus::Dispatching
+    );
+    assert_eq!(
+        repo_reopened
+            .recover_dispatching_workspace_queued_turns()
+            .await
+            .unwrap(),
+        1
+    );
     let recovered = repo_reopened
         .list_workspace_queued_turns(&ws.workspace_id)
         .await
@@ -16761,16 +16782,30 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
         WorkspaceQueuedTurnStatus::Queued
     );
 
-    // Delete q1 explicitly and complete q2
+    // Delete q1 explicitly; complete_workspace_queued_turn ignores QUEUED rows (false) and only deletes DISPATCHING (true)
     let deleted = repo_reopened
         .delete_workspace_queued_turn(&ws.workspace_id, &q1.queue_id)
         .await
         .unwrap();
     assert_eq!(deleted.queue_id, q1.queue_id);
-    repo_reopened
-        .complete_workspace_queued_turn(&q2.queue_id)
+    assert!(
+        !repo_reopened
+            .complete_workspace_queued_turn(&q2.queue_id)
+            .await
+            .unwrap()
+    );
+    let claimed_q2 = repo_reopened
+        .claim_next_workspace_queued_turn(&ws.workspace_id, false)
         .await
+        .unwrap()
         .unwrap();
+    assert_eq!(claimed_q2.queue_id, q2.queue_id);
+    assert!(
+        repo_reopened
+            .complete_workspace_queued_turn(&q2.queue_id)
+            .await
+            .unwrap()
+    );
 
     // Fill up to MAX_QUEUED_TURNS_PER_WORKSPACE (q3 is already 1) and check cap error
     for i in 1..MAX_QUEUED_TURNS_PER_WORKSPACE {
@@ -16803,4 +16838,430 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
     );
     drop(repo_reopened);
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "taskflow_queued_turns_hardening_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("hardening.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-1".into()),
+        name: "Node 1".into(),
+        endpoint: "sim://node-1".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into(), "acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+    repo.record_heartbeat(
+        "node-1",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Queued Hardening".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify queue invariants".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("node-1".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query(
+        "UPDATE workspaces SET current_epoch = 1, instance_token = 'tok-1', assigned_node_id = 'node-1', status = 'IDLE' WHERE workspace_id = ?",
+    )
+    .bind(&ws.workspace_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let make_input =
+        |prompt: &str, idem: Option<&str>, urgent: bool| EnqueueWorkspaceQueuedTurnInput {
+            session_key: "main".to_string(),
+            agent_profile: "agy".to_string(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: prompt.to_string(),
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            attachments: Vec::new(),
+            idempotency_key: idem.map(str::to_string),
+            urgent,
+        };
+
+    // P2-3 / P2-5: prompt, idempotency_key, and attachment bounds rejected
+    let huge_prompt = "x".repeat(MAX_QUEUED_TURN_PROMPT_BYTES + 1);
+    assert!(matches!(
+        repo.enqueue_workspace_queued_turn(&ws.workspace_id, make_input(&huge_prompt, None, false))
+            .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+    let long_idem = "k".repeat(MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES + 1);
+    assert!(matches!(
+        repo.enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            make_input("ok", Some(&long_idem), false),
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        repo.enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            EnqueueWorkspaceQueuedTurnInput {
+                attachments: vec![TurnAttachmentRef {
+                    attachment_id: "att-bad".into(),
+                    rel_path: "chat-attachments/../escape.png".into(),
+                    filename: "escape.png".into(),
+                    mime_type: "image/png".into(),
+                    size_bytes: 10,
+                    sha256: sha256_hex('a'),
+                }],
+                ..make_input("bad att", None, false)
+            },
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Enqueue q1 & q2
+    let (q1, _) = repo
+        .enqueue_workspace_queued_turn(&ws.workspace_id, make_input("turn-a", Some("k-a"), false))
+        .await
+        .unwrap();
+    let (q2, _) = repo
+        .enqueue_workspace_queued_turn(&ws.workspace_id, make_input("turn-b", Some("k-b"), false))
+        .await
+        .unwrap();
+
+    // P1-1: Claiming q1 puts it in DISPATCHING; second claim returns Ok(None) while DISPATCHING exists
+    let claimed1 = repo
+        .claim_next_workspace_queued_turn(&ws.workspace_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed1.queue_id, q1.queue_id);
+    assert!(
+        repo.claim_next_workspace_queued_turn(&ws.workspace_id, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // P1-1 partial unique index rejects manual second DISPATCHING row
+    let dup_disp =
+        sqlx::query("UPDATE workspace_queued_turns SET status = 'DISPATCHING' WHERE queue_id = ?")
+            .bind(&q2.queue_id)
+            .execute(&pool)
+            .await;
+    assert!(
+        dup_disp.is_err(),
+        "partial unique index must forbid 2 concurrent DISPATCHING rows"
+    );
+
+    // P1-4: recover_stale_dispatching_workspace_queued_turns respects cutoff
+    assert_eq!(
+        repo.recover_stale_dispatching_workspace_queued_turns(120)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query(
+        "UPDATE workspace_queued_turns SET updated_at = '2020-01-01T00:00:00Z' WHERE queue_id = ?",
+    )
+    .bind(&q1.queue_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.recover_stale_dispatching_workspace_queued_turns(120)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // P1-2: promote nonexistent queue_id returns NotFound; promoting DISPATCHING row returns Conflict
+    assert!(matches!(
+        repo.promote_workspace_queued_turn(&ws.workspace_id, "QTN-MISSING")
+            .await,
+        Err(TaskFlowError::NotFound(_))
+    ));
+
+    // P1-8: claim -> fail_workspace_queued_turn -> excluded from has_workspace_queued_turns -> promote/delete FAILED works
+    repo.claim_next_workspace_queued_turn(&ws.workspace_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        repo.promote_workspace_queued_turn(&ws.workspace_id, &q1.queue_id)
+            .await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+    assert!(
+        repo.fail_workspace_queued_turn(&q1.queue_id, "400 invalid model")
+            .await
+            .unwrap()
+    );
+    repo.delete_workspace_queued_turn(&ws.workspace_id, &q2.queue_id)
+        .await
+        .unwrap();
+    assert!(
+        !repo
+            .has_workspace_queued_turns(&ws.workspace_id, false, true)
+            .await
+            .unwrap(),
+        "FAILED poison row must not block queue-empty checks"
+    );
+    let resurrected = repo
+        .promote_workspace_queued_turn(&ws.workspace_id, &q1.queue_id)
+        .await
+        .unwrap();
+    assert_eq!(resurrected.status, WorkspaceQueuedTurnStatus::Queued);
+    assert!(resurrected.urgent);
+    assert!(resurrected.last_error.is_none());
+
+    // P0-4: Completing last TaskItem must keep workspace IDLE (not COMPLETED) when a QUEUED turn remains
+    let pty_task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "SingleTurn Task".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let pty_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &pty_task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                depends_on: Vec::new(),
+                name: "PTY".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({})),
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.mark_item_dispatched_running(&ws.workspace_id, &pty_item.item_id, 1)
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 2,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(pty_task.task_id.clone()),
+            trigger_item_id: Some(pty_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: 1,
+            item_status_already_reported: false,
+        },
+    )
+    .await
+    .unwrap();
+    let after_pty = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(
+        after_pty.status,
+        WorkspaceStatus::Idle,
+        "workspace must stay IDLE (not COMPLETED) while queued turn exists"
+    );
+    repo.apply_workspace_action(&ws.workspace_id, WorkspaceAction::Pause, None, None)
+        .await
+        .unwrap();
+    repo.apply_workspace_action(&ws.workspace_id, WorkspaceAction::Resume, None, None)
+        .await
+        .unwrap();
+    let after_resume = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_ne!(after_resume.status, WorkspaceStatus::Completed);
+
+    // P2-1 & P1-7: prepare ACP item -> rollback_queued_turn_item_prep cleans empty ACP task; restore_session_idle_item_after_failed_turn restores SESSION_IDLE
+    let (acp_task, acp_item, reused1, created1, prev1) = repo
+        .ensure_session_turn_item_for_queued_turn(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "first prompt",
+            None,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!reused1 && created1);
+    repo.rollback_queued_turn_item_prep(&ws.workspace_id, &acp_item.item_id, true, prev1)
+        .await
+        .unwrap();
+    let tasks_after_rb = repo.list_work_tasks(&ws.workspace_id).await.unwrap();
+    assert!(
+        !tasks_after_rb.iter().any(|t| t.task_id == acp_task.task_id),
+        "empty 'ACP 常会话任务' must be deleted on rollback"
+    );
+
+    // Re-create & move item to SESSION_IDLE -> Pause -> Resume -> restore_session_idle_item_after_failed_turn
+    let (_t2, it2, _, _, _) = repo
+        .ensure_session_turn_item_for_queued_turn(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "orig prompt",
+            None,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 3,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(it2.task_id.clone()),
+            trigger_item_id: Some(it2.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: 2,
+            item_status_already_reported: false,
+        },
+    )
+    .await
+    .unwrap();
+    let prev_cfg = it2.driver_config.clone();
+    repo.apply_task_item_action(&it2.item_id, TaskItemAction::Pause, None)
+        .await
+        .unwrap();
+    let resumed_it = repo
+        .apply_task_item_action(&it2.item_id, TaskItemAction::Resume, None)
+        .await
+        .unwrap();
+    assert_eq!(resumed_it.status, TaskItemStatus::Ready);
+    repo.restore_session_idle_item_after_failed_turn(
+        &ws.workspace_id,
+        &it2.item_id,
+        prev_cfg,
+        "orig prompt".into(),
+    )
+    .await
+    .unwrap();
+    let restored_it = repo.get_task_item(&it2.item_id).await.unwrap();
+    assert_eq!(restored_it.status, TaskItemStatus::SessionIdle);
+    assert_eq!(restored_it.exec_command, "orig prompt");
+
+    // P1-2: corrupt row status fails closed instead of silently defaulting
+    sqlx::query("UPDATE workspace_queued_turns SET status = 'CORRUPT_STATUS' WHERE queue_id = ?")
+        .bind(&q1.queue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.list_workspace_queued_turns(&ws.workspace_id).await,
+        Err(TaskFlowError::Internal(_))
+    ));
+    sqlx::query("UPDATE workspace_queued_turns SET status = 'FAILED' WHERE queue_id = ?")
+        .bind(&q1.queue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let del_failed = repo
+        .delete_workspace_queued_turn(&ws.workspace_id, &q1.queue_id)
+        .await
+        .unwrap();
+    assert_eq!(del_failed.status, WorkspaceQueuedTurnStatus::Failed);
+
+    drop(pool);
+    drop(repo);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

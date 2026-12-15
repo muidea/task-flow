@@ -17,13 +17,18 @@ function loadAppSource() {
 ;globalThis.__qt = {
   state,
   openLiveConsole,
+  closeLiveConsole,
   renderConsoleOutput,
   renderConsolePromptQueueBar,
   submitAcpWorkspaceTurn,
   drainQueuedAcpPromptIfReady,
   ingestSessionUpdate,
   syncConsoleQueuedTurnsFromServer,
+  refreshConsoleQueuedTurnsAsync,
   normalizeQueuedPromptItem,
+  resolveQueueTargetFromBtn,
+  pruneDestroyedEphemeralSubSessions,
+  postWireQueueEntryOnChain,
 };`;
 }
 
@@ -181,7 +186,7 @@ function createQueuedTurnsHarness(opts = {}) {
     'wc-queued-items-bar',
     'wc-subsessions-bar',
     'wc-banner',
-    'wc-interaction-box',
+    'wc-interaction-bar',
     'wc-composer-attachments',
     'wc-acp-status-bar',
     'wc-acp-model-effort-pill',
@@ -250,10 +255,16 @@ function createQueuedTurnsHarness(opts = {}) {
     }),
     getWorkspaceQueuedTurns: async wsId => {
       apiCalls.push({ op: 'list', wsId });
+      if (typeof opts.onListQueuedTurns === 'function') {
+        return await opts.onListQueuedTurns(wsId);
+      }
       return { workspace_id: wsId, queued_turns: [...store[wsId].queued_turns] };
     },
     submitWorkspaceTurn: async (wsId, payload) => {
       apiCalls.push({ op: 'submit', wsId, payload });
+      if (typeof opts.onSubmitTurn === 'function') {
+        return await opts.onSubmitTurn(wsId, payload);
+      }
       if (opts.deferFirstTurn && wsId === 'WS-A' && !payload.queue_if_busy) {
         return await new Promise(res => { deferredResolveA = res; });
       }
@@ -320,6 +331,9 @@ function createQueuedTurnsHarness(opts = {}) {
     },
     promoteWorkspaceQueuedTurn: async (wsId, queueId, payload) => {
       apiCalls.push({ op: 'promote', wsId, queueId, payload });
+      if (typeof opts.onPromote === 'function') {
+        return await opts.onPromote(wsId, queueId, payload);
+      }
       const wsRec = store[wsId];
       const idx = wsRec.queued_turns.findIndex(q => q.queue_id === queueId);
       assert.ok(idx >= 0, `expected queued item ${queueId}`);
@@ -540,4 +554,232 @@ test('Rapid consecutive submit flushes pending wire item to WS-A even after swit
   assert.equal(submitMsg2.payload.queue_if_busy, true);
   assert.equal(store['WS-A'].queued_turns.length, 1);
   assert.equal(store['WS-A'].queued_turns[0].prompt, '极速消息2');
+});
+
+test('P1-11 & P1-14: drain guard skips _pendingWire & other session, wire urgent blocked, mid-POST withdraw deletes server row', async () => {
+  let resolveSlowPost = null;
+  let storeRef = null;
+  const h = createQueuedTurnsHarness({
+    onSubmitTurn: async (wsId, payload) => {
+      if (payload.prompt === '在途撤回消息') {
+        return await new Promise(res => {
+          resolveSlowPost = () => {
+            const qt = {
+              queue_id: 'QTN-MID-CANCEL',
+              workspace_id: wsId,
+              session_key: 'main',
+              agent_profile: 'agy',
+              permission_mode: 'AUTO_IN_WORKSPACE',
+              prompt: payload.prompt,
+              attachments: [],
+              idempotency_key: payload.idempotency_key,
+              urgent: false,
+              status: 'QUEUED',
+            };
+            storeRef[wsId].queued_turns.push(qt);
+            res({
+              workspace_id: wsId,
+              task_id: '',
+              item_id: '',
+              session_key: 'main',
+              dispatched_action: 'QUEUED',
+              epoch: 1,
+              queued_turn: qt,
+              queued_turns: [...storeRef[wsId].queued_turns],
+            });
+          };
+        });
+      }
+      return {
+        workspace_id: wsId,
+        task_id: 'TSK-1',
+        item_id: 'ITM-DIRECT',
+        session_key: 'main',
+        dispatched_action: 'DISPATCH_ITEM',
+        epoch: 1,
+        queued_turns: [],
+      };
+    },
+  });
+  storeRef = h.store;
+
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  // 1. Start slow wire enqueue while busy
+  const postPromise = h.qt.submitAcpWorkspaceTurn('在途撤回消息');
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.qt.state._pendingWireQueueByWs['WS-A'].length, 1);
+  assert.equal(h.qt.state.liveConsole.queuedPrompts[0]._pendingWire, true);
+
+  // Clicking send-queued-now on _pendingWire entry must block safely
+  await h.clickAction('wc-send-queued-now', { idx: '0' });
+  assert.ok(h.toasts.some(t => t.isError && t.msg.includes('同步至服务端')));
+
+  // Simulate IDLE transiently while _pendingWire is in flight -> drainQueuedAcpPromptIfReady must NOT double-submit!
+  h.store['WS-A'].ws.status = 'IDLE';
+  h.store['WS-A'].items = [];
+  h.qt.state.liveConsole.wsStatus = 'IDLE';
+  h.qt.state.liveConsole.detail = { workspace: h.store['WS-A'].ws, items: [] };
+  h.qt.state.liveConsole.turnStreaming = false;
+  h.qt.drainQueuedAcpPromptIfReady();
+  assert.equal(h.apiCalls.filter(c => c.op === 'submit').length, 1);
+
+  // Other session head item must NOT drain in main session
+  h.qt.state._pendingWireQueueByWs['WS-A'][0]._cancelled = false;
+  const savedWire = h.qt.state._pendingWireQueueByWs['WS-A'];
+  h.qt.state._pendingWireQueueByWs['WS-A'] = [];
+  h.qt.state.liveConsole.queuedPrompts = [{ text: '属于sub1', sessionKey: 'sub-1' }];
+  h.qt.drainQueuedAcpPromptIfReady();
+  assert.equal(h.qt.state.liveConsole.queuedPrompts.length, 1);
+  h.qt.state._pendingWireQueueByWs['WS-A'] = savedWire;
+  h.qt.syncConsoleQueuedTurnsFromServer('WS-A', null);
+
+  // 2. Withdraw mid-POST -> sets _cancelled=true; when server resolves QTN-MID-CANCEL, frontend deletes it
+  await h.clickAction('wc-cancel-queue', { idx: '0' });
+  assert.equal(savedWire[0]._cancelled, true);
+  resolveSlowPost();
+  await postPromise;
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    h.apiCalls.some(c => c.op === 'delete' && c.queueId === 'QTN-MID-CANCEL'),
+    'cancelled mid-POST wire item must issue DELETE once server returns queue_id'
+  );
+  assert.equal(h.store['WS-A'].queued_turns.length, 0);
+});
+
+test('P1-12, P1-13, P1-15, P1-16 & P2-8: stale queueId never falls back to idx, refresh seq/pending, sub-* bucket hydration & FAILED badge', async () => {
+  const listResolvers = [];
+  let listCount = 0;
+  let promoteErr = true;
+  const h = createQueuedTurnsHarness({
+    onListQueuedTurns: async wsId => {
+      listCount += 1;
+      if (listCount <= 2) {
+        return await new Promise(res => listResolvers.push(res));
+      }
+      return {
+        workspace_id: wsId,
+        queued_turns: [
+          {
+            queue_id: 'QTN-FRESH',
+            workspace_id: wsId,
+            session_key: 'sub-7',
+            agent_profile: 'agy',
+            permission_mode: 'AUTO_IN_WORKSPACE',
+            prompt: '子会话Fresh排队项',
+            status: 'FAILED',
+            last_error: '400 invalid request',
+            urgent: false,
+          },
+        ],
+      };
+    },
+    onPromote: async () => {
+      if (promoteErr) {
+        promoteErr = false;
+        const e = new Error('promote conflict');
+        e.status = 409;
+        throw e;
+      }
+      return { workspace_id: 'WS-A', queue_id: 'QTN-FRESH', action: 'PROMOTED', queued_turns: [] };
+    },
+    onSubmitTurn: async wsId => ({
+      workspace_id: wsId,
+      task_id: 'TSK-9',
+      item_id: 'ITM-DIRECT-WIRE',
+      session_key: 'main',
+      dispatched_action: 'DISPATCH_ITEM',
+      epoch: 3,
+      queued_turns: [],
+    }),
+  });
+
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  // P1-13: Concurrent refresh queues pending re-run & discards stale seq
+  const r1 = h.qt.refreshConsoleQueuedTurnsAsync('WS-A');
+  const r2 = h.qt.refreshConsoleQueuedTurnsAsync('WS-A');
+  assert.equal(listResolvers.length, 1);
+  // Newer mutation sync bumps seq before r1 settles -> r1 stale result must be discarded!
+  h.qt.syncConsoleQueuedTurnsFromServer('WS-A', [
+    { queue_id: 'QTN-REAL', session_key: 'sub-7', prompt: '真实队列项', status: 'FAILED', last_error: '400 bad' },
+  ]);
+  listResolvers[0]({
+    workspace_id: 'WS-A',
+    queued_turns: [{ queue_id: 'QTN-STALE', session_key: 'main', prompt: '陈旧覆盖项', status: 'QUEUED' }],
+  });
+  await Promise.all([r1, r2]);
+  await new Promise(r => setImmediate(r));
+  // Pending re-run executed; resolve listResolvers[1]
+  assert.equal(listResolvers.length, 2);
+  listResolvers[1]({
+    workspace_id: 'WS-A',
+    queued_turns: [
+      {
+        queue_id: 'QTN-FRESH',
+        session_key: 'sub-7',
+        prompt: '子会话Fresh排队项',
+        status: 'FAILED',
+        last_error: '400 invalid request',
+      },
+    ],
+  });
+  await new Promise(r => setImmediate(r));
+
+  // P1-15: sub-7 is hydrated into sessionKeys and protected from pruning even without items/linkedDraft
+  assert.ok(h.qt.state.liveConsole.sessionKeys.includes('sub-7'));
+  h.qt.pruneDestroyedEphemeralSubSessions(h.qt.state.liveConsole);
+  assert.ok(h.qt.state.liveConsole.sessionKeys.includes('sub-7'));
+
+  // Switch to sub-7 and verify P1-8 FAILED badge + tooltip + P1-12 no idx fallback
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'sub-7', channel: 'acp' });
+  h.store['WS-A'].queued_turns = [
+    {
+      queue_id: 'QTN-FRESH',
+      workspace_id: 'WS-A',
+      session_key: 'sub-7',
+      prompt: '子会话Fresh排队项',
+      status: 'FAILED',
+      last_error: '400 invalid request',
+    },
+  ];
+  h.qt.syncConsoleQueuedTurnsFromServer('WS-A', h.store['WS-A'].queued_turns);
+  const barHtml = h.domById.get('wc-prompt-queue-bar').innerHTML;
+  assert.ok(barHtml.includes('派发失败'));
+  assert.ok(barHtml.includes('重试置顶'));
+  assert.ok(barHtml.includes('400 invalid request'));
+
+  // P1-12: Stale queueId with valid idx=0 MUST return null rather than falling back to idx=0
+  const staleRes = h.qt.resolveQueueTargetFromBtn(
+    { dataset: { queueId: 'QTN-DOES-NOT-EXIST', idx: '0' } },
+    h.qt.state.liveConsole
+  );
+  assert.equal(staleRes.item, null);
+  assert.equal(staleRes.origIdx, -1);
+
+  // P2-8: Failed wc-promote-queue triggers refresh; clicking edit on sub-7 while composer session != sub-7 does NOT clobber
+  await h.clickAction('wc-promote-queue', { idx: '0', queueId: 'QTN-FRESH' });
+  assert.ok(listCount >= 3, 'failed wc-promote-queue must refresh queue from server');
+
+  const inp = h.domById.get('wc-composer-input');
+  inp.value = 'main草稿保留';
+  h.qt.state.liveConsole.sessionKey = 'main';
+  await h.clickAction('wc-edit-queue', { idx: '0', queueId: 'QTN-FRESH' });
+  assert.equal(inp.value, 'main草稿保留');
+
+  // P1-16: Immediate dispatch on wire entry updates liveConsole epoch/activeItemId/wsStatus
+  const wire = {
+    idempotencyKey: 'qturn-direct-1',
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    permissionMode: 'AUTO_IN_WORKSPACE',
+    urgent: false,
+    text: '直接派发wire项',
+    attachments: [],
+    displayEntry: { text: '直接派发wire项', idempotencyKey: 'qturn-direct-1', _pendingWire: true, _localOnly: true },
+  };
+  h.qt.state._pendingWireQueueByWs['WS-A'] = [wire];
+  await h.qt.postWireQueueEntryOnChain('WS-A', wire);
+  assert.equal(h.qt.state.liveConsole.epoch, 3);
+  assert.equal(h.qt.state.liveConsole.activeItemId, 'ITM-DIRECT-WIRE');
 });

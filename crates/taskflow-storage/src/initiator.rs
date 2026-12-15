@@ -77,6 +77,16 @@ impl Lifecycle for StorageInitiator {
         let repo = TaskFlowRepo::connect(&self.config.database_url)
             .await
             .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?;
+        let recovered = repo
+            .recover_dispatching_workspace_queued_turns()
+            .await
+            .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?;
+        if recovered > 0 {
+            tracing::warn!(
+                recovered_queued_turns = recovered,
+                "recovered stale DISPATCHING workspace queued turns back to QUEUED on control startup"
+            );
+        }
         self.repo = Some(Arc::new(repo));
         Ok(())
     }

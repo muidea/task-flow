@@ -796,7 +796,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
-    dispatch_locks: &WorkspaceDispatchLocks,
+    _dispatch_locks: &WorkspaceDispatchLocks,
     msg: WorkspaceReclaimSubsessionsMsg,
 ) -> TaskFlowResult<ReclaimWorkspaceSubsessionsResponse> {
     let Some(_guard) =
@@ -1059,7 +1059,14 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                     && c.session_mode == SessionMode::MultiTurn
             })
     });
-    if has_queued_main_turn || ws_items.iter().any(|it| it.is_blocking_serial_dispatch()) {
+    let has_queued_turns = lease
+        .has_workspace_queued_turns(&msg.workspace_id, false, true)
+        .await
+        .unwrap_or(false);
+    if has_queued_main_turn
+        || has_queued_turns
+        || ws_items.iter().any(|it| it.is_blocking_serial_dispatch())
+    {
         return Ok(ReclaimWorkspaceSubsessionsResponse {
             workspace_id: msg.workspace_id,
             triggered_main_reclaim_draft_ids: Vec::new(),
@@ -1115,9 +1122,9 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .flatten();
 
     let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
-    let _dispatch_guard =
-        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, &msg.workspace_id)
-            .await;
+    let _dispatch_guard = lease
+        .acquire_workspace_dispatch_lock(&msg.workspace_id)
+        .await;
 
     let (task, item, reused_idle) = match lease
         .ensure_session_turn_item_with_context(
@@ -1411,7 +1418,7 @@ async fn dispatch_prepared_main_turn_unlocked(
                         effective_adv.as_deref(),
                     )
                     .await;
-                    reactivate_fenced_workspace(
+                    let reactivated = reactivate_fenced_workspace(
                         repo_handle,
                         transport,
                         effective_adv.as_deref(),
@@ -1426,6 +1433,20 @@ async fn dispatch_prepared_main_turn_unlocked(
                         Some(&updated_item.item_id),
                     )
                     .await?;
+                    if !reactivated {
+                        if marked_running_seq.is_some() {
+                            let _ = lease
+                                .revert_running_item_to_session_idle_with_seq(
+                                    workspace_id,
+                                    &updated_item.item_id,
+                                    marked_running_seq,
+                                )
+                                .await;
+                        }
+                        return Ok(MainWakeOutcome::Deferred(
+                            "workspace drifted during reactivation",
+                        ));
+                    }
                 }
                 Ok(resp) => {
                     let st = resp.status();
@@ -1973,7 +1994,7 @@ fn patch_delivery_lines_in_existing_status_block(
 pub(crate) async fn refresh_draft_handover_status_if_linked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    dispatch_locks: &WorkspaceDispatchLocks,
+    _dispatch_locks: &WorkspaceDispatchLocks,
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
@@ -1991,8 +2012,7 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     let Ok(gl) = gh.acquire() else {
         return;
     };
-    let _dispatch_guard =
-        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+    let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
     let Ok(Some(mut draft)) = lease
         .find_dispatched_draft_by_item(workspace_id, trigger_item_id)
         .await
@@ -2080,7 +2100,7 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
-    dispatch_locks: &crate::state_ledger::WorkspaceDispatchLocks,
+    _dispatch_locks: &crate::state_ledger::WorkspaceDispatchLocks,
     workspace_id: &str,
     draft_ids: Option<&[String]>,
     mutation: Option<&crate::messages::DeliveryStateMutation>,
@@ -2098,8 +2118,7 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
         return Ok((Vec::new(), Vec::new(), false));
     }
 
-    let _dispatch_guard =
-        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+    let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
     if let Some(mut_req) = mutation {
         let updated_drafts = lease
             .record_drafts_delivery_state_ex(
@@ -2398,7 +2417,7 @@ async fn trigger_main_review_for_managed_subsessions(
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
-    dispatch_locks: &WorkspaceDispatchLocks,
+    _dispatch_locks: &WorkspaceDispatchLocks,
     workspace_id: &str,
 ) {
     let Some(_guard) = acquire_workspace_reclaim_lock(inflight_reclaims, workspace_id, true).await
@@ -2480,8 +2499,7 @@ async fn trigger_main_review_for_managed_subsessions(
         .ok()
         .flatten();
 
-    let _dispatch_guard =
-        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+    let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
 
     let Ok((task, item, reused_idle)) = lease
         .ensure_session_turn_item_with_context(

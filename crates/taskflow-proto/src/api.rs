@@ -936,6 +936,7 @@ pub enum WorkspaceQueuedTurnStatus {
     #[default]
     Queued,
     Dispatching,
+    Failed,
 }
 
 impl WorkspaceQueuedTurnStatus {
@@ -943,6 +944,7 @@ impl WorkspaceQueuedTurnStatus {
         match self {
             Self::Queued => "QUEUED",
             Self::Dispatching => "DISPATCHING",
+            Self::Failed => "FAILED",
         }
     }
 
@@ -950,9 +952,50 @@ impl WorkspaceQueuedTurnStatus {
         match raw.trim().to_ascii_uppercase().as_str() {
             "QUEUED" => Some(Self::Queued),
             "DISPATCHING" => Some(Self::Dispatching),
+            "FAILED" => Some(Self::Failed),
             _ => None,
         }
     }
+}
+
+pub const MAX_QUEUED_TURN_PROMPT_BYTES: usize = 256 * 1024;
+pub const MAX_QUEUED_TURN_ATTACHMENTS: usize = 16;
+pub const MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+pub fn validate_turn_attachments(attachments: &[TurnAttachmentRef]) -> TaskFlowResult<()> {
+    if attachments.len() > MAX_QUEUED_TURN_ATTACHMENTS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "turn attachments exceed limit of {MAX_QUEUED_TURN_ATTACHMENTS}"
+        )));
+    }
+    for (idx, att) in attachments.iter().enumerate() {
+        let raw = att.rel_path.trim();
+        if raw.is_empty() || raw.chars().count() > 256 || raw.chars().any(char::is_control) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid attachment[{idx}] rel_path length or characters"
+            )));
+        }
+        let norm = raw.replace('\\', "/");
+        let norm = norm.strip_prefix("./").unwrap_or(&norm);
+        if norm.starts_with('/')
+            || norm.contains(':')
+            || norm
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid attachment[{idx}] rel_path traversal or absolute prefix: {}",
+                att.rel_path
+            )));
+        }
+        if !(norm.starts_with("chat-attachments/") || norm.starts_with("tmp/chat-attachments/")) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "attachment[{idx}] rel_path must stay under chat-attachments/: {}",
+                att.rel_path
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1000,18 +1043,10 @@ pub struct DeleteWorkspaceQueuedTurnResponse {
     pub queued_turns: Vec<WorkspaceQueuedTurn>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PromoteWorkspaceQueuedTurnRequest {
-    #[serde(default = "default_true_flag")]
+    #[serde(default)]
     pub interrupt_active: bool,
-}
-
-impl Default for PromoteWorkspaceQueuedTurnRequest {
-    fn default() -> Self {
-        Self {
-            interrupt_active: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1021,7 +1056,7 @@ pub struct PromoteWorkspaceQueuedTurnResponse {
     pub action: String,
     #[serde(default)]
     pub queued_turns: Vec<WorkspaceQueuedTurn>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched_turn: Option<SubmitWorkspaceTurnResponse>,
 }
 
@@ -1068,9 +1103,9 @@ pub struct SubmitWorkspaceTurnResponse {
     pub session_key: String,
     pub dispatched_action: String,
     pub epoch: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_turn: Option<WorkspaceQueuedTurn>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_turns: Option<Vec<WorkspaceQueuedTurn>>,
 }
 
@@ -2782,5 +2817,92 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_process_data_store_config(&single_bad_base).is_err());
+    }
+
+    #[test]
+    fn queued_turn_dto_hardening_status_defaults_skip_serializing_and_attachments() {
+        assert_eq!(WorkspaceQueuedTurnStatus::Queued.as_str(), "QUEUED");
+        assert_eq!(
+            WorkspaceQueuedTurnStatus::Dispatching.as_str(),
+            "DISPATCHING"
+        );
+        assert_eq!(WorkspaceQueuedTurnStatus::Failed.as_str(), "FAILED");
+        assert_eq!(
+            WorkspaceQueuedTurnStatus::parse("failed"),
+            Some(WorkspaceQueuedTurnStatus::Failed)
+        );
+        assert_eq!(WorkspaceQueuedTurnStatus::parse("UNKNOWN"), None);
+
+        // P1-3: PromoteWorkspaceQueuedTurnRequest defaults interrupt_active = false consistently
+        let promote_def = PromoteWorkspaceQueuedTurnRequest::default();
+        assert!(!promote_def.interrupt_active);
+        let promote_empty: PromoteWorkspaceQueuedTurnRequest = serde_json::from_str("{}").unwrap();
+        assert!(!promote_empty.interrupt_active);
+        let promote_explicit: PromoteWorkspaceQueuedTurnRequest =
+            serde_json::from_str(r#"{"interrupt_active": true}"#).unwrap();
+        assert!(promote_explicit.interrupt_active);
+
+        // P2-4: skip_serializing_if omits None queued fields
+        let submit_resp = SubmitWorkspaceTurnResponse {
+            workspace_id: "WS-1".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            dispatched_action: "SEND_TURN".into(),
+            epoch: 1,
+            queued_turn: None,
+            queued_turns: None,
+        };
+        let submit_json = serde_json::to_value(&submit_resp).unwrap();
+        assert!(submit_json.get("queued_turn").is_none());
+        assert!(submit_json.get("queued_turns").is_none());
+
+        let promote_resp = PromoteWorkspaceQueuedTurnResponse {
+            workspace_id: "WS-1".into(),
+            queue_id: "QTN-1".into(),
+            action: "PROMOTED".into(),
+            queued_turns: Vec::new(),
+            dispatched_turn: None,
+        };
+        let promote_json = serde_json::to_value(&promote_resp).unwrap();
+        assert!(promote_json.get("dispatched_turn").is_none());
+
+        // P2-5: validate_turn_attachments bounds and traversal guards
+        let valid_att = TurnAttachmentRef {
+            attachment_id: "att-1".into(),
+            rel_path: "chat-attachments/turn-1/img.png".into(),
+            filename: "img.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 128,
+            sha256: "a".repeat(64),
+        };
+        let legacy_att = TurnAttachmentRef {
+            attachment_id: "att-2".into(),
+            rel_path: "./tmp\\chat-attachments\\turn-1\\note.txt".into(),
+            filename: "note.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 32,
+            sha256: "b".repeat(64),
+        };
+        assert!(validate_turn_attachments(&[valid_att.clone(), legacy_att]).is_ok());
+
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "chat-attachments/../../secret",
+            "C:\\chat-attachments\\a.png",
+            "artifacts/report.md",
+            "chat-attachments/bad\nline.png",
+        ] {
+            let mut bad = valid_att.clone();
+            bad.rel_path = bad_path.into();
+            assert!(
+                validate_turn_attachments(&[bad]).is_err(),
+                "expected attachment validation error for {bad_path:?}"
+            );
+        }
+
+        let too_many = vec![valid_att; MAX_QUEUED_TURN_ATTACHMENTS + 1];
+        assert!(validate_turn_attachments(&too_many).is_err());
     }
 }

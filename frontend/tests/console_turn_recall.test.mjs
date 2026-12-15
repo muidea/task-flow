@@ -773,7 +773,12 @@ test('Rapid consecutive submit auto-flushes buffered turn first and queues follo
 
   assert.equal(app.state.liveConsole._pendingSubmit, null);
   assert.deepEqual(turnCalls, ['第一条消息']);
-  assert.deepEqual(Array.from(app.state.liveConsole.queuedPrompts), ['第二条消息']);
+  assert.equal(app.state.liveConsole.queuedPrompts.length, 1);
+  assert.equal(app.state.liveConsole.queuedPrompts[0].text, '第二条消息');
+  assert.equal(app.state.liveConsole.queuedPrompts[0].sessionKey, 'main');
+  assert.equal(app.state.liveConsole.queuedPrompts[0]._pendingWire, true);
+  assert.equal(app.state.liveConsole.queuedPrompts[0]._localOnly, true);
+  assert.ok(String(app.state.liveConsole.queuedPrompts[0].idempotencyKey || '').length > 0);
 });
 
 test('Upload failure recovery preserves order & previewUrl, enforces 20MB cap, and guards concurrent queue edits', async () => {
