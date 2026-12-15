@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, simulateContextAnchorPreview, validateContextRefreshDraft, assignContextWizardUnassignedDoc, buildDraftFromContextRefreshPreview, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, formatT2MemoryLine, simulateContextAnchorPreview, validateContextRefreshDraft, assignContextWizardUnassignedDoc, buildDraftFromContextRefreshPreview, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2603,6 +2603,8 @@ test('simulateContextAnchorPreview aligns T2 index packing & newest-first order 
       tier3_signals: [],
       recent_deliveries: [
         { key: 'k0', task_id: 'TSK-0', summary: 'Oldest entry dropped cleanly', open_items: [] },
+        { key: 'k0a', task_id: 'TSK-0A', summary: 'Fifth newest kept milestone A', open_items: [] },
+        { key: 'k0b', task_id: 'TSK-0B', summary: 'Fourth newest kept milestone B', open_items: [] },
         { key: 'k1', task_id: 'TSK-1', summary: 'Turn 170 earlier milestone summary', open_items: ['gap-1'] },
         { key: 'k2', task_id: 'TSK-2', summary: 'Turn 171 intermediate summary', open_items: [] },
         { key: 'k3', task_id: 'TSK-3', summary: `Turn 172 latest live audit milestone ${'Z'.repeat(80)}`, open_items: ['gap-a', 'gap-b'] },
@@ -3139,4 +3141,101 @@ test('Option A: [TaskFlow T1 Focus Switch] preamble, path_prefixes/auto-cal/drif
   assert.equal(simT1.includes('README.md'), false);
   const simT2 = richSim.split('\n').find(l => l.startsWith('[T2 Memory'));
   assert.ok(simT2 && simT2.includes('TSK-NEW: Delivered tunnel retry & context calibration (open=1)'));
+
+  // 6) P1-5, P1-9, P1-16..P1-19, P2-3, P2-4, P2-13, P2-14 frontend regressions
+  // P2-3: empty segment '//' & segment leading/trailing whitespace rejected in isSafeManifestRelPath / OrDir
+  app.state.ctxRefreshWizard.draft.tier0Files = ['frontend//src'];
+  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
+  app.state.ctxRefreshWizard.draft.tier0Files = ['artifacts/t0.md'];
+  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['frontend/src /'];
+  assert.equal(app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft).ok, false);
+  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['crates/taskflow-agent-mods/src'];
+
+  // P1-5: validateContextRefreshDraft preserves last_auto_calibrated_at on manual submit
+  assert.equal(goodWiz.manifest.last_auto_calibrated_at, '2026-12-15T14:00:00Z');
+
+  // P1-9: adopt-new-feature dedups, clamps integer weight & syncs unassignedDecisions
+  const origDocChoice = {
+    path: 'docs/new_subsys.md',
+    exists: true,
+    suggested_tier: 'UNASSIGNED',
+    status: 'UNASSIGNED',
+  };
+  previewObj.unassigned_docs.push(origDocChoice);
+  previewObj.feature_suggestions.push({
+    entry: {
+      feature_key: 'dup-adopt',
+      match_keywords: ['DupKw', 'dupkw', '  valid-kw  '],
+      spec_files: ['docs/new_subsys.md', 'docs/new_subsys.md'],
+      path_prefixes: ['crates/dup/src/', 'crates/dup/src'],
+      weight: 999,
+    },
+    is_new_proposal: true,
+  });
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('adopt-new-feature', { 'data-crw-new-feat-key': 'dup-adopt' }),
+  });
+  const adoptedFeat = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'dup-adopt');
+  assert.ok(adoptedFeat);
+  assert.equal(adoptedFeat.weight, 100);
+  assert.deepEqual(Array.from(adoptedFeat.match_keywords), ['DupKw', 'valid-kw']);
+  assert.deepEqual(Array.from(adoptedFeat.spec_files), ['docs/new_subsys.md']);
+  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/new_subsys.md'), 'T1:dup-adopt');
+
+  // P1-16 & P2-13: locked feature & lockedPaths resist cleanup suggestions and remove-feature; case-insensitive lookup works
+  const lockDraft = app.state.ctxRefreshWizard.draft;
+  lockDraft.features[0].locked = true;
+  lockDraft.features[0].match_keywords = ['workspace', 'routing'];
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('apply-feature-suggestions', { 'data-crw-idx': '0' }),
+  });
+  assert.ok(lockDraft.features[0].match_keywords.includes('workspace'));
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('remove-feature', { 'data-crw-idx': '0' }),
+  });
+  assert.equal(lockDraft.features[0].feature_key, 'existing-feat');
+  lockDraft.features[0].locked = false;
+
+  // P2-14 & P1-19 & P2-4: cross-feature spec dedup, drop draft=-, stream convergence INTENTIONAL_CHANGE, omit "Recent: none" when non-empty & budget tight
+  const streamSim = app.simulateContextAnchorPreview(
+    {
+      commonGoal: 'Cross feat',
+      tier0Files: ['artifacts/t0.md'],
+      tier2Files: ['README.md'],
+      charterNotes: [],
+      pinnedT2Notes: [],
+      tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      features: [
+        { feature_key: 'feat-a', weight: 90, spec_files: ['docs/shared.md'], test_commands: [] },
+        { feature_key: 'feat-b', weight: 85, spec_files: ['docs/shared.md', 'docs/only-b.md'], test_commands: [] },
+      ],
+    },
+    {
+      recent_deliveries: [
+        { key: 's1', task_id: 'TSK-1', item_id: 'ITM-1', goal_alignment: 'PARTIAL', summary: 'Opened gap 1', open_items: ['P1: open bug'] },
+        { key: 's2', task_id: 'TSK-1', item_id: 'ITM-1', goal_alignment: 'INTENTIONAL_CHANGE', summary: 'Closed intentionally', open_items: [] },
+      ],
+    },
+    wsObj
+  );
+  const simT1Line = streamSim.split('\n').find(l => l.startsWith('[T1 Scope'));
+  assert.ok(simT1Line);
+  assert.equal(simT1Line.includes('draft=-'), false);
+  assert.ok(simT1Line.includes('feat-a[w=90](docs/shared.md)'));
+  assert.ok(simT1Line.includes('feat-b[w=85](docs/only-b.md)'));
+  const simT2Conv = streamSim.split('\n').find(l => l.startsWith('[T2 Memory'));
+  assert.ok(simT2Conv && simT2Conv.includes('Closed intentionally') && !simT2Conv.includes('(open='));
+  assert.equal(app.isSafeManifestRelPath('a /b'), false);
+  assert.equal(app.isSafeManifestRelPathOrDir('frontend/src /'), false);
+  const tightT2 = app.formatT2MemoryLine(
+    50,
+    ['README.md', 'artifacts/design.md'],
+    [],
+    ['TSK-1: real delivery happened'],
+    58
+  );
+  assert.equal(tightT2.includes('Recent: none'), false);
 });

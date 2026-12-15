@@ -2513,6 +2513,7 @@ async fn handle_sync_workspace_metadata(
             .is_some_and(|v| *v != g.context_manifest);
         let tier0_changed = req.context_manifest.as_ref().is_some_and(|v| {
             v.tier0_charter_files != g.context_manifest.tier0_charter_files
+                || v.tier2_index_files != g.context_manifest.tier2_index_files
                 || v.tier_weights != g.context_manifest.tier_weights
                 || v.charter_notes != g.context_manifest.charter_notes
                 || v.pinned_t2_notes != g.context_manifest.pinned_t2_notes
@@ -7767,6 +7768,11 @@ fn compute_t0_fingerprint_parts(
     if let Some(m) = manifest_extra {
         let tw = m.tier_weights;
         h.update(format!("w:{}/{}/{}/{}\n", tw.t0, tw.t1, tw.t2, tw.t3).as_bytes());
+        for idx_file in &m.tier2_index_files {
+            h.update(b"t2i:");
+            h.update(idx_file.trim().as_bytes());
+            h.update(b"\n");
+        }
         for note in &m.charter_notes {
             h.update(b"cn:");
             h.update(note.trim().as_bytes());
@@ -7834,20 +7840,76 @@ fn normalize_rel_path_for_match(raw: &str) -> String {
     s.trim_start_matches('/').to_ascii_lowercase()
 }
 
+#[derive(Clone, Debug, Default)]
+struct RoutingDirtyPaths {
+    ws_paths: Vec<String>,
+    data_paths: Vec<String>,
+    repo_ids: Vec<String>,
+}
+
+impl RoutingDirtyPaths {
+    fn from_flat_dirty_paths(paths: &[String]) -> Self {
+        Self {
+            ws_paths: Vec::new(),
+            data_paths: paths
+                .iter()
+                .map(|p| normalize_rel_path_for_match(p))
+                .filter(|p| !p.is_empty())
+                .collect(),
+            repo_ids: Vec::new(),
+        }
+    }
+
+    fn all_paths(&self) -> impl Iterator<Item = &str> {
+        self.ws_paths
+            .iter()
+            .chain(self.data_paths.iter())
+            .map(String::as_str)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ws_paths.is_empty() && self.data_paths.is_empty() && self.repo_ids.is_empty()
+    }
+}
+
+fn resolve_repo_mount_prefix(
+    repo_id: &str,
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+) -> Option<String> {
+    let clean_rid = repo_id.trim();
+    if clean_rid.is_empty() {
+        return None;
+    }
+    pds.filter(|c| c.enabled && c.is_multi_repo())
+        .and_then(|c| {
+            c.effective_repos()
+                .into_iter()
+                .find(|r| r.repo_id.eq_ignore_ascii_case(clean_rid))
+                .map(|r| {
+                    normalize_rel_path_for_match(&r.effective_mount_path())
+                        .trim_end_matches('/')
+                        .to_string()
+                })
+        })
+        .filter(|m| !m.is_empty() && m != ".")
+}
+
 fn normalize_changed_paths_for_routing(
     ws_paths: &[String],
     data_paths: &[(Option<String>, String)],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut push_norm = |cand: String| {
-        if !cand.is_empty() && seen.insert(cand.clone()) && out.len() < 64 {
-            out.push(cand);
-        }
-    };
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+) -> RoutingDirtyPaths {
+    let is_multi = pds.is_some_and(|c| c.enabled && c.is_multi_repo());
+    let mut out = RoutingDirtyPaths::default();
+    let mut seen_ws = std::collections::HashSet::new();
+    let mut seen_data = std::collections::HashSet::new();
+    let mut seen_rids = std::collections::HashSet::new();
+
     for p in ws_paths {
         let norm = normalize_rel_path_for_match(p);
-        push_norm(norm);
+        if !norm.is_empty() && seen_ws.insert(norm.clone()) && out.ws_paths.len() < 64 {
+            out.ws_paths.push(norm);
+        }
     }
     for (repo_opt, rel) in data_paths {
         let clean = normalize_rel_path_for_match(rel);
@@ -7855,9 +7917,33 @@ fn normalize_changed_paths_for_routing(
             continue;
         }
         if let Some(rid) = repo_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            push_norm(format!("{}/{clean}", rid.to_ascii_lowercase()));
+            let rid_lower = rid.to_ascii_lowercase();
+            if seen_rids.insert(rid_lower.clone()) && out.repo_ids.len() < 32 {
+                out.repo_ids.push(rid_lower.clone());
+            }
+            if let Some(mount) = resolve_repo_mount_prefix(rid, pds) {
+                let mounted = format!("{mount}/{clean}");
+                if seen_data.insert(mounted.clone()) && out.data_paths.len() < 64 {
+                    out.data_paths.push(mounted);
+                }
+                if rid_lower != mount {
+                    let by_rid = format!("{rid_lower}/{clean}");
+                    if seen_data.insert(by_rid.clone()) && out.data_paths.len() < 64 {
+                        out.data_paths.push(by_rid);
+                    }
+                }
+            } else {
+                let by_rid = format!("{rid_lower}/{clean}");
+                if seen_data.insert(by_rid.clone()) && out.data_paths.len() < 64 {
+                    out.data_paths.push(by_rid);
+                }
+            }
+            if !is_multi && seen_data.insert(clean.clone()) && out.data_paths.len() < 64 {
+                out.data_paths.push(clean);
+            }
+        } else if seen_data.insert(clean.clone()) && out.data_paths.len() < 64 {
+            out.data_paths.push(clean);
         }
-        push_norm(clean);
     }
     out
 }
@@ -7882,6 +7968,24 @@ fn path_hits_feature_entry(path: &str, entry: &FeatureContextEntry) -> bool {
             .any(|spec| taskflow_proto::path_matches_prefix(path, spec))
 }
 
+fn entry_matches_data_repo_signals(
+    entry: &FeatureContextEntry,
+    data_paths: &[String],
+    dirty_repo_ids: &[String],
+) -> bool {
+    entry.repo_ids.iter().any(|rid| {
+        let clean_rid = rid.trim();
+        !clean_rid.is_empty()
+            && (dirty_repo_ids
+                .iter()
+                .any(|touched| touched.eq_ignore_ascii_case(clean_rid))
+                || data_paths
+                    .iter()
+                    .any(|dp| taskflow_proto::path_matches_prefix(dp, clean_rid)))
+    })
+}
+
+#[cfg(test)]
 fn match_feature_contexts_with_signals<'a>(
     manifest: &'a WorkspaceContextManifest,
     primary_haystack: &str,
@@ -7889,100 +7993,156 @@ fn match_feature_contexts_with_signals<'a>(
     dirty_paths: &[String],
     failed_guard_paths: &[String],
 ) -> Vec<&'a FeatureContextEntry> {
+    let dirty = RoutingDirtyPaths::from_flat_dirty_paths(dirty_paths);
+    let has_question = primary_haystack.contains('?') || primary_haystack.contains('？');
+    let is_short_cont = is_short_continuation_prompt(primary_haystack);
+    match_feature_contexts_with_split_signals(
+        manifest,
+        primary_haystack,
+        secondary_haystack,
+        &dirty,
+        failed_guard_paths,
+        is_short_cont,
+        has_question,
+    )
+}
+
+fn match_feature_contexts_with_split_signals<'a>(
+    manifest: &'a WorkspaceContextManifest,
+    primary_haystack: &str,
+    secondary_haystack: &str,
+    dirty: &RoutingDirtyPaths,
+    failed_guard_paths: &[String],
+    is_short_continuation: bool,
+    prompt_has_question: bool,
+) -> Vec<&'a FeatureContextEntry> {
     let lower_primary = primary_haystack.to_lowercase();
     let lower_secondary = secondary_haystack.to_lowercase();
-    let mut scored: Vec<(usize, usize, &FeatureContextEntry)> = manifest
-        .feature_context_map
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, entry)| {
-            let mut raw_score = 0usize;
-            let key = entry.feature_key.trim();
-            if !key.is_empty() {
-                if taskflow_proto::keyword_matches_text(&lower_primary, key) {
-                    raw_score += 12;
-                } else if taskflow_proto::keyword_matches_text(&lower_secondary, key) {
-                    raw_score += 4;
-                }
+    struct Candidate<'a> {
+        idx: usize,
+        entry: &'a FeatureContextEntry,
+        text_score: usize,
+        dirty_score: usize,
+        guard_score: usize,
+    }
+    let mut max_text_score = 0usize;
+    let mut candidates: Vec<Candidate<'a>> = Vec::with_capacity(manifest.feature_context_map.len());
+    for (idx, entry) in manifest.feature_context_map.iter().enumerate() {
+        let mut text_score = 0usize;
+        let key = entry.feature_key.trim();
+        if !key.is_empty() {
+            if taskflow_proto::keyword_matches_text(&lower_primary, key) {
+                text_score += 12;
+            } else if taskflow_proto::keyword_matches_text(&lower_secondary, key) {
+                text_score += 4;
             }
-            for pref in &entry.path_prefixes {
-                let norm_pref = normalize_rel_path_for_match(pref)
-                    .trim_end_matches('/')
-                    .to_string();
-                if norm_pref.is_empty() {
-                    continue;
-                }
-                if taskflow_proto::keyword_matches_text(&lower_primary, &norm_pref) {
-                    raw_score += 10;
-                } else if taskflow_proto::keyword_matches_text(&lower_secondary, &norm_pref) {
-                    raw_score += 4;
-                }
+        }
+        for pref in &entry.path_prefixes {
+            let norm_pref = normalize_rel_path_for_match(pref)
+                .trim_end_matches('/')
+                .to_string();
+            if norm_pref.is_empty() {
+                continue;
             }
-            for rid in &entry.repo_ids {
-                let clean_rid = rid.trim();
-                if clean_rid.is_empty() {
-                    continue;
-                }
-                if taskflow_proto::keyword_matches_text(&lower_primary, clean_rid) {
-                    raw_score += 8;
-                } else if taskflow_proto::keyword_matches_text(&lower_secondary, clean_rid) {
-                    raw_score += 4;
-                }
+            if taskflow_proto::path_prefix_matches_text(&lower_primary, &norm_pref) {
+                text_score += 10;
+            } else if taskflow_proto::path_prefix_matches_text(&lower_secondary, &norm_pref) {
+                text_score += 4;
             }
-            let mut noisy_primary_hit = false;
-            for kw in &entry.match_keywords {
-                if kw.trim().is_empty() {
-                    continue;
-                }
-                if taskflow_proto::is_noisy_generic_feature_keyword(kw) {
-                    if !noisy_primary_hit
-                        && taskflow_proto::keyword_matches_text(&lower_primary, kw)
-                    {
-                        noisy_primary_hit = true;
-                    }
-                } else if taskflow_proto::keyword_matches_text(&lower_primary, kw) {
-                    raw_score += 6;
-                } else if taskflow_proto::keyword_matches_text(&lower_secondary, kw) {
-                    raw_score += 2;
-                }
+        }
+        for rid in &entry.repo_ids {
+            let clean_rid = rid.trim();
+            if clean_rid.is_empty() {
+                continue;
             }
-            if noisy_primary_hit {
-                // Single or multiple noisy generic words can only act as a +1 tiebreaker, never cross >= 2 alone.
-                raw_score += 1;
+            if taskflow_proto::keyword_matches_text(&lower_primary, clean_rid) {
+                text_score += 8;
+            } else if taskflow_proto::keyword_matches_text(&lower_secondary, clean_rid) {
+                text_score += 4;
             }
-            if !dirty_paths.is_empty() {
-                if dirty_paths
-                    .iter()
-                    .any(|dp| path_hits_feature_entry(dp, entry))
-                {
-                    raw_score += 6;
-                }
-                if entry.repo_ids.iter().any(|rid| {
-                    let prefix = rid.trim();
-                    !prefix.is_empty()
-                        && dirty_paths
-                            .iter()
-                            .any(|dp| taskflow_proto::path_matches_prefix(dp, prefix))
-                }) {
-                    raw_score += 4;
-                }
+        }
+        let mut noisy_primary_hit = false;
+        for kw in &entry.match_keywords {
+            if kw.trim().is_empty() {
+                continue;
             }
-            if !failed_guard_paths.is_empty()
-                && failed_guard_paths.iter().any(|fp| {
-                    path_hits_feature_entry(fp, entry)
-                        || entry.repo_ids.iter().any(|rid| {
-                            let prefix = rid.trim();
-                            !prefix.is_empty() && taskflow_proto::path_matches_prefix(fp, prefix)
-                        })
-                })
+            if taskflow_proto::is_noisy_generic_feature_keyword(kw) {
+                if !noisy_primary_hit && taskflow_proto::keyword_matches_text(&lower_primary, kw) {
+                    noisy_primary_hit = true;
+                }
+            } else if taskflow_proto::keyword_matches_text(&lower_primary, kw) {
+                text_score += 6;
+            } else if taskflow_proto::keyword_matches_text(&lower_secondary, kw) {
+                text_score += 2;
+            }
+        }
+        if noisy_primary_hit {
+            // Single or multiple noisy generic words can only act as a +1 tiebreaker, never cross >= 2 alone.
+            text_score += 1;
+        }
+        max_text_score = max_text_score.max(text_score);
+
+        let dirty_score = if !dirty.is_empty() {
+            let path_score = if dirty
+                .all_paths()
+                .any(|dp| path_hits_feature_entry(dp, entry))
             {
-                raw_score += 4;
-            }
-            let feat_weight = usize::from(entry.weight.clamp(1, 100));
+                6
+            } else {
+                0
+            };
+            let repo_score =
+                if entry_matches_data_repo_signals(entry, &dirty.data_paths, &dirty.repo_ids) {
+                    4
+                } else {
+                    0
+                };
+            path_score.max(repo_score)
+        } else {
+            0
+        };
+        let guard_score = if !failed_guard_paths.is_empty()
+            && failed_guard_paths.iter().any(|fp| {
+                path_hits_feature_entry(fp, entry)
+                    || entry.repo_ids.iter().any(|rid| {
+                        let prefix = rid.trim();
+                        !prefix.is_empty() && taskflow_proto::path_matches_prefix(fp, prefix)
+                    })
+            }) {
+            4
+        } else {
+            0
+        };
+        candidates.push(Candidate {
+            idx,
+            entry,
+            text_score,
+            dirty_score,
+            guard_score,
+        });
+    }
+
+    let mut scored: Vec<(usize, usize, &FeatureContextEntry)> = candidates
+        .into_iter()
+        .filter_map(|c| {
+            let dirty_only = c.text_score == 0 && c.guard_score == 0 && c.dirty_score > 0;
+            let eff_dirty = if dirty_only {
+                if max_text_score >= 6 || prompt_has_question {
+                    1
+                } else if is_short_continuation {
+                    c.dirty_score.min(3)
+                } else {
+                    c.dirty_score
+                }
+            } else {
+                c.dirty_score
+            };
+            let raw_score = c.text_score + eff_dirty + c.guard_score;
+            let feat_weight = usize::from(c.entry.weight.clamp(1, 100));
             (raw_score >= 2).then_some((
                 raw_score.saturating_mul(100).saturating_add(feat_weight),
-                idx,
-                entry,
+                c.idx,
+                c.entry,
             ))
         })
         .collect();
@@ -8119,6 +8279,7 @@ fn format_recent_deliveries_t2_items(
     struct RawDelivery<'a> {
         tid: &'a str,
         tid_norm: String,
+        stream_key: (String, String),
         sum: String,
         goal_alignment: Option<String>,
         open_count: usize,
@@ -8129,6 +8290,23 @@ fn format_recent_deliveries_t2_items(
     for item in arr.iter().rev() {
         let tid = item.get("task_id").and_then(Value::as_str).unwrap_or("-");
         let tid_norm = tid.trim().to_ascii_lowercase();
+        let item_norm = item
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "-")
+            .unwrap_or_default();
+        let session_norm = item
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "-")
+            .unwrap_or_default();
+        let scope_norm = if !item_norm.is_empty() {
+            item_norm
+        } else {
+            session_norm
+        };
         let sum = item
             .get("summary")
             .and_then(Value::as_str)
@@ -8159,6 +8337,7 @@ fn format_recent_deliveries_t2_items(
         }
         valid.push(RawDelivery {
             tid,
+            stream_key: (tid_norm.clone(), scope_norm),
             tid_norm,
             sum,
             goal_alignment,
@@ -8170,15 +8349,18 @@ fn format_recent_deliveries_t2_items(
     }
     let per_task_limit = if distinct_tasks.len() <= 1 { 2 } else { 1 };
     let mut first_seen = std::collections::HashSet::new();
-    let mut resolved_tasks = std::collections::HashSet::new();
+    let mut resolved_streams = std::collections::HashSet::new();
     for entry in &valid {
         if !entry.tid_norm.is_empty()
             && entry.tid_norm != "-"
-            && first_seen.insert(entry.tid_norm.clone())
+            && first_seen.insert(entry.stream_key.clone())
         {
-            let is_pass = entry.goal_alignment.as_deref().is_none_or(|g| g == "PASS");
+            let is_pass = entry
+                .goal_alignment
+                .as_deref()
+                .is_none_or(|g| matches!(g, "PASS" | "INTENTIONAL_CHANGE"));
             if is_pass && entry.open_count == 0 {
-                resolved_tasks.insert(entry.tid_norm.clone());
+                resolved_streams.insert(entry.stream_key.clone());
             }
         }
     }
@@ -8191,7 +8373,7 @@ fn format_recent_deliveries_t2_items(
             continue;
         }
         *count += 1;
-        let effective_open = if resolved_tasks.contains(&entry.tid_norm) {
+        let effective_open = if resolved_streams.contains(&entry.stream_key) {
             0
         } else {
             entry.open_count
@@ -8344,42 +8526,45 @@ fn format_t2_memory_line(
         let pinned_raw = format!(" | Pinned: {}", pinned_t2.join("; "));
         clip_chars_budget(&pinned_raw, pinned_budget)
     };
-    let head = format!("{prefix}{idx_desc}{pinned_desc} | Recent: ");
+    let base_head = format!("{prefix}{idx_desc}{pinned_desc}");
+    if recent_items.is_empty() {
+        return clip_chars_budget(&format!("{base_head} | Recent: none"), budget);
+    }
+    let head = format!("{base_head} | Recent: ");
     let rem = budget.saturating_sub(head.chars().count());
-    let recent_str = if recent_items.is_empty() || rem < 4 {
-        "none".to_string()
-    } else {
-        let mut packed: Vec<String> = Vec::new();
-        let mut used = 0usize;
-        for (idx, item) in recent_items.iter().enumerate() {
-            let sep = if idx == 0 { 0 } else { 2 };
-            let left = rem.saturating_sub(used);
-            let item_len = item.chars().count();
-            if left >= sep + item_len {
-                packed.push(item.clone());
-                used += sep + item_len;
-            } else if idx == 0 && left >= 16 {
-                packed.push(clip_chars_budget(item, left));
-                break;
-            } else if idx > 0 && left >= sep + 36 {
-                packed.push(clip_chars_budget(item, left - sep));
-                break;
-            } else {
-                break;
-            }
-        }
-        if packed.is_empty() {
-            "none".to_string()
+    if rem < 16 {
+        return clip_chars_budget(&base_head, budget);
+    }
+    let mut packed: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (idx, item) in recent_items.iter().enumerate() {
+        let sep = if idx == 0 { 0 } else { 2 };
+        let left = rem.saturating_sub(used);
+        let item_len = item.chars().count();
+        if left >= sep + item_len {
+            packed.push(item.clone());
+            used += sep + item_len;
+        } else if idx == 0 && left >= 16 {
+            packed.push(clip_chars_budget(item, left));
+            break;
+        } else if idx > 0 && left >= sep + 36 {
+            packed.push(clip_chars_budget(item, left - sep));
+            break;
         } else {
-            packed.join("; ")
+            break;
         }
-    };
-    clip_chars_budget(&format!("{head}{recent_str}"), budget)
+    }
+    if packed.is_empty() {
+        clip_chars_budget(&base_head, budget)
+    } else {
+        clip_chars_budget(&format!("{head}{}", packed.join("; ")), budget)
+    }
 }
 
 #[derive(Default)]
 struct GoalAnchorRuntimeSignals<'a> {
     dirty_paths: &'a [String],
+    dirty_split: Option<&'a RoutingDirtyPaths>,
     failed_guard_paths: &'a [String],
     recent_failed_guard_ids: &'a [String],
 }
@@ -8479,15 +8664,91 @@ fn resolve_inherited_features<'a>(
     out
 }
 
+fn normalize_guard_cmd_whitespace(cmd: &str) -> String {
+    cmd.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn split_guard_subcommands(cmd: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == ';' {
+                let norm = normalize_guard_cmd_whitespace(&cur);
+                if !norm.is_empty() {
+                    parts.push(norm);
+                }
+                cur.clear();
+                i += 1;
+                continue;
+            }
+            if ch == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
+                let norm = normalize_guard_cmd_whitespace(&cur);
+                if !norm.is_empty() {
+                    parts.push(norm);
+                }
+                cur.clear();
+                i += 2;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let norm = normalize_guard_cmd_whitespace(&cur);
+    if !norm.is_empty() {
+        parts.push(norm);
+    }
+    parts
+}
+
 fn format_t1_features_and_guards(
     manifest: &WorkspaceContextManifest,
     matched: &[&FeatureContextEntry],
     gov_policy: Option<&EffectiveGovernancePolicy>,
+    dedup_tier2: bool,
 ) -> (Option<String>, Option<String>) {
     let mut higher_tier_specs: std::collections::HashSet<String> = manifest
         .tier0_charter_files
         .iter()
-        .chain(manifest.tier2_index_files.iter())
+        .chain(if dedup_tier2 {
+            manifest.tier2_index_files.as_slice()
+        } else {
+            &[]
+        })
         .map(|p| normalize_rel_path_for_match(p))
         .filter(|p| !p.is_empty())
         .collect();
@@ -8527,44 +8788,162 @@ fn format_t1_features_and_guards(
         )
     };
 
-    let active_auto_cmds: Vec<String> = gov_policy
+    let active_auto_rules: Vec<&taskflow_proto::EffectiveGuardRule> = gov_policy
         .map(|gov| {
             gov.guard_rules
                 .iter()
-                .filter(|r| r.auto_run)
-                .map(|r| r.command.trim().to_lowercase())
-                .filter(|c| !c.is_empty())
+                .filter(|r| r.auto_run && crate::host_env::current_platform_matches(&r.platforms))
                 .collect()
         })
         .unwrap_or_default();
+    let active_auto_subcmds: std::collections::HashSet<String> = active_auto_rules
+        .iter()
+        .flat_map(|r| split_guard_subcommands(&r.command))
+        .collect();
+    let active_auto_whole: std::collections::HashSet<String> = active_auto_rules
+        .iter()
+        .map(|r| normalize_guard_cmd_whitespace(&r.command))
+        .filter(|c| !c.is_empty())
+        .collect();
+
     let mut guards: Vec<String> = Vec::new();
     let mut seen_guards: std::collections::HashSet<String> = std::collections::HashSet::new();
     for f in matched {
-        for cmd in f.test_commands.iter().take(2) {
+        let mut feat_added = 0usize;
+        for cmd in &f.test_commands {
+            if feat_added >= 2 {
+                break;
+            }
             let trimmed = cmd.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let lower = trimmed.to_lowercase();
-            let covered_by_gov = active_auto_cmds.iter().any(|ac| ac.contains(&lower));
-            if !covered_by_gov && seen_guards.insert(lower) {
+            let norm = normalize_guard_cmd_whitespace(trimmed);
+            let subcmds = split_guard_subcommands(trimmed);
+            let covered_by_gov = active_auto_whole.contains(&norm)
+                || (!subcmds.is_empty()
+                    && subcmds.iter().all(|sc| active_auto_subcmds.contains(sc)));
+            if !covered_by_gov && seen_guards.insert(norm) {
                 guards.push(trimmed.to_string());
+                feat_added += 1;
             }
         }
     }
-    if let Some(gov) = gov_policy {
-        let auto_rule_ids: Vec<&str> = gov
-            .guard_rules
+    if !active_auto_rules.is_empty() {
+        let auto_rule_ids: Vec<&str> = active_auto_rules
             .iter()
-            .filter(|r| r.auto_run)
             .map(|r| r.rule_id.as_str())
             .collect();
-        if !auto_rule_ids.is_empty() {
-            guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
-        }
+        guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
     }
     let guard_desc = (!guards.is_empty()).then(|| guards.join("; "));
     (feat_desc, guard_desc)
+}
+
+fn format_t1_with_reserved_retry_clause(
+    base: &str,
+    retry_clause: Option<&str>,
+    accept_clause: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let accept_str = accept_clause.unwrap_or("");
+    let retry_str = retry_clause.unwrap_or("");
+    let full = format!("{base}{accept_str}{retry_str}");
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    if !retry_str.is_empty() {
+        let retry_len = retry_str.chars().count();
+        if retry_len + 24 <= max_chars {
+            let avail_head = max_chars.saturating_sub(retry_len);
+            let head_raw = format!("{base}{accept_str}");
+            let clipped_head = clip_chars_budget(&head_raw, avail_head);
+            return format!("{clipped_head}{retry_str}");
+        }
+    }
+    clip_chars_budget(&full, max_chars)
+}
+
+fn filter_relevant_failed_guard_ids(
+    recent_ids: &[String],
+    failed_paths: &[String],
+    matched: &[&FeatureContextEntry],
+    prev_keys: &[String],
+) -> Vec<String> {
+    if recent_ids.is_empty() {
+        return Vec::new();
+    }
+    if matched.is_empty() || failed_paths.is_empty() {
+        return recent_ids.to_vec();
+    }
+    let prev_set: std::collections::HashSet<String> = prev_keys
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let overlaps_prev = matched
+        .iter()
+        .any(|f| prev_set.contains(&f.feature_key.trim().to_ascii_lowercase()));
+    if overlaps_prev {
+        return recent_ids.to_vec();
+    }
+    let overlaps_failed_paths = matched.iter().any(|entry| {
+        failed_paths.iter().any(|fp| {
+            path_hits_feature_entry(fp, entry)
+                || entry.repo_ids.iter().any(|rid| {
+                    let prefix = rid.trim();
+                    !prefix.is_empty() && taskflow_proto::path_matches_prefix(fp, prefix)
+                })
+        })
+    });
+    if overlaps_failed_paths {
+        recent_ids.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+struct AnchorHaystacks {
+    draft_id: Option<String>,
+    primary: String,
+    secondary: String,
+    draft_header: Option<String>,
+    brief_info: Option<(String, String)>,
+}
+
+fn collect_anchor_haystacks(
+    workspace_dir: &Path,
+    session_key: &str,
+    item_name: &str,
+    prompt_text: &str,
+) -> AnchorHaystacks {
+    let brief_info = read_subsession_brief_excerpt(workspace_dir, session_key, 8192);
+    let draft_id = extract_draft_id_from_text(prompt_text)
+        .or_else(|| extract_draft_id_from_text(item_name))
+        .or_else(|| {
+            brief_info
+                .as_ref()
+                .and_then(|(_, b)| extract_draft_id_from_text(b))
+        })
+        .and_then(|d| normalize_draft_id_upper(Some(&d)));
+    let draft_header = read_draft_md_header(workspace_dir, draft_id.as_deref());
+    let draft_excerpt = draft_header.as_deref().map(|h| clip_chars_budget(h, 4096));
+    let primary = format!(
+        "{item_name}\n{prompt_text}\n{}",
+        draft_id.as_deref().unwrap_or(""),
+    );
+    let secondary = format!(
+        "{}\n{}",
+        brief_info.as_ref().map(|(_, b)| b.as_str()).unwrap_or(""),
+        draft_excerpt.as_deref().unwrap_or(""),
+    );
+    AnchorHaystacks {
+        draft_id,
+        primary,
+        secondary,
+        draft_header,
+        brief_info,
+    }
 }
 
 fn compose_t1_focus_switch_micro_anchor(
@@ -8573,21 +8952,18 @@ fn compose_t1_focus_switch_micro_anchor(
     gov_policy: Option<&EffectiveGovernancePolicy>,
     recent_failed_guard_ids: &[String],
 ) -> String {
-    let (feat_desc, guard_desc) = format_t1_features_and_guards(manifest, matched, gov_policy);
-    let mut t1_line = format!("[T1 Scope (Weight {})]", manifest.tier_weights.t1);
+    let (feat_desc, guard_desc) =
+        format_t1_features_and_guards(manifest, matched, gov_policy, true);
+    let mut t1_base = format!("[T1 Scope (Weight {})]", manifest.tier_weights.t1);
     if let Some(fd) = feat_desc {
-        t1_line.push_str(&format!(" Features: {fd}"));
+        t1_base.push_str(&format!(" Features: {fd}"));
     }
     if let Some(gd) = guard_desc {
-        t1_line.push_str(&format!(" | Guard: {gd}"));
+        t1_base.push_str(&format!(" | Guard: {gd}"));
     }
-    if !recent_failed_guard_ids.is_empty() {
-        t1_line.push_str(&format!(
-            " | RetryGuards: {}",
-            recent_failed_guard_ids.join(",")
-        ));
-    }
-    let body = clip_chars_budget(&t1_line, 390);
+    let retry_clause = (!recent_failed_guard_ids.is_empty())
+        .then(|| format!(" | RetryGuards: {}", recent_failed_guard_ids.join(",")));
+    let body = format_t1_with_reserved_retry_clause(&t1_base, retry_clause.as_deref(), None, 390);
     format!("[TaskFlow T1 Focus Switch]\n{body}")
 }
 
@@ -8712,46 +9088,53 @@ fn compose_budgeted_goal_anchor_with_signals(
         format!("{fitted_base}{fitted_notes}")
     };
 
-    let brief_info = read_subsession_brief_excerpt(inp.workspace_dir, inp.session_key, 8192);
-    let draft_id = extract_draft_id_from_text(inp.prompt_text)
-        .or_else(|| extract_draft_id_from_text(inp.item_name))
-        .or_else(|| {
-            brief_info
-                .as_ref()
-                .and_then(|(_, b)| extract_draft_id_from_text(b))
-        })
-        .and_then(|d| normalize_draft_id_upper(Some(&d)));
-    let draft_header = read_draft_md_header(inp.workspace_dir, draft_id.as_deref());
-    let draft_excerpt = draft_header.as_deref().map(|h| clip_chars_budget(h, 4096));
-    let primary_haystack = format!(
-        "{}\n{}\n{}",
+    let AnchorHaystacks {
+        draft_id,
+        primary: primary_haystack,
+        secondary: secondary_haystack,
+        draft_header,
+        brief_info,
+    } = collect_anchor_haystacks(
+        inp.workspace_dir,
+        inp.session_key,
         inp.item_name,
         inp.prompt_text,
-        draft_id.as_deref().unwrap_or(""),
     );
-    let secondary_haystack = format!(
-        "{}\n{}",
-        brief_info.as_ref().map(|(_, b)| b.as_str()).unwrap_or(""),
-        draft_excerpt.as_deref().unwrap_or(""),
-    );
-    let mut matched = match_feature_contexts_with_signals(
+    let owned_dirty;
+    let dirty_ref = if let Some(split) = signals.dirty_split {
+        split
+    } else {
+        owned_dirty = RoutingDirtyPaths::from_flat_dirty_paths(signals.dirty_paths);
+        &owned_dirty
+    };
+    let has_question = inp.prompt_text.contains('?') || inp.prompt_text.contains('？');
+    let is_short_cont = is_short_continuation_prompt(inp.prompt_text);
+    let mut matched = match_feature_contexts_with_split_signals(
         inp.manifest,
         &primary_haystack,
         &secondary_haystack,
-        signals.dirty_paths,
+        dirty_ref,
         signals.failed_guard_paths,
+        is_short_cont,
+        has_question,
     );
     let was_fresh_match = !matched.is_empty();
-    if !was_fresh_match
-        && !isolated
-        && !inp.inherited_feature_keys.is_empty()
-        && is_short_continuation_prompt(inp.prompt_text)
-    {
+    if !was_fresh_match && !isolated && !inp.inherited_feature_keys.is_empty() && is_short_cont {
         matched = resolve_inherited_features(inp.manifest, inp.inherited_feature_keys);
     }
     let matched_keys: Vec<String> = matched.iter().map(|f| f.feature_key.clone()).collect();
-    let (feat_desc, guard_desc) =
-        format_t1_features_and_guards(inp.manifest, &matched, inp.effective_governance_policy);
+    let (feat_desc, guard_desc) = format_t1_features_and_guards(
+        inp.manifest,
+        &matched,
+        inp.effective_governance_policy,
+        !isolated,
+    );
+    let effective_retry_guard_ids = filter_relevant_failed_guard_ids(
+        signals.recent_failed_guard_ids,
+        signals.failed_guard_paths,
+        &matched,
+        inp.inherited_feature_keys,
+    );
     let unchecked = draft_header
         .as_deref()
         .map(|h| extract_first_unchecked_items_from_text(h, 3))
@@ -8781,31 +9164,35 @@ fn compose_budgeted_goal_anchor_with_signals(
     } else {
         format!(" | FocusRepos: [{}]", focus_repos.join(","))
     };
-    let mut t1_raw = format!(
+    let mut t1_base = format!(
         "[T1 Scope (Weight {})] task={} item={}",
         tw.t1, inp.task_id, inp.item_id
     );
     if let Some(did) = draft_id.as_deref() {
-        t1_raw.push_str(&format!(" draft={did}"));
+        t1_base.push_str(&format!(" draft={did}"));
     }
-    t1_raw.push_str(&scope_focus);
-    t1_raw.push_str(&focus_repos_clause);
+    t1_base.push_str(&scope_focus);
+    t1_base.push_str(&focus_repos_clause);
     if let Some(fd) = feat_desc {
-        t1_raw.push_str(&format!(" | Features: {fd}"));
+        t1_base.push_str(&format!(" | Features: {fd}"));
     }
     if let Some(gd) = guard_desc {
-        t1_raw.push_str(&format!(" | Guard: {gd}"));
+        t1_base.push_str(&format!(" | Guard: {gd}"));
     }
-    if !signals.recent_failed_guard_ids.is_empty() {
-        t1_raw.push_str(&format!(
-            " | RetryGuards: {}",
-            signals.recent_failed_guard_ids.join(",")
-        ));
-    }
-    if !unchecked.is_empty() {
-        t1_raw.push_str(&format!(" | Accept: {}", unchecked.join("; ")));
-    }
-    let t1_line = clip_chars_budget(&t1_raw, _t1_cap_budget);
+    let retry_clause = (!effective_retry_guard_ids.is_empty())
+        .then(|| format!(" | RetryGuards: {}", effective_retry_guard_ids.join(",")));
+    let accept_clause =
+        (!unchecked.is_empty()).then(|| format!(" | Accept: {}", unchecked.join("; ")));
+    let t1_raw_len = t1_base.chars().count()
+        + accept_clause
+            .as_ref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+        + retry_clause
+            .as_ref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+    let has_t1 = t1_raw_len > 0;
 
     let p2_as_info = inp
         .effective_governance_policy
@@ -8837,7 +9224,7 @@ fn compose_budgeted_goal_anchor_with_signals(
     let mut avail = total_budget.saturating_sub(fixed_len);
 
     // Priority order when fitting remaining slots: T1 first (slightly slimmer T2 floor under multi-feature/retry pressure), then borrow unused T1 slack for T2.
-    let t2_floor = if matched.len() >= 2 || !signals.recent_failed_guard_ids.is_empty() {
+    let t2_floor = if matched.len() >= 2 || !effective_retry_guard_ids.is_empty() {
         120
     } else {
         MIN_T2_RESERVED
@@ -8858,15 +9245,22 @@ fn compose_budgeted_goal_anchor_with_signals(
     if let Some(policy_line) = t0_policy_line {
         lines.push(policy_line);
     }
-    if avail > 20 && !t1_line.is_empty() {
-        let t1_budget = avail.saturating_sub(
-            1 + if avail > t2_reserve + 80 {
-                t2_reserve
-            } else {
-                0
-            },
+    if avail > 20 && has_t1 {
+        let t1_budget = avail
+            .saturating_sub(
+                1 + if avail > t2_reserve + 80 {
+                    t2_reserve
+                } else {
+                    0
+                },
+            )
+            .min(_t1_cap_budget.max(avail.saturating_sub(t2_reserve + 1)));
+        let fitted_t1 = format_t1_with_reserved_retry_clause(
+            &t1_base,
+            retry_clause.as_deref(),
+            accept_clause.as_deref(),
+            t1_budget,
         );
-        let fitted_t1 = clip_chars_budget(&t1_line, t1_budget);
         avail = avail.saturating_sub(fitted_t1.chars().count() + 1);
         lines.push(fitted_t1);
     }
@@ -10833,13 +11227,15 @@ fn note_indicates_readonly_or_no_change(raw: &str) -> bool {
 
 fn summarize_guard_failure_feedback(
     guard_runs: &[GuardRunEvidence],
-    changed_paths: &[String],
+    changed_paths: &RoutingDirtyPaths,
     harvest: &TurnHarvestRecord,
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
 ) -> (Vec<String>, Vec<String>) {
     let mut failed_ids = Vec::new();
     let mut failed_paths = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_paths = std::collections::HashSet::new();
+    let is_multi = pds.is_some_and(|c| c.enabled && c.is_multi_repo());
 
     for run in guard_runs {
         if matches!(
@@ -10866,13 +11262,21 @@ fn summarize_guard_failure_feedback(
                 if let Some(ref rid) = run.repo_id {
                     let clean_rid = rid.trim().to_ascii_lowercase();
                     if !clean_rid.is_empty() {
+                        if let Some(mount) = resolve_repo_mount_prefix(rid, pds) {
+                            let mounted = format!("{mount}/{norm}");
+                            if seen_paths.insert(mounted.clone()) && failed_paths.len() < 16 {
+                                failed_paths.push(mounted);
+                            }
+                        }
                         let prefixed = format!("{clean_rid}/{norm}");
                         if seen_paths.insert(prefixed.clone()) && failed_paths.len() < 16 {
                             failed_paths.push(prefixed);
                         }
                     }
-                }
-                if seen_paths.insert(norm.clone()) && failed_paths.len() < 16 {
+                    if !is_multi && seen_paths.insert(norm.clone()) && failed_paths.len() < 16 {
+                        failed_paths.push(norm);
+                    }
+                } else if seen_paths.insert(norm.clone()) && failed_paths.len() < 16 {
                     failed_paths.push(norm);
                 }
             }
@@ -10889,7 +11293,7 @@ fn summarize_guard_failure_feedback(
             Some("PARTIAL" | "BLOCKED")
         )
     {
-        for p in changed_paths {
+        for p in changed_paths.all_paths() {
             let norm = normalize_rel_path_for_match(p);
             if !norm.is_empty() && seen_paths.insert(norm.clone()) && failed_paths.len() < 16 {
                 failed_paths.push(norm);
@@ -10931,6 +11335,43 @@ fn is_substantive_t2_delivery_with_repos(
     )
 }
 
+fn is_non_substantive_release_tag(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || !is_real_harvest_token(&lower)
+        || note_indicates_readonly_or_no_change(&lower)
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "未发布" | "无发布" | "no release" | "no-release"
+    ) || lower.contains("未发布")
+        || lower.contains("无发布")
+        || lower.contains("no release")
+}
+
+fn normalize_release_tag_token(raw: &str) -> Option<(String, bool)> {
+    let clean = raw.trim();
+    if is_non_substantive_release_tag(clean) {
+        return None;
+    }
+    let leading_tok = clean
+        .split(|c: char| c.is_whitespace() || c == '(' || c == '（')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if leading_tok.is_empty() || is_non_substantive_release_tag(leading_tok) {
+        return None;
+    }
+    let rest = clean[leading_tok.len()..].trim();
+    let rest_readonly = !rest.is_empty() && is_non_substantive_release_tag(rest);
+    if rest_readonly {
+        return None;
+    }
+    Some((leading_tok.to_string(), !rest.is_empty()))
+}
+
 fn is_substantive_t2_delivery_with_repos_and_tag(
     harvest: &TurnHarvestRecord,
     pre_turn_data_head_sha: Option<&str>,
@@ -10949,10 +11390,18 @@ fn is_substantive_t2_delivery_with_repos_and_tag(
         .deliverables
         .release_tag
         .as_deref()
-        .is_some_and(|tag| {
-            is_real_harvest_token(tag)
-                && !prev_release_tag
-                    .is_some_and(|prev| prev.trim().eq_ignore_ascii_case(tag.trim()))
+        .and_then(normalize_release_tag_token)
+        .is_some_and(|(tag_tok, _)| {
+            let prev_tok = prev_release_tag
+                .and_then(normalize_release_tag_token)
+                .map(|(t, _)| t)
+                .or_else(|| {
+                    prev_release_tag
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            !prev_tok.is_some_and(|prev| prev.eq_ignore_ascii_case(&tag_tok))
         })
     {
         return true;
@@ -11052,8 +11501,8 @@ fn record_recent_delivery_in_shared_facts(
         .deliverables
         .release_tag
         .as_deref()
-        .map(str::trim)
-        .filter(|s| is_real_harvest_token(s));
+        .and_then(normalize_release_tag_token)
+        .map(|(tok, _)| tok);
     let mut entry_obj = json!({
         "task_id": task_id,
         "item_id": item_id,
@@ -12099,12 +12548,21 @@ async fn launch_acp_turn(
                     )
                     .await
                 {
-                    Ok((ws_c, data_c)) => normalize_changed_paths_for_routing(&ws_c, &data_c),
-                    Err(_) => Vec::new(),
+                    Ok((ws_c, data_c)) => normalize_changed_paths_for_routing(
+                        &ws_c,
+                        &data_c,
+                        pds_snap_for_hint.as_ref(),
+                    ),
+                    Err(_) => RoutingDirtyPaths::default(),
                 };
                 (ws_sha, data_head, repo_heads, dirty_paths)
             } else {
-                (None, cached_data_head_snap, BTreeMap::new(), Vec::new())
+                (
+                    None,
+                    cached_data_head_snap,
+                    BTreeMap::new(),
+                    RoutingDirtyPaths::default(),
+                )
             };
             let ws_dir_anchor = workspace_dir.clone();
             let sess_key_anchor = session_key.clone();
@@ -12148,7 +12606,8 @@ async fn launch_acp_turn(
                         &cursor_snap,
                     ) {
                         let signals = GoalAnchorRuntimeSignals {
-                            dirty_paths: &dirty_paths_anchor,
+                            dirty_paths: &[],
+                            dirty_split: Some(&dirty_paths_anchor),
                             failed_guard_paths: &cursor_snap.recent_failed_guard_paths,
                             recent_failed_guard_ids: &cursor_snap.recent_failed_guard_ids,
                         };
@@ -12192,32 +12651,54 @@ async fn launch_acp_turn(
                             true,
                         )
                     } else if !taskflow_proto::is_ephemeral_subsession_key(&sess_key_anchor) {
-                        let hay = format!("{item_name_anchor}\n{prompt_anchor}");
-                        let fresh = match_feature_contexts_with_signals(
+                        let hay = collect_anchor_haystacks(
+                            &ws_dir_anchor,
+                            &sess_key_anchor,
+                            &item_name_anchor,
+                            &prompt_anchor,
+                        );
+                        let hay_primary = hay.primary;
+                        let hay_secondary = hay.secondary;
+                        let prompt_has_q =
+                            prompt_anchor.contains('?') || prompt_anchor.contains('？');
+                        let is_short_cont = is_short_continuation_prompt(&prompt_anchor);
+                        let fresh = match_feature_contexts_with_split_signals(
                             &manifest_snap,
-                            &hay,
-                            "",
+                            &hay_primary,
+                            &hay_secondary,
                             &dirty_paths_anchor,
                             &cursor_snap.recent_failed_guard_paths,
+                            is_short_cont,
+                            prompt_has_q,
+                        );
+                        let relevant_failed_ids = filter_relevant_failed_guard_ids(
+                            &cursor_snap.recent_failed_guard_ids,
+                            &cursor_snap.recent_failed_guard_paths,
+                            &fresh,
+                            &cursor_snap.last_matched_feature_keys,
                         );
                         if !fresh.is_empty() {
                             let fresh_keys: Vec<String> =
                                 fresh.iter().map(|f| f.feature_key.clone()).collect();
-                            let prev_norm: Vec<String> = cursor_snap
+                            let prev_set: std::collections::HashSet<String> = cursor_snap
                                 .last_matched_feature_keys
                                 .iter()
                                 .map(|k| k.trim().to_ascii_lowercase())
+                                .filter(|k| !k.is_empty())
                                 .collect();
-                            let next_norm: Vec<String> = fresh_keys
+                            let next_set: std::collections::HashSet<String> = fresh_keys
                                 .iter()
                                 .map(|k| k.trim().to_ascii_lowercase())
+                                .filter(|k| !k.is_empty())
                                 .collect();
-                            let micro_opt = (prev_norm != next_norm).then(|| {
+                            let switched = !next_set.is_empty() && !next_set.is_subset(&prev_set);
+                            let should_emit_micro = switched || !relevant_failed_ids.is_empty();
+                            let micro_opt = should_emit_micro.then(|| {
                                 compose_t1_focus_switch_micro_anchor(
                                     &manifest_snap,
                                     &fresh,
                                     gov_policy_anchor.as_ref(),
-                                    &cursor_snap.recent_failed_guard_ids,
+                                    &relevant_failed_ids,
                                 )
                             });
                             (
@@ -12230,7 +12711,44 @@ async fn launch_acp_turn(
                                 }),
                                 false,
                             )
-                        } else if !is_short_continuation_prompt(&prompt_anchor)
+                        } else if !relevant_failed_ids.is_empty()
+                            && (is_short_cont
+                                || (!prompt_has_q
+                                    && dirty_paths_anchor.all_paths().any(|dp| {
+                                        cursor_snap
+                                            .recent_failed_guard_paths
+                                            .iter()
+                                            .any(|fp| dp.eq_ignore_ascii_case(fp))
+                                    })))
+                        {
+                            let inherited_for_retry = if is_short_cont {
+                                resolve_inherited_features(
+                                    &manifest_snap,
+                                    &cursor_snap.last_matched_feature_keys,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let micro = compose_t1_focus_switch_micro_anchor(
+                                &manifest_snap,
+                                &inherited_for_retry,
+                                gov_policy_anchor.as_ref(),
+                                &relevant_failed_ids,
+                            );
+                            let next_cursor = if !is_short_cont
+                                && !cursor_snap.last_matched_feature_keys.is_empty()
+                            {
+                                Some(SessionAnchorCursor {
+                                    last_anchored_item_id: Some(item_id_anchor),
+                                    last_matched_feature_keys: Vec::new(),
+                                    last_matched_feature_turn: 0,
+                                    ..cursor_snap
+                                })
+                            } else {
+                                None
+                            };
+                            (Some(micro), next_cursor, false)
+                        } else if !is_short_cont
                             && !cursor_snap.last_matched_feature_keys.is_empty()
                         {
                             (
@@ -13381,7 +13899,11 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
-            let (acp_guard_runs, acp_changed_paths): (Vec<GuardRunEvidence>, Vec<String>) = if turn_res.is_ok() {
+            let (acp_guard_runs, acp_changed_paths, acp_pds_snap): (
+                Vec<GuardRunEvidence>,
+                RoutingDirtyPaths,
+                Option<taskflow_proto::ProcessDataStoreConfig>,
+            ) = if turn_res.is_ok() {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
                     let redactor = build_guard_secret_redactor(
@@ -13483,13 +14005,17 @@ async fn launch_acp_turn(
                     })
                     .await;
                     guard_cancel_bridge.abort();
-                    let changed_norm = normalize_changed_paths_for_routing(&ws_changed, &data_changed);
-                    (runs, changed_norm)
+                    let changed_norm = normalize_changed_paths_for_routing(
+                        &ws_changed,
+                        &data_changed,
+                        pds_snap.as_ref(),
+                    );
+                    (runs, changed_norm, pds_snap)
                 } else {
-                    (Vec::new(), dirty_paths_snap)
+                    (Vec::new(), dirty_paths_snap, pds_snap)
                 }
             } else {
-                (Vec::new(), dirty_paths_snap)
+                (Vec::new(), dirty_paths_snap, None)
             };
             let (
                 turn_count,
@@ -13574,7 +14100,9 @@ async fn launch_acp_turn(
                     match turn_res {
                         Ok(stop_reason) => {
                             let _ = meta_ver_snap;
-                            if let Some(cursor) = next_anchor_cursor
+                            if !close_single_turn_session
+                                && alive
+                                && let Some(cursor) = next_anchor_cursor
                                 && g.reanchor_generation == reanchor_gen_snap
                             {
                                 g.session_anchor_cursors.insert(session_key.clone(), cursor);
@@ -13607,7 +14135,9 @@ async fn launch_acp_turn(
                                 harvest.open_items,
                                 p2_as_info,
                             );
-                            if g.reanchor_generation == reanchor_gen_snap
+                            if !close_single_turn_session
+                                && alive
+                                && g.reanchor_generation == reanchor_gen_snap
                                 && let Some(cursor_mut) =
                                     g.session_anchor_cursors.get_mut(&session_key)
                             {
@@ -13615,6 +14145,7 @@ async fn launch_acp_turn(
                                     &acp_guard_runs,
                                     &acp_changed_paths,
                                     &harvest,
+                                    acp_pds_snap.as_ref(),
                                 );
                                 cursor_mut.recent_failed_guard_ids = failed_ids;
                                 cursor_mut.recent_failed_guard_paths = failed_paths;
@@ -25306,6 +25837,7 @@ for raw in sys.stdin:
         });
         let signals = super::GoalAnchorRuntimeSignals {
             dirty_paths: &["frontend/src/app.js".into()],
+            dirty_split: None,
             failed_guard_paths: &["frontend/src/app.js".into()],
             recent_failed_guard_ids: &["fe-tests".into()],
         };
@@ -25414,5 +25946,272 @@ for raw in sys.stdin:
             assert!(g.session_anchor_cursors.contains_key("main"));
             assert_eq!(g.context_manifest.feature_context_map[0].weight, 92);
         }
+
+        // 4. P1-10..P1-15 + P2-1/P2-4/P2-5 regressions:
+        // - P2-1: tier2_index_files changes T0 fingerprint
+        let mut manifest_t2_changed = manifest.clone();
+        manifest_t2_changed
+            .tier2_index_files
+            .push("docs/arch.md".into());
+        let fp_t2 =
+            super::compute_t0_fingerprint_for_manifest(ws_dir, &manifest_t2_changed, "Goal", 1);
+        assert_ne!(fp_v1, fp_t2);
+
+        // - P1-15: path_prefix_matches_text matches subpaths cleanly
+        let matched_subpath = super::match_feature_contexts_with_signals(
+            &manifest,
+            "Fix regression in frontend/src/components/drawer.js",
+            "",
+            &[],
+            &[],
+        );
+        assert_eq!(matched_subpath.len(), 1);
+        assert_eq!(matched_subpath[0].feature_key, "web-ui");
+
+        // - P1-13: dirty_only discounted on explicit text_score >= 6 or '?' question, but works on short continuation
+        let matched_explicit_wins = super::match_feature_contexts_with_signals(
+            &manifest,
+            "Investigate reverse-tunnel keepalive",
+            "",
+            &["frontend/src/app.js".into()],
+            &[],
+        );
+        assert_eq!(matched_explicit_wins.len(), 1);
+        assert_eq!(matched_explicit_wins[0].feature_key, "tunnel");
+
+        let matched_question_ignores_dirty = super::match_feature_contexts_with_signals(
+            &manifest,
+            "为什么这里会报错？",
+            "",
+            &["frontend/src/app.js".into()],
+            &[],
+        );
+        assert!(matched_question_ignores_dirty.is_empty());
+
+        // - P1-12: MultiSubdir mount_path resolution & no bare clean collision + ws/data separation
+        let pds_multi = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![taskflow_proto::DataRepoConfig {
+                repo_id: "repo-fe".into(),
+                mount_path: "frontend".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let norm_multi = super::normalize_changed_paths_for_routing(
+            &["repo-tun/note.md".into()],
+            &[(Some("repo-fe".into()), "src/app.js".into())],
+            Some(&pds_multi),
+        );
+        assert!(
+            norm_multi
+                .data_paths
+                .iter()
+                .any(|p| p == "frontend/src/app.js")
+        );
+        assert!(!norm_multi.data_paths.iter().any(|p| p == "src/app.js"));
+
+        // - P1-11: sub-* (isolated) does not dedup tier2_index_files; OS platform filter; exact post-filter .take(2)
+        let mut manifest_p11 = manifest.clone();
+        manifest_p11.feature_context_map[0].test_commands = vec![
+            "node frontend/tests/run.mjs".into(),
+            "npm run lint".into(),
+            "npm run typecheck".into(),
+        ];
+        let mut gov_p11 = gov_policy.clone();
+        let other_os = if cfg!(target_os = "windows") {
+            "linux"
+        } else {
+            "windows"
+        };
+        gov_p11
+            .guard_rules
+            .push(taskflow_proto::EffectiveGuardRule {
+                rule_id: "other-os-guard".into(),
+                name: "Other OS".into(),
+                source_profile_id: "p2".into(),
+                source_profile_slug: "other".into(),
+                file_globs: vec!["**".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRoot,
+                repo_selector: None,
+                command: "npm run lint".into(),
+                enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: vec![other_os.into()],
+                required_tools: vec![],
+            });
+        let (sub_anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
+            &super::GoalAnchorInput {
+                session_key: "sub-01",
+                common_goal: "Deliver cleanly",
+                manifest: &manifest_p11,
+                task_id: "TSK-S",
+                item_id: "ITM-S",
+                item_name: "Check frontend/src/app.js",
+                prompt_text: "Fix frontend/src/app.js",
+                workspace_dir: ws_dir,
+                shared_facts: &facts_multi,
+                inherited_feature_keys: &[],
+                is_multi_repo: false,
+                effective_governance_policy: Some(&gov_p11),
+            },
+            &super::GoalAnchorRuntimeSignals::default(),
+        );
+        let sub_t1 = sub_anchor
+            .lines()
+            .find(|l| l.starts_with("[T1 Scope"))
+            .unwrap();
+        assert!(sub_t1.contains("delivery_status_and_release_checklist.md"));
+        assert!(!sub_t1.contains("other-os-guard"));
+        assert!(sub_t1.contains("npm run lint"));
+        assert!(sub_t1.contains("npm run typecheck"));
+
+        // - P1-10: RetryGuards survives tight micro-anchor clipping
+        let mut feat_long = manifest.feature_context_map[0].clone();
+        feat_long.spec_files = vec![
+            "artifacts/very_long_specification_document_one_padding_here_and_more.md".into(),
+            "artifacts/very_long_specification_document_two_padding_here_and_more.md".into(),
+        ];
+        feat_long.test_commands = vec![
+            "cargo test --workspace --test very_long_integration_name_one".into(),
+            "cargo test --workspace --test very_long_integration_name_two".into(),
+        ];
+        let micro_retry = super::compose_t1_focus_switch_micro_anchor(
+            &manifest,
+            &[&feat_long],
+            Some(&gov_policy),
+            &["fe-tests".into(), "rust-clippy".into()],
+        );
+        assert!(micro_retry.contains("RetryGuards: fe-tests,rust-clippy"));
+
+        // - P1-14: stream convergence isolates unrelated items & accepts INTENTIONAL_CHANGE
+        let facts_streams = json!({
+            "recent_deliveries": [
+                {
+                    "task_id": "TSK-S1",
+                    "item_id": "ITM-1",
+                    "session_key": "main",
+                    "goal_alignment": "PARTIAL",
+                    "summary": "Item 1 gap opened",
+                    "open_items": ["gap-1"]
+                },
+                {
+                    "task_id": "TSK-S1",
+                    "item_id": "ITM-1",
+                    "session_key": "main",
+                    "goal_alignment": "INTENTIONAL_CHANGE",
+                    "summary": "Item 1 completed intentionally",
+                    "open_items": []
+                }
+            ]
+        });
+        let stream_items = super::format_recent_deliveries_t2_items(&facts_streams, 5, false);
+        assert_eq!(stream_items.len(), 2);
+        assert!(
+            stream_items
+                .iter()
+                .any(|s| s.contains("Item 1 completed intentionally"))
+        );
+        assert!(!stream_items.iter().any(|s| s.contains("(open=")));
+        let facts_single_unresolved = json!({
+            "recent_deliveries": [
+                {
+                    "task_id": "TSK-S2",
+                    "item_id": "ITM-A",
+                    "session_key": "main",
+                    "goal_alignment": "PARTIAL",
+                    "summary": "Older unresolved item A",
+                    "open_items": ["open-a"]
+                },
+                {
+                    "task_id": "TSK-S2",
+                    "item_id": "ITM-B",
+                    "session_key": "sub-b",
+                    "goal_alignment": "PASS",
+                    "summary": "Newer resolved item B",
+                    "open_items": []
+                }
+            ]
+        });
+        let two_items =
+            super::format_recent_deliveries_t2_items(&facts_single_unresolved, 5, false);
+        assert!(
+            two_items
+                .iter()
+                .any(|s| s.contains("Older unresolved item A (open=1)"))
+        );
+
+        // - P2-4: omit misleading "Recent: none" when recent_items non-empty & rem < 16
+        let tiny_t2 = super::format_t2_memory_line(
+            50,
+            &["README.md".into(), "artifacts/design.md".into()],
+            &[],
+            &["TSK-1: real delivery happened".into()],
+            58,
+        );
+        assert!(!tiny_t2.contains("Recent: none"));
+
+        // - P2-5: release_tag with readonly/unchanged annotation is ignored vs genuine new tag
+        let readonly_tag = taskflow_proto::TurnHarvestRecord {
+            summary: "Readonly tag check".into(),
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                release_tag: Some("v0.2.0-rc.68 (unchanged / read-only check)".into()),
+                ..Default::default()
+            },
+            goal_alignment: Some("PASS".into()),
+            ..Default::default()
+        };
+        assert!(!super::is_substantive_t2_delivery_with_repos_and_tag(
+            &readonly_tag,
+            None,
+            None,
+            Some("v0.2.0-rc.67"),
+        ));
+        assert!(super::is_substantive_t2_delivery_with_repos_and_tag(
+            &taskflow_proto::TurnHarvestRecord {
+                summary: "Published rc68".into(),
+                deliverables: taskflow_proto::TurnHarvestDeliverables {
+                    release_tag: Some("v0.2.0-rc.68".into()),
+                    ..Default::default()
+                },
+                goal_alignment: Some("PASS".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+            Some("v0.2.0-rc.67"),
+        ));
+        assert!(!super::is_substantive_t2_delivery_with_repos_and_tag(
+            &taskflow_proto::TurnHarvestRecord {
+                summary: "No release yet".into(),
+                deliverables: taskflow_proto::TurnHarvestDeliverables {
+                    release_tag: Some("未发布".into()),
+                    ..Default::default()
+                },
+                goal_alignment: Some("PASS".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        ));
+
+        // - P1-10: switching to an unrelated feature with stale dirty failed file drops RetryGuards
+        let unrelated_filtered = super::filter_relevant_failed_guard_ids(
+            &["fe-tests".into()],
+            &["frontend/src/app.js".into()],
+            &[&manifest.feature_context_map[1]],
+            &["web-ui".into()],
+        );
+        assert!(unrelated_filtered.is_empty());
+
+        // - P1-11: split_guard_subcommands keeps quoted semicolons intact
+        let split_quoted = super::split_guard_subcommands(
+            r#"node -e "const a = 1; console.log(a);" && cargo test"#,
+        );
+        assert_eq!(split_quoted.len(), 2);
+        assert_eq!(split_quoted[1], "cargo test");
     }
 }

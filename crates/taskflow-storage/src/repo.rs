@@ -2145,6 +2145,16 @@ impl TaskFlowRepo {
         workspace_id: &str,
         req: PatchWorkspaceRequest,
     ) -> TaskFlowResult<Workspace> {
+        self.patch_workspace_with_expected_metadata_version(workspace_id, None, req)
+            .await
+    }
+
+    pub async fn patch_workspace_with_expected_metadata_version(
+        &self,
+        workspace_id: &str,
+        expected_metadata_version: Option<i64>,
+        req: PatchWorkspaceRequest,
+    ) -> TaskFlowResult<Workspace> {
         if let Some(ref pol) = req.retention_policy {
             validate_retention_policy(pol)?;
         }
@@ -2161,6 +2171,14 @@ impl TaskFlowRepo {
         .map_err(db_err)?
         .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
         .into_model()?;
+        if let Some(exp_ver) = expected_metadata_version
+            && ws.metadata_version != exp_ver
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' metadata_version changed concurrently (expected v{exp_ver}, current v{})",
+                ws.metadata_version
+            )));
+        }
 
         let work_dir = match req
             .work_dir
@@ -2552,7 +2570,7 @@ impl TaskFlowRepo {
         }
         let now = now_utc_str();
 
-        sqlx::query(
+        let upd_res = sqlx::query(
             r#"
             UPDATE workspaces
             SET name = ?, work_dir = ?, common_goal = ?, retention_policy_json = ?,
@@ -2566,6 +2584,7 @@ impl TaskFlowRepo {
                 last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
+              AND (? IS NULL OR metadata_version = ?)
             "#,
         )
         .bind(&name)
@@ -2592,9 +2611,18 @@ impl TaskFlowRepo {
         .bind(metadata_bumped || pds_patched)
         .bind(&now)
         .bind(workspace_id)
+        .bind(expected_metadata_version)
+        .bind(expected_metadata_version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if let Some(exp_ver) = expected_metadata_version
+            && upd_res.rows_affected() == 0
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' metadata_version changed concurrently (expected v{exp_ver})"
+            )));
+        }
 
         if patch_model_requested || patch_tl_requested {
             let acp_rows: Vec<TaskItemRow> = sqlx::query_as(
@@ -2689,6 +2717,15 @@ impl TaskFlowRepo {
         &self,
         workspace_id: &str,
     ) -> TaskFlowResult<Workspace> {
+        self.bump_workspace_metadata_version_cas(workspace_id, None)
+            .await
+    }
+
+    pub async fn bump_workspace_metadata_version_cas(
+        &self,
+        workspace_id: &str,
+        expected_metadata_version: Option<i64>,
+    ) -> TaskFlowResult<Workspace> {
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
         let res = sqlx::query(
@@ -2700,14 +2737,31 @@ impl TaskFlowRepo {
                 updated_at = ?,
                 version = version + 1
             WHERE workspace_id = ?
+              AND (? IS NULL OR metadata_version = ?)
             "#,
         )
         .bind(&now)
         .bind(workspace_id)
+        .bind(expected_metadata_version)
+        .bind(expected_metadata_version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if res.rows_affected() == 0 {
+            if let Some(exp_ver) = expected_metadata_version {
+                let exists: Option<(i64,)> = sqlx::query_as(
+                    "SELECT metadata_version FROM workspaces WHERE workspace_id = ?",
+                )
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if let Some((cur_ver,)) = exists {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace '{workspace_id}' metadata_version changed concurrently (expected v{exp_ver}, current v{cur_ver})"
+                    )));
+                }
+            }
             return Err(TaskFlowError::NotFound(format!(
                 "workspace {workspace_id} not found"
             )));
@@ -8960,7 +9014,9 @@ fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
         )));
     }
     for seg in normalized.split('/') {
-        if seg == "."
+        if seg.is_empty()
+            || seg != seg.trim()
+            || seg == "."
             || seg == ".."
             || seg.eq_ignore_ascii_case(".git")
             || seg.eq_ignore_ascii_case(".taskflow")
@@ -9019,6 +9075,11 @@ fn validate_safe_rel_path_or_dir(path: &str, field_name: &str) -> TaskFlowResult
         )));
     }
     let stripped = path.trim().trim_end_matches(['/', '\\']);
+    if stripped != stripped.trim() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid whitespace before directory separator in {field_name}"
+        )));
+    }
     validate_safe_rel_path(stripped, field_name)
 }
 
@@ -9081,6 +9142,7 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
             .trim()
             .replace('\\', "/")
             .trim_end_matches('/')
+            .trim()
             .to_ascii_lowercase();
         if !seen_t3.insert(norm) {
             return Err(TaskFlowError::InvalidRequest(format!(
@@ -9096,6 +9158,7 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
             .trim()
             .replace('\\', "/")
             .trim_end_matches('/')
+            .trim()
             .to_ascii_lowercase();
         if !seen_locked.insert(norm) {
             return Err(TaskFlowError::InvalidRequest(format!(
@@ -9123,7 +9186,8 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
     }
     if let Some(ref mode) = manifest.last_refresh_mode {
         let trimmed = mode.trim();
-        if mode.chars().any(|c| c.is_control())
+        if mode.chars().count() > 32
+            || mode.chars().any(|c| c.is_control())
             || !(trimmed.eq_ignore_ascii_case("RULE")
                 || trimmed.eq_ignore_ascii_case("LLM")
                 || trimmed.eq_ignore_ascii_case("MANUAL")
@@ -9239,6 +9303,7 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
                 .trim()
                 .replace('\\', "/")
                 .trim_end_matches('/')
+                .trim()
                 .to_ascii_lowercase();
             if !seen_prefixes.insert(norm) {
                 return Err(TaskFlowError::InvalidRequest(format!(

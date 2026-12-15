@@ -1075,6 +1075,34 @@ pub fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
     out
 }
 
+pub fn truncate_chars_word_aware(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 1 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let mut cut = max_chars - 1;
+    if cut > 0
+        && cut < chars.len()
+        && chars[cut - 1].is_ascii_alphanumeric()
+        && chars[cut].is_ascii_alphanumeric()
+        && let Some(ws_pos) = chars[..cut].iter().rposition(|c| c.is_whitespace())
+        && ws_pos >= cut / 2
+    {
+        cut = ws_pos;
+    }
+    let mut out: String = chars[..cut]
+        .iter()
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+    out.push('…');
+    out
+}
+
 pub fn compile_effective_governance_policy_pure(
     workspace_id: &str,
     policy_revision: i64,
@@ -1272,11 +1300,15 @@ fn build_t0_compiled_anchor(
         slugs.join(",")
     );
 
-    let check_items: Vec<String> = charter_rules
+    let raw_check_items: Vec<String> = charter_rules
         .iter()
         .chain(preflight_checklist.iter())
-        .map(|item| truncate_chars_clean(item, 48))
+        .map(|item| truncate_chars_word_aware(item, 48))
         .filter(|item| !item.is_empty())
+        .collect();
+    let total_check_items = raw_check_items.len();
+    let check_items: Vec<String> = raw_check_items
+        .into_iter()
         .take(4)
         .enumerate()
         .map(|(idx, short)| format!("{}) {short}", idx + 1))
@@ -1318,8 +1350,8 @@ fn build_t0_compiled_anchor(
     let tail = format!("{stop_rule}{guard_part}");
     if !check_items.is_empty() {
         for k in (1..=check_items.len()).rev() {
-            let suffix = if k < check_items.len() {
-                format!(" (+{})", check_items.len() - k)
+            let suffix = if k < total_check_items {
+                format!(" (+{})", total_check_items - k)
             } else {
                 String::new()
             };
@@ -2024,5 +2056,36 @@ mod tests {
         assert!(squeezed.contains("StopRule:"), "got: {squeezed}");
         assert!(squeezed.contains("AutoGuards: 8(7R/1A)"), "got: {squeezed}");
         assert!(!squeezed.contains("SelfCheck:"), "got: {squeezed}");
+
+        // Word-aware truncation avoids mid-word ASCII cuts and (+N) counts total items > 4.
+        assert_eq!(
+            truncate_chars_word_aware(
+                "First complete governance self-check invariant rule must hold",
+                48
+            ),
+            "First complete governance self-check invariant…"
+        );
+        let six_rules: Vec<String> = (1..=6).map(|i| format!("Rule{i}")).collect();
+        let compact_many = build_t0_compiled_anchor(
+            1,
+            &[EffectiveProfileSourceSummary {
+                profile_id: "gov-c".to_string(),
+                slug: "core".to_string(),
+                name: "Core".to_string(),
+                category: GovernanceProfileCategory::Core,
+                revision: 1,
+                latest_revision: 1,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                update_available: false,
+            }],
+            &six_rules,
+            &[],
+            &GovernanceReviewPolicy::default(),
+            &[],
+        );
+        assert!(
+            compact_many.contains("(+2)"),
+            "expected (+2) for 6 rules: {compact_many}"
+        );
     }
 }

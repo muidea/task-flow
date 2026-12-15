@@ -1651,6 +1651,10 @@ pub struct ContextRefreshDeliveryCandidate {
     pub suggested_prune: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_alignment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

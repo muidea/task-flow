@@ -969,11 +969,15 @@ impl Default for FeatureContextEntry {
 
 /// Normalizes a workspace/data relative path or prefix for boundary-safe prefix matching.
 fn normalize_rel_prefix_token(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    s.trim_matches('/').to_ascii_lowercase()
+    raw.trim()
+        .replace('\\', "/")
+        .split('/')
+        .filter_map(|seg| {
+            let t = seg.trim();
+            (!t.is_empty() && t != ".").then(|| t.to_ascii_lowercase())
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Checks whether a candidate path matches a configured directory/file `prefix` on a slash boundary.
@@ -986,19 +990,41 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     p == pref || (p.starts_with(&pref) && p.as_bytes().get(pref.len()) == Some(&b'/'))
 }
 
+fn is_path_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// Matches a directory/file path prefix inside lowercased text, normalizing Windows backslashes
+/// and enforcing path-token boundaries so `crates/taskflow-agent` does not false-match
+/// `crates/taskflow-agent-mods/src/lib.rs`.
+pub fn path_prefix_matches_text(haystack_lower: &str, prefix: &str) -> bool {
+    let pref = normalize_rel_prefix_token(prefix);
+    if pref.is_empty() {
+        return false;
+    }
+    let hay = haystack_lower.replace('\\', "/").to_ascii_lowercase();
+    let hbytes = hay.as_bytes();
+    hay.match_indices(&pref).any(|(start, _)| {
+        let left_ok =
+            start == 0 || (!is_path_token_byte(hbytes[start - 1]) && hbytes[start - 1] != b'/');
+        let end = start + pref.len();
+        let right_ok =
+            end == hbytes.len() || hbytes[end] == b'/' || !is_path_token_byte(hbytes[end]);
+        left_ok && right_ok
+    })
+}
+
 /// Matches a feature keyword against a lowercased haystack.
-/// Pure ASCII keywords starting or ending with ASCII alphanumeric enforce ASCII alphanumeric boundaries
-/// so short tokens like `"ui"` never false-match `"build"`, `"guide"`, or `"required"`.
+/// Any keyword starting or ending with ASCII alphanumeric enforces ASCII alphanumeric boundaries
+/// (including mixed CJK+ASCII keywords like `"ui优化"` / `"前端ui"`) so short tokens never false-match
+/// inside larger identifiers.
 pub fn keyword_matches_text(haystack_lower: &str, keyword: &str) -> bool {
     let k = keyword.trim().to_lowercase();
     if k.is_empty() {
         return false;
     }
     let bytes = k.as_bytes();
-    if k.is_ascii()
-        && !bytes.is_empty()
-        && (bytes[0].is_ascii_alphanumeric() || bytes[bytes.len() - 1].is_ascii_alphanumeric())
-    {
+    if bytes[0].is_ascii_alphanumeric() || bytes[bytes.len() - 1].is_ascii_alphanumeric() {
         let need_left = bytes[0].is_ascii_alphanumeric();
         let need_right = bytes[bytes.len() - 1].is_ascii_alphanumeric();
         let hbytes = haystack_lower.as_bytes();
@@ -2354,6 +2380,9 @@ mod tests {
         ));
         assert!(keyword_matches_text("fix web-ui modal", "ui"));
         assert!(keyword_matches_text("前端ui优化", "ui"));
+        assert!(keyword_matches_text("前端ui优化", "ui优化"));
+        assert!(!keyword_matches_text("build优化", "ui优化"));
+        assert!(!keyword_matches_text("前端uid", "前端ui"));
         assert!(!keyword_matches_text("encode base64 payload", "code"));
         assert!(keyword_matches_text("review code block formatting", "code"));
         assert!(keyword_matches_text("update frontend/src/app.js", "app.js"));
@@ -2374,6 +2403,27 @@ mod tests {
             "frontend/src/"
         ));
         assert!(path_matches_prefix("frontend/src", "frontend/src"));
+        assert!(path_matches_prefix(
+            "/./frontend//src//app.js",
+            "frontend/src"
+        ));
         assert!(!path_matches_prefix("frontend/src2/app.js", "frontend/src"));
+
+        assert!(path_prefix_matches_text(
+            "fix crates/taskflow-agent/src/main.rs",
+            "crates/taskflow-agent"
+        ));
+        assert!(!path_prefix_matches_text(
+            "fix crates/taskflow-agent-mods/src/session_supervisor.rs",
+            "crates/taskflow-agent"
+        ));
+        assert!(path_prefix_matches_text(
+            "edit frontend\\src\\app.js on windows",
+            "frontend/src"
+        ));
+        assert!(!path_prefix_matches_text(
+            "edit my-frontend/src/app.js",
+            "frontend/src"
+        ));
     }
 }

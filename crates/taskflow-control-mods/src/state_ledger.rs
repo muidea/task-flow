@@ -1508,6 +1508,8 @@ impl SerialHandler for StateLedgerHandler {
                         } else {
                             false
                         };
+                        let should_trigger_idle_cal =
+                            can_flush_delivery_md && (item_done || item_session_idle);
                         if can_flush_delivery_md {
                             let _ = event_hub.command(
                                 CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
@@ -1522,16 +1524,6 @@ impl SerialHandler for StateLedgerHandler {
                                     ..Default::default()
                                 },
                             );
-                            if item_done || item_session_idle {
-                                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
-                                    &repo_handle,
-                                    git_handle.as_ref(),
-                                    &transport,
-                                    &ws_id,
-                                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
-                                )
-                                .await;
-                            }
                         }
                         if !triggered_followup
                             && let (Some(st), Some(ref trigger_item_id)) =
@@ -1552,6 +1544,22 @@ impl SerialHandler for StateLedgerHandler {
                                 reclaimed_main_review,
                             )
                             .await;
+                        }
+                        if should_trigger_idle_cal {
+                            let repo_handle_cal = repo_handle.clone();
+                            let git_handle_cal = git_handle.clone();
+                            let transport_cal = transport.clone();
+                            let ws_id_cal = ws_id.clone();
+                            tokio::spawn(async move {
+                                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+                                    &repo_handle_cal,
+                                    git_handle_cal.as_ref(),
+                                    &transport_cal,
+                                    &ws_id_cal,
+                                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
+                                )
+                                .await;
+                            });
                         }
                         Ok(())
                     });

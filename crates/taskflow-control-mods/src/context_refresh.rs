@@ -1,16 +1,21 @@
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use modorch::ServiceHandle;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::time::Duration;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 use taskflow_proto::{
-    ContextRefreshApplyRequest, ContextRefreshApplyResponse, ContextRefreshDeliveryCandidate,
-    ContextRefreshFeatureSuggestion, ContextRefreshFileSignal, ContextRefreshPreviewRequest,
-    ContextRefreshPreviewResponse, DataRepoSyncPolicy, DraftStatus, FeatureContextEntry,
-    GitRepoSource, HostedWorkspaceSnapshot, NodeAdminStatus, NodeHealthStatus,
-    PatchWorkspaceRequest, TaskFlowError, TaskItemStatus, Workspace, WorkspaceContextFile,
-    WorkspaceContextManifest, WorkspaceFileContentResponse, WorkspaceFileTreeResponse,
-    WorkspaceStatus, recent_delivery_composite_key,
+    AttachmentHandoverStatus, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
+    ContextRefreshDeliveryCandidate, ContextRefreshFeatureSuggestion, ContextRefreshFileSignal,
+    ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, DataRepoSyncPolicy, DraftStatus,
+    FeatureContextEntry, GitRepoSource, GuardEnforcementMode, HostedWorkspaceSnapshot,
+    NodeAdminStatus, NodeHealthStatus, PatchWorkspaceRequest, TaskFlowError, TaskItemStatus,
+    Workspace, WorkspaceContextFile, WorkspaceContextManifest, WorkspaceFileContentResponse,
+    WorkspaceFileTreeResponse, WorkspaceStatus, decode_bounded_utf8_preview,
+    recent_delivery_composite_key,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -367,32 +372,209 @@ fn guess_best_feature_for_doc<'a>(
     best.map(|(_, f)| f)
 }
 
-fn sanitize_excerpt_inline_secrets(text: &str) -> String {
-    let mut words = Vec::new();
-    for tok in text.split_whitespace() {
-        let lower = tok.to_ascii_lowercase();
-        let looks_secret = (lower.starts_with("sk-")
-            || lower.starts_with("ghp_")
-            || lower.starts_with("glpat-")
-            || lower.starts_with("xoxb-")
-            || lower.starts_with("tf_tok"))
-            && tok.len() >= 12;
-        if looks_secret {
-            words.push("[REDACTED]");
+fn looks_like_inline_secret_token(raw: &str) -> bool {
+    let clean = raw.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '"' | '\'' | ',' | ';' | '.' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+    });
+    if clean.len() < 12 {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "akia",
+        "tf_tok",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p) || lower.contains(p))
+    {
+        return true;
+    }
+    lower.starts_with("eyj") && lower.len() >= 20 && lower.matches('.').count() >= 2
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        out.push_str(&rest[..start]);
+        let after_begin = &rest[start..];
+        if let Some(end_rel) = after_begin.find("-----END ")
+            && let Some(tail_rel) = after_begin[end_rel..].find("-----")
+        {
+            let close_end = end_rel + tail_rel + 5;
+            out.push_str("[REDACTED_PRIVATE_KEY]");
+            rest = &after_begin[close_end..];
         } else {
-            words.push(tok);
+            out.push_str("[REDACTED_PRIVATE_KEY]");
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_embedded_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while let Some(rel) = input[i..].find("://") {
+        let sep_idx = i + rel + 3;
+        out.push_str(&input[i..sep_idx]);
+        let rest = &input[sep_idx..];
+        let auth_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`')
+            })
+            .unwrap_or(rest.len());
+        let auth_slice = &rest[..auth_end];
+        if let Some(at_pos) = auth_slice.rfind('@') {
+            out.push_str("[REDACTED]@");
+            i = sep_idx + at_pos + 1;
+        } else {
+            i = sep_idx;
+        }
+        let _ = bytes;
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
+fn mask_sensitive_kv_segments(line: &str) -> String {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "client_secret",
+        "auth_token",
+        "dsn",
+        "connection_string",
+    ];
+    let lower = line.to_ascii_lowercase();
+    let mut out = line.to_string();
+    for key in SENSITIVE_KEYS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let pos = search_from + rel;
+            let prev_ok = pos == 0
+                || !line[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after_pos = pos + key.len();
+            if !prev_ok || after_pos >= line.len() {
+                search_from = pos + key.len();
+                continue;
+            }
+            let after = &out[after_pos..];
+            let sep_len = after
+                .bytes()
+                .take_while(|&b| matches!(b, b' ' | b'\t' | b'=' | b':' | b'"' | b'\''))
+                .count();
+            let sep_slice = &after[..sep_len];
+            if !(sep_slice.contains('=') || sep_slice.contains(':')) {
+                search_from = pos + key.len();
+                continue;
+            }
+            let val_start = after_pos + sep_len;
+            if val_start >= out.len() {
+                break;
+            }
+            let val_rest = &out[val_start..];
+            let mut val_end_rel = if val_rest.to_ascii_lowercase().starts_with("bearer ")
+                || val_rest.to_ascii_lowercase().starts_with("basic ")
+            {
+                let scheme_len = val_rest.find(' ').map(|p| p + 1).unwrap_or(0);
+                let after_scheme = &val_rest[scheme_len..];
+                let tok_end = after_scheme
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`'))
+                    .unwrap_or(after_scheme.len());
+                scheme_len + tok_end
+            } else {
+                val_rest
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | ';' | '&' | '"' | '\'' | '`')
+                    })
+                    .unwrap_or(val_rest.len())
+            };
+            if val_end_rel == 0 {
+                search_from = val_start;
+                continue;
+            }
+            if val_end_rel > val_rest.len() {
+                val_end_rel = val_rest.len();
+            }
+            if &val_rest[..val_end_rel] != "[REDACTED]" {
+                out.replace_range(val_start..val_start + val_end_rel, "[REDACTED]");
+                return mask_sensitive_kv_segments(&out);
+            }
+            search_from = val_start + "[REDACTED]".len();
+        }
+    }
+    out
+}
+
+fn sanitize_excerpt_inline_secrets(text: &str, extra_secrets: &[String]) -> String {
+    let mut s = redact_pem_blocks(text);
+    for secret in extra_secrets {
+        let trim_s = secret.trim();
+        if trim_s.chars().count() >= 4 && s.contains(trim_s) {
+            s = s.replace(trim_s, "[REDACTED]");
+        }
+    }
+    s = redact_url_embedded_credentials(&s);
+    s = s
+        .lines()
+        .map(mask_sensitive_kv_segments)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut words: Vec<String> = Vec::new();
+    let mut mask_next_auth_tok = false;
+    for tok in s.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        if mask_next_auth_tok {
+            mask_next_auth_tok = false;
+            words.push("[REDACTED]".to_string());
+            continue;
+        }
+        if matches!(lower.as_str(), "bearer" | "basic") {
+            mask_next_auth_tok = true;
+            words.push(tok.to_string());
+            continue;
+        }
+        if looks_like_inline_secret_token(tok) {
+            words.push("[REDACTED]".to_string());
+        } else {
+            words.push(tok.to_string());
         }
     }
     words.join(" ")
 }
 
-fn extract_markdown_title_excerpt(raw: &str) -> Option<String> {
+fn extract_markdown_title_excerpt(raw: &str, extra_secrets: &[String]) -> Option<String> {
     if raw.contains('\0') {
         return None;
     }
+    let sanitized_raw = redact_pem_blocks(&redact_url_embedded_credentials(raw));
     let mut heading: Option<String> = None;
     let mut body_parts: Vec<String> = Vec::new();
-    let mut lines = raw.lines().peekable();
+    let mut lines = sanitized_raw.lines().peekable();
     if let Some(first) = lines.peek()
         && first.trim() == "---"
     {
@@ -454,7 +636,7 @@ fn extract_markdown_title_excerpt(raw: &str) -> Option<String> {
         (None, false) => body_parts.join(" "),
         (None, true) => return None,
     };
-    let redacted = sanitize_excerpt_inline_secrets(&combined);
+    let redacted = sanitize_excerpt_inline_secrets(&combined, extra_secrets);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return None;
@@ -538,10 +720,13 @@ fn extract_keywords_from_doc_and_excerpt(
             return;
         }
         let low = t.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "design" | "spec" | "docs" | "artifacts" | "and" | "the" | "for" | "with" | "from"
-        ) {
+        if low.contains("redacted")
+            || looks_like_inline_secret_token(t)
+            || matches!(
+                low.as_str(),
+                "design" | "spec" | "docs" | "artifacts" | "and" | "the" | "for" | "with" | "from"
+            )
+        {
             return;
         }
         if seen.insert(low) && kws.len() < 8 {
@@ -721,6 +906,20 @@ pub(crate) async fn preview_workspace_context_refresh(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let mut extra_secrets: Vec<String> = lease
+        .build_workspace_resources_payload(&ws.workspace_id)
+        .await
+        .map(|p| {
+            p.redaction_secrets
+                .into_iter()
+                .map(|e| e.value)
+                .filter(|v| v.chars().count() >= 4)
+                .collect()
+        })
+        .unwrap_or_default();
+    extra_secrets.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    extra_secrets.dedup();
 
     let tasks = lease.list_work_tasks(ws_id).await.unwrap_or_default();
     let linked_drafts = lease
@@ -1128,6 +1327,22 @@ pub(crate) async fn preview_workspace_context_refresh(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let open_items: Vec<String> = item
+                .get("open_items")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let goal_alignment = item
+                .get("goal_alignment")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty());
             let key = recent_delivery_composite_key(
                 &task_id,
                 &item_id,
@@ -1159,6 +1374,8 @@ pub(crate) async fn preview_workspace_context_refresh(
                 updated_at,
                 suggested_prune,
                 reason,
+                open_items,
+                goal_alignment,
             });
         }
     }
@@ -1271,12 +1488,25 @@ pub(crate) async fn preview_workspace_context_refresh(
         buf.to_lowercase()
     };
 
-    let has_active_gov_guards = lease
+    let active_required_gov_rules: Vec<taskflow_proto::EffectiveGuardRule> = lease
         .get_workspace_governance(ws_id)
         .await
         .ok()
         .and_then(|g| g.effective_policy)
-        .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
+        .map(|p| {
+            p.guard_rules
+                .into_iter()
+                .filter(|r| {
+                    r.auto_run
+                        && r.enforcement == GuardEnforcementMode::Required
+                        && node_matches_guard_platforms(
+                            node.as_ref().map(|nv| &nv.node),
+                            &r.platforms,
+                        )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut feature_suggestions = Vec::new();
     for entry in &mut proposed_manifest.feature_context_map {
@@ -1317,13 +1547,34 @@ pub(crate) async fn preview_workspace_context_refresh(
             }
         }
         entry.spec_files = kept_specs;
-        let noisy_keywords: Vec<String> = entry
-            .match_keywords
-            .iter()
-            .filter(|kw| taskflow_proto::is_noisy_generic_feature_keyword(kw))
-            .cloned()
-            .collect();
-        let missing_guard = entry.test_commands.is_empty() && !has_active_gov_guards;
+        let noisy_keywords: Vec<String> = if entry.locked {
+            Vec::new()
+        } else {
+            entry
+                .match_keywords
+                .iter()
+                .filter(|kw| taskflow_proto::is_noisy_generic_feature_keyword(kw))
+                .cloned()
+                .collect()
+        };
+        let has_matching_gov_guard = active_required_gov_rules.iter().any(|r| {
+            match r
+                .repo_selector
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => true,
+                Some(sel) => {
+                    entry.repo_ids.is_empty()
+                        || entry
+                            .repo_ids
+                            .iter()
+                            .any(|rid| rid.trim().eq_ignore_ascii_case(sel))
+                }
+            }
+        });
+        let missing_guard = entry.test_commands.is_empty() && !has_matching_gov_guard;
         feature_suggestions.push(ContextRefreshFeatureSuggestion {
             entry: entry.clone(),
             base_weight,
@@ -1428,25 +1679,6 @@ pub(crate) async fn preview_workspace_context_refresh(
             "T2 活跃索引当前包含 {} 份文档（建议 ≤ 3 份），超出部分将在每轮锚点中以 ,+N 折叠；建议在步骤 4 将非核心/历史文档移至 T3。",
             proposed_manifest.tier2_index_files.len()
         ));
-    }
-
-    // Detect T1 specs that duplicate T0/T2 or belong in T3 archive.
-    let t0_t2_norms: HashSet<String> = proposed_manifest
-        .tier0_charter_files
-        .iter()
-        .chain(proposed_manifest.tier2_index_files.iter())
-        .map(|p| normalize_manifest_rel_key(p))
-        .filter(|s| !s.is_empty())
-        .collect();
-    for fs in &mut feature_suggestions {
-        for sp in &fs.entry.spec_files {
-            let norm = normalize_manifest_rel_key(sp);
-            if t0_t2_norms.contains(&norm)
-                || is_t3_archive_candidate(sp, &completed_draft_ids).is_some()
-            {
-                fs.duplicate_tier_specs.push(sp.clone());
-            }
-        }
     }
 
     // 6. T3 explicit archive analysis (with legacy scatter folding) + unassigned docs
@@ -1671,6 +1903,37 @@ pub(crate) async fn preview_workspace_context_refresh(
     }
     proposed_manifest.tier3_archive_files = next_tier3;
 
+    // Detect T1 specs that duplicate T0/T2 or belong in T3 archive (skip locked features/paths).
+    let t0_t2_norms: HashSet<String> = proposed_manifest
+        .tier0_charter_files
+        .iter()
+        .chain(proposed_manifest.tier2_index_files.iter())
+        .map(|p| normalize_manifest_rel_key(p))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut t3_tracked_paths: HashSet<String> = HashSet::new();
+    let mut t3_tracked_prefixes: Vec<String> = Vec::new();
+    for p in &proposed_manifest.tier3_archive_files {
+        track_manifest_entry(p, &mut t3_tracked_paths, &mut t3_tracked_prefixes);
+    }
+    for fs in &mut feature_suggestions {
+        if fs.entry.locked {
+            continue;
+        }
+        for sp in &fs.entry.spec_files {
+            if is_locked_or_dir_locked(sp, &locked_set) {
+                continue;
+            }
+            let norm = normalize_manifest_rel_key(sp);
+            if t0_t2_norms.contains(&norm)
+                || is_path_tracked(sp, &t3_tracked_paths, &t3_tracked_prefixes)
+                || is_t3_archive_candidate(sp, &completed_draft_ids).is_some()
+            {
+                fs.duplicate_tier_specs.push(sp.clone());
+            }
+        }
+    }
+
     // Fetch bounded head excerpts for up to 12 unassigned Markdown docs so rule proposals and LLM gain actual semantics.
     fetch_unassigned_doc_excerpts(
         s,
@@ -1680,6 +1943,7 @@ pub(crate) async fn preview_workspace_context_refresh(
             .filter(|_| can_live),
         is_builtin_git,
         &ws_files,
+        &extra_secrets,
         &mut unassigned_docs,
     )
     .await;
@@ -1705,11 +1969,15 @@ pub(crate) async fn preview_workspace_context_refresh(
         if !llm_available {
             warnings.push("未配置或不可用的共享 LLM 端点，已自动使用规则快扫结果。".into());
         } else if let Ok(settings) = lease.get_draft_triage_settings().await {
+            let safe_focus = req
+                .focus_hint
+                .as_deref()
+                .map(|f| sanitize_excerpt_inline_secrets(f, &extra_secrets));
             match run_llm_semantic_refinement(
                 &lease,
                 &settings,
                 &ws,
-                req.focus_hint.as_deref(),
+                safe_focus.as_deref(),
                 &proposed_manifest,
                 &unassigned_docs,
                 &feature_suggestions,
@@ -1798,12 +2066,13 @@ fn build_llm_semantic_refinement_prompt(
     unassigned_docs: &[ContextRefreshFileSignal],
     feature_suggestions: &[ContextRefreshFeatureSuggestion],
 ) -> (&'static str, Value) {
-    let safe_focus: String = focus_hint
+    let safe_focus_raw: String = focus_hint
         .unwrap_or("")
         .chars()
         .filter(|c| !c.is_control())
         .take(240)
         .collect();
+    let safe_focus = sanitize_excerpt_inline_secrets(&safe_focus_raw, &[]);
     let user = json!({
         "workspace_id": ws.workspace_id,
         "common_goal": ws.common_goal,
@@ -1871,7 +2140,7 @@ fn apply_validated_llm_refinement(
     tier2_signals: &mut [ContextRefreshFileSignal],
     unassigned_docs: &mut [ContextRefreshFileSignal],
 ) {
-    let valid_feature_keys: HashMap<String, String> = manifest
+    let mut valid_feature_keys: HashMap<String, String> = manifest
         .feature_context_map
         .iter()
         .map(|f| {
@@ -1947,6 +2216,251 @@ fn apply_validated_llm_refinement(
         }
     }
 
+    if let Some(new_feats) = patch.get("new_features").and_then(Value::as_array) {
+        let mut taken_existing_keys: HashSet<String> = manifest
+            .feature_context_map
+            .iter()
+            .map(|f| f.feature_key.trim().to_ascii_lowercase())
+            .collect();
+        let mut llm_only_added = 0usize;
+        for nf in new_feats {
+            let Some(fk) = nf
+                .get("feature_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && s.chars().count() <= 64 && !s.chars().any(|c| c.is_control())
+                })
+            else {
+                continue;
+            };
+            let fk_low = fk.to_ascii_lowercase();
+            if taken_existing_keys.contains(&fk_low) {
+                continue;
+            }
+            let stub_pos = feature_suggestions
+                .iter()
+                .position(|fs| fs.is_new_proposal && fs.entry.feature_key.eq_ignore_ascii_case(fk));
+            if stub_pos.is_none()
+                && (llm_only_added >= 4
+                    || manifest.feature_context_map.len()
+                        + feature_suggestions
+                            .iter()
+                            .filter(|s| s.is_new_proposal)
+                            .count()
+                        >= 64)
+            {
+                continue;
+            }
+
+            let mut specs = Vec::new();
+            let mut seen_specs = HashSet::new();
+            for p in nf
+                .get("spec_files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .map(normalize_scan_rel_path)
+            {
+                if is_valid_safe_manifest_path(&p)
+                    && !is_locked_or_dir_locked(&p, locked_set)
+                    && (ws_files.contains_key(&p) || data_files.contains_key(&p))
+                    && seen_specs.insert(normalize_manifest_rel_key(&p))
+                    && specs.len() < 16
+                {
+                    specs.push(p);
+                }
+            }
+            if stub_pos.is_none() && specs.is_empty() {
+                continue;
+            }
+
+            let mut kws = Vec::new();
+            let mut seen_kw = HashSet::new();
+            for raw_kw in nf
+                .get("match_keywords")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::trim))
+            {
+                if raw_kw.is_empty()
+                    || raw_kw.chars().count() > 48
+                    || raw_kw.chars().any(|c| c.is_control())
+                    || raw_kw.to_ascii_lowercase().contains("redacted")
+                    || looks_like_inline_secret_token(raw_kw)
+                    || taskflow_proto::is_noisy_generic_feature_keyword(raw_kw)
+                {
+                    continue;
+                }
+                if seen_kw.insert(raw_kw.to_ascii_lowercase()) && kws.len() < MAX_FEATURE_KEYWORDS {
+                    kws.push(raw_kw.to_string());
+                }
+            }
+
+            let mut prefixes = Vec::new();
+            let mut seen_prefixes = HashSet::new();
+            for raw_pref in nf
+                .get("path_prefixes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::trim))
+            {
+                let norm = normalize_scan_rel_path(raw_pref)
+                    .trim_end_matches('/')
+                    .to_string();
+                if is_valid_safe_manifest_path(&norm)
+                    && seen_prefixes.insert(normalize_manifest_rel_key(&norm))
+                    && prefixes.len() < 16
+                {
+                    prefixes.push(norm);
+                }
+            }
+
+            let cmds: Vec<String> = nf
+                .get("test_commands")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|c| {
+                    !c.is_empty()
+                        && c.chars().count() <= 200
+                        && !c.chars().any(|ch| ch.is_control())
+                })
+                .map(str::to_string)
+                .take(16)
+                .collect();
+            let weight_opt = nf
+                .get("weight")
+                .and_then(Value::as_u64)
+                .map(|w| w.clamp(60, 95) as u8);
+            let reason = clean_llm_reason(nf.get("reason").and_then(Value::as_str));
+
+            let (canonical_fk, adopted_specs) = if let Some(idx) = stub_pos {
+                let stub = &mut feature_suggestions[idx];
+                if let Some(w) = weight_opt {
+                    stub.entry.weight = w;
+                    stub.base_weight = w;
+                }
+                for kw in kws {
+                    if stub.entry.match_keywords.len() >= MAX_FEATURE_KEYWORDS {
+                        break;
+                    }
+                    if !stub
+                        .entry
+                        .match_keywords
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&kw))
+                    {
+                        stub.entry.match_keywords.push(kw);
+                    }
+                }
+                for sp in specs {
+                    if stub.entry.spec_files.len() >= 16 {
+                        break;
+                    }
+                    let key = normalize_manifest_rel_key(&sp);
+                    if !stub
+                        .entry
+                        .spec_files
+                        .iter()
+                        .any(|e| normalize_manifest_rel_key(e) == key)
+                    {
+                        stub.entry.spec_files.push(sp);
+                    }
+                }
+                for pref in prefixes {
+                    if stub.entry.path_prefixes.len() >= 16 {
+                        break;
+                    }
+                    let key = normalize_manifest_rel_key(&pref);
+                    if !stub
+                        .entry
+                        .path_prefixes
+                        .iter()
+                        .any(|e| normalize_manifest_rel_key(e) == key)
+                    {
+                        stub.entry.path_prefixes.push(pref);
+                    }
+                }
+                for cmd in cmds {
+                    if stub.entry.test_commands.len() >= 16 {
+                        break;
+                    }
+                    if !stub
+                        .entry
+                        .test_commands
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&cmd))
+                    {
+                        stub.entry.test_commands.push(cmd);
+                    }
+                }
+                stub.trend = if reason.is_empty() {
+                    "✨✦ 规则+LLM 融合新特性建议".to_string()
+                } else {
+                    format!("✨✦ 规则+LLM 融合建议：{reason}")
+                };
+                taken_existing_keys.insert(fk_low.clone());
+                (
+                    stub.entry.feature_key.clone(),
+                    stub.entry.spec_files.clone(),
+                )
+            } else {
+                let weight = weight_opt.unwrap_or(80);
+                let trend = if reason.is_empty() {
+                    "✦ LLM 发现新特性建议".to_string()
+                } else {
+                    format!("✦ LLM 新特性建议：{reason}")
+                };
+                let entry = FeatureContextEntry {
+                    feature_key: fk.to_string(),
+                    match_keywords: kws,
+                    spec_files: specs.clone(),
+                    test_commands: cmds,
+                    weight,
+                    locked: false,
+                    repo_ids: Vec::new(),
+                    path_prefixes: prefixes,
+                };
+                feature_suggestions.push(ContextRefreshFeatureSuggestion {
+                    entry,
+                    base_weight: weight,
+                    trend,
+                    suggested_spec_files: Vec::new(),
+                    stale_spec_files: Vec::new(),
+                    suggested_keywords: Vec::new(),
+                    missing_guard: false,
+                    is_new_proposal: true,
+                    noisy_keywords: Vec::new(),
+                    duplicate_tier_specs: Vec::new(),
+                });
+                llm_only_added += 1;
+                taken_existing_keys.insert(fk_low.clone());
+                (fk.to_string(), specs)
+            };
+            valid_feature_keys.insert(fk_low, canonical_fk.clone());
+            for sp in adopted_specs {
+                let sp_norm = normalize_scan_rel_path(&sp);
+                if let Some(doc) = unassigned_docs
+                    .iter_mut()
+                    .find(|d| normalize_scan_rel_path(&d.path) == sp_norm)
+                {
+                    doc.suggested_tier = "T1".to_string();
+                    doc.suggested_feature_key = Some(canonical_fk.clone());
+                    doc.reason = if reason.is_empty() {
+                        format!("LLM 语义建议：归入新建特性 `{canonical_fk}`")
+                    } else {
+                        format!("LLM 语义建议：{reason}")
+                    };
+                }
+            }
+        }
+    }
+
     if let Some(assigns) = patch.get("doc_assignments").and_then(Value::as_array) {
         for a in assigns {
             let Some(raw_path) = a.get("path").and_then(Value::as_str).map(str::trim) else {
@@ -2005,132 +2519,6 @@ fn apply_validated_llm_refinement(
             }
         }
     }
-
-    if let Some(new_feats) = patch.get("new_features").and_then(Value::as_array) {
-        let mut taken_keys: HashSet<String> = manifest
-            .feature_context_map
-            .iter()
-            .map(|f| f.feature_key.trim().to_ascii_lowercase())
-            .chain(
-                feature_suggestions
-                    .iter()
-                    .map(|fs| fs.entry.feature_key.trim().to_ascii_lowercase()),
-            )
-            .collect();
-        let mut added = 0usize;
-        for nf in new_feats {
-            if added >= 4 || manifest.feature_context_map.len() + added >= 64 {
-                break;
-            }
-            let Some(fk) = nf
-                .get("feature_key")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty() && s.chars().count() <= 64 && !s.chars().any(|c| c.is_control())
-                })
-            else {
-                continue;
-            };
-            if !taken_keys.insert(fk.to_ascii_lowercase()) {
-                continue;
-            }
-            let specs: Vec<String> = nf
-                .get("spec_files")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .map(normalize_scan_rel_path)
-                .filter(|p| {
-                    is_valid_safe_manifest_path(p)
-                        && !is_locked_or_dir_locked(p, locked_set)
-                        && (ws_files.contains_key(p) || data_files.contains_key(p))
-                })
-                .take(16)
-                .collect();
-            if specs.is_empty() {
-                continue;
-            }
-            let mut kws = Vec::new();
-            let mut seen_kw = HashSet::new();
-            for raw_kw in nf
-                .get("match_keywords")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::trim))
-            {
-                if raw_kw.is_empty()
-                    || raw_kw.chars().count() > 48
-                    || raw_kw.chars().any(|c| c.is_control())
-                    || taskflow_proto::is_noisy_generic_feature_keyword(raw_kw)
-                {
-                    continue;
-                }
-                if seen_kw.insert(raw_kw.to_ascii_lowercase()) && kws.len() < MAX_FEATURE_KEYWORDS {
-                    kws.push(raw_kw.to_string());
-                }
-            }
-            let prefixes: Vec<String> = nf
-                .get("path_prefixes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .map(normalize_scan_rel_path)
-                .filter(|p| is_valid_safe_manifest_path(p))
-                .take(16)
-                .collect();
-            let cmds: Vec<String> = nf
-                .get("test_commands")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|c| {
-                    !c.is_empty()
-                        && c.chars().count() <= 200
-                        && !c.chars().any(|ch| ch.is_control())
-                })
-                .map(str::to_string)
-                .take(16)
-                .collect();
-            let weight = nf
-                .get("weight")
-                .and_then(Value::as_u64)
-                .map(|w| w.clamp(60, 95) as u8)
-                .unwrap_or(80);
-            let reason = clean_llm_reason(nf.get("reason").and_then(Value::as_str));
-            let trend = if reason.is_empty() {
-                "✦ LLM 发现新特性建议".to_string()
-            } else {
-                format!("✦ LLM 新特性建议：{reason}")
-            };
-            feature_suggestions.push(ContextRefreshFeatureSuggestion {
-                entry: FeatureContextEntry {
-                    feature_key: fk.to_string(),
-                    match_keywords: kws,
-                    spec_files: specs,
-                    test_commands: cmds,
-                    weight,
-                    locked: false,
-                    repo_ids: Vec::new(),
-                    path_prefixes: prefixes,
-                },
-                base_weight: weight,
-                trend,
-                suggested_spec_files: Vec::new(),
-                stale_spec_files: Vec::new(),
-                suggested_keywords: Vec::new(),
-                missing_guard: false,
-                is_new_proposal: true,
-                noisy_keywords: Vec::new(),
-                duplicate_tier_specs: Vec::new(),
-            });
-            added += 1;
-        }
-    }
 }
 
 async fn fetch_unassigned_doc_excerpts(
@@ -2139,54 +2527,104 @@ async fn fetch_unassigned_doc_excerpts(
     live_node_id: Option<&str>,
     is_builtin_git: bool,
     ws_files: &BTreeMap<String, u64>,
+    extra_secrets: &[String],
     unassigned_docs: &mut [ContextRefreshFileSignal],
 ) {
-    let mut fetched = 0usize;
+    let target_indices: Vec<usize> = unassigned_docs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, doc)| {
+            let lower = doc.path.to_ascii_lowercase();
+            (lower.ends_with(".md") || lower.ends_with(".markdown")).then_some(i)
+        })
+        .take(12)
+        .collect();
+    if target_indices.is_empty() {
+        return;
+    }
+
     let url_path = format!("/agent/v1/workspaces/{}/files/content", ws.workspace_id);
-    for doc in unassigned_docs.iter_mut() {
-        if fetched >= 12 {
-            break;
-        }
-        let lower = doc.path.to_ascii_lowercase();
-        if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
-            continue;
-        }
-        let is_ws = ws_files.contains_key(&doc.path);
-        let scope = if is_ws { "workspace" } else { "data" };
-        let mut raw_content: Option<String> = None;
-        if let Some(nid) = live_node_id {
-            let query = vec![
-                ("path", doc.path.clone()),
-                ("scope", scope.to_string()),
-                ("work_dir", ws.work_dir.clone()),
-                ("max_bytes", "2048".to_string()),
-            ];
-            if let Ok(AgentFetchOutcome::Ok(resp)) = tokio::time::timeout(
-                Duration::from_secs(2),
-                fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
-                    s, nid, &url_path, &query, true,
-                ),
-            )
-            .await
-                && !resp.is_binary
+    let next_cursor = AtomicUsize::new(0);
+    let live_aborted = AtomicBool::new(false);
+    let results: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+    let run_worker = || async {
+        loop {
+            let pos = next_cursor.fetch_add(1, Ordering::Relaxed);
+            if pos >= target_indices.len() {
+                break;
+            }
+            let doc_idx = target_indices[pos];
+            let doc_path = unassigned_docs[doc_idx].path.clone();
+            let is_ws = ws_files.contains_key(&doc_path);
+            let scope = if is_ws { "workspace" } else { "data" };
+            let mut raw_content: Option<String> = None;
+
+            if let Some(nid) = live_node_id
+                && !live_aborted.load(Ordering::Relaxed)
             {
-                raw_content = resp.content;
+                let query = vec![
+                    ("path", doc_path.clone()),
+                    ("scope", scope.to_string()),
+                    ("work_dir", ws.work_dir.clone()),
+                    ("max_bytes", "2048".to_string()),
+                ];
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
+                        s, nid, &url_path, &query, true,
+                    ),
+                )
+                .await
+                {
+                    Ok(AgentFetchOutcome::Ok(resp)) => {
+                        if !resp.is_binary {
+                            raw_content = resp.content;
+                        }
+                    }
+                    Err(_elapsed) => {
+                        live_aborted.store(true, Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                }
+            }
+
+            if raw_content.is_none()
+                && is_ws
+                && is_builtin_git
+                && let Ok(gl) = s.git_handle.acquire()
+                && let Some(ref sha) = ws.head_commit_sha
+                && let Ok(Some(bytes)) = gl
+                    .read_file_at_commit(&ws.workspace_id, sha, &doc_path)
+                    .await
+            {
+                let slice_len = bytes.len().min(2048);
+                raw_content = Some(decode_bounded_utf8_preview(
+                    &bytes[..slice_len],
+                    false,
+                    bytes.len() > slice_len,
+                ));
+            }
+
+            if let Some(raw) = raw_content
+                && let Some(ex) = extract_markdown_title_excerpt(&raw, extra_secrets)
+                && let Ok(mut guard) = results.lock()
+            {
+                guard.push((doc_idx, ex));
             }
         }
-        if raw_content.is_none()
-            && is_ws
-            && is_builtin_git
-            && let Ok(gl) = s.git_handle.acquire()
-            && let Some(ref sha) = ws.head_commit_sha
-            && let Ok(Some(bytes)) = gl
-                .read_file_at_commit(&ws.workspace_id, sha, &doc.path)
-                .await
-        {
-            raw_content = Some(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        if let Some(raw) = raw_content {
-            doc.title_excerpt = extract_markdown_title_excerpt(&raw);
-            fetched += 1;
+    };
+
+    let _ = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(run_worker(), run_worker(), run_worker(), run_worker());
+    })
+    .await;
+
+    if let Ok(guard) = results.into_inner() {
+        for (idx, ex) in guard {
+            if let Some(doc) = unassigned_docs.get_mut(idx) {
+                doc.title_excerpt = Some(ex);
+            }
         }
     }
 }
@@ -2309,7 +2747,7 @@ pub(crate) async fn apply_workspace_context_refresh(
         .into());
     }
 
-    let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let now_str = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let lease = s
         .repo_handle
         .acquire()
@@ -2329,7 +2767,9 @@ pub(crate) async fn apply_workspace_context_refresh(
     let mut warnings = Vec::new();
     let mut starter_charter_written = false;
     let mut updated = if req.reanchor_only {
-        lease.bump_workspace_metadata_version(ws_id).await?
+        lease
+            .bump_workspace_metadata_version_cas(ws_id, req.expected_metadata_version)
+            .await?
     } else {
         if let Some(ref g) = req.common_goal
             && g.trim().is_empty()
@@ -2341,6 +2781,12 @@ pub(crate) async fn apply_workspace_context_refresh(
             .clone()
             .or(cur_ws.context_manifest.clone())
             .unwrap_or_default();
+        if manifest.last_auto_calibrated_at.is_none() {
+            manifest.last_auto_calibrated_at = cur_ws
+                .context_manifest
+                .as_ref()
+                .and_then(|m| m.last_auto_calibrated_at.clone());
+        }
         manifest.last_refreshed_at = Some(now_str.clone());
         let mode_label = req
             .refresh_mode
@@ -2456,8 +2902,9 @@ pub(crate) async fn apply_workspace_context_refresh(
             .as_ref()
             .is_some_and(|g| g.trim() != cur_ws.common_goal.trim());
         let patched = lease
-            .patch_workspace(
+            .patch_workspace_with_expected_metadata_version(
                 ws_id,
+                req.expected_metadata_version,
                 PatchWorkspaceRequest {
                     common_goal: req.common_goal.clone(),
                     context_manifest: Some(manifest),
@@ -2602,6 +3049,14 @@ fn archive_completed_draft_into_manifest(
         let norm = normalize_manifest_rel_key(p);
         norm == norm_dir || norm.starts_with(&child_prefix)
     };
+    let has_t0_or_locked_feat_ref = manifest
+        .tier0_charter_files
+        .iter()
+        .any(|p| matches_draft(p))
+        || manifest
+            .feature_context_map
+            .iter()
+            .any(|f| f.locked && f.spec_files.iter().any(|p| matches_draft(p)));
 
     let mut removed_ref = false;
     let prev_t2_len = manifest.tier2_index_files.len();
@@ -2625,16 +3080,17 @@ fn archive_completed_draft_into_manifest(
         }
     }
 
+    let covered_by_t3_ancestor = manifest.tier3_archive_files.iter().any(|p| {
+        let existing_norm = normalize_manifest_rel_key(p);
+        existing_norm == norm_dir
+            || (!existing_norm.is_empty() && norm_dir.starts_with(&format!("{existing_norm}/")))
+    });
     let should_add_t3 = !has_locked_descendant
+        && !has_t0_or_locked_feat_ref
+        && !covered_by_t3_ancestor
         && (removed_ref || (has_handover_files && !manifest.feature_context_map.is_empty()));
     let mut added_t3 = false;
-    if should_add_t3
-        && !manifest
-            .tier3_archive_files
-            .iter()
-            .any(|p| normalize_manifest_rel_key(p) == norm_dir)
-        && manifest.tier3_archive_files.len() < MAX_ARCHIVE_OR_LOCKED
-    {
+    if should_add_t3 && manifest.tier3_archive_files.len() < MAX_ARCHIVE_OR_LOCKED {
         manifest.tier3_archive_files.push(dir_rel);
         added_t3 = true;
     }
@@ -2721,6 +3177,87 @@ fn push_bounded_drift_hint(hints: &mut Vec<String>, raw: String) {
     }
 }
 
+fn node_matches_guard_platforms(
+    node: Option<&taskflow_proto::WorkerNode>,
+    platforms: &[String],
+) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let Some(n) = node else {
+        return true;
+    };
+    let os_fam = n.host_info.os_family.trim().to_ascii_lowercase();
+    let os_name = n.host_info.os_name.trim().to_ascii_lowercase();
+    if os_fam.is_empty() && os_name.is_empty() {
+        return true;
+    }
+    platforms.iter().any(|raw| {
+        let p = raw.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if p == "windows" {
+            os_fam.contains("win") || os_name.contains("windows")
+        } else if p == "linux" {
+            os_fam == "linux"
+                || os_name.contains("linux")
+                || os_name.contains("ubuntu")
+                || os_name.contains("debian")
+                || os_name.contains("centos")
+                || os_name.contains("alpine")
+        } else if p == "macos" || p == "darwin" {
+            os_fam == "macos"
+                || os_fam == "darwin"
+                || os_name.contains("mac")
+                || os_name.contains("darwin")
+        } else {
+            os_fam == p || os_name.contains(&p)
+        }
+    })
+}
+
+static AUTO_CAL_LAST_ATTEMPT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static AUTO_CAL_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct AutoCalInflightGuard {
+    ws_id: String,
+}
+
+impl Drop for AutoCalInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = AUTO_CAL_INFLIGHT
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+        {
+            set.remove(&self.ws_id);
+        }
+    }
+}
+
+fn item_activity_timestamp(it: &taskflow_proto::TaskItem) -> Option<chrono::DateTime<Utc>> {
+    it.completed_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .or_else(|| chrono::DateTime::parse_from_rfc3339(it.updated_at.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn is_substantive_commit_hint(raw: &str) -> bool {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let low = clean.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "-" | "none" | "n/a" | "na" | "null" | "无" | "暂无" | "无改动" | "未修改"
+    ) && !low.contains("unchanged")
+        && !low.contains("read-only")
+        && !low.contains("readonly")
+        && !low.contains("no change")
+}
+
 pub(crate) async fn maybe_auto_calibrate_workspace_context(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -2750,6 +3287,32 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
     min_completed_turns: usize,
     cooldown_secs: i64,
 ) -> Option<AutoCalibrateSummary> {
+    let is_idle_milestone = matches!(trigger, AutoCalibrateTrigger::WorkspaceIdleMilestone);
+    let _inflight_guard = if is_idle_milestone {
+        if cooldown_secs > 0
+            && let Ok(map) = AUTO_CAL_LAST_ATTEMPT
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+            && let Some(prev) = map.get(ws_id)
+            && prev.elapsed() < Duration::from_secs(cooldown_secs as u64)
+        {
+            return None;
+        }
+        let inserted = AUTO_CAL_INFLIGHT
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|mut s| s.insert(ws_id.to_string()))
+            .unwrap_or(false);
+        if !inserted {
+            return None;
+        }
+        Some(AutoCalInflightGuard {
+            ws_id: ws_id.to_string(),
+        })
+    } else {
+        None
+    };
+
     let ws = repo.get_workspace(ws_id).await.ok()?;
     if ws.status == WorkspaceStatus::Migrating {
         return None;
@@ -2801,28 +3364,39 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
             if items.iter().any(|it| it.is_blocking_serial_dispatch()) {
                 return None;
             }
-            let last_ts_str = orig_manifest
+            let last_auto_dt = orig_manifest
                 .last_auto_calibrated_at
                 .as_deref()
-                .or(orig_manifest.last_refreshed_at.as_deref());
-            let last_dt = last_ts_str
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
                 .map(|dt| dt.with_timezone(&Utc));
-            let completed_acp: Vec<_> = items
+            let last_manual_dt = orig_manifest
+                .last_refreshed_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let last_dt = match (last_auto_dt, last_manual_dt) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let mut completed_acp: Vec<_> = items
                 .iter()
                 .filter(|it| {
-                    it.status == TaskItemStatus::Completed
-                        && it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                    matches!(
+                        it.status,
+                        TaskItemStatus::Completed | TaskItemStatus::SessionIdle
+                    ) && it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
                 })
                 .collect();
+            completed_acp.sort_by(|a, b| {
+                item_activity_timestamp(b)
+                    .cmp(&item_activity_timestamp(a))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| b.item_id.cmp(&a.item_id))
+            });
             let completed_since = if let Some(ref dt) = last_dt {
                 completed_acp
                     .iter()
-                    .filter(|it| {
-                        chrono::DateTime::parse_from_rfc3339(it.updated_at.trim())
-                            .map(|it_dt| it_dt.with_timezone(&Utc) > *dt)
-                            .unwrap_or(false)
-                    })
+                    .filter(|it| item_activity_timestamp(it).is_some_and(|it_dt| it_dt > *dt))
                     .count()
             } else {
                 completed_acp.len()
@@ -2836,27 +3410,18 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 return None;
             }
 
+            if let Ok(mut map) = AUTO_CAL_LAST_ATTEMPT
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+            {
+                map.insert(ws_id.to_string(), Instant::now());
+            }
+
             let tasks = repo.list_work_tasks(ws_id).await.unwrap_or_default();
             let linked_drafts = repo
                 .list_workspace_linked_drafts(ws_id)
                 .await
                 .unwrap_or_default();
-
-            for d in &linked_drafts {
-                if d.status == DraftStatus::Completed {
-                    let has_handover =
-                        d.dispatched_item_id.is_some() || d.dispatched_session_key.is_some();
-                    let (_, added) = archive_completed_draft_into_manifest(
-                        &mut next_manifest,
-                        &d.draft_id,
-                        has_handover,
-                        &locked_set,
-                    );
-                    if added {
-                        summary.archived_t3_count += 1;
-                    }
-                }
-            }
 
             let mut harvest_docs_all: Vec<String> = Vec::new();
             let mut recent_haystack = String::new();
@@ -2872,7 +3437,7 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                     recent_haystack.push('\n');
                 }
             }
-            for it in completed_acp.iter().rev().take(20) {
+            for it in completed_acp.iter().take(20) {
                 recent_haystack.push_str(&it.name);
                 recent_haystack.push('\n');
                 if let Some(ref th) = it.turn_harvest {
@@ -2922,6 +3487,46 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
             }
 
             let scan_opt = scan_ws_files_for_auto_calibration(&ws, git_handle, transport).await;
+            let is_builtin_ws = matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. });
+            for d in &linked_drafts {
+                if d.status != DraftStatus::Completed {
+                    continue;
+                }
+                let Ok(full_d) = repo.get_draft(&d.draft_id).await else {
+                    continue;
+                };
+                if full_d.dispatched_workspace_id.as_deref() != Some(ws_id) {
+                    continue;
+                }
+                let has_handover = full_d.dispatched_commit_sha.is_some()
+                    || full_d
+                        .attachments
+                        .iter()
+                        .any(|a| a.handover_status == AttachmentHandoverStatus::HandedOver);
+                if !has_handover {
+                    continue;
+                }
+                let upper = d.draft_id.trim().to_ascii_uppercase();
+                let draft_dir_prefix = format!("drafts/{}/", upper.to_ascii_lowercase());
+                let scan_saw_dir = scan_opt.as_ref().is_some_and(|(ws_files, _)| {
+                    ws_files
+                        .keys()
+                        .any(|k| k.to_ascii_lowercase().starts_with(&draft_dir_prefix))
+                });
+                if !(is_builtin_ws || scan_saw_dir) {
+                    continue;
+                }
+                let (_, added) = archive_completed_draft_into_manifest(
+                    &mut next_manifest,
+                    &d.draft_id,
+                    has_handover,
+                    &locked_set,
+                );
+                if added {
+                    summary.archived_t3_count += 1;
+                }
+            }
+
             let empty_data = BTreeMap::new();
             let empty_mounts = HashSet::new();
             let pds_enabled = ws.process_data_store.as_ref().is_some_and(|c| c.enabled);
@@ -2992,6 +3597,12 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                         }
                     }
                 }
+            } else {
+                for prev_hint in &orig_manifest.drift_hints {
+                    if prev_hint.starts_with("发现未分级设计文档 ") {
+                        push_bounded_drift_hint(&mut next_hints, prev_hint.clone());
+                    }
+                }
             }
             if let Some(ref pds) = ws.process_data_store
                 && pds.enabled
@@ -3019,7 +3630,7 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
             }
             if !next_manifest.feature_context_map.is_empty() {
                 let mut unmatched_streak = 0usize;
-                for it in completed_acp.iter().rev().take(6) {
+                for it in completed_acp.iter().take(6) {
                     let Some(ref th) = it.turn_harvest else {
                         break;
                     };
@@ -3032,13 +3643,18 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                             !low.is_empty() && !matches!(low.as_str(), "none" | "n/a" | "无" | "-")
                         })
                         .collect();
+                    let active_commit_repos: Vec<&String> = th
+                        .deliverables
+                        .data_repo_commits
+                        .iter()
+                        .filter_map(|(rid, val)| is_substantive_commit_hint(val).then_some(rid))
+                        .collect();
                     let has_commit = th
                         .deliverables
                         .data_repo_commit
                         .as_deref()
-                        .is_some_and(|c| {
-                            !c.trim().is_empty() && !c.to_ascii_lowercase().contains("unchanged")
-                        });
+                        .is_some_and(is_substantive_commit_hint)
+                        || !active_commit_repos.is_empty();
                     if real_docs.is_empty() && !has_commit {
                         continue;
                     }
@@ -3059,7 +3675,15 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                                     .iter()
                                     .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
                         });
-                        kw_hit || doc_hit
+                        let repo_hit = f.repo_ids.iter().any(|rid| {
+                            let clean = rid.trim();
+                            !clean.is_empty()
+                                && (active_commit_repos
+                                    .iter()
+                                    .any(|cr| cr.trim().eq_ignore_ascii_case(clean))
+                                    || taskflow_proto::keyword_matches_text(&item_text, clean))
+                        });
+                        kw_hit || doc_hit || repo_hit
                     });
                     if matched_any {
                         break;
@@ -3084,18 +3708,17 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
         return None;
     }
 
-    next_manifest.last_auto_calibrated_at =
-        Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    if is_idle_milestone {
+        next_manifest.last_auto_calibrated_at =
+            Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+    }
     if let Err(err) = taskflow_storage::validate_context_manifest(&next_manifest) {
         tracing::warn!(workspace_id = %ws_id, error = %err, "auto-calibrated manifest validation skipped");
         return None;
     }
-    let cur_ws = repo.get_workspace(ws_id).await.ok()?;
-    if cur_ws.metadata_version != ws.metadata_version {
-        return None;
-    }
-    repo.patch_workspace(
+    repo.patch_workspace_with_expected_metadata_version(
         ws_id,
+        Some(ws.metadata_version),
         PatchWorkspaceRequest {
             context_manifest: Some(next_manifest),
             ..Default::default()
@@ -3766,12 +4389,17 @@ mod tests {
             governance_policy_revision: 0,
         };
 
-        // 1. Excerpt extraction strips frontmatter/HTML comments, redacts secret tokens, caps cleanly
-        let raw_md = "---\ntitle: ignore\n---\n<!-- internal -->\n# v2.8 Reverse Tunnel\n\nAgent initiates WebSocket tunnel with token sk-secret1234567890.\n";
-        let ex = super::extract_markdown_title_excerpt(raw_md).expect("excerpt");
+        // 1. Excerpt extraction strips frontmatter/HTML comments, redacts secret tokens/URLs/headers/KV/PEM/AEAD secrets, caps cleanly
+        let raw_md = "---\ntitle: ignore\n---\n<!-- internal -->\n# v2.8 Reverse Tunnel\n\nAgent connects https://alice:s3cr3tPass@git.example.com/repo.git with Authorization: Bearer tok999999999 and api_key=my_inline_key_value_123 plus custom AEAD-SECRET-VALUE-99 and sk-secret1234567890.\n";
+        let ex = super::extract_markdown_title_excerpt(raw_md, &["AEAD-SECRET-VALUE-99".into()])
+            .expect("excerpt");
         assert!(ex.contains("v2.8 Reverse Tunnel"));
         assert!(ex.contains("[REDACTED]"));
         assert!(!ex.contains("sk-secret"));
+        assert!(!ex.contains("s3cr3tPass"));
+        assert!(!ex.contains("tok999999999"));
+        assert!(!ex.contains("my_inline_key_value_123"));
+        assert!(!ex.contains("AEAD-SECRET-VALUE-99"));
 
         // 2. guess_best_feature_for_doc uses word-boundary + path_prefixes
         let feat_web = FeatureContextEntry {
@@ -4011,7 +4639,8 @@ mod tests {
                 .contains(&"drafts/DRF-20261215-ARCHV1/".to_string())
         );
         assert!(m_arch.feature_context_map[0].spec_files.is_empty());
-        assert!(m_arch.last_auto_calibrated_at.is_some());
+        // P1-3: DraftCompleted must NOT advance WorkspaceIdleMilestone's last_auto_calibrated_at watermark
+        assert!(m_arch.last_auto_calibrated_at.is_none());
 
         // 3. Idle milestone with 1 completed turn (< min 5 & < cooldown 1800s) is gated out
         let task1 = repo
@@ -4200,5 +4829,94 @@ mod tests {
         assert_eq!(m_final.feature_context_map[0].weight, 88);
         assert_eq!(m_final.feature_context_map[1].weight, 80);
         assert!(m_final.drift_hints[0].contains("连续 3 轮"));
+        assert!(m_final.last_auto_calibrated_at.is_some());
+
+        // 5. P0-1 CAS conflict on stale expected_metadata_version, P1-9 LLM rule-stub merge + doc assignment, P2-10 T0/T3 archive guards, P2-9 multi-repo commit unmatched streak
+        let cas_err = repo
+            .patch_workspace_with_expected_metadata_version(
+                &ws.workspace_id,
+                Some(ws_final.metadata_version.saturating_sub(1)),
+                PatchWorkspaceRequest::default(),
+            )
+            .await;
+        assert!(matches!(cas_err, Err(TaskFlowError::Conflict(_))));
+
+        let mut merged_manifest = WorkspaceContextManifest {
+            tier0_charter_files: vec!["drafts/DRF-KEEP0/CHARTER.md".into()],
+            ..Default::default()
+        };
+        let (changed_t0, added_t0) = super::archive_completed_draft_into_manifest(
+            &mut merged_manifest,
+            "DRF-KEEP0",
+            true,
+            &HashSet::new(),
+        );
+        assert!(!changed_t0 && !added_t0);
+        merged_manifest.tier3_archive_files.push("drafts/".into());
+        let (_, added_child) = super::archive_completed_draft_into_manifest(
+            &mut merged_manifest,
+            "DRF-CHILD",
+            true,
+            &HashSet::new(),
+        );
+        assert!(!added_child);
+
+        let ws_docs_p19: BTreeMap<String, u64> = [("artifacts/design_v2.9_merged.md".into(), 256)]
+            .into_iter()
+            .collect();
+        let mut unassigned_p19 = vec![ContextRefreshFileSignal {
+            path: "artifacts/design_v2.9_merged.md".into(),
+            exists: true,
+            suggested_tier: "UNASSIGNED".into(),
+            status: "UNASSIGNED".into(),
+            ..Default::default()
+        }];
+        let mut sugs_p19 = vec![ContextRefreshFeatureSuggestion {
+            entry: FeatureContextEntry {
+                feature_key: "merged-feat".into(),
+                match_keywords: vec!["merged".into()],
+                spec_files: vec!["artifacts/design_v2.9_merged.md".into()],
+                weight: 80,
+                ..Default::default()
+            },
+            base_weight: 80,
+            is_new_proposal: true,
+            ..Default::default()
+        }];
+        let mut m_p19 = WorkspaceContextManifest::default();
+        super::apply_validated_llm_refinement(
+            json!({
+                "new_features": [{
+                    "feature_key": "merged-feat",
+                    "weight": 86,
+                    "match_keywords": ["routing_extra"],
+                    "path_prefixes": ["crates/foo/src/", "crates/foo/src"],
+                    "spec_files": ["artifacts/design_v2.9_merged.md"]
+                }],
+                "doc_assignments": [{
+                    "path": "artifacts/design_v2.9_merged.md",
+                    "tier": "T1",
+                    "feature_key": "merged-feat",
+                    "reason": "Merged doc"
+                }]
+            }),
+            &ws_docs_p19,
+            &BTreeMap::new(),
+            &HashSet::new(),
+            &mut m_p19,
+            &mut sugs_p19,
+            &mut [],
+            &mut unassigned_p19,
+        );
+        assert_eq!(sugs_p19.len(), 1);
+        assert_eq!(sugs_p19[0].entry.weight, 86);
+        assert_eq!(
+            sugs_p19[0].entry.path_prefixes,
+            vec!["crates/foo/src".to_string()]
+        );
+        assert_eq!(
+            unassigned_p19[0].suggested_feature_key.as_deref(),
+            Some("merged-feat")
+        );
     }
 }

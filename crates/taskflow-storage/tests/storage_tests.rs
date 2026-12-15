@@ -13054,6 +13054,26 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
             }],
             ..Default::default()
         },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "empty-seg".into(),
+                path_prefixes: vec!["frontend//src".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "space-seg".into(),
+                path_prefixes: vec!["frontend/src /".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            last_refresh_mode: Some(format!("{}AUTO", " ".repeat(40))),
+            ..Default::default()
+        },
     ];
     for m in bad_manifests {
         let err = repo
@@ -13096,9 +13116,24 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
         }],
         ..Default::default()
     };
-    let patched = repo
-        .patch_workspace(
+    // CAS mismatch returns Conflict without overwriting
+    let stale_cas = repo
+        .patch_workspace_with_expected_metadata_version(
             &ws.workspace_id,
+            Some(99),
+            PatchWorkspaceRequest {
+                context_manifest: Some(ok_manifest.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_cas, TaskFlowError::Conflict(_)));
+
+    let patched = repo
+        .patch_workspace_with_expected_metadata_version(
+            &ws.workspace_id,
+            Some(ws.metadata_version),
             PatchWorkspaceRequest {
                 context_manifest: Some(ok_manifest.clone()),
                 ..Default::default()
@@ -13132,8 +13167,14 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
             .is_some()
     );
 
+    let stale_bump = repo
+        .bump_workspace_metadata_version_cas(&ws.workspace_id, Some(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_bump, TaskFlowError::Conflict(_)));
+
     let bumped = repo
-        .bump_workspace_metadata_version(&ws.workspace_id)
+        .bump_workspace_metadata_version_cas(&ws.workspace_id, Some(2))
         .await
         .unwrap();
     assert_eq!(bumped.metadata_version, 3);

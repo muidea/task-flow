@@ -7293,17 +7293,11 @@ async fn get_workspace_harvest_audit(
         m.tier0_charter_files.is_empty()
             && m.charter_notes.is_empty()
             && m.feature_context_map.is_empty()
+            && m.tier2_index_files.is_empty()
+            && m.tier3_archive_files.is_empty()
+            && m.last_refreshed_at.is_none()
     });
-    let readiness_check = if manifest_uninitialized {
-        HarvestAuditCheckItem {
-            key: "context_manifest_readiness".into(),
-            title: "上下文分层与动态漂移".into(),
-            status: "INFO".into(),
-            summary: "上下文分级清单尚未初始化，可通过「管理 ▾ → 强制刷新上下文」一键初始化 T0–T3"
-                .into(),
-            details: Vec::new(),
-        }
-    } else if let Some(m) = manifest_ref
+    let readiness_check = if let Some(m) = manifest_ref
         && !m.drift_hints.is_empty()
     {
         HarvestAuditCheckItem {
@@ -7315,6 +7309,15 @@ async fn get_workspace_harvest_audit(
                 m.drift_hints.len()
             ),
             details: m.drift_hints.clone(),
+        }
+    } else if manifest_uninitialized {
+        HarvestAuditCheckItem {
+            key: "context_manifest_readiness".into(),
+            title: "上下文分层与动态漂移".into(),
+            status: "INFO".into(),
+            summary: "上下文分级清单尚未初始化，可通过「管理 ▾ → 强制刷新上下文」一键初始化 T0–T3"
+                .into(),
+            details: Vec::new(),
         }
     } else {
         let feat_cnt = manifest_ref.map_or(0, |m| m.feature_context_map.len());
