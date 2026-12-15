@@ -541,6 +541,8 @@ struct SessionAnchorCursor {
     last_t0_fingerprint: Option<String>,
     last_matched_feature_keys: Vec<String>,
     last_matched_feature_turn: u32,
+    recent_failed_guard_paths: Vec<String>,
+    recent_failed_guard_ids: Vec<String>,
 }
 
 pub struct HostedWorkspaceRuntime {
@@ -7633,6 +7635,7 @@ fn strip_injected_prompt_preamble(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     let has_preamble = trimmed.starts_with("[TaskFlow Directory Layout]")
         || trimmed.starts_with("[TaskFlow Goal & Contract Anchor]")
+        || trimmed.starts_with("[TaskFlow T1 Focus Switch]")
         || trimmed.starts_with("[TaskFlow Controlled Subsession Orchestration]")
         || trimmed.starts_with("[Shared Resources & Credentials]")
         || trimmed.starts_with("[TaskFlow Migrated Session Resume Context]")
@@ -7754,14 +7757,12 @@ fn compute_t0_fingerprint_parts(
     workspace_dir: &Path,
     tier0_files: &[String],
     common_goal: &str,
-    metadata_version: i64,
+    _metadata_version: i64,
     manifest_extra: Option<&WorkspaceContextManifest>,
     gov_hash: Option<&str>,
 ) -> String {
     let mut h = Sha256::new();
     h.update(common_goal.as_bytes());
-    h.update(b"\n");
-    h.update(metadata_version.to_string().as_bytes());
     h.update(b"\n");
     if let Some(m) = manifest_extra {
         let tw = m.tier_weights;
@@ -7825,51 +7826,160 @@ fn compute_t0_fingerprint_parts(
     format!("{:x}", h.finalize())
 }
 
+fn normalize_rel_path_for_match(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').to_ascii_lowercase()
+}
+
+fn normalize_changed_paths_for_routing(
+    ws_paths: &[String],
+    data_paths: &[(Option<String>, String)],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_norm = |cand: String| {
+        if !cand.is_empty() && seen.insert(cand.clone()) && out.len() < 64 {
+            out.push(cand);
+        }
+    };
+    for p in ws_paths {
+        let norm = normalize_rel_path_for_match(p);
+        push_norm(norm);
+    }
+    for (repo_opt, rel) in data_paths {
+        let clean = normalize_rel_path_for_match(rel);
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(rid) = repo_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            push_norm(format!("{}/{clean}", rid.to_ascii_lowercase()));
+        }
+        push_norm(clean);
+    }
+    out
+}
+
+#[cfg(test)]
 fn match_feature_contexts_weighted<'a>(
     manifest: &'a WorkspaceContextManifest,
     primary_haystack: &str,
     secondary_haystack: &str,
 ) -> Vec<&'a FeatureContextEntry> {
-    let lower_primary = primary_haystack.to_ascii_lowercase();
-    let lower_secondary = secondary_haystack.to_ascii_lowercase();
+    match_feature_contexts_with_signals(manifest, primary_haystack, secondary_haystack, &[], &[])
+}
+
+fn path_hits_feature_entry(path: &str, entry: &FeatureContextEntry) -> bool {
+    entry
+        .path_prefixes
+        .iter()
+        .any(|pref| taskflow_proto::path_matches_prefix(path, pref))
+        || entry
+            .spec_files
+            .iter()
+            .any(|spec| taskflow_proto::path_matches_prefix(path, spec))
+}
+
+fn match_feature_contexts_with_signals<'a>(
+    manifest: &'a WorkspaceContextManifest,
+    primary_haystack: &str,
+    secondary_haystack: &str,
+    dirty_paths: &[String],
+    failed_guard_paths: &[String],
+) -> Vec<&'a FeatureContextEntry> {
+    let lower_primary = primary_haystack.to_lowercase();
+    let lower_secondary = secondary_haystack.to_lowercase();
     let mut scored: Vec<(usize, usize, &FeatureContextEntry)> = manifest
         .feature_context_map
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
             let mut raw_score = 0usize;
-            let key = entry.feature_key.trim().to_ascii_lowercase();
+            let key = entry.feature_key.trim();
             if !key.is_empty() {
-                if lower_primary.contains(&key) {
-                    raw_score += 6;
-                } else if lower_secondary.contains(&key) {
-                    raw_score += 2;
+                if taskflow_proto::keyword_matches_text(&lower_primary, key) {
+                    raw_score += 12;
+                } else if taskflow_proto::keyword_matches_text(&lower_secondary, key) {
+                    raw_score += 4;
                 }
             }
-            for kw in &entry.match_keywords {
-                let k = kw.trim().to_ascii_lowercase();
-                if k.is_empty() {
+            for pref in &entry.path_prefixes {
+                let norm_pref = normalize_rel_path_for_match(pref)
+                    .trim_end_matches('/')
+                    .to_string();
+                if norm_pref.is_empty() {
                     continue;
                 }
-                if lower_primary.contains(&k) {
-                    raw_score += 3;
-                } else if lower_secondary.contains(&k) {
-                    raw_score += 1;
+                if taskflow_proto::keyword_matches_text(&lower_primary, &norm_pref) {
+                    raw_score += 10;
+                } else if taskflow_proto::keyword_matches_text(&lower_secondary, &norm_pref) {
+                    raw_score += 4;
                 }
             }
             for rid in &entry.repo_ids {
-                let clean_rid = rid.trim().to_ascii_lowercase();
+                let clean_rid = rid.trim();
                 if clean_rid.is_empty() {
                     continue;
                 }
-                if lower_primary.contains(&clean_rid) {
+                if taskflow_proto::keyword_matches_text(&lower_primary, clean_rid) {
+                    raw_score += 8;
+                } else if taskflow_proto::keyword_matches_text(&lower_secondary, clean_rid) {
                     raw_score += 4;
-                } else if lower_secondary.contains(&clean_rid) {
+                }
+            }
+            let mut noisy_primary_hit = false;
+            for kw in &entry.match_keywords {
+                if kw.trim().is_empty() {
+                    continue;
+                }
+                if taskflow_proto::is_noisy_generic_feature_keyword(kw) {
+                    if !noisy_primary_hit
+                        && taskflow_proto::keyword_matches_text(&lower_primary, kw)
+                    {
+                        noisy_primary_hit = true;
+                    }
+                } else if taskflow_proto::keyword_matches_text(&lower_primary, kw) {
+                    raw_score += 6;
+                } else if taskflow_proto::keyword_matches_text(&lower_secondary, kw) {
                     raw_score += 2;
                 }
             }
+            if noisy_primary_hit {
+                // Single or multiple noisy generic words can only act as a +1 tiebreaker, never cross >= 2 alone.
+                raw_score += 1;
+            }
+            if !dirty_paths.is_empty() {
+                if dirty_paths
+                    .iter()
+                    .any(|dp| path_hits_feature_entry(dp, entry))
+                {
+                    raw_score += 6;
+                }
+                if entry.repo_ids.iter().any(|rid| {
+                    let prefix = rid.trim();
+                    !prefix.is_empty()
+                        && dirty_paths
+                            .iter()
+                            .any(|dp| taskflow_proto::path_matches_prefix(dp, prefix))
+                }) {
+                    raw_score += 4;
+                }
+            }
+            if !failed_guard_paths.is_empty()
+                && failed_guard_paths.iter().any(|fp| {
+                    path_hits_feature_entry(fp, entry)
+                        || entry.repo_ids.iter().any(|rid| {
+                            let prefix = rid.trim();
+                            !prefix.is_empty() && taskflow_proto::path_matches_prefix(fp, prefix)
+                        })
+                })
+            {
+                raw_score += 4;
+            }
             let feat_weight = usize::from(entry.weight.clamp(1, 100));
-            (raw_score > 0).then_some((
+            (raw_score >= 2).then_some((
                 raw_score.saturating_mul(100).saturating_add(feat_weight),
                 idx,
                 entry,
@@ -7992,20 +8102,33 @@ fn extract_first_unchecked_items_from_text(raw: &str, max_items: usize) -> Vec<S
     items
 }
 
-fn format_recent_deliveries_t2(shared_facts: &Value, max_entries: usize) -> String {
+fn format_recent_deliveries_t2_items(
+    shared_facts: &Value,
+    max_entries: usize,
+    p2_as_info: bool,
+) -> Vec<String> {
     let Some(arr) = shared_facts
         .get("recent_deliveries")
         .and_then(Value::as_array)
     else {
-        return "none".to_string();
+        return Vec::new();
     };
     if arr.is_empty() || max_entries == 0 {
-        return "none".to_string();
+        return Vec::new();
     }
-    let mut parts = Vec::new();
+    struct RawDelivery<'a> {
+        tid: &'a str,
+        tid_norm: String,
+        sum: String,
+        goal_alignment: Option<String>,
+        open_count: usize,
+    }
+    let mut valid = Vec::new();
+    let mut distinct_tasks = std::collections::HashSet::new();
     // Iterate newest-first so right-hand budget truncation never evicts the latest milestone.
     for item in arr.iter().rev() {
         let tid = item.get("task_id").and_then(Value::as_str).unwrap_or("-");
+        let tid_norm = tid.trim().to_ascii_lowercase();
         let sum = item
             .get("summary")
             .and_then(Value::as_str)
@@ -8014,19 +8137,85 @@ fn format_recent_deliveries_t2(shared_facts: &Value, max_entries: usize) -> Stri
         if sum.is_empty() {
             continue;
         }
-        let open_count = item
+        let raw_open: Vec<String> = item
             .get("open_items")
             .and_then(Value::as_array)
-            .map_or(0, |v| v.len());
-        if open_count > 0 {
-            parts.push(format!("{tid}: {sum} (open={open_count})"));
+            .map(|v| {
+                v.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let open_count = taskflow_proto::filter_p2_info_open_items(raw_open, p2_as_info).len();
+        let goal_alignment = item
+            .get("goal_alignment")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        if !tid_norm.is_empty() && tid_norm != "-" {
+            distinct_tasks.insert(tid_norm.clone());
+        }
+        valid.push(RawDelivery {
+            tid,
+            tid_norm,
+            sum,
+            goal_alignment,
+            open_count,
+        });
+    }
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let per_task_limit = if distinct_tasks.len() <= 1 { 2 } else { 1 };
+    let mut first_seen = std::collections::HashSet::new();
+    let mut resolved_tasks = std::collections::HashSet::new();
+    for entry in &valid {
+        if !entry.tid_norm.is_empty()
+            && entry.tid_norm != "-"
+            && first_seen.insert(entry.tid_norm.clone())
+        {
+            let is_pass = entry.goal_alignment.as_deref().is_none_or(|g| g == "PASS");
+            if is_pass && entry.open_count == 0 {
+                resolved_tasks.insert(entry.tid_norm.clone());
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    let mut seen_counts: HashMap<String, usize> = HashMap::new();
+    for entry in valid {
+        let count = seen_counts.entry(entry.tid_norm.clone()).or_insert(0);
+        if *count >= per_task_limit {
+            continue;
+        }
+        *count += 1;
+        let effective_open = if resolved_tasks.contains(&entry.tid_norm) {
+            0
         } else {
-            parts.push(format!("{tid}: {sum}"));
+            entry.open_count
+        };
+        let label = if *count == 1 {
+            format!("{}: {}", entry.tid, entry.sum)
+        } else {
+            entry.sum
+        };
+        if effective_open > 0 {
+            parts.push(format!("{label} (open={effective_open})"));
+        } else {
+            parts.push(label);
         }
         if parts.len() >= max_entries {
             break;
         }
     }
+    parts
+}
+
+#[cfg(test)]
+fn format_recent_deliveries_t2(shared_facts: &Value, max_entries: usize) -> String {
+    let parts = format_recent_deliveries_t2_items(shared_facts, max_entries, false);
     if parts.is_empty() {
         "none".to_string()
     } else {
@@ -8094,7 +8283,7 @@ fn format_t2_memory_line(
     t2_weight: u8,
     tier2_index_files: &[String],
     pinned_t2_notes: &[String],
-    recent: &str,
+    recent_items: &[String],
     budget: usize,
 ) -> String {
     let prefix = format!("[T2 Memory (Weight {t2_weight})] Index: ");
@@ -8106,14 +8295,23 @@ fn format_t2_memory_line(
         .collect();
     let prefix_len = prefix.chars().count();
     let recent_hdr_len = " | Recent: ".chars().count();
+    let total_recent_len = if recent_items.is_empty() {
+        4
+    } else {
+        recent_items
+            .iter()
+            .map(|s| s.chars().count())
+            .sum::<usize>()
+            + recent_items.len().saturating_sub(1) * 2
+    };
 
     let (index_budget, pinned_budget) = if pinned_t2.is_empty() {
-        let idx_b = if recent == "none" {
+        let idx_b = if recent_items.is_empty() {
             budget
                 .saturating_sub(prefix_len + recent_hdr_len + 4)
                 .max(budget.min(32))
         } else {
-            let min_recent_keep = recent.chars().count().min(48);
+            let min_recent_keep = total_recent_len.min(48);
             let avail_idx = budget.saturating_sub(prefix_len + recent_hdr_len + min_recent_keep);
             ((budget * 40) / 100)
                 .clamp(budget.min(32), 160)
@@ -8121,10 +8319,10 @@ fn format_t2_memory_line(
         };
         (idx_b, 0usize)
     } else {
-        let min_recent_keep = if recent == "none" {
+        let min_recent_keep = if recent_items.is_empty() {
             4
         } else {
-            recent.chars().count().min(48)
+            total_recent_len.min(48)
         };
         let avail_idx_and_pin =
             budget.saturating_sub(prefix_len + recent_hdr_len + min_recent_keep);
@@ -8146,10 +8344,70 @@ fn format_t2_memory_line(
         let pinned_raw = format!(" | Pinned: {}", pinned_t2.join("; "));
         clip_chars_budget(&pinned_raw, pinned_budget)
     };
-    clip_chars_budget(
-        &format!("{prefix}{idx_desc}{pinned_desc} | Recent: {recent}"),
-        budget,
-    )
+    let head = format!("{prefix}{idx_desc}{pinned_desc} | Recent: ");
+    let rem = budget.saturating_sub(head.chars().count());
+    let recent_str = if recent_items.is_empty() || rem < 4 {
+        "none".to_string()
+    } else {
+        let mut packed: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for (idx, item) in recent_items.iter().enumerate() {
+            let sep = if idx == 0 { 0 } else { 2 };
+            let left = rem.saturating_sub(used);
+            let item_len = item.chars().count();
+            if left >= sep + item_len {
+                packed.push(item.clone());
+                used += sep + item_len;
+            } else if idx == 0 && left >= 16 {
+                packed.push(clip_chars_budget(item, left));
+                break;
+            } else if idx > 0 && left >= sep + 36 {
+                packed.push(clip_chars_budget(item, left - sep));
+                break;
+            } else {
+                break;
+            }
+        }
+        if packed.is_empty() {
+            "none".to_string()
+        } else {
+            packed.join("; ")
+        }
+    };
+    clip_chars_budget(&format!("{head}{recent_str}"), budget)
+}
+
+#[derive(Default)]
+struct GoalAnchorRuntimeSignals<'a> {
+    dirty_paths: &'a [String],
+    failed_guard_paths: &'a [String],
+    recent_failed_guard_ids: &'a [String],
+}
+
+fn is_short_continuation_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 80 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let cue_hit = [
+        "继续", "同意", "确认", "收口", "提交", "发布", "评审", "修复", "方案", "执行", "处理",
+        "ok", "yes", "go", "proceed", "lgtm", "continue", "fix", "commit", "release", "p0", "p1",
+        "p2",
+    ]
+    .iter()
+    .any(|kw| taskflow_proto::keyword_matches_text(&lower, kw));
+    let looks_like_question = trimmed.contains('?')
+        || trimmed.contains('？')
+        || trimmed.contains("为什么")
+        || trimmed.contains("如何")
+        || trimmed.contains("怎么")
+        || trimmed.contains("哪些");
+    if looks_like_question {
+        return len <= 16 && cue_hit;
+    }
+    len <= 24 || cue_hit
 }
 
 struct GoalAnchorInput<'a> {
@@ -8221,6 +8479,118 @@ fn resolve_inherited_features<'a>(
     out
 }
 
+fn format_t1_features_and_guards(
+    manifest: &WorkspaceContextManifest,
+    matched: &[&FeatureContextEntry],
+    gov_policy: Option<&EffectiveGovernancePolicy>,
+) -> (Option<String>, Option<String>) {
+    let mut higher_tier_specs: std::collections::HashSet<String> = manifest
+        .tier0_charter_files
+        .iter()
+        .chain(manifest.tier2_index_files.iter())
+        .map(|p| normalize_rel_path_for_match(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let feat_desc = if matched.is_empty() {
+        None
+    } else {
+        Some(
+            matched
+                .iter()
+                .map(|f| {
+                    let fw = f.weight.clamp(1, 100);
+                    let w_suffix = if fw != 80 {
+                        format!("[w={fw}]")
+                    } else {
+                        String::new()
+                    };
+                    let mut filtered_specs = Vec::new();
+                    for sp in &f.spec_files {
+                        let norm = normalize_rel_path_for_match(sp);
+                        if !norm.is_empty() && higher_tier_specs.insert(norm) {
+                            filtered_specs.push(sp.trim());
+                        }
+                    }
+                    if filtered_specs.is_empty() {
+                        format!("{}{}", f.feature_key, w_suffix)
+                    } else {
+                        format!(
+                            "{}{}({})",
+                            f.feature_key,
+                            w_suffix,
+                            filtered_specs.join(",")
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    };
+
+    let active_auto_cmds: Vec<String> = gov_policy
+        .map(|gov| {
+            gov.guard_rules
+                .iter()
+                .filter(|r| r.auto_run)
+                .map(|r| r.command.trim().to_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut guards: Vec<String> = Vec::new();
+    let mut seen_guards: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in matched {
+        for cmd in f.test_commands.iter().take(2) {
+            let trimmed = cmd.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            let covered_by_gov = active_auto_cmds.iter().any(|ac| ac.contains(&lower));
+            if !covered_by_gov && seen_guards.insert(lower) {
+                guards.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(gov) = gov_policy {
+        let auto_rule_ids: Vec<&str> = gov
+            .guard_rules
+            .iter()
+            .filter(|r| r.auto_run)
+            .map(|r| r.rule_id.as_str())
+            .collect();
+        if !auto_rule_ids.is_empty() {
+            guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
+        }
+    }
+    let guard_desc = (!guards.is_empty()).then(|| guards.join("; "));
+    (feat_desc, guard_desc)
+}
+
+fn compose_t1_focus_switch_micro_anchor(
+    manifest: &WorkspaceContextManifest,
+    matched: &[&FeatureContextEntry],
+    gov_policy: Option<&EffectiveGovernancePolicy>,
+    recent_failed_guard_ids: &[String],
+) -> String {
+    let (feat_desc, guard_desc) = format_t1_features_and_guards(manifest, matched, gov_policy);
+    let mut t1_line = format!("[T1 Scope (Weight {})]", manifest.tier_weights.t1);
+    if let Some(fd) = feat_desc {
+        t1_line.push_str(&format!(" Features: {fd}"));
+    }
+    if let Some(gd) = guard_desc {
+        t1_line.push_str(&format!(" | Guard: {gd}"));
+    }
+    if !recent_failed_guard_ids.is_empty() {
+        t1_line.push_str(&format!(
+            " | RetryGuards: {}",
+            recent_failed_guard_ids.join(",")
+        ));
+    }
+    let body = clip_chars_budget(&t1_line, 390);
+    format!("[TaskFlow T1 Focus Switch]\n{body}")
+}
+
 #[allow(dead_code)]
 fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
     compose_budgeted_goal_anchor_with_meta(inp).0
@@ -8228,6 +8598,13 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
 
 fn compose_budgeted_goal_anchor_with_meta(
     inp: &GoalAnchorInput<'_>,
+) -> (String, Vec<String>, bool) {
+    compose_budgeted_goal_anchor_with_signals(inp, &GoalAnchorRuntimeSignals::default())
+}
+
+fn compose_budgeted_goal_anchor_with_signals(
+    inp: &GoalAnchorInput<'_>,
+    signals: &GoalAnchorRuntimeSignals<'_>,
 ) -> (String, Vec<String>, bool) {
     let total_budget: usize = if inp.effective_governance_policy.is_some() {
         taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDGET
@@ -8357,67 +8734,28 @@ fn compose_budgeted_goal_anchor_with_meta(
         brief_info.as_ref().map(|(_, b)| b.as_str()).unwrap_or(""),
         draft_excerpt.as_deref().unwrap_or(""),
     );
-    let mut matched =
-        match_feature_contexts_weighted(inp.manifest, &primary_haystack, &secondary_haystack);
+    let mut matched = match_feature_contexts_with_signals(
+        inp.manifest,
+        &primary_haystack,
+        &secondary_haystack,
+        signals.dirty_paths,
+        signals.failed_guard_paths,
+    );
     let was_fresh_match = !matched.is_empty();
     if !was_fresh_match
         && !isolated
         && !inp.inherited_feature_keys.is_empty()
-        && inp.prompt_text.trim().chars().count() <= 80
+        && is_short_continuation_prompt(inp.prompt_text)
     {
         matched = resolve_inherited_features(inp.manifest, inp.inherited_feature_keys);
     }
     let matched_keys: Vec<String> = matched.iter().map(|f| f.feature_key.clone()).collect();
-    let feat_desc = if matched.is_empty() {
-        "-".to_string()
-    } else {
-        matched
-            .iter()
-            .map(|f| {
-                let fw = f.weight.clamp(1, 100);
-                let w_suffix = if fw != 80 {
-                    format!("[w={fw}]")
-                } else {
-                    String::new()
-                };
-                if f.spec_files.is_empty() {
-                    format!("{}{}", f.feature_key, w_suffix)
-                } else {
-                    format!("{}{}({})", f.feature_key, w_suffix, f.spec_files.join(","))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
-    let mut guards: Vec<String> = matched
-        .iter()
-        .flat_map(|f| f.test_commands.iter().take(2).cloned())
-        .collect();
-    if let Some(gov) = inp.effective_governance_policy {
-        let auto_rule_ids: Vec<&str> = gov
-            .guard_rules
-            .iter()
-            .filter(|r| r.auto_run)
-            .map(|r| r.rule_id.as_str())
-            .collect();
-        if !auto_rule_ids.is_empty() {
-            guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
-        }
-    }
-    let guard_desc = if guards.is_empty() {
-        "-".to_string()
-    } else {
-        guards.join("; ")
-    };
+    let (feat_desc, guard_desc) =
+        format_t1_features_and_guards(inp.manifest, &matched, inp.effective_governance_policy);
     let unchecked = draft_header
         .as_deref()
         .map(|h| extract_first_unchecked_items_from_text(h, 3))
         .unwrap_or_default();
-    let accept_desc = if unchecked.is_empty() {
-        "-".to_string()
-    } else {
-        unchecked.join("; ")
-    };
     let scope_focus = if let Some((ref rel, _)) = brief_info {
         format!(" brief={rel}")
     } else {
@@ -8443,24 +8781,39 @@ fn compose_budgeted_goal_anchor_with_meta(
     } else {
         format!(" | FocusRepos: [{}]", focus_repos.join(","))
     };
-    let t1_raw = format!(
-        "[T1 Scope (Weight {})] task={} item={} draft={}{}{} | Features: {} | Guard: {} | Accept: {}",
-        tw.t1,
-        inp.task_id,
-        inp.item_id,
-        draft_id.as_deref().unwrap_or("-"),
-        scope_focus,
-        focus_repos_clause,
-        feat_desc,
-        guard_desc,
-        accept_desc,
+    let mut t1_raw = format!(
+        "[T1 Scope (Weight {})] task={} item={}",
+        tw.t1, inp.task_id, inp.item_id
     );
+    if let Some(did) = draft_id.as_deref() {
+        t1_raw.push_str(&format!(" draft={did}"));
+    }
+    t1_raw.push_str(&scope_focus);
+    t1_raw.push_str(&focus_repos_clause);
+    if let Some(fd) = feat_desc {
+        t1_raw.push_str(&format!(" | Features: {fd}"));
+    }
+    if let Some(gd) = guard_desc {
+        t1_raw.push_str(&format!(" | Guard: {gd}"));
+    }
+    if !signals.recent_failed_guard_ids.is_empty() {
+        t1_raw.push_str(&format!(
+            " | RetryGuards: {}",
+            signals.recent_failed_guard_ids.join(",")
+        ));
+    }
+    if !unchecked.is_empty() {
+        t1_raw.push_str(&format!(" | Accept: {}", unchecked.join("; ")));
+    }
     let t1_line = clip_chars_budget(&t1_raw, _t1_cap_budget);
 
-    let recent = if isolated {
-        String::new()
+    let p2_as_info = inp
+        .effective_governance_policy
+        .is_some_and(|p| p.review_policy.p2_as_info);
+    let recent_items = if isolated {
+        Vec::new()
     } else {
-        format_recent_deliveries_t2(inp.shared_facts, 3)
+        format_recent_deliveries_t2_items(inp.shared_facts, 5, p2_as_info)
     };
     let t2_line = if isolated {
         String::new()
@@ -8469,7 +8822,7 @@ fn compose_budgeted_goal_anchor_with_meta(
             tw.t2,
             &inp.manifest.tier2_index_files,
             &inp.manifest.pinned_t2_notes,
-            &recent,
+            &recent_items,
             t2_budget,
         )
     };
@@ -8483,11 +8836,16 @@ fn compose_budgeted_goal_anchor_with_meta(
         + footer.chars().count();
     let mut avail = total_budget.saturating_sub(fixed_len);
 
-    // Priority order when fitting remaining slots: T1 first, then reserve configured T2 budget (MIN_T2_RESERVED floor).
-    let desired_t2 = if is_default_weights {
-        MIN_T2_RESERVED
+    // Priority order when fitting remaining slots: T1 first (slightly slimmer T2 floor under multi-feature/retry pressure), then borrow unused T1 slack for T2.
+    let t2_floor = if matched.len() >= 2 || !signals.recent_failed_guard_ids.is_empty() {
+        120
     } else {
-        t2_budget.max(MIN_T2_RESERVED)
+        MIN_T2_RESERVED
+    };
+    let desired_t2 = if is_default_weights {
+        t2_floor
+    } else {
+        t2_budget.max(t2_floor)
     };
     let t2_reserve = if !t2_line.is_empty() {
         desired_t2
@@ -8513,13 +8871,16 @@ fn compose_budgeted_goal_anchor_with_meta(
         lines.push(fitted_t1);
     }
     if !t2_line.is_empty() && avail > 24 {
-        let final_t2_budget = avail.saturating_sub(1).min(t2_budget);
-        let fitted_t2 = if final_t2_budget < t2_line.chars().count() {
+        let elastic_bonus = if matched.is_empty() { 260 } else { 140 };
+        let final_t2_budget = avail
+            .saturating_sub(1)
+            .min(t2_budget.saturating_add(elastic_bonus));
+        let fitted_t2 = if final_t2_budget != t2_budget {
             format_t2_memory_line(
                 tw.t2,
                 &inp.manifest.tier2_index_files,
                 &inp.manifest.pinned_t2_notes,
-                &recent,
+                &recent_items,
                 final_t2_budget,
             )
         } else {
@@ -10470,6 +10831,75 @@ fn note_indicates_readonly_or_no_change(raw: &str) -> bool {
     .any(|m| lower.contains(m))
 }
 
+fn summarize_guard_failure_feedback(
+    guard_runs: &[GuardRunEvidence],
+    changed_paths: &[String],
+    harvest: &TurnHarvestRecord,
+) -> (Vec<String>, Vec<String>) {
+    let mut failed_ids = Vec::new();
+    let mut failed_paths = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    for run in guard_runs {
+        if matches!(
+            run.enforcement,
+            taskflow_proto::GuardEnforcementMode::Required
+        ) && matches!(
+            run.status,
+            taskflow_proto::GuardRunStatus::Failed
+                | taskflow_proto::GuardRunStatus::TimedOut
+                | taskflow_proto::GuardRunStatus::Error
+        ) {
+            let clean_id = run.rule_id.trim();
+            if !clean_id.is_empty()
+                && seen_ids.insert(clean_id.to_ascii_lowercase())
+                && failed_ids.len() < 6
+            {
+                failed_ids.push(clean_id.to_string());
+            }
+            for raw_file in &run.matched_files {
+                let norm = normalize_rel_path_for_match(raw_file);
+                if norm.is_empty() {
+                    continue;
+                }
+                if let Some(ref rid) = run.repo_id {
+                    let clean_rid = rid.trim().to_ascii_lowercase();
+                    if !clean_rid.is_empty() {
+                        let prefixed = format!("{clean_rid}/{norm}");
+                        if seen_paths.insert(prefixed.clone()) && failed_paths.len() < 16 {
+                            failed_paths.push(prefixed);
+                        }
+                    }
+                }
+                if seen_paths.insert(norm.clone()) && failed_paths.len() < 16 {
+                    failed_paths.push(norm);
+                }
+            }
+        }
+    }
+
+    if failed_ids.is_empty()
+        && matches!(
+            harvest
+                .goal_alignment
+                .as_deref()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .as_deref(),
+            Some("PARTIAL" | "BLOCKED")
+        )
+    {
+        for p in changed_paths {
+            let norm = normalize_rel_path_for_match(p);
+            if !norm.is_empty() && seen_paths.insert(norm.clone()) && failed_paths.len() < 16 {
+                failed_paths.push(norm);
+            }
+        }
+    }
+
+    (failed_ids, failed_paths)
+}
+
 fn sha_matches_prev(sha: &str, prev: &str) -> bool {
     let a = sha.trim().to_ascii_lowercase();
     let b = prev.trim().to_ascii_lowercase();
@@ -10487,10 +10917,25 @@ fn is_substantive_t2_delivery(
     is_substantive_t2_delivery_with_repos(harvest, pre_turn_data_head_sha, None)
 }
 
+#[cfg(test)]
 fn is_substantive_t2_delivery_with_repos(
     harvest: &TurnHarvestRecord,
     pre_turn_data_head_sha: Option<&str>,
     pre_turn_repo_heads: Option<&BTreeMap<String, String>>,
+) -> bool {
+    is_substantive_t2_delivery_with_repos_and_tag(
+        harvest,
+        pre_turn_data_head_sha,
+        pre_turn_repo_heads,
+        None,
+    )
+}
+
+fn is_substantive_t2_delivery_with_repos_and_tag(
+    harvest: &TurnHarvestRecord,
+    pre_turn_data_head_sha: Option<&str>,
+    pre_turn_repo_heads: Option<&BTreeMap<String, String>>,
+    prev_release_tag: Option<&str>,
 ) -> bool {
     if harvest
         .deliverables
@@ -10504,11 +10949,12 @@ fn is_substantive_t2_delivery_with_repos(
         .deliverables
         .release_tag
         .as_deref()
-        .is_some_and(is_real_harvest_token)
+        .is_some_and(|tag| {
+            is_real_harvest_token(tag)
+                && !prev_release_tag
+                    .is_some_and(|prev| prev.trim().eq_ignore_ascii_case(tag.trim()))
+        })
     {
-        return true;
-    }
-    if harvest.open_items.iter().any(|s| is_real_harvest_token(s)) {
         return true;
     }
     if matches!(
@@ -10602,7 +11048,13 @@ fn record_recent_delivery_in_shared_facts(
                 && e.get("turn_count").and_then(Value::as_u64) == Some(turn_count as u64))
         });
     }
-    entries.push(json!({
+    let release_tag_clean = harvest
+        .deliverables
+        .release_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_real_harvest_token(s));
+    let mut entry_obj = json!({
         "task_id": task_id,
         "item_id": item_id,
         "session_key": session_key,
@@ -10611,7 +11063,13 @@ fn record_recent_delivery_in_shared_facts(
         "goal_alignment": harvest.goal_alignment,
         "open_items": harvest.open_items.iter().take(3).cloned().collect::<Vec<_>>(),
         "updated_at": updated_at,
-    }));
+    });
+    if let Some(tag) = release_tag_clean
+        && let Some(m) = entry_obj.as_object_mut()
+    {
+        m.insert("release_tag".to_string(), json!(tag));
+    }
+    entries.push(entry_obj);
     if entries.len() > 20 {
         let drop_n = entries.len() - 20;
         entries.drain(..drop_n);
@@ -11589,47 +12047,65 @@ async fn launch_acp_turn(
             let is_multi_repo_anchor = pds_snap_for_hint
                 .as_ref()
                 .is_some_and(|p| p.enabled && p.is_multi_repo());
-            let (pre_turn_ws_sha_snap, pre_turn_data_head_sha_snap, pre_turn_repo_heads_snap) =
-                if let Ok(git_lease) = git_handle.acquire() {
-                    let ws_sha = git_lease.read_head_sha(&workspace_dir).await;
-                    let (data_head, repo_heads) = if let Some(ref ddir) = active_data_dir_snap {
-                        if let Some(ref pds) = pds_snap_for_hint
-                            && pds.enabled
-                            && pds.is_multi_repo()
-                        {
-                            let mut heads_map = BTreeMap::new();
-                            let mut primary_head = None;
-                            for (idx, repo) in pds.effective_repos().iter().enumerate() {
-                                if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                                    continue;
-                                }
-                                if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
-                                    ddir,
-                                    &repo.effective_mount_path(),
-                                    &format!("pre_turn.repos[{idx}]"),
-                                ) && let Some(sha) = git_lease.read_head_sha(&sub_dir).await
-                                {
-                                    if repo.role == DataRepoRole::Primary || primary_head.is_none() {
-                                        primary_head = Some(sha.clone());
-                                    }
-                                    heads_map.insert(repo.repo_id.clone(), sha);
-                                }
+            let (
+                pre_turn_ws_sha_snap,
+                pre_turn_data_head_sha_snap,
+                pre_turn_repo_heads_snap,
+                dirty_paths_snap,
+            ) = if let Ok(git_lease) = git_handle.acquire() {
+                let ws_sha = git_lease.read_head_sha(&workspace_dir).await;
+                let (data_head, repo_heads) = if let Some(ref ddir) = active_data_dir_snap {
+                    if let Some(ref pds) = pds_snap_for_hint
+                        && pds.enabled
+                        && pds.is_multi_repo()
+                    {
+                        let mut heads_map = BTreeMap::new();
+                        let mut primary_head = None;
+                        for (idx, repo) in pds.effective_repos().iter().enumerate() {
+                            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                                continue;
                             }
-                            (primary_head.or(cached_data_head_snap), heads_map)
-                        } else {
-                            let single = git_lease
-                                .read_head_sha(ddir)
-                                .await
-                                .or(cached_data_head_snap);
-                            (single, BTreeMap::new())
+                            if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                                ddir,
+                                &repo.effective_mount_path(),
+                                &format!("pre_turn.repos[{idx}]"),
+                            ) && let Some(sha) = git_lease.read_head_sha(&sub_dir).await
+                            {
+                                if repo.role == DataRepoRole::Primary || primary_head.is_none() {
+                                    primary_head = Some(sha.clone());
+                                }
+                                heads_map.insert(repo.repo_id.clone(), sha);
+                            }
                         }
+                        (primary_head.or(cached_data_head_snap), heads_map)
                     } else {
-                        (cached_data_head_snap, BTreeMap::new())
-                    };
-                    (ws_sha, data_head, repo_heads)
+                        let single = git_lease
+                            .read_head_sha(ddir)
+                            .await
+                            .or(cached_data_head_snap);
+                        (single, BTreeMap::new())
+                    }
                 } else {
-                    (None, cached_data_head_snap, BTreeMap::new())
+                    (cached_data_head_snap, BTreeMap::new())
                 };
+                let dirty_paths = match git_lease
+                    .list_changed_files_for_guards(
+                        &workspace_dir,
+                        active_data_dir_snap.as_deref(),
+                        pds_snap_for_hint.as_ref(),
+                        None,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .await
+                {
+                    Ok((ws_c, data_c)) => normalize_changed_paths_for_routing(&ws_c, &data_c),
+                    Err(_) => Vec::new(),
+                };
+                (ws_sha, data_head, repo_heads, dirty_paths)
+            } else {
+                (None, cached_data_head_snap, BTreeMap::new(), Vec::new())
+            };
             let ws_dir_anchor = workspace_dir.clone();
             let sess_key_anchor = session_key.clone();
             let task_id_anchor = task.task_id.clone();
@@ -11638,105 +12114,145 @@ async fn launch_acp_turn(
             let prompt_anchor = prompt_text.clone();
             let gov_policy_anchor = gov_policy_snap;
             let has_boot_anchor = bootstrap.is_some();
-            let (goal_anchor_block, next_anchor_cursor) = tokio::task::spawn_blocking(move || {
-                let t0_fp = compute_t0_fingerprint_for_manifest_with_gov(
-                    &ws_dir_anchor,
-                    &manifest_snap,
-                    &goal_snap,
-                    meta_ver_snap,
-                    gov_policy_anchor
-                        .as_ref()
-                        .map(|p| p.compiled_hash.as_str()),
-                );
-                let can_inherit =
-                    cursor_snap.last_anchored_item_id.as_deref() == Some(item_id_anchor.as_str())
-                        && effective_turn_index.saturating_sub(cursor_snap.last_matched_feature_turn)
-                            <= 6;
-                let inherited_keys = if can_inherit {
-                    cursor_snap.last_matched_feature_keys.clone()
-                } else {
-                    Vec::new()
-                };
-                if should_inject_goal_anchor(
-                    effective_turn_index,
-                    has_boot_anchor,
-                    &item_id_anchor,
-                    pending_refresh_snap,
-                    &t0_fp,
-                    current_jsonl_bytes,
-                    &manifest_snap,
-                    &cursor_snap,
-                ) {
-                    let (anchor, matched_keys, was_fresh_match) =
-                        compose_budgeted_goal_anchor_with_meta(&GoalAnchorInput {
-                            session_key: &sess_key_anchor,
-                            common_goal: &goal_snap,
-                            manifest: &manifest_snap,
-                            task_id: &task_id_anchor,
-                            item_id: &item_id_anchor,
-                            item_name: &item_name_anchor,
-                            prompt_text: &prompt_anchor,
-                            workspace_dir: &ws_dir_anchor,
-                            shared_facts: &shared_facts_snap,
-                            inherited_feature_keys: &inherited_keys,
-                            is_multi_repo: is_multi_repo_anchor,
-                            effective_governance_policy: gov_policy_anchor.as_ref(),
-                        });
-                    let (next_matched_keys, next_matched_turn) = if was_fresh_match {
-                        (matched_keys, effective_turn_index)
-                    } else if !matched_keys.is_empty() {
-                        (matched_keys, cursor_snap.last_matched_feature_turn)
+            let dirty_paths_anchor = dirty_paths_snap.clone();
+            let (goal_anchor_block, next_anchor_cursor, is_full_reanchor) =
+                tokio::task::spawn_blocking(move || {
+                    let t0_fp = compute_t0_fingerprint_for_manifest_with_gov(
+                        &ws_dir_anchor,
+                        &manifest_snap,
+                        &goal_snap,
+                        meta_ver_snap,
+                        gov_policy_anchor
+                            .as_ref()
+                            .map(|p| p.compiled_hash.as_str()),
+                    );
+                    let can_inherit = cursor_snap.last_anchored_item_id.as_deref()
+                        == Some(item_id_anchor.as_str())
+                        && effective_turn_index
+                            .saturating_sub(cursor_snap.last_matched_feature_turn)
+                            <= 3
+                        && is_short_continuation_prompt(&prompt_anchor);
+                    let inherited_keys = if can_inherit {
+                        cursor_snap.last_matched_feature_keys.clone()
                     } else {
-                        (Vec::new(), 0)
+                        Vec::new()
                     };
-                    (
-                        Some(anchor),
-                        Some(SessionAnchorCursor {
-                            last_anchored_item_id: Some(item_id_anchor),
-                            last_anchored_turn: effective_turn_index,
-                            last_anchored_log_bytes: current_jsonl_bytes,
-                            last_t0_fingerprint: Some(t0_fp),
-                            last_matched_feature_keys: next_matched_keys,
-                            last_matched_feature_turn: next_matched_turn,
-                        }),
-                    )
-                } else if !taskflow_proto::is_ephemeral_subsession_key(&sess_key_anchor) {
-                    let hay = format!("{item_name_anchor}\n{prompt_anchor}");
-                    let fresh = match_feature_contexts_weighted(&manifest_snap, &hay, "");
-                    if !fresh.is_empty() {
-                        let fresh_keys: Vec<String> =
-                            fresh.into_iter().map(|f| f.feature_key.clone()).collect();
+                    if should_inject_goal_anchor(
+                        effective_turn_index,
+                        has_boot_anchor,
+                        &item_id_anchor,
+                        pending_refresh_snap,
+                        &t0_fp,
+                        current_jsonl_bytes,
+                        &manifest_snap,
+                        &cursor_snap,
+                    ) {
+                        let signals = GoalAnchorRuntimeSignals {
+                            dirty_paths: &dirty_paths_anchor,
+                            failed_guard_paths: &cursor_snap.recent_failed_guard_paths,
+                            recent_failed_guard_ids: &cursor_snap.recent_failed_guard_ids,
+                        };
+                        let (anchor, matched_keys, was_fresh_match) =
+                            compose_budgeted_goal_anchor_with_signals(
+                                &GoalAnchorInput {
+                                    session_key: &sess_key_anchor,
+                                    common_goal: &goal_snap,
+                                    manifest: &manifest_snap,
+                                    task_id: &task_id_anchor,
+                                    item_id: &item_id_anchor,
+                                    item_name: &item_name_anchor,
+                                    prompt_text: &prompt_anchor,
+                                    workspace_dir: &ws_dir_anchor,
+                                    shared_facts: &shared_facts_snap,
+                                    inherited_feature_keys: &inherited_keys,
+                                    is_multi_repo: is_multi_repo_anchor,
+                                    effective_governance_policy: gov_policy_anchor.as_ref(),
+                                },
+                                &signals,
+                            );
+                        let (next_matched_keys, next_matched_turn) = if was_fresh_match {
+                            (matched_keys, effective_turn_index)
+                        } else if !matched_keys.is_empty() {
+                            (matched_keys, cursor_snap.last_matched_feature_turn)
+                        } else {
+                            (Vec::new(), 0)
+                        };
                         (
-                            None,
+                            Some(anchor),
                             Some(SessionAnchorCursor {
                                 last_anchored_item_id: Some(item_id_anchor),
-                                last_matched_feature_keys: fresh_keys,
-                                last_matched_feature_turn: effective_turn_index,
-                                ..cursor_snap
+                                last_anchored_turn: effective_turn_index,
+                                last_anchored_log_bytes: current_jsonl_bytes,
+                                last_t0_fingerprint: Some(t0_fp),
+                                last_matched_feature_keys: next_matched_keys,
+                                last_matched_feature_turn: next_matched_turn,
+                                recent_failed_guard_paths: cursor_snap.recent_failed_guard_paths,
+                                recent_failed_guard_ids: cursor_snap.recent_failed_guard_ids,
                             }),
+                            true,
                         )
-                    } else if prompt_anchor.trim().chars().count() > 80
-                        && !cursor_snap.last_matched_feature_keys.is_empty()
-                    {
-                        (
-                            None,
-                            Some(SessionAnchorCursor {
-                                last_anchored_item_id: Some(item_id_anchor),
-                                last_matched_feature_keys: Vec::new(),
-                                last_matched_feature_turn: 0,
-                                ..cursor_snap
-                            }),
-                        )
+                    } else if !taskflow_proto::is_ephemeral_subsession_key(&sess_key_anchor) {
+                        let hay = format!("{item_name_anchor}\n{prompt_anchor}");
+                        let fresh = match_feature_contexts_with_signals(
+                            &manifest_snap,
+                            &hay,
+                            "",
+                            &dirty_paths_anchor,
+                            &cursor_snap.recent_failed_guard_paths,
+                        );
+                        if !fresh.is_empty() {
+                            let fresh_keys: Vec<String> =
+                                fresh.iter().map(|f| f.feature_key.clone()).collect();
+                            let prev_norm: Vec<String> = cursor_snap
+                                .last_matched_feature_keys
+                                .iter()
+                                .map(|k| k.trim().to_ascii_lowercase())
+                                .collect();
+                            let next_norm: Vec<String> = fresh_keys
+                                .iter()
+                                .map(|k| k.trim().to_ascii_lowercase())
+                                .collect();
+                            let micro_opt = (prev_norm != next_norm).then(|| {
+                                compose_t1_focus_switch_micro_anchor(
+                                    &manifest_snap,
+                                    &fresh,
+                                    gov_policy_anchor.as_ref(),
+                                    &cursor_snap.recent_failed_guard_ids,
+                                )
+                            });
+                            (
+                                micro_opt,
+                                Some(SessionAnchorCursor {
+                                    last_anchored_item_id: Some(item_id_anchor),
+                                    last_matched_feature_keys: fresh_keys,
+                                    last_matched_feature_turn: effective_turn_index,
+                                    ..cursor_snap
+                                }),
+                                false,
+                            )
+                        } else if !is_short_continuation_prompt(&prompt_anchor)
+                            && !cursor_snap.last_matched_feature_keys.is_empty()
+                        {
+                            (
+                                None,
+                                Some(SessionAnchorCursor {
+                                    last_anchored_item_id: Some(item_id_anchor),
+                                    last_matched_feature_keys: Vec::new(),
+                                    last_matched_feature_turn: 0,
+                                    ..cursor_snap
+                                }),
+                                false,
+                            )
+                        } else {
+                            (None, None, false)
+                        }
                     } else {
-                        (None, None)
+                        (None, None, false)
                     }
-                } else {
-                    (None, None)
-                }
-            })
-            .await
-            .unwrap_or((None, None));
-            let anchored_this_turn = goal_anchor_block.is_some();
+                })
+                .await
+                .unwrap_or((None, None, false));
+            let anchored_this_turn = goal_anchor_block.is_some() && is_full_reanchor;
             let mut ctx_sections: Vec<String> = Vec::new();
             if let Some(hint) = data_dir_hint {
                 ctx_sections.push(hint);
@@ -12865,7 +13381,7 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
-            let acp_guard_runs: Vec<GuardRunEvidence> = if turn_res.is_ok() {
+            let (acp_guard_runs, acp_changed_paths): (Vec<GuardRunEvidence>, Vec<String>) = if turn_res.is_ok() {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
                     let redactor = build_guard_secret_redactor(
@@ -12967,12 +13483,13 @@ async fn launch_acp_turn(
                     })
                     .await;
                     guard_cancel_bridge.abort();
-                    runs
+                    let changed_norm = normalize_changed_paths_for_routing(&ws_changed, &data_changed);
+                    (runs, changed_norm)
                 } else {
-                    Vec::new()
+                    (Vec::new(), dirty_paths_snap)
                 }
             } else {
-                Vec::new()
+                (Vec::new(), dirty_paths_snap)
             };
             let (
                 turn_count,
@@ -13056,8 +13573,8 @@ async fn launch_acp_turn(
                 let (tc_out, stop_out, it_st, pct_out, ws_st, err_out, outcome_out) =
                     match turn_res {
                         Ok(stop_reason) => {
+                            let _ = meta_ver_snap;
                             if let Some(cursor) = next_anchor_cursor
-                                && g.metadata_version == meta_ver_snap
                                 && g.reanchor_generation == reanchor_gen_snap
                             {
                                 g.session_anchor_cursors.insert(session_key.clone(), cursor);
@@ -13090,6 +13607,18 @@ async fn launch_acp_turn(
                                 harvest.open_items,
                                 p2_as_info,
                             );
+                            if g.reanchor_generation == reanchor_gen_snap
+                                && let Some(cursor_mut) =
+                                    g.session_anchor_cursors.get_mut(&session_key)
+                            {
+                                let (failed_ids, failed_paths) = summarize_guard_failure_feedback(
+                                    &acp_guard_runs,
+                                    &acp_changed_paths,
+                                    &harvest,
+                                );
+                                cursor_mut.recent_failed_guard_ids = failed_ids;
+                                cursor_mut.recent_failed_guard_paths = failed_paths;
+                            }
                             let eff_tc = tc.max(turn_index).max(1);
                             let mut harvest_for_t2_check = harvest.clone();
                             if single_root_readonly_snap
@@ -13105,15 +13634,26 @@ async fn launch_acp_turn(
                                         allowed.iter().any(|w| w.eq_ignore_ascii_case(rid))
                                     });
                             }
+                            let prev_release_tag = g
+                                .shared_facts_pending
+                                .get("recent_deliveries")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| {
+                                    arr.iter()
+                                        .rev()
+                                        .find_map(|e| e.get("release_tag").and_then(Value::as_str))
+                                })
+                                .map(str::to_string);
                             if session_mode == SessionMode::SingleTurn
                                 || (harvest.source_kind == "STRUCTURED_BLOCK"
-                                    && is_substantive_t2_delivery_with_repos(
+                                    && is_substantive_t2_delivery_with_repos_and_tag(
                                         &harvest_for_t2_check,
                                         (!single_root_readonly_snap)
                                             .then_some(pre_turn_data_head_sha_snap.as_deref())
                                             .flatten(),
                                         (!pre_turn_repo_heads_snap.is_empty())
                                             .then_some(&pre_turn_repo_heads_snap),
+                                        prev_release_tag.as_deref(),
                                     ))
                             {
                                 record_recent_delivery_in_shared_facts(
@@ -20617,9 +21157,21 @@ while True:
 
         let open_qa = taskflow_proto::TurnHarvestRecord {
             open_items: vec!["Follow up on gap #1".into()],
-            ..qa_unchanged
+            ..qa_unchanged.clone()
         };
-        assert!(super::is_substantive_t2_delivery(&open_qa, None));
+        assert!(!super::is_substantive_t2_delivery(&open_qa, None));
+        assert!(!super::is_substantive_t2_delivery_with_repos_and_tag(
+            &release_only,
+            Some("52486cd"),
+            None,
+            Some("v0.2.0-rc.51"),
+        ));
+        assert!(super::is_substantive_t2_delivery_with_repos_and_tag(
+            &release_only,
+            Some("52486cd"),
+            None,
+            Some("v0.2.0-rc.50"),
+        ));
     }
 
     #[test]
@@ -21227,7 +21779,10 @@ while True:
             });
         assert!(!fresh_long);
         assert!(matched_long.is_empty());
-        assert!(anchor_long.contains("Features: -"));
+        assert!(
+            !anchor_long.contains("Features:") && !anchor_long.contains("console-ui"),
+            "empty T1 features section must be omitted: {anchor_long}"
+        );
 
         // Isolated sub-* must NOT inherit feature keys even on short prompts.
         let (_anchor_sub, matched_sub, _) =
@@ -22156,6 +22711,7 @@ while True:
                     test_commands: vec![],
                     weight: 80,
                     locked: false,
+                    ..Default::default()
                 },
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "web-ui".into(),
@@ -22165,6 +22721,7 @@ while True:
                     test_commands: vec![],
                     weight: 80,
                     locked: false,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -24625,5 +25182,237 @@ for raw in sys.stdin:
         let _ = app
             .shutdown_checked(modorch::ShutdownOptions::default())
             .await;
+    }
+
+    #[tokio::test]
+    async fn option_a_t1_routing_elastic_t2_focus_switch_and_silent_metadata_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path();
+        std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+        std::fs::write(
+            ws_dir.join("artifacts/product_spec_and_ui_invariants.md"),
+            "# T0 Spec\n",
+        )
+        .unwrap();
+
+        // 1. Word-boundary & noisy keyword gating + path_prefixes + dirty_paths/failed_guard_paths + T0/T2/guard dedup + elastic budget
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+            tier2_index_files: vec![
+                "README.md".into(),
+                "artifacts/delivery_status_and_release_checklist.md".into(),
+            ],
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "web-ui".into(),
+                    match_keywords: vec![
+                        "ui".into(),
+                        "workspace".into(),
+                        "工作区".into(),
+                        "frontend/src/app.js".into(),
+                    ],
+                    path_prefixes: vec!["frontend/src".into()],
+                    spec_files: vec![
+                        "artifacts/product_spec_and_ui_invariants.md".into(),
+                        "artifacts/delivery_status_and_release_checklist.md".into(),
+                        "artifacts/design_console_drafts_and_directory_audit.md".into(),
+                    ],
+                    test_commands: vec![
+                        "node frontend/tests/run.mjs".into(),
+                        "cargo clippy --workspace".into(),
+                    ],
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "tunnel".into(),
+                    match_keywords: vec!["reverse-tunnel".into(), "websocket".into()],
+                    path_prefixes: vec!["crates/taskflow-agent-mods/src/tunnel.rs".into()],
+                    spec_files: vec!["artifacts/design_v2.8.md".into()],
+                    test_commands: vec!["cargo test tunnel".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Short word `"ui"` and noisy keywords `"workspace"`/`"工作区"` must NOT false-trigger on backend build guide
+        let matched_false = super::match_feature_contexts_with_signals(
+            &manifest,
+            "Check workspace build guide suite for 工作区 status",
+            "",
+            &[],
+            &[],
+        );
+        assert!(
+            matched_false.is_empty(),
+            "unexpected match: {matched_false:?}"
+        );
+
+        // Dirty file signal routes generic follow-up prompt via path_prefixes
+        let matched_dirty = super::match_feature_contexts_with_signals(
+            &manifest,
+            "Continue fixing the issue",
+            "",
+            &["crates/taskflow-agent-mods/src/tunnel.rs".into()],
+            &[],
+        );
+        assert_eq!(matched_dirty.len(), 1);
+        assert_eq!(matched_dirty[0].feature_key, "tunnel");
+
+        // Cross-tier spec dedup & active governance guard dedup + failed RetryGuards surface
+        let gov_policy = taskflow_proto::EffectiveGovernancePolicy {
+            workspace_id: "WS-TEST".into(),
+            policy_revision: 1,
+            compiled_hash: "h1".into(),
+            t0_compiled_anchor: "[T0 Policy (rev=1 · core)] SelfCheck: 1) Check | StopRule: block=P0/P1; P2=INFO; LGTM可收口; maxFix=1 | AutoGuards: 2(2R)".into(),
+            guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                rule_id: "fe-tests".into(),
+                name: "FE Tests".into(),
+                source_profile_id: "p1".into(),
+                source_profile_slug: "frontend-web".into(),
+                file_globs: vec!["frontend/**".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRoot,
+                repo_selector: None,
+                command: "node frontend/tests/run.mjs".into(),
+                enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 60,
+                platforms: vec![],
+                required_tools: vec![],
+            }],
+            ..Default::default()
+        };
+        let facts_multi = json!({
+            "recent_deliveries": [
+                {
+                    "task_id": "TSK-A",
+                    "goal_alignment": "PARTIAL",
+                    "summary": "Initial audit opened 2 issues",
+                    "open_items": ["gap-1", "gap-2"]
+                },
+                {
+                    "task_id": "TSK-A",
+                    "goal_alignment": "PASS",
+                    "summary": "Closed both gaps cleanly",
+                    "open_items": ["[P2] Cosmetic polish"]
+                },
+                {
+                    "task_id": "TSK-B",
+                    "goal_alignment": "PARTIAL",
+                    "summary": "Still working on active fix B summary here",
+                    "open_items": ["gap-b"]
+                }
+            ]
+        });
+        let signals = super::GoalAnchorRuntimeSignals {
+            dirty_paths: &["frontend/src/app.js".into()],
+            failed_guard_paths: &["frontend/src/app.js".into()],
+            recent_failed_guard_ids: &["fe-tests".into()],
+        };
+        let (anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
+            &super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "Deliver cleanly",
+                manifest: &manifest,
+                task_id: "TSK-C",
+                item_id: "ITM-C",
+                item_name: "Fix FE console",
+                prompt_text: "Fix frontend/src/app.js",
+                workspace_dir: ws_dir,
+                shared_facts: &facts_multi,
+                inherited_feature_keys: &[],
+                is_multi_repo: false,
+                effective_governance_policy: Some(&gov_policy),
+            },
+            &signals,
+        );
+        let t1_line = anchor.lines().find(|l| l.starts_with("[T1 Scope")).unwrap();
+        assert!(!t1_line.contains("product_spec_and_ui_invariants.md"));
+        assert!(!t1_line.contains("delivery_status_and_release_checklist.md"));
+        assert!(t1_line.contains("design_console_drafts_and_directory_audit.md"));
+        assert!(
+            !t1_line.contains("node frontend/tests/run.mjs;"),
+            "duplicated gov cmd: {t1_line}"
+        );
+        assert!(t1_line.contains("AgentManagedGuards(fe-tests)"));
+        assert!(t1_line.contains("RetryGuards: fe-tests"));
+
+        // Resolved TSK-A converges open=0 under P2=INFO & multi-task caps at 1 entry per task
+        let t2_line = anchor
+            .lines()
+            .find(|l| l.starts_with("[T2 Memory"))
+            .unwrap();
+        assert!(!t2_line.contains("Initial audit opened"));
+        assert!(t2_line.contains("TSK-B: Still working on active fix B summary here (open=1)"));
+        assert!(t2_line.contains("TSK-A: Closed both gaps cleanly"));
+        assert!(!t2_line.contains("TSK-A: Closed both gaps cleanly (open="));
+
+        // 2. Micro-anchor strips cleanly via strip_injected_prompt_preamble
+        let micro = super::compose_t1_focus_switch_micro_anchor(
+            &manifest,
+            &[&manifest.feature_context_map[1]],
+            Some(&gov_policy),
+            &[],
+        );
+        assert!(micro.starts_with("[TaskFlow T1 Focus Switch]"));
+        assert!(micro.contains("tunnel("));
+        assert_eq!(
+            super::strip_injected_prompt_preamble(&format!(
+                "{micro}\n\n[Current Instruction]\nCheck tunnel"
+            )),
+            "Check tunnel"
+        );
+
+        // 3. compute_t0_fingerprint_parts ignores pure metadata_version bumps & silent sync keeps cursors intact
+        let fp_v1 = super::compute_t0_fingerprint_for_manifest(ws_dir, &manifest, "Goal", 1);
+        let fp_v9 = super::compute_t0_fingerprint_for_manifest(ws_dir, &manifest, "Goal", 9);
+        assert_eq!(fp_v1, fp_v9);
+
+        let (rt, workspaces) =
+            make_test_runtime("WS-SILENT", ws_dir, None, None, WorkspaceStatus::Idle);
+        let git_lease =
+            GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig::default());
+        {
+            let mut g = rt.lock().await;
+            g.session_anchor_cursors.insert(
+                "main".into(),
+                super::SessionAnchorCursor {
+                    last_anchored_item_id: Some("ITM-1".into()),
+                    last_anchored_turn: 2,
+                    last_t0_fingerprint: Some(fp_v1.clone()),
+                    ..Default::default()
+                },
+            );
+            g.context_manifest = manifest.clone();
+        }
+        let mut calibrated_manifest = manifest.clone();
+        calibrated_manifest.feature_context_map[0].weight = 92;
+        calibrated_manifest.last_refresh_mode = Some("AUTO".into());
+        let resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &reqwest::Client::new(),
+            &super::SessionSupervisorConfig::default(),
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-SILENT".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                metadata_version: 2,
+                context_manifest: Some(calibrated_manifest),
+                force_reanchor: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.synced);
+        assert!(!resp.reanchor_scheduled);
+        {
+            let g = rt.lock().await;
+            assert!(!g.pending_goal_anchor_refresh);
+            assert_eq!(g.reanchor_generation, 0);
+            assert!(g.session_anchor_cursors.contains_key("main"));
+            assert_eq!(g.context_manifest.feature_context_map[0].weight, 92);
+        }
     }
 }

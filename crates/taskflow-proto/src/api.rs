@@ -1607,6 +1607,8 @@ pub struct ContextRefreshFileSignal {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_feature_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1624,6 +1626,12 @@ pub struct ContextRefreshFeatureSuggestion {
     pub suggested_keywords: Vec<String>,
     #[serde(default)]
     pub missing_guard: bool,
+    #[serde(default)]
+    pub is_new_proposal: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub noisy_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_tier_specs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

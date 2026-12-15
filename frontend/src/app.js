@@ -2847,6 +2847,11 @@ function normalizeManifestExtras(raw) {
     typeof src.last_refresh_mode === 'string' && src.last_refresh_mode.trim()
       ? src.last_refresh_mode.trim()
       : null;
+  const lastAutoCalibratedAt =
+    typeof src.last_auto_calibrated_at === 'string' && src.last_auto_calibrated_at.trim()
+      ? src.last_auto_calibrated_at.trim()
+      : null;
+  const driftHints = normalizeManifestStringList(src.drift_hints);
   return {
     tier_weights: normalizeTierWeights(src.tier_weights),
     charter_notes: normalizeManifestStringList(src.charter_notes),
@@ -2855,6 +2860,8 @@ function normalizeManifestExtras(raw) {
     locked_paths: normalizeManifestStringList(src.locked_paths),
     ...(lastRefreshedAt ? { last_refreshed_at: lastRefreshedAt } : {}),
     ...(lastRefreshMode ? { last_refresh_mode: lastRefreshMode } : {}),
+    ...(lastAutoCalibratedAt ? { last_auto_calibrated_at: lastAutoCalibratedAt } : {}),
+    ...(driftHints.length ? { drift_hints: driftHints } : {}),
   };
 }
 
@@ -2865,12 +2872,14 @@ function buildCanonicalContextManifestPayload(parts) {
       const wNum = parseStrictInt(e?.weight);
       const weight = Number.isInteger(wNum) ? Math.max(1, Math.min(100, wNum)) : 80;
       const repoIds = normalizeManifestStringList(e?.repo_ids);
+      const pathPrefixes = normalizeManifestStringList(e?.path_prefixes);
       return {
         feature_key: String(e?.feature_key || '').trim(),
         match_keywords: normalizeManifestStringList(e?.match_keywords),
         spec_files: normalizeManifestStringList(e?.spec_files),
         test_commands: normalizeManifestStringList(e?.test_commands),
         ...(repoIds.length ? { repo_ids: repoIds } : {}),
+        ...(pathPrefixes.length ? { path_prefixes: pathPrefixes } : {}),
         weight,
         locked: Boolean(e?.locked),
       };
@@ -2889,6 +2898,8 @@ function buildCanonicalContextManifestPayload(parts) {
     locked_paths: extras.locked_paths,
     ...(extras.last_refreshed_at ? { last_refreshed_at: extras.last_refreshed_at } : {}),
     ...(extras.last_refresh_mode ? { last_refresh_mode: extras.last_refresh_mode } : {}),
+    ...(extras.last_auto_calibrated_at ? { last_auto_calibrated_at: extras.last_auto_calibrated_at } : {}),
+    ...(extras.drift_hints?.length ? { drift_hints: extras.drift_hints } : {}),
   };
 }
 
@@ -2974,10 +2985,13 @@ function contextManifestFeatureDraftRowsFromDom() {
       const prev = Array.isArray(state.patchCtxFeatures) ? state.patchCtxFeatures[idx] : null;
       const rawKw = String(row.querySelector('[data-ctx-field="match_keywords"]')?.value ?? '');
       const rawSp = String(row.querySelector('[data-ctx-field="spec_files"]')?.value ?? '');
+      const rawPref = String(row.querySelector('[data-ctx-field="path_prefixes"]')?.value ?? '');
       const kwPreserved =
         prev && typeof prev._origKwText === 'string' && rawKw === prev._origKwText;
       const spPreserved =
         prev && typeof prev._origSpecsText === 'string' && rawSp === prev._origSpecsText;
+      const prefPreserved =
+        prev && typeof prev._origPrefixesText === 'string' && rawPref === prev._origPrefixesText;
       return {
         feature_key: String(row.querySelector('[data-ctx-field="feature_key"]')?.value || ''),
         match_keywords: kwPreserved ? [...(prev._origKwList || [])] : splitCsv(rawKw),
@@ -2986,6 +3000,7 @@ function contextManifestFeatureDraftRowsFromDom() {
           row.querySelector('[data-ctx-field="test_commands"]')?.value
         ),
         repo_ids: splitCsv(row.querySelector('[data-ctx-field="repo_ids"]')?.value),
+        path_prefixes: prefPreserved ? [...(prev._origPrefixesList || [])] : splitCsv(rawPref),
         weight: prev && Number.isInteger(Number(prev.weight)) ? Number(prev.weight) : 80,
         locked: Boolean(prev?.locked),
         ...(prev && typeof prev._origKwText === 'string'
@@ -2993,6 +3008,9 @@ function contextManifestFeatureDraftRowsFromDom() {
           : {}),
         ...(prev && typeof prev._origSpecsText === 'string'
           ? { _origSpecsText: prev._origSpecsText, _origSpecsList: [...(prev._origSpecsList || [])] }
+          : {}),
+        ...(prev && typeof prev._origPrefixesText === 'string'
+          ? { _origPrefixesText: prev._origPrefixesText, _origPrefixesList: [...(prev._origPrefixesList || [])] }
           : {}),
       };
     });
@@ -3005,6 +3023,7 @@ function contextManifestFeatureDraftRowsFromDom() {
       ? [...r.test_commands]
       : splitManifestLines(r?.test_commands),
     repo_ids: Array.isArray(r?.repo_ids) ? [...r.repo_ids] : splitCsv(r?.repo_ids),
+    path_prefixes: Array.isArray(r?.path_prefixes) ? [...r.path_prefixes] : splitCsv(r?.path_prefixes),
     weight: Number.isInteger(Number(r?.weight)) ? Number(r.weight) : 80,
     locked: Boolean(r?.locked),
     ...(typeof r?._origKwText === 'string'
@@ -3012,6 +3031,9 @@ function contextManifestFeatureDraftRowsFromDom() {
       : {}),
     ...(typeof r?._origSpecsText === 'string'
       ? { _origSpecsText: r._origSpecsText, _origSpecsList: [...(r._origSpecsList || [])] }
+      : {}),
+    ...(typeof r?._origPrefixesText === 'string'
+      ? { _origPrefixesText: r._origPrefixesText, _origPrefixesList: [...(r._origPrefixesList || [])] }
       : {}),
   }));
 }
@@ -3043,9 +3065,15 @@ function renderContextManifestFeatureRows() {
             <input data-ctx-idx="${idx}" data-ctx-field="spec_files" value="${esc((entry.spec_files || []).join(', '))}" placeholder="artifacts/design_xxx.md" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           </div>
         </div>
-        <div>
-          <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔）</label>
-          <input data-ctx-idx="${idx}" data-ctx-field="repo_ids" value="${esc((entry.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div>
+            <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔）</label>
+            <input data-ctx-idx="${idx}" data-ctx-field="repo_ids" value="${esc((entry.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          </div>
+          <div>
+            <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选）</label>
+            <input data-ctx-idx="${idx}" data-ctx-field="path_prefixes" value="${esc((entry.path_prefixes || []).join(', '))}" placeholder="crates/xxx/src, frontend/src" class="w-full px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
+          </div>
         </div>
         <div>
           <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
@@ -3089,12 +3117,15 @@ function populateContextManifestForm(ws) {
     spec_files: [...e.spec_files],
     test_commands: [...e.test_commands],
     repo_ids: [...(e.repo_ids || [])],
+    path_prefixes: [...(e.path_prefixes || [])],
     weight: e.weight ?? 80,
     locked: Boolean(e.locked),
     _origKwText: e.match_keywords.join(', '),
     _origKwList: [...e.match_keywords],
     _origSpecsText: e.spec_files.join(', '),
     _origSpecsList: [...e.spec_files],
+    _origPrefixesText: (e.path_prefixes || []).join(', '),
+    _origPrefixesList: [...(e.path_prefixes || [])],
   }));
   renderContextManifestFeatureRows();
   return JSON.stringify(norm);
@@ -3186,7 +3217,8 @@ function readContextManifestForm() {
     const specs = (row.spec_files || []).map(s => String(s || '').trim()).filter(Boolean);
     const cmds = (row.test_commands || []).map(s => String(s || '').trim()).filter(Boolean);
     const repoIds = normalizeManifestStringList(row.repo_ids);
-    if (!key && kws.length === 0 && specs.length === 0 && cmds.length === 0 && repoIds.length === 0) {
+    const pathPrefixes = normalizeManifestStringList(row.path_prefixes);
+    if (!key && kws.length === 0 && specs.length === 0 && cmds.length === 0 && repoIds.length === 0 && pathPrefixes.length === 0) {
       continue;
     }
     if (!key) {
@@ -3232,12 +3264,27 @@ function readContextManifestForm() {
         return { ok: false, error: `特性 ${key} 关联子仓标识格式非法或过长` };
       }
     }
+    if (pathPrefixes.length > 16) {
+      return { ok: false, error: `特性 ${key} 路径前缀不能超过 16 项` };
+    }
+    const seenPrefixes = new Set();
+    for (const pref of pathPrefixes) {
+      if (!isSafeManifestRelPathOrDir(pref)) {
+        return { ok: false, error: `特性 ${key} 路径前缀格式不合法或越界：${pref}` };
+      }
+      const lk = normalizeLockKey(pref);
+      if (seenPrefixes.has(lk)) {
+        return { ok: false, error: `特性 ${key} 路径前缀存在重复项：${pref}` };
+      }
+      seenPrefixes.add(lk);
+    }
     featureContextMap.push({
       feature_key: key,
       match_keywords: kws,
       spec_files: specs,
       test_commands: cmds,
       ...(repoIds.length ? { repo_ids: repoIds } : {}),
+      ...(pathPrefixes.length ? { path_prefixes: pathPrefixes } : {}),
       weight: Number.isInteger(Number(row.weight)) ? Number(row.weight) : 80,
       locked: Boolean(row.locked),
     });
@@ -8233,6 +8280,7 @@ function splitAcpUserPrompt(rawText, injectedContext) {
   const hasPreamble =
     trimmedStart.startsWith('[TaskFlow Directory Layout]') ||
     trimmedStart.startsWith('[TaskFlow Goal & Contract Anchor]') ||
+    trimmedStart.startsWith('[TaskFlow T1 Focus Switch]') ||
     trimmedStart.startsWith('[TaskFlow Controlled Subsession Orchestration]') ||
     trimmedStart.startsWith('[TaskFlow 派生子会话') ||
     trimmedStart.startsWith('[Shared Resources & Credentials]') ||
@@ -8256,6 +8304,7 @@ function summarizeInjectedContextTags(sysCtx) {
   const tags = [];
   if (txt.includes('[TaskFlow Directory Layout]')) tags.push('目录布局');
   if (txt.includes('[TaskFlow Goal & Contract Anchor]')) tags.push('目标契约锚点');
+  if (txt.includes('[TaskFlow T1 Focus Switch]')) tags.push('T1 特性切换');
   if (txt.includes('[TaskFlow Controlled Subsession Orchestration]')) tags.push('受控子会话编排');
   if (txt.includes('[TaskFlow 派生子会话')) tags.push('派生子会话感知');
   if (txt.includes('[Shared Resources & Credentials]')) tags.push('共享资源与凭据');
@@ -15244,7 +15293,7 @@ function renderContextDrawer() {
           <span class="font-bold text-slate-800">上下文数据分级与权重总览（只读）</span>
           <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-white text-[10px] font-mono font-semibold text-indigo-700">metadata v${esc(ctxMetaVer)}</span>
         </div>
-        <span class="text-[11px] text-slate-500">上次刷新：${esc(ctxNorm.last_refreshed_at || '未记录')}${ctxNorm.last_refresh_mode ? ` (${esc(ctxNorm.last_refresh_mode)})` : ''}</span>
+        <span class="text-[11px] text-slate-500">上次刷新：${esc(ctxNorm.last_refreshed_at || '未记录')}${ctxNorm.last_refresh_mode ? ` (${esc(ctxNorm.last_refresh_mode)})` : ''}${ctxNorm.last_auto_calibrated_at ? ` · 自动校准：${esc(ctxNorm.last_auto_calibrated_at)}` : ''}</span>
       </div>
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
         <div class="p-2 rounded-lg bg-white border border-rose-200/80 space-y-0.5">
@@ -15268,6 +15317,13 @@ function renderContextDrawer() {
           <div class="font-mono text-[10px] text-slate-400">零自动注入</div>
         </div>
       </div>
+      ${ctxNorm.drift_hints?.length ? `
+        <div id="ctx-drawer-drift-hints" class="p-2.5 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-[11px] space-y-1">
+          <div class="font-semibold">⚠ 结构偏移与健康度提示 (${ctxNorm.drift_hints.length})</div>
+          ${ctxNorm.drift_hints.map(h => `<div>• ${esc(h)}</div>`).join('')}
+          <div class="text-[10px] text-amber-700">可点击右上角「管理 ▾ → 🔄 强制刷新上下文」进行梳理与修正。</div>
+        </div>
+      ` : ''}
       ${(ctxNorm.charter_notes.length || ctxNorm.pinned_t2_notes.length) ? `
         <div class="text-[11px] text-slate-600 space-y-0.5 pt-1 border-t border-indigo-200/60">
           ${ctxNorm.charter_notes.length ? `<div><span class="font-semibold text-rose-700">T0 补充红线：</span>${ctxNorm.charter_notes.map(n => esc(n)).join('；')}</div>` : ''}
@@ -15293,6 +15349,7 @@ function renderContextDrawer() {
                     </div>
                     <div class="text-[10px] text-slate-600 break-all">关键词 (${f.match_keywords.length}/${MAX_MANIFEST_FEATURE_KEYWORDS}): <span class="font-mono">${esc(f.match_keywords.join(', ') || '-')}</span></div>
                     <div class="text-[10px] text-slate-600 break-all">规范文档: <span class="font-mono">${esc((f.spec_files || []).join(', ') || '-')}</span></div>
+                    ${Array.isArray(f.path_prefixes) && f.path_prefixes.length ? `<div class="text-[10px] text-indigo-700 break-all">路径前缀: <span class="font-mono">${esc(f.path_prefixes.join(', '))}</span></div>` : ''}
                     ${Array.isArray(f.repo_ids) && f.repo_ids.length ? `<div class="text-[10px] text-cyan-700 break-all">关联子仓: <span class="font-mono">${esc(f.repo_ids.join(', '))}</span></div>` : ''}
                     <div class="text-[10px] text-slate-500 break-all">测试守卫: <span class="font-mono">${esc((f.test_commands || []).join('; ') || '-')}</span></div>
                   </div>
@@ -17192,6 +17249,7 @@ document.getElementById('pm-ctx-add-feature-btn')?.addEventListener('click', () 
     spec_files: [],
     test_commands: [],
     repo_ids: [],
+    path_prefixes: [],
     weight: 80,
     locked: false,
   });
@@ -17223,6 +17281,12 @@ document.getElementById('pm-ctx-features-list')?.addEventListener('input', e => 
     entry.test_commands = splitManifestLines(target.value);
   } else if (field === 'repo_ids') {
     entry.repo_ids = splitCsv(target.value);
+  } else if (field === 'path_prefixes') {
+    const val = String(target.value || '');
+    entry.path_prefixes =
+      typeof entry._origPrefixesText === 'string' && val === entry._origPrefixesText
+        ? [...(entry._origPrefixesList || [])]
+        : splitCsv(val);
   }
 });
 document.getElementById('pm-ctx-features-list')?.addEventListener('click', e => {
@@ -29224,6 +29288,7 @@ function buildDraftFromContextRefreshPreview(preview, ws) {
         spec_files: [...(f.spec_files || [])],
         test_commands: [...(f.test_commands || [])],
         repo_ids: [...(f.repo_ids || [])],
+        path_prefixes: [...(f.path_prefixes || [])],
         weight: w,
         _weightText: String(w),
         _lastKey: f.feature_key,
@@ -29327,7 +29392,14 @@ function demoteTier2PathsToTier3(draft, targetPaths) {
 
 function getPendingFeatureSuggestions(feat, sug) {
   if (!feat || !sug) {
-    return { staleSpecs: [], newSpecs: [], newKws: [], hasPending: false };
+    return {
+      staleSpecs: [],
+      dupTierSpecs: [],
+      newSpecs: [],
+      noisyKws: [],
+      newKws: [],
+      hasPending: false,
+    };
   }
   const curSpecs = Array.isArray(feat.spec_files) ? feat.spec_files : [];
   const staleLowerSet = new Set(
@@ -29335,12 +29407,22 @@ function getPendingFeatureSuggestions(feat, sug) {
       .map(s => String(s || '').trim().toLowerCase())
       .filter(Boolean)
   );
+  const dupLowerSet = new Set(
+    (Array.isArray(sug.duplicate_tier_specs) ? sug.duplicate_tier_specs : [])
+      .map(s => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
   const staleSpecs = curSpecs.filter(sp =>
     staleLowerSet.has(String(sp || '').trim().toLowerCase())
   );
-  const keptSpecs = curSpecs.filter(
-    sp => !staleLowerSet.has(String(sp || '').trim().toLowerCase())
-  );
+  const dupTierSpecs = curSpecs.filter(sp => {
+    const low = String(sp || '').trim().toLowerCase();
+    return low && !staleLowerSet.has(low) && dupLowerSet.has(low);
+  });
+  const keptSpecs = curSpecs.filter(sp => {
+    const low = String(sp || '').trim().toLowerCase();
+    return !staleLowerSet.has(low) && !dupLowerSet.has(low);
+  });
   const seenSpecs = new Set(
     keptSpecs.map(sp => String(sp || '').trim().toLowerCase()).filter(Boolean)
   );
@@ -29350,23 +29432,34 @@ function getPendingFeatureSuggestions(feat, sug) {
     if (specSlots <= 0) break;
     const trimmed = String(np || '').trim();
     const norm = trimmed.toLowerCase();
-    if (norm && !seenSpecs.has(norm)) {
+    if (norm && !seenSpecs.has(norm) && !dupLowerSet.has(norm)) {
       seenSpecs.add(norm);
       newSpecs.push(trimmed);
       specSlots--;
     }
   }
   const curKws = Array.isArray(feat.match_keywords) ? feat.match_keywords : [];
-  const seenKws = new Set(
-    curKws.map(k => String(k || '').trim().toLowerCase()).filter(Boolean)
+  const noisyLowerSet = new Set(
+    (Array.isArray(sug.noisy_keywords) ? sug.noisy_keywords : [])
+      .map(k => String(k || '').trim().toLowerCase())
+      .filter(Boolean)
   );
-  let kwSlots = Math.max(0, MAX_MANIFEST_FEATURE_KEYWORDS - curKws.length);
+  const noisyKws = curKws.filter(kw =>
+    noisyLowerSet.has(String(kw || '').trim().toLowerCase())
+  );
+  const keptKws = curKws.filter(
+    kw => !noisyLowerSet.has(String(kw || '').trim().toLowerCase())
+  );
+  const seenKws = new Set(
+    keptKws.map(k => String(k || '').trim().toLowerCase()).filter(Boolean)
+  );
+  let kwSlots = Math.max(0, MAX_MANIFEST_FEATURE_KEYWORDS - keptKws.length);
   const newKws = [];
   for (const kw of Array.isArray(sug.suggested_keywords) ? sug.suggested_keywords : []) {
     if (kwSlots <= 0) break;
     const trimmed = String(kw || '').trim();
     const norm = trimmed.toLowerCase();
-    if (norm && !seenKws.has(norm)) {
+    if (norm && !seenKws.has(norm) && !noisyLowerSet.has(norm)) {
       seenKws.add(norm);
       newKws.push(trimmed);
       kwSlots--;
@@ -29374,22 +29467,36 @@ function getPendingFeatureSuggestions(feat, sug) {
   }
   return {
     staleSpecs,
+    dupTierSpecs,
     newSpecs,
+    noisyKws,
     newKws,
-    hasPending: staleSpecs.length > 0 || newSpecs.length > 0 || newKws.length > 0,
+    hasPending:
+      staleSpecs.length > 0 ||
+      dupTierSpecs.length > 0 ||
+      newSpecs.length > 0 ||
+      noisyKws.length > 0 ||
+      newKws.length > 0,
   };
 }
 
 function applyFeatureSuggestionsForEntry(feat, sug) {
   const pending = getPendingFeatureSuggestions(feat, sug);
   if (!pending.hasPending) {
-    return { changed: false, staleRemoved: 0, specsAdded: 0, kwsAdded: 0 };
+    return {
+      changed: false,
+      staleRemoved: 0,
+      dupSpecsRemoved: 0,
+      specsAdded: 0,
+      noisyRemoved: 0,
+      kwsAdded: 0,
+    };
   }
-  const staleLowerSet = new Set(
-    pending.staleSpecs.map(s => String(s || '').trim().toLowerCase())
+  const dropSpecSet = new Set(
+    [...pending.staleSpecs, ...pending.dupTierSpecs].map(s => String(s || '').trim().toLowerCase())
   );
   const nextSpecs = (Array.isArray(feat.spec_files) ? feat.spec_files : []).filter(
-    sp => !staleLowerSet.has(String(sp || '').trim().toLowerCase())
+    sp => !dropSpecSet.has(String(sp || '').trim().toLowerCase())
   );
   for (const np of pending.newSpecs) {
     if (nextSpecs.length >= MAX_MANIFEST_FEATURE_ITEMS) break;
@@ -29397,7 +29504,12 @@ function applyFeatureSuggestionsForEntry(feat, sug) {
   }
   feat.spec_files = nextSpecs;
 
-  const nextKws = [...(Array.isArray(feat.match_keywords) ? feat.match_keywords : [])];
+  const noisyDropSet = new Set(
+    pending.noisyKws.map(k => String(k || '').trim().toLowerCase())
+  );
+  const nextKws = (Array.isArray(feat.match_keywords) ? feat.match_keywords : []).filter(
+    kw => !noisyDropSet.has(String(kw || '').trim().toLowerCase())
+  );
   for (const kw of pending.newKws) {
     if (nextKws.length >= MAX_MANIFEST_FEATURE_KEYWORDS) break;
     nextKws.push(kw);
@@ -29406,7 +29518,9 @@ function applyFeatureSuggestionsForEntry(feat, sug) {
   return {
     changed: true,
     staleRemoved: pending.staleSpecs.length,
+    dupSpecsRemoved: pending.dupTierSpecs.length,
     specsAdded: pending.newSpecs.length,
+    noisyRemoved: pending.noisyKws.length,
     kwsAdded: pending.newKws.length,
   };
 }
@@ -29446,25 +29560,32 @@ function fitT2IndexFiles(files, budget) {
   return rem > 0 ? `${kept.join(',')},+${rem}` : kept.join(',');
 }
 
-function formatT2MemoryLine(t2Weight, tier2Files, pinnedT2Notes, recentDesc, budget) {
+function formatT2MemoryLine(t2Weight, tier2Files, pinnedT2Notes, recentInput, budget) {
   const prefix = `[T2 Memory (Weight ${t2Weight})] Index: `;
   const pinnedArr = (Array.isArray(pinnedT2Notes) ? pinnedT2Notes : [])
     .map(s => clipUnicodeChars(String(s || '').trim(), 120))
     .filter(Boolean)
     .slice(0, 5);
+  const recentArr = Array.isArray(recentInput)
+    ? recentInput.map(s => String(s || '').trim()).filter(Boolean)
+    : (() => {
+        const raw = String(recentInput || '').trim();
+        return !raw || raw === 'none' ? [] : [raw];
+      })();
+  const newestItem = recentArr[0] || '';
   const prefixLen = unicodeCharLen(prefix);
   const recentHdrLen = unicodeCharLen(' | Recent: ');
   const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   let indexBudget;
   let pinnedBudget = 0;
   if (!pinnedArr.length) {
-    if (recentDesc === 'none') {
+    if (!newestItem) {
       indexBudget = Math.max(
         Math.min(budget, 32),
         Math.max(0, budget - (prefixLen + recentHdrLen + 4))
       );
     } else {
-      const minRecentKeep = Math.min(unicodeCharLen(recentDesc), 48);
+      const minRecentKeep = Math.min(unicodeCharLen(newestItem), 48);
       const availIdx = Math.max(0, budget - (prefixLen + recentHdrLen + minRecentKeep));
       indexBudget = Math.min(
         Math.max(Math.min(budget, 24), availIdx),
@@ -29472,7 +29593,7 @@ function formatT2MemoryLine(t2Weight, tier2Files, pinnedT2Notes, recentDesc, bud
       );
     }
   } else {
-    const minRecentKeep = recentDesc === 'none' ? 4 : Math.min(unicodeCharLen(recentDesc), 48);
+    const minRecentKeep = !newestItem ? 4 : Math.min(unicodeCharLen(newestItem), 48);
     const availIdxAndPin = Math.max(0, budget - (prefixLen + recentHdrLen + minRecentKeep));
     const rawIdx = clampVal(Math.floor((budget * 40) / 100), Math.min(budget, 32), 160);
     const rawPin = clampVal(Math.floor((budget * 28) / 100), Math.min(budget, 28), 120);
@@ -29492,7 +29613,40 @@ function formatT2MemoryLine(t2Weight, tier2Files, pinnedT2Notes, recentDesc, bud
     pinnedArr.length && pinnedBudget > 12
       ? clipUnicodeChars(` | Pinned: ${pinnedArr.join('; ')}`, pinnedBudget)
       : '';
-  return clipUnicodeChars(`${prefix}${idxDesc}${pinnedDesc} | Recent: ${recentDesc}`, budget);
+  const head = `${prefix}${idxDesc}${pinnedDesc} | Recent: `;
+  const remBudget = Math.max(0, budget - unicodeCharLen(head));
+  let recentDesc = 'none';
+  if (recentArr.length && remBudget >= 4) {
+    const packed = [];
+    let used = 0;
+    for (const item of recentArr) {
+      const sep = packed.length ? 2 : 0;
+      const len = unicodeCharLen(item);
+      if (used + sep + len <= remBudget) {
+        packed.push(item);
+        used += sep + len;
+      } else {
+        break;
+      }
+    }
+    if (packed.length) {
+      recentDesc = packed.join('; ');
+    } else if (remBudget > 10) {
+      recentDesc = clipUnicodeChars(recentArr[0], remBudget);
+    }
+  }
+  return clipUnicodeChars(`${head}${recentDesc}`, budget);
+}
+
+function isNonBlockingHarvestOpenItem(raw) {
+  const low = String(raw || '').trim().toLowerCase();
+  return (
+    low.startsWith('[p2]') ||
+    low.startsWith('p2:') ||
+    low.startsWith('[info]') ||
+    low.startsWith('info:') ||
+    low.startsWith('(info)')
+  );
 }
 
 function simulateContextAnchorPreview(draft, preview, ws) {
@@ -29534,6 +29688,9 @@ function simulateContextAnchorPreview(draft, preview, ws) {
     t0Line = `${fittedBase}${fittedNotes}`;
   }
 
+  const coveredTierPaths = new Set(
+    [...existingT0, ...(draft.tier2Files || [])].map(normalizeLockKey).filter(Boolean)
+  );
   const matched = [...(draft.features || [])]
     .filter(f => String(f?.feature_key || '').trim())
     .sort((a, b) => (Number(b?.weight) || 0) - (Number(a?.weight) || 0))
@@ -29544,15 +29701,30 @@ function simulateContextAnchorPreview(draft, preview, ws) {
           const parsedFw = parseStrictInt(f?.weight);
           const fw = Number.isInteger(parsedFw) ? Math.max(1, Math.min(100, parsedFw)) : 80;
           const wSuffix = fw !== 80 ? `[w=${fw}]` : '';
-          const specs = (f.spec_files || []).filter(Boolean).join(',');
+          const specs = (f.spec_files || [])
+            .filter(sp => sp && !coveredTierPaths.has(normalizeLockKey(sp)))
+            .join(',');
           return specs ? `${f.feature_key}${wSuffix}(${specs})` : `${f.feature_key}${wSuffix}`;
         })
         .join('; ')
-    : '-';
-  const guards = matched.flatMap(f => (f.test_commands || []).filter(Boolean).slice(0, 2));
-  const guardDesc = guards.length ? guards.join('; ') : '-';
-  const t1Raw = `[T1 Scope (Weight ${w.t1})] task=ACTIVE_TASK item=NEXT_ITEM draft=- | Features: ${featDesc} | Guard: ${guardDesc} | Accept: -`;
-  const t1Line = clipUnicodeChars(t1Raw, budgets.t1Max);
+    : '';
+  const guards = [];
+  const seenGuardLow = new Set();
+  for (const f of matched) {
+    for (const rawCmd of Array.isArray(f.test_commands) ? f.test_commands.slice(0, 2) : []) {
+      const cmd = String(rawCmd || '').trim();
+      const low = cmd.toLowerCase();
+      if (cmd && !seenGuardLow.has(low)) {
+        seenGuardLow.add(low);
+        guards.push(cmd);
+      }
+    }
+  }
+  const guardDesc = guards.join('; ');
+  const t1Parts = [`[T1 Scope (Weight ${w.t1})] task=ACTIVE_TASK item=NEXT_ITEM draft=-`];
+  if (featDesc) t1Parts.push(`Features: ${featDesc}`);
+  if (guardDesc) t1Parts.push(`Guard: ${guardDesc}`);
+  const t1Line = clipUnicodeChars(t1Parts.join(' | '), budgets.t1Max);
 
   const pruned = draft.prunedDeliveryKeys instanceof Set ? draft.prunedDeliveryKeys : new Set();
   const deliveryParts = [];
@@ -29563,16 +29735,17 @@ function simulateContextAnchorPreview(draft, preview, ws) {
     const sum = clipUnicodeChars(d.summary, 72);
     if (!sum) continue;
     const tid = String(d.task_id || '').trim() || '-';
-    const openCount = Array.isArray(d.open_items) ? d.open_items.length : 0;
+    const openCount = Array.isArray(d.open_items)
+      ? d.open_items.filter(it => it && !isNonBlockingHarvestOpenItem(it)).length
+      : 0;
     deliveryParts.push(openCount > 0 ? `${tid}: ${sum} (open=${openCount})` : `${tid}: ${sum}`);
     if (deliveryParts.length >= 3) break;
   }
-  const keptDeliveries = deliveryParts.join('; ') || 'none';
   let t2Line = formatT2MemoryLine(
     w.t2,
     draft.tier2Files,
     draft.pinnedT2Notes,
-    keptDeliveries,
+    deliveryParts,
     budgets.t2Max
   );
 
@@ -29593,13 +29766,14 @@ function simulateContextAnchorPreview(draft, preview, ws) {
     lines.push(fittedT1);
   }
   if (t2Line && avail > 24) {
-    const t2FinalBudget = Math.min(budgets.t2Max, Math.max(0, avail - 1));
-    if (t2FinalBudget < unicodeCharLen(t2Line)) {
+    const slackBonus = w.t2 >= 50 ? 260 : 140;
+    const t2FinalBudget = Math.min(budgets.t2Max + slackBonus, Math.max(0, avail - 1));
+    if (t2FinalBudget !== unicodeCharLen(t2Line)) {
       t2Line = formatT2MemoryLine(
         w.t2,
         draft.tier2Files,
         draft.pinnedT2Notes,
-        keptDeliveries,
+        deliveryParts,
         t2FinalBudget
       );
     }
@@ -29666,7 +29840,8 @@ function validateContextRefreshDraft(draft) {
     const specs = normalizeManifestStringList(rawF?.spec_files);
     const cmds = normalizeManifestStringList(rawF?.test_commands);
     const repoIds = normalizeManifestStringList(rawF?.repo_ids);
-    if (!key && !kws.length && !specs.length && !cmds.length && !repoIds.length) continue;
+    const pathPrefixes = normalizeManifestStringList(rawF?.path_prefixes);
+    if (!key && !kws.length && !specs.length && !cmds.length && !repoIds.length && !pathPrefixes.length) continue;
     if (!key || !isSafeManifestString(key)) {
       return { ok: false, error: `特性标识格式非法或为空：${key || '(空)'}`, jumpStep: 3 };
     }
@@ -29736,12 +29911,39 @@ function validateContextRefreshDraft(draft) {
       }
       seenFeatureRepoIds.add(ridLow);
     }
+    if (pathPrefixes.length > 16) {
+      return {
+        ok: false,
+        error: `特性 ${key} 路径前缀不能超过 16 项`,
+        jumpStep: 3,
+      };
+    }
+    const seenFeaturePrefixes = new Set();
+    for (const pref of pathPrefixes) {
+      if (!isSafeManifestRelPathOrDir(pref)) {
+        return {
+          ok: false,
+          error: `特性 ${key} 路径前缀格式非法或越界：${pref}`,
+          jumpStep: 3,
+        };
+      }
+      const prefLk = normalizeLockKey(pref);
+      if (seenFeaturePrefixes.has(prefLk)) {
+        return {
+          ok: false,
+          error: `特性 ${key} 路径前缀存在重复项：${pref}`,
+          jumpStep: 3,
+        };
+      }
+      seenFeaturePrefixes.add(prefLk);
+    }
     features.push({
       feature_key: key,
       match_keywords: kws,
       spec_files: specs,
       test_commands: cmds,
       ...(repoIds.length ? { repo_ids: repoIds } : {}),
+      ...(pathPrefixes.length ? { path_prefixes: pathPrefixes } : {}),
       weight: fw,
       locked: Boolean(rawF?.locked),
     });
@@ -30051,10 +30253,11 @@ function renderContextRefreshWizard() {
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">扫描引擎与盘面诊断</div>
-          <div class="flex items-center gap-1.5 text-[11px]">
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
             ${isMultiPds ? `<span class="px-2 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 font-mono">多子仓: ${esc(String(enabledMultiRepos.length))} 仓</span>` : ''}
             <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-white font-mono">来源: ${esc(p.scan_source || '--')}</span>
             <span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 font-mono">实际模式: ${esc(p.effective_mode || 'RULE')}</span>
+            ${p.current_manifest?.last_auto_calibrated_at ? `<span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 font-mono">自动校准: ${esc(p.current_manifest.last_auto_calibrated_at)}</span>` : ''}
           </div>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -30109,6 +30312,7 @@ function renderContextRefreshWizard() {
         const groupsHtml = Array.from(grouped.entries()).map(([repoKey, paths]) => `<div class="p-2 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1"><div class="text-[11px] font-semibold text-cyan-900 font-mono">${esc(repoKey)} (${paths.length})</div><div class="flex flex-wrap gap-1.5">${paths.map(h => `<span class="px-2 py-0.5 rounded border border-slate-200 bg-white font-mono text-[10px]">${esc(h)}</span>`).join('')}</div></div>`).join('');
         return `<div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2"><div class="font-bold text-slate-800">中间数据目录 ($DATA) 按子仓近期活跃热点</div><div class="space-y-1.5">${groupsHtml}</div></div>`;
       })() : ''}
+      ${Array.isArray(p.current_manifest?.drift_hints) && p.current_manifest.drift_hints.length ? `<div id="crw-step1-drift-hints" class="p-3 rounded-xl border border-amber-200 bg-amber-50/80 text-amber-900 space-y-1"><div class="font-semibold text-[11px]">⚠ 结构偏移诊断提示 (${p.current_manifest.drift_hints.length}) · 提交人工整理后自动清除</div>${p.current_manifest.drift_hints.map(h => `<div class="text-[11px]">• ${esc(h)}</div>`).join('')}</div>` : ''}
       ${warnings.length ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 space-y-1">${warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
     `;
   } else if (wiz.step === 2) {
@@ -30239,7 +30443,20 @@ function renderContextRefreshWizard() {
     `;
   } else if (wiz.step === 3) {
     const featSugByKey = new Map(
-      (p.feature_suggestions || []).map(fs => [fs.entry?.feature_key, fs])
+      (p.feature_suggestions || [])
+        .filter(fs => !fs?.is_new_proposal && fs?.entry?.feature_key)
+        .map(fs => [fs.entry.feature_key, fs])
+    );
+    const existingLowerKeys = new Set(
+      (draft.features || [])
+        .map(f => String(f?.feature_key || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const newFeatureProposals = (p.feature_suggestions || []).filter(
+      fs =>
+        fs?.is_new_proposal &&
+        fs?.entry?.feature_key &&
+        !existingLowerKeys.has(String(fs.entry.feature_key).trim().toLowerCase())
     );
     const pendingFeatSugCount = draft.features.reduce((cnt, feat) => {
       const pending = getPendingFeatureSuggestions(feat, featSugByKey.get(feat?.feature_key));
@@ -30251,6 +30468,32 @@ function renderContextRefreshWizard() {
       d => getRecommendedUnassignedChoice(d, featureKeys) !== 'IGNORE'
     );
     bodyHtml += `
+      ${newFeatureProposals.length ? `
+        <div id="crw-new-feature-proposals" class="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-2">
+          <div class="font-bold text-emerald-950">✨ 建议新建 T1 特性候选 (${newFeatureProposals.length})</div>
+          <div class="space-y-1.5">
+            ${newFeatureProposals.map(fs => {
+              const e = fs.entry || {};
+              const k = String(e.feature_key || '').trim();
+              const prefixes = Array.isArray(e.path_prefixes) ? e.path_prefixes : [];
+              return `
+                <div class="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border border-emerald-200 bg-white">
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-mono font-semibold text-[11px] text-emerald-900">${esc(k)}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px]">权重 ${esc(e.weight ?? 80)}</span>
+                      ${fs.trend ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px]">${esc(fs.trend)}</span>` : ''}
+                    </div>
+                    ${Array.isArray(e.match_keywords) && e.match_keywords.length ? `<div class="text-[10px] text-slate-600 font-mono">关键词: ${esc(e.match_keywords.join(', '))}</div>` : ''}
+                    ${prefixes.length ? `<div class="text-[10px] text-indigo-700 font-mono">路径前缀: ${esc(prefixes.join(', '))}</div>` : ''}
+                    ${Array.isArray(e.spec_files) && e.spec_files.length ? `<div class="text-[10px] text-slate-600 font-mono">文档: ${esc(e.spec_files.join(', '))}</div>` : ''}
+                  </div>
+                  <button type="button" data-crw-action="adopt-new-feature" data-crw-new-feat-key="${esc(k)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-semibold shrink-0">+ 采纳新建特性</button>
+                </div>`;
+            }).join('')}
+          </div>
+        </div>
+      ` : ''}
       <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-bold text-slate-800">1. T1 特性上下文映射与加权排序 (${draft.features.length}/64)</div>
@@ -30265,7 +30508,9 @@ function renderContextRefreshWizard() {
               const sug = featSugByKey.get(feat.feature_key);
               const pending = getPendingFeatureSuggestions(feat, sug);
               const staleSpecs = pending.staleSpecs;
+              const dupTierSpecs = pending.dupTierSpecs;
               const newSpecs = pending.newSpecs;
+              const noisyKws = pending.noisyKws;
               const newKws = pending.newKws;
               const weightVal =
                 feat._weightText !== undefined ? feat._weightText : String(feat.weight ?? 80);
@@ -30296,9 +30541,15 @@ function renderContextRefreshWizard() {
                       <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="spec_files" value="${esc((feat.spec_files || []).join(', '))}" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
                     </div>
                   </div>
-                  <div>
-                    <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔）</label>
-                    <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((feat.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label class="block text-[10px] text-slate-500 mb-0.5">关联子仓 repo_id（多仓可选，逗号分隔）</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="repo_ids" value="${esc((feat.repo_ids || []).join(', '))}" placeholder="api, web（留空匹配全部子仓）" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                    </div>
+                    <div>
+                      <label class="block text-[10px] text-slate-500 mb-0.5">代码/文档路径前缀（逗号分隔，可选）</label>
+                      <input type="text" data-crw-feat-idx="${idx}" data-crw-feat-field="path_prefixes" value="${esc((feat.path_prefixes || []).join(', '))}" placeholder="crates/xxx/src, frontend/src" class="w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono text-[11px]" />
+                    </div>
                   </div>
                   <div>
                     <label class="block text-[10px] text-slate-500 mb-0.5">守卫测试命令（每行一条）</label>
@@ -30306,12 +30557,14 @@ function renderContextRefreshWizard() {
                   </div>
                   ${pending.hasPending ? `
                     <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
-                      <div class="space-x-2">
+                      <div class="flex flex-wrap gap-2">
                         ${staleSpecs.length ? `<span class="text-rose-700">失效路径: ${staleSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
+                        ${dupTierSpecs.length ? `<span class="text-amber-700">与 T0/T2 重复: ${dupTierSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
+                        ${noisyKws.length ? `<span class="text-amber-700">泛化噪音词: ${noisyKws.map(s => esc(s)).join(', ')}</span>` : ''}
                         ${newSpecs.length ? `<span class="text-emerald-700">推荐文档: ${newSpecs.map(s => esc(s)).join(', ')}</span>` : ''}
                         ${newKws.length ? `<span class="text-indigo-700">推荐关键词: ${newKws.map(s => esc(s)).join(', ')}</span>` : ''}
                       </div>
-                      <button type="button" data-crw-action="apply-feature-suggestions" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700">一键应用采纳/清理死链</button>
+                      <button type="button" data-crw-action="apply-feature-suggestions" data-crw-idx="${idx}" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 shrink-0">一键应用采纳/清理</button>
                     </div>
                   ` : ''}
                 </div>`;
@@ -30343,6 +30596,7 @@ function renderContextRefreshWizard() {
                         ${renderWizardRepoOwnerBadge(doc.path, '归属子仓')}
                         ${recBadge}
                       </div>
+                      ${doc.title_excerpt ? `<div class="text-[10px] text-slate-600 mt-0.5 truncate">${esc(clipUnicodeChars(doc.title_excerpt, 120))}</div>` : ''}
                       <div class="text-[10px] text-slate-500">${esc(doc.reason || '盘面新发现文档')}</div>
                     </div>
                     <select data-crw-unassigned-doc="${esc(doc.path)}" class="px-2 py-1 border border-slate-300 rounded bg-white text-[11px]">
@@ -30864,6 +31118,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       spec_files: [],
       test_commands: [],
       repo_ids: [],
+      path_prefixes: [],
       weight: 80,
       _weightText: '80',
       _lastKey: '',
@@ -30871,6 +31126,39 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     });
     draft.dirty = true;
     renderContextRefreshWizard();
+  } else if (act === 'adopt-new-feature') {
+    const reqKey = String(btn.getAttribute('data-crw-new-feat-key') || '').trim();
+    if (draft.features.length >= MAX_MANIFEST_FEATURE_ENTRIES) {
+      toast(`特性映射最多配置 ${MAX_MANIFEST_FEATURE_ENTRIES} 项`, true);
+      return;
+    }
+    const proposal = (wiz.preview?.feature_suggestions || []).find(
+      fs => fs?.is_new_proposal && String(fs?.entry?.feature_key || '').trim().toLowerCase() === reqKey.toLowerCase()
+    );
+    const entry = proposal?.entry;
+    if (entry && entry.feature_key) {
+      const exists = draft.features.some(
+        f => String(f?.feature_key || '').trim().toLowerCase() === String(entry.feature_key).trim().toLowerCase()
+      );
+      if (!exists) {
+        const w = Number.isInteger(Number(entry.weight)) ? Number(entry.weight) : 80;
+        draft.features.push({
+          feature_key: String(entry.feature_key).trim(),
+          match_keywords: [...(entry.match_keywords || [])],
+          spec_files: [...(entry.spec_files || [])],
+          test_commands: [...(entry.test_commands || [])],
+          repo_ids: [...(entry.repo_ids || [])],
+          path_prefixes: [...(entry.path_prefixes || [])],
+          weight: w,
+          _weightText: String(w),
+          _lastKey: String(entry.feature_key).trim(),
+          locked: false,
+        });
+        draft.dirty = true;
+        toast(`已采纳新建特性：${String(entry.feature_key).trim()}`);
+        renderContextRefreshWizard();
+      }
+    }
   } else if (act === 'remove-feature') {
     const idx = Number(btn.getAttribute('data-crw-idx'));
     if (Number.isInteger(idx) && idx >= 0) {
@@ -30895,7 +31183,7 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     const idx = Number(btn.getAttribute('data-crw-idx'));
     const feat = draft.features[idx];
     const sug = (wiz.preview?.feature_suggestions || []).find(
-      s => s.entry?.feature_key === feat?.feature_key
+      s => !s?.is_new_proposal && s.entry?.feature_key === feat?.feature_key
     );
     if (feat && sug && applyFeatureSuggestionsForEntry(feat, sug).changed) {
       draft.dirty = true;
@@ -30903,10 +31191,14 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
     }
   } else if (act === 'apply-all-feature-suggestions') {
     const featSugByKey = new Map(
-      (wiz.preview?.feature_suggestions || []).map(s => [s.entry?.feature_key, s])
+      (wiz.preview?.feature_suggestions || [])
+        .filter(s => !s?.is_new_proposal && s?.entry?.feature_key)
+        .map(s => [s.entry.feature_key, s])
     );
     let appliedFeatures = 0;
     let totalStaleRemoved = 0;
+    let totalDupRemoved = 0;
+    let totalNoisyRemoved = 0;
     let totalSpecsAdded = 0;
     let totalKwsAdded = 0;
     for (const feat of draft.features || []) {
@@ -30915,6 +31207,8 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       if (res.changed) {
         appliedFeatures++;
         totalStaleRemoved += res.staleRemoved;
+        totalDupRemoved += res.dupSpecsRemoved;
+        totalNoisyRemoved += res.noisyRemoved;
         totalSpecsAdded += res.specsAdded;
         totalKwsAdded += res.kwsAdded;
       }
@@ -30925,6 +31219,8 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('click
       if (totalKwsAdded > 0) details.push(`+${totalKwsAdded} 关键词`);
       if (totalSpecsAdded > 0) details.push(`+${totalSpecsAdded} 文档`);
       if (totalStaleRemoved > 0) details.push(`清理 ${totalStaleRemoved} 死链`);
+      if (totalNoisyRemoved > 0) details.push(`清理 ${totalNoisyRemoved} 泛化词`);
+      if (totalDupRemoved > 0) details.push(`去重 ${totalDupRemoved} 跨层文档`);
       toast(
         `已一键应用 ${appliedFeatures} 项特性建议${details.length ? `（${details.join('，')}）` : ''}`
       );
@@ -31128,6 +31424,8 @@ document.getElementById('context-refresh-wizard-modal')?.addEventListener('input
       feat.test_commands = splitManifestLines(t.value);
     } else if (fField === 'repo_ids') {
       feat.repo_ids = splitCsv(t.value);
+    } else if (fField === 'path_prefixes') {
+      feat.path_prefixes = splitCsv(t.value);
     }
   }
 });

@@ -948,6 +948,8 @@ pub struct FeatureContextEntry {
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_prefixes: Vec<String>,
 }
 
 impl Default for FeatureContextEntry {
@@ -960,8 +962,91 @@ impl Default for FeatureContextEntry {
             weight: default_feature_weight(),
             locked: false,
             repo_ids: Vec::new(),
+            path_prefixes: Vec::new(),
         }
     }
+}
+
+/// Normalizes a workspace/data relative path or prefix for boundary-safe prefix matching.
+fn normalize_rel_prefix_token(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_matches('/').to_ascii_lowercase()
+}
+
+/// Checks whether a candidate path matches a configured directory/file `prefix` on a slash boundary.
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let p = normalize_rel_prefix_token(path);
+    let pref = normalize_rel_prefix_token(prefix);
+    if p.is_empty() || pref.is_empty() {
+        return false;
+    }
+    p == pref || (p.starts_with(&pref) && p.as_bytes().get(pref.len()) == Some(&b'/'))
+}
+
+/// Matches a feature keyword against a lowercased haystack.
+/// Pure ASCII keywords starting or ending with ASCII alphanumeric enforce ASCII alphanumeric boundaries
+/// so short tokens like `"ui"` never false-match `"build"`, `"guide"`, or `"required"`.
+pub fn keyword_matches_text(haystack_lower: &str, keyword: &str) -> bool {
+    let k = keyword.trim().to_lowercase();
+    if k.is_empty() {
+        return false;
+    }
+    let bytes = k.as_bytes();
+    if k.is_ascii()
+        && !bytes.is_empty()
+        && (bytes[0].is_ascii_alphanumeric() || bytes[bytes.len() - 1].is_ascii_alphanumeric())
+    {
+        let need_left = bytes[0].is_ascii_alphanumeric();
+        let need_right = bytes[bytes.len() - 1].is_ascii_alphanumeric();
+        let hbytes = haystack_lower.as_bytes();
+        return haystack_lower.match_indices(&k).any(|(start, _)| {
+            let left_ok = !need_left || start == 0 || !hbytes[start - 1].is_ascii_alphanumeric();
+            let end = start + k.len();
+            let right_ok =
+                !need_right || end == hbytes.len() || !hbytes[end].is_ascii_alphanumeric();
+            left_ok && right_ok
+        });
+    }
+    haystack_lower.contains(&k)
+}
+
+/// Identifies overly broad single-token feature keywords that cause cross-domain false triggers.
+pub fn is_noisy_generic_feature_keyword(kw: &str) -> bool {
+    matches!(
+        kw.trim().to_ascii_lowercase().as_str(),
+        "workspace"
+            | "工作区"
+            | "code"
+            | "代码"
+            | "scope"
+            | "范围"
+            | "list"
+            | "列表"
+            | "model"
+            | "模型"
+            | "test"
+            | "测试"
+            | "bug"
+            | "fix"
+            | "修复"
+            | "优化"
+            | "update"
+            | "更新"
+            | "file"
+            | "文件"
+            | "error"
+            | "错误"
+            | "task"
+            | "任务"
+            | "item"
+            | "check"
+            | "检查"
+            | "data"
+            | "数据"
+    )
 }
 
 /// Stratified T0–T3 workspace context manifest & re-anchor cadence configuration.
@@ -991,6 +1076,10 @@ pub struct WorkspaceContextManifest {
     pub last_refreshed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_calibrated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_hints: Vec<String>,
 }
 
 impl Default for WorkspaceContextManifest {
@@ -1008,6 +1097,8 @@ impl Default for WorkspaceContextManifest {
             locked_paths: Vec::new(),
             last_refreshed_at: None,
             last_refresh_mode: None,
+            last_auto_calibrated_at: None,
+            drift_hints: Vec::new(),
         }
     }
 }
@@ -2253,5 +2344,36 @@ mod tests {
             }
             other => panic!("expected AppendTurn, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn context_keyword_boundary_and_prefix_matching_work() {
+        assert!(!keyword_matches_text(
+            "build guide required suite quiesce",
+            "ui"
+        ));
+        assert!(keyword_matches_text("fix web-ui modal", "ui"));
+        assert!(keyword_matches_text("前端ui优化", "ui"));
+        assert!(!keyword_matches_text("encode base64 payload", "code"));
+        assert!(keyword_matches_text("review code block formatting", "code"));
+        assert!(keyword_matches_text("update frontend/src/app.js", "app.js"));
+        assert!(!keyword_matches_text(
+            "update frontend/src/app.json",
+            "app.js"
+        ));
+
+        assert!(is_noisy_generic_feature_keyword("Workspace"));
+        assert!(is_noisy_generic_feature_keyword("工作区"));
+        assert!(is_noisy_generic_feature_keyword("列表"));
+        assert!(!is_noisy_generic_feature_keyword("console-ui"));
+        assert!(!is_noisy_generic_feature_keyword("反向隧道"));
+
+        assert!(path_matches_prefix("frontend/src/app.js", "frontend/src"));
+        assert!(path_matches_prefix(
+            "./frontend\\src\\app.js",
+            "frontend/src/"
+        ));
+        assert!(path_matches_prefix("frontend/src", "frontend/src"));
+        assert!(!path_matches_prefix("frontend/src2/app.js", "frontend/src"));
     }
 }

@@ -2838,3 +2838,305 @@ test('Step 2 blocks redundant starter charter when T0 exists (allowing when empt
   assert.equal(applyPayloads.length, 1);
   assert.equal(applyPayloads[0].body.create_starter_charter, true);
 });
+
+test('Option A: [TaskFlow T1 Focus Switch] preamble, path_prefixes/auto-cal/drift_hints round-trip, Step 3 new proposals & elastic anchor', async () => {
+  const patchPayloads = [];
+  const applyPayloads = [];
+  const previewObj = {
+    workspace_id: 'WS-OPT-A',
+    metadata_version: 7,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    llm_available: false,
+    common_goal: 'Deliver Option A cleanly',
+    current_manifest: {
+      tier0_charter_files: ['artifacts/t0.md'],
+      tier2_index_files: ['README.md'],
+      feature_context_map: [
+        {
+          feature_key: 'existing-feat',
+          match_keywords: ['workspace', 'routing'],
+          spec_files: ['artifacts/t0.md', 'README.md', 'docs/existing.md'],
+          test_commands: ['cargo test -p taskflow-agent-mods --lib'],
+          path_prefixes: ['crates/taskflow-agent-mods/src'],
+          weight: 88,
+        },
+      ],
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      last_refreshed_at: '2026-12-15T13:00:00Z',
+      last_refresh_mode: 'RULE',
+      last_auto_calibrated_at: '2026-12-15T14:00:00Z',
+      drift_hints: ['连续 3 轮未命中任何 T1 特性，建议补充关键词或新建特性'],
+    },
+    proposed_manifest: {
+      tier0_charter_files: ['artifacts/t0.md'],
+      tier2_index_files: ['README.md'],
+      feature_context_map: [
+        {
+          feature_key: 'existing-feat',
+          match_keywords: ['workspace', 'routing'],
+          spec_files: ['artifacts/t0.md', 'README.md', 'docs/existing.md'],
+          test_commands: ['cargo test -p taskflow-agent-mods --lib'],
+          path_prefixes: ['crates/taskflow-agent-mods/src'],
+          weight: 88,
+        },
+      ],
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      last_refreshed_at: '2026-12-15T13:00:00Z',
+      last_refresh_mode: 'RULE',
+      last_auto_calibrated_at: '2026-12-15T14:00:00Z',
+      drift_hints: ['连续 3 轮未命中任何 T1 特性，建议补充关键词或新建特性'],
+    },
+    tier0_signals: [],
+    feature_suggestions: [
+      {
+        entry: {
+          feature_key: 'existing-feat',
+          weight: 88,
+          path_prefixes: ['crates/taskflow-agent-mods/src'],
+        },
+        stale_spec_files: [],
+        duplicate_tier_specs: ['artifacts/t0.md', 'README.md'],
+        noisy_keywords: ['workspace'],
+        suggested_spec_files: ['docs/tunnel.md'],
+        suggested_keywords: ['tunnel'],
+        is_new_proposal: false,
+      },
+      {
+        entry: {
+          feature_key: 'new-subsys',
+          match_keywords: ['subsys', 'sched'],
+          spec_files: ['docs/new_subsys.md'],
+          test_commands: [],
+          path_prefixes: ['crates/new/src'],
+          weight: 78,
+        },
+        trend: '✨ 建议新建特性',
+        missing_guard: true,
+        is_new_proposal: true,
+      },
+    ],
+    unassigned_docs: [
+      {
+        path: 'docs/orphan_guide.md',
+        exists: true,
+        size_bytes: 512,
+        suggested_tier: 'T1',
+        suggested_feature_key: 'existing-feat',
+        title_excerpt: 'Orphan Subsystem Architecture Guide',
+        reason: '未绑定到任何分层',
+      },
+    ],
+    tier2_signals: [],
+    tier3_signals: [],
+    recent_deliveries: [
+      {
+        key: 'k-old',
+        task_id: 'TSK-OLD',
+        summary: 'Earlier delivery summary that should fit only if whole entry fits',
+        open_items: [],
+      },
+      {
+        key: 'k-new',
+        task_id: 'TSK-NEW',
+        summary: 'Delivered tunnel retry & context calibration',
+        open_items: ['[P2] minor cosmetic note', 'INFO: optional followup', 'P1: blocking regression'],
+      },
+    ],
+    warnings: [],
+    scanned_at: '2026-12-15T14:05:00Z',
+  };
+
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    patchWorkspace: async (wsId, body) => {
+      patchPayloads.push({ wsId, body });
+      return { workspace_id: wsId, ...body };
+    },
+    previewWorkspaceContextRefresh: async () => previewObj,
+    applyWorkspaceContextRefresh: async (wsId, body) => {
+      applyPayloads.push({ wsId, body });
+      return {
+        workspace: { workspace_id: wsId, name: 'OptA', status: 'IDLE', metadata_version: 8, context_manifest: body.context_manifest },
+        metadata_version: 8,
+        agent_sync_status: 'SYNCED',
+        checkpoint_triggered: false,
+        reanchor_scheduled: true,
+        pruned_delivery_count: 0,
+        starter_charter_written: false,
+        warnings: [],
+        applied_at: '2026-12-15T14:10:00Z',
+      };
+    },
+  });
+
+  // 1) [TaskFlow T1 Focus Switch] preamble stripping & tag recognition
+  const microPrompt = '[TaskFlow T1 Focus Switch]\nSwitched active T1 focus -> existing-feat\n\n[Current Instruction]\nContinue Step 2';
+  const parsedMicro = app.splitAcpUserPrompt(microPrompt, '');
+  assert.equal(parsedMicro.userText, 'Continue Step 2');
+  assert.match(parsedMicro.systemContext, /\[TaskFlow T1 Focus Switch\]/);
+  const microTags = app.summarizeInjectedContextTags(parsedMicro.systemContext);
+  assert.deepEqual(Array.from(microTags), ['T1 特性切换']);
+
+  // 2) Canonical serialization omits empty optional Option A keys and keeps populated ones
+  const bareCanonical = app.buildCanonicalContextManifestPayload({
+    tier0_charter_files: ['artifacts/t0.md'],
+    tier2_index_files: ['README.md'],
+    feature_context_map: [{ feature_key: 'core', match_keywords: ['core'], spec_files: [], test_commands: [], weight: 80 }],
+    reanchor_turn_interval: 10,
+    reanchor_delta_bytes: 131072,
+  });
+  assert.equal('last_auto_calibrated_at' in bareCanonical, false);
+  assert.equal('drift_hints' in bareCanonical, false);
+  assert.equal('path_prefixes' in bareCanonical.feature_context_map[0], false);
+
+  // 3) Patch modal path_prefixes validation + preservation of auto-calibration metadata + read-only drawer rendering
+  const wsObj = {
+    workspace_id: 'WS-OPT-A',
+    name: 'OptA',
+    status: 'UNBOUND',
+    priority: 'P1',
+    common_goal: 'Deliver Option A cleanly',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 7,
+    context_manifest: previewObj.current_manifest,
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+
+  app.openPatchWorkspaceModal('WS-OPT-A');
+  const featuresListEl = domById.get('pm-ctx-features-list');
+  assert.ok(featuresListEl.innerHTML.includes('data-ctx-field="path_prefixes"'));
+  assert.ok(featuresListEl.innerHTML.includes('crates/taskflow-agent-mods/src'));
+  const okPatch = app.readContextManifestForm();
+  assert.equal(okPatch.ok, true);
+  assert.deepEqual(Array.from(okPatch.manifest.feature_context_map[0].path_prefixes), ['crates/taskflow-agent-mods/src']);
+  assert.equal(okPatch.manifest.last_auto_calibrated_at, '2026-12-15T14:00:00Z');
+  assert.deepEqual(Array.from(okPatch.manifest.drift_hints), ['连续 3 轮未命中任何 T1 特性，建议补充关键词或新建特性']);
+
+  featuresListEl._ctxRows[0]._fields.path_prefixes.value = '../escape';
+  const badPatch = app.readContextManifestForm();
+  assert.equal(badPatch.ok, false);
+  assert.ok(badPatch.error.includes('越界'));
+
+  app.state.openCtxWsId = 'WS-OPT-A';
+  app.state.ctxData = { workspace_id: 'WS-OPT-A', commit_sha: 'deadbeef', context_revision: 7, context_json: {}, outcomes: {}, files: [] };
+  app.state.ctxStates = [];
+  app.renderContextDrawer();
+  const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
+  const ovStart = drawerHtml.indexOf('id="ctx-drawer-tiered-overview"');
+  const ovEnd = drawerHtml.indexOf('保留策略与清理概况', ovStart);
+  const ovHtml = drawerHtml.slice(ovStart, ovEnd);
+  assert.ok(ovHtml.includes('自动校准：2026-12-15T14:00:00Z'));
+  assert.ok(ovHtml.includes('id="ctx-drawer-drift-hints"'));
+  assert.ok(ovHtml.includes('连续 3 轮未命中任何 T1 特性'));
+  assert.ok(ovHtml.includes('路径前缀'));
+  assert.ok(ovHtml.includes('crates/taskflow-agent-mods/src'));
+  assert.equal(ovHtml.includes('<button'), false);
+  assert.equal(ovHtml.includes('<input'), false);
+  assert.equal(/\bon[a-z]+\s*=/i.test(ovHtml), false);
+
+  // 4) Context Refresh Wizard: Step 1 auto-cal/drift hints, Step 3 new proposals + noisy/dup pruning + title_excerpt + path_prefixes validation
+  await app.openContextRefreshWizard('WS-OPT-A');
+  const step1Html = domById.get('crw-body').innerHTML;
+  assert.ok(step1Html.includes('自动校准: 2026-12-15T14:00:00Z'));
+  assert.ok(step1Html.includes('id="crw-step1-drift-hints"'));
+
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  const step3Before = domById.get('crw-body').innerHTML;
+  assert.ok(step3Before.includes('一键采纳全部特性建议 (1)'));
+  assert.ok(step3Before.includes('id="crw-new-feature-proposals"'));
+  assert.ok(step3Before.includes('data-crw-action="adopt-new-feature"'));
+  assert.ok(step3Before.includes('泛化噪音词'));
+  assert.ok(step3Before.includes('与 T0/T2 重复'));
+  assert.ok(step3Before.includes('Orphan Subsystem Architecture Guide'));
+  assert.ok(step3Before.includes('data-crw-feat-field="path_prefixes"'));
+  assert.equal(/\bon[a-z]+\s*=/i.test(step3Before), false);
+
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('adopt-new-feature', { 'data-crw-new-feat-key': 'new-subsys' }),
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 2);
+  assert.equal(app.state.ctxRefreshWizard.draft.features[1].feature_key, 'new-subsys');
+  assert.deepEqual(Array.from(app.state.ctxRefreshWizard.draft.features[1].path_prefixes), ['crates/new/src']);
+  assert.equal(domById.get('crw-body').innerHTML.includes('id="crw-new-feature-proposals"'), false);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
+  const existingAfter = app.state.ctxRefreshWizard.draft.features[0];
+  assert.deepEqual(Array.from(existingAfter.match_keywords), ['routing', 'tunnel']);
+  assert.deepEqual(Array.from(existingAfter.spec_files), ['docs/existing.md', 'docs/tunnel.md']);
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('清理 1 泛化词') && t.msg.includes('去重 2 跨层文档')));
+
+  // Invalid path_prefixes rejected with jumpStep: 3; valid draft omits stale drift_hints on manual apply
+  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['../bad'];
+  const badWiz = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
+  assert.equal(badWiz.ok, false);
+  assert.equal(badWiz.jumpStep, 3);
+  app.state.ctxRefreshWizard.draft.features[0].path_prefixes = ['crates/taskflow-agent-mods/src'];
+  const goodWiz = app.validateContextRefreshDraft(app.state.ctxRefreshWizard.draft);
+  assert.equal(goodWiz.ok, true);
+  assert.equal('drift_hints' in goodWiz.manifest, false);
+  assert.deepEqual(Array.from(goodWiz.manifest.feature_context_map[0].path_prefixes), ['crates/taskflow-agent-mods/src']);
+
+  // 5) Elastic simulator: omits empty T1 segments, deduplicates T0/T2 specs, filters P2/INFO open_items, packs whole T2 entries <= 1600
+  const emptyFeatSim = app.simulateContextAnchorPreview(
+    {
+      commonGoal: 'Generic service',
+      tier0Files: ['artifacts/t0.md'],
+      tier2Files: ['README.md'],
+      charterNotes: [],
+      pinnedT2Notes: [],
+      features: [],
+      tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+    },
+    { recent_deliveries: [] },
+    wsObj
+  );
+  assert.equal(emptyFeatSim.includes('Features:'), false);
+  assert.equal(emptyFeatSim.includes('Guard:'), false);
+  assert.equal(emptyFeatSim.includes('Accept:'), false);
+
+  const richSim = app.simulateContextAnchorPreview(
+    {
+      ...app.state.ctxRefreshWizard.draft,
+      features: [
+        {
+          feature_key: 'existing-feat',
+          spec_files: ['artifacts/t0.md', 'README.md', 'docs/existing.md'],
+          test_commands: ['cargo test -p taskflow-agent-mods --lib'],
+          weight: 90,
+        },
+      ],
+    },
+    previewObj,
+    wsObj
+  );
+  assert.ok(Array.from(richSim).length <= 1600);
+  const simT1 = richSim.split('\n').find(l => l.startsWith('[T1 Scope'));
+  assert.ok(simT1 && simT1.includes('existing-feat[w=90](docs/existing.md)'));
+  assert.equal(simT1.includes('artifacts/t0.md'), false);
+  assert.equal(simT1.includes('README.md'), false);
+  const simT2 = richSim.split('\n').find(l => l.startsWith('[T2 Memory'));
+  assert.ok(simT2 && simT2.includes('TSK-NEW: Delivered tunnel retry & context calibration (open=1)'));
+});

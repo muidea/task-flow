@@ -9127,10 +9127,38 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
             || !(trimmed.eq_ignore_ascii_case("RULE")
                 || trimmed.eq_ignore_ascii_case("LLM")
                 || trimmed.eq_ignore_ascii_case("MANUAL")
+                || trimmed.eq_ignore_ascii_case("AUTO")
                 || trimmed.eq_ignore_ascii_case("REANCHOR_ONLY"))
         {
             return Err(TaskFlowError::InvalidRequest(
-                "context_manifest.last_refresh_mode must be RULE, LLM, MANUAL, or REANCHOR_ONLY"
+                "context_manifest.last_refresh_mode must be RULE, LLM, MANUAL, AUTO, or REANCHOR_ONLY"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(ref at) = manifest.last_auto_calibrated_at {
+        let trimmed = at.trim();
+        if trimmed.is_empty()
+            || at.chars().count() > 64
+            || at.chars().any(|c| c.is_control())
+            || chrono::DateTime::parse_from_rfc3339(trimmed).is_err()
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_manifest.last_auto_calibrated_at must be valid RFC3339 timestamp".into(),
+            ));
+        }
+    }
+    if manifest.drift_hints.len() > 8 {
+        return Err(TaskFlowError::InvalidRequest(
+            "context_manifest.drift_hints exceeds 8 entries".into(),
+        ));
+    }
+    for hint in &manifest.drift_hints {
+        let trimmed = hint.trim();
+        if trimmed.is_empty() || hint.chars().count() > 160 || hint.chars().any(|c| c.is_control())
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_manifest.drift_hints entry must be non-empty, <= 160 chars, without control chars"
                     .into(),
             ));
         }
@@ -9193,6 +9221,30 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "context_manifest feature '{}' duplicate repo_id '{clean}'",
                     entry.feature_key.trim()
+                )));
+            }
+        }
+        if entry.path_prefixes.len() > MAX_FEATURE_ITEMS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest path_prefixes exceeds {MAX_FEATURE_ITEMS} entries"
+            )));
+        }
+        let mut seen_prefixes = HashSet::new();
+        for pref in &entry.path_prefixes {
+            validate_safe_rel_path_or_dir(
+                pref,
+                "context_manifest.feature_context_map.path_prefixes",
+            )?;
+            let norm = pref
+                .trim()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !seen_prefixes.insert(norm) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "context_manifest feature '{}' duplicate path_prefix '{}'",
+                    entry.feature_key.trim(),
+                    pref.trim()
                 )));
             }
         }

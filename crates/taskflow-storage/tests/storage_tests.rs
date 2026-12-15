@@ -13026,6 +13026,34 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
             last_refresh_mode: Some("ARBITRARY".into()),
             ..Default::default()
         },
+        WorkspaceContextManifest {
+            last_auto_calibrated_at: Some("bad-ts".into()),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            drift_hints: (0..9).map(|i| format!("hint {i}")).collect(),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            drift_hints: vec!["   ".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "bad-pref".into(),
+                path_prefixes: vec!["../outside".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "dup-pref".into(),
+                path_prefixes: vec!["frontend/src/".into(), "FRONTEND\\src".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
     ];
     for m in bad_manifests {
         let err = repo
@@ -13056,11 +13084,14 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
         tier3_archive_files: vec!["drafts/DRF-20261212-EC4D02/".into()],
         locked_paths: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
         last_refreshed_at: Some("2026-12-12T12:00:00Z".into()),
-        last_refresh_mode: Some("RULE".into()),
+        last_refresh_mode: Some("AUTO".into()),
+        last_auto_calibrated_at: Some("2026-12-12T12:30:00Z".into()),
+        drift_hints: vec!["检测到未纳管设计文档 artifacts/design_v2.8.md".into()],
         feature_context_map: vec![FeatureContextEntry {
             feature_key: "wizard".into(),
             weight: 95,
             locked: true,
+            path_prefixes: vec!["frontend/src".into()],
             ..Default::default()
         }],
         ..Default::default()

@@ -12676,6 +12676,7 @@ async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
                     weight: 80,
                     locked: false,
                     repo_ids: Vec::new(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -13428,6 +13429,7 @@ async fn e2e_v26_real_agent_recursive_data_docs_refresh_preview() {
                     weight: 80,
                     locked: false,
                     repo_ids: Vec::new(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),

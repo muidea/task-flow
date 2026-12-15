@@ -1272,21 +1272,15 @@ fn build_t0_compiled_anchor(
         slugs.join(",")
     );
 
-    let mut check_items: Vec<String> = Vec::new();
-    for (idx, item) in charter_rules
+    let check_items: Vec<String> = charter_rules
         .iter()
         .chain(preflight_checklist.iter())
+        .map(|item| truncate_chars_clean(item, 48))
+        .filter(|item| !item.is_empty())
         .take(4)
         .enumerate()
-    {
-        let short = truncate_chars_clean(item, 22);
-        check_items.push(format!("{}) {}", idx + 1, short));
-    }
-    let self_check = if check_items.is_empty() {
-        String::new()
-    } else {
-        format!(" SelfCheck: {}", check_items.join(" "))
-    };
+        .map(|(idx, short)| format!("{}) {short}", idx + 1))
+        .collect();
 
     let stop_rule = format!(
         " | StopRule: block={}; {}; {}; maxFix={}",
@@ -1304,32 +1298,43 @@ fn build_t0_compiled_anchor(
         review_policy.max_fix_rounds
     );
 
-    let auto_guards: Vec<String> = guard_rules
+    let auto_guards: Vec<&EffectiveGuardRule> = guard_rules.iter().filter(|r| r.auto_run).collect();
+    let req_cnt = auto_guards
         .iter()
-        .filter(|r| r.auto_run)
-        .map(|r| format!("{}({})", r.rule_id, r.enforcement.as_str()))
-        .collect();
+        .filter(|r| matches!(r.enforcement, GuardEnforcementMode::Required))
+        .count();
+    let adv_cnt = auto_guards.len().saturating_sub(req_cnt);
     let guard_part = if auto_guards.is_empty() {
         String::new()
+    } else if adv_cnt > 0 {
+        format!(
+            " | AutoGuards: {}({req_cnt}R/{adv_cnt}A)",
+            auto_guards.len()
+        )
     } else {
-        format!(" | AutoGuards: {}", auto_guards.join(", "))
+        format!(" | AutoGuards: {}({req_cnt}R)", auto_guards.len())
     };
 
-    let full = format!("{header}{self_check}{stop_rule}{guard_part}");
-    if full.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
-        return full;
+    let tail = format!("{stop_rule}{guard_part}");
+    if !check_items.is_empty() {
+        for k in (1..=check_items.len()).rev() {
+            let suffix = if k < check_items.len() {
+                format!(" (+{})", check_items.len() - k)
+            } else {
+                String::new()
+            };
+            let candidate = format!(
+                "{header} SelfCheck: {}{suffix}{tail}",
+                check_items[..k].join(" ")
+            );
+            if candidate.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+                return candidate;
+            }
+        }
     }
 
-    // Preserve StopRule + AutoGuards tail while tightening SelfCheck cleanly before falling back.
-    let essential = format!("{header}{stop_rule}{guard_part}");
-    let essential_len = essential.chars().count();
-    if essential_len + 18 <= GOVERNANCE_T0_ANCHOR_MAX_CHARS && !check_items.is_empty() {
-        let remain =
-            GOVERNANCE_T0_ANCHOR_MAX_CHARS - essential_len - " SelfCheck: ".chars().count();
-        let trimmed_check = truncate_chars_clean(&check_items.join(" "), remain);
-        return format!("{header} SelfCheck: {trimmed_check}{stop_rule}{guard_part}");
-    }
-    if essential_len <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+    let essential = format!("{header}{tail}");
+    if essential.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
         return essential;
     }
 
@@ -1908,7 +1913,7 @@ mod tests {
             vec!["node".to_string(), "go".to_string()]
         );
 
-        // When essential exceeds 262 chars, StopRule and AutoGuards must still be preserved over SelfCheck.
+        // Compact AutoGuards count summary frees budget for whole-item SelfCheck without duplication.
         let guards: Vec<EffectiveGuardRule> = (1..=8)
             .map(|i| EffectiveGuardRule {
                 rule_id: format!("guard-rule-long-{i}"),
@@ -1919,7 +1924,11 @@ mod tests {
                 cwd_scope: GuardCwdScope::DataRoot,
                 repo_selector: None,
                 command: "echo ok".to_string(),
-                enforcement: GuardEnforcementMode::Required,
+                enforcement: if i == 8 {
+                    GuardEnforcementMode::Advisory
+                } else {
+                    GuardEnforcementMode::Required
+                },
                 auto_run: true,
                 timeout_secs: 120,
                 platforms: vec![],
@@ -1960,14 +1969,60 @@ mod tests {
                     update_available: false,
                 },
             ],
-            &["Long charter rule number one for self check squeeze".to_string()],
+            &[
+                "First complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Second complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Third complete governance self-check invariant rule must hold across turns"
+                    .to_string(),
+                "Fourth complete governance self-check invariant rule should drop cleanly"
+                    .to_string(),
+            ],
             &[],
             &GovernanceReviewPolicy::default(),
             &guards,
         );
         assert!(anchor.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS);
         assert!(anchor.contains("StopRule:"));
-        assert!(anchor.contains("AutoGuards:"));
-        assert!(!anchor.contains("SelfCheck:"));
+        assert!(anchor.contains("AutoGuards: 8(7R/1A)"), "got: {anchor}");
+        assert!(anchor.contains("SelfCheck: 1)"), "got: {anchor}");
+        assert!(
+            !anchor.contains("3) ") && !anchor.contains("4) "),
+            "must drop overflow items cleanly: {anchor}"
+        );
+        assert!(
+            anchor.contains("(+2)"),
+            "expected whole-item omission suffix: {anchor}"
+        );
+
+        // When even a single full SelfCheck item cannot fit alongside many profile slugs, omit SelfCheck cleanly.
+        let long_slugs: Vec<EffectiveProfileSourceSummary> = (1..=4)
+            .map(|i| EffectiveProfileSourceSummary {
+                profile_id: format!("gov-extra-{i}"),
+                slug: format!("very-long-profile-slug-domain-area-{i}"),
+                name: format!("Extra {i}"),
+                category: GovernanceProfileCategory::Custom,
+                revision: 1,
+                latest_revision: 1,
+                version_mode: GovernanceVersionMode::FollowLatest,
+                update_available: false,
+            })
+            .collect();
+        let squeezed = build_t0_compiled_anchor(
+            5,
+            &long_slugs,
+            &[
+                "Long charter rule number one that cannot fit when header uses most space"
+                    .to_string(),
+            ],
+            &[],
+            &GovernanceReviewPolicy::default(),
+            &guards,
+        );
+        assert!(squeezed.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS);
+        assert!(squeezed.contains("StopRule:"), "got: {squeezed}");
+        assert!(squeezed.contains("AutoGuards: 8(7R/1A)"), "got: {squeezed}");
+        assert!(!squeezed.contains("SelfCheck:"), "got: {squeezed}");
     }
 }

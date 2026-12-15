@@ -6413,7 +6413,7 @@ async fn get_workspace_harvest_audit(
         .is_some_and(|p| p.review_policy.p2_as_info);
 
     let mut level = HarvestAuditLevel::Healthy;
-    let mut checks = Vec::with_capacity(7);
+    let mut checks = Vec::with_capacity(8);
     let mut any_live_probe_failed = false;
 
     // 1. outcome_integrity
@@ -7287,6 +7287,50 @@ async fn get_workspace_harvest_audit(
             });
         }
     }
+
+    let manifest_ref = ws.context_manifest.as_ref();
+    let manifest_uninitialized = manifest_ref.is_none_or(|m| {
+        m.tier0_charter_files.is_empty()
+            && m.charter_notes.is_empty()
+            && m.feature_context_map.is_empty()
+    });
+    let readiness_check = if manifest_uninitialized {
+        HarvestAuditCheckItem {
+            key: "context_manifest_readiness".into(),
+            title: "上下文分层与动态漂移".into(),
+            status: "INFO".into(),
+            summary: "上下文分级清单尚未初始化，可通过「管理 ▾ → 强制刷新上下文」一键初始化 T0–T3"
+                .into(),
+            details: Vec::new(),
+        }
+    } else if let Some(m) = manifest_ref
+        && !m.drift_hints.is_empty()
+    {
+        HarvestAuditCheckItem {
+            key: "context_manifest_readiness".into(),
+            title: "上下文分层与动态漂移".into(),
+            status: "INFO".into(),
+            summary: format!(
+                "检测到 {} 项上下文结构漂移，建议通过「管理 ▾ → 强制刷新上下文」审核采纳",
+                m.drift_hints.len()
+            ),
+            details: m.drift_hints.clone(),
+        }
+    } else {
+        let feat_cnt = manifest_ref.map_or(0, |m| m.feature_context_map.len());
+        let cal_note = manifest_ref
+            .and_then(|m| m.last_auto_calibrated_at.as_deref())
+            .map(|ts| format!(" · 最近自动校准：{ts}"))
+            .unwrap_or_default();
+        HarvestAuditCheckItem {
+            key: "context_manifest_readiness".into(),
+            title: "上下文分层与动态漂移".into(),
+            status: "OK".into(),
+            summary: format!("已配置 {feat_cnt} 项 T1 特性映射，无结构漂移{cal_note}"),
+            details: Vec::new(),
+        }
+    };
+    checks.push(readiness_check);
 
     let report = WorkspaceHarvestAuditReport {
         workspace_id: ws_id.clone(),

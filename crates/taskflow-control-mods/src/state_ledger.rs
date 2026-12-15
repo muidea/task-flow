@@ -1522,6 +1522,16 @@ impl SerialHandler for StateLedgerHandler {
                                     ..Default::default()
                                 },
                             );
+                            if item_done || item_session_idle {
+                                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &transport,
+                                    &ws_id,
+                                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
+                                )
+                                .await;
+                            }
                         }
                         if !triggered_followup
                             && let (Some(st), Some(ref trigger_item_id)) =

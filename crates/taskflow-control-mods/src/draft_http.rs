@@ -3795,6 +3795,24 @@ async fn complete_draft(
             updated = latest;
         }
     }
+    if let Some(target_ws) = updated
+        .dispatched_workspace_id
+        .as_deref()
+        .or(updated.matched_workspace_id.as_deref())
+    {
+        let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+            &s.repo_handle,
+            Some(&s.git_handle),
+            &s.transport,
+            target_ws,
+            crate::context_refresh::AutoCalibrateTrigger::DraftCompleted {
+                draft_id: updated.draft_id.clone(),
+                has_handover_files: updated.dispatched_mode.is_some()
+                    || !updated.attachments.is_empty(),
+            },
+        )
+        .await;
+    }
     Ok(Json(updated))
 }
 
