@@ -99,6 +99,8 @@ pub struct SessionSupervisorConfig {
     #[serde(default)]
     pub acp_http_proxy: Option<String>,
     #[serde(default)]
+    pub tool_path_dirs: Vec<String>,
+    #[serde(default)]
     pub agent_profiles: Vec<AgentProfileConfig>,
     #[serde(skip)]
     pub acp_prompt_timeout_override: Option<crate::acp_driver::AcpPromptTimeoutConfig>,
@@ -138,6 +140,7 @@ impl Default for SessionSupervisorConfig {
             auto_detect_acp_agents: default_true_flag(),
             session_idle_ttl_secs: default_session_idle_ttl_secs(),
             acp_http_proxy: None,
+            tool_path_dirs: Vec::new(),
             agent_profiles: Vec::new(),
             acp_prompt_timeout_override: None,
         }
@@ -922,10 +925,21 @@ impl Lifecycle for SessionSupervisorModule {
             .acquire()
             .map(|l| l.workspace_root().to_path_buf())
             .unwrap_or_else(|_| std::env::temp_dir());
+        for warning in
+            crate::toolchain_path::validate_configured_tool_path_dirs(&self.config.tool_path_dirs)
+        {
+            tracing::warn!(%warning, "invalid configured tool_path_dirs entry");
+        }
+        tracing::info!(
+            configured_tool_path_dirs = ?self.config.tool_path_dirs,
+            effective_path = ?crate::toolchain_path::effective_path_string(&self.config.tool_path_dirs),
+            "agent execution PATH resolved"
+        );
         let discovered = AgentProfileRegistry::discover(
             &self.config.agent_profiles,
             self.config.auto_detect_acp_agents,
             &probe_dir,
+            &self.config.tool_path_dirs,
         )
         .await;
         tracing::info!(
@@ -2782,6 +2796,7 @@ async fn handle_run_workspace_guards(
         filter_rule_ids: filter_ids,
         manual_run: true,
         cancel_rx: None,
+        tool_path_dirs: &config.tool_path_dirs,
     })
     .await;
 
@@ -3279,6 +3294,7 @@ async fn spawn_item_into_runtime(
     env.insert("TMPDIR".into(), tmp_str.clone());
     env.insert("TEMP".into(), tmp_str.clone());
     env.insert("TMP".into(), tmp_str);
+    crate::toolchain_path::inject_effective_path_if_unset(&mut env, &config.tool_path_dirs);
     let hook_env = env.clone();
 
     let pre_pty_ws_sha = if guard.workspace_dir.exists() {
@@ -3741,6 +3757,7 @@ async fn spawn_item_into_runtime(
                 filter_rule_ids: None,
                 manual_run: false,
                 cancel_rx: Some(guard_cancel_rx),
+                tool_path_dirs: &config.tool_path_dirs,
             })
             .await;
             guard_cancel_bridge.abort();
@@ -8742,6 +8759,7 @@ async fn ensure_persistent_acp_session(
     default_control_url: &str,
     orchestrator_api_url: Option<&str>,
     orchestrator_token: Option<&str>,
+    tool_path_dirs: &[String],
     expected_epoch: i64,
 ) -> TaskFlowResult<EnsuredAcpSession> {
     let current_data_fp = pds_topology_fingerprint(process_data_store);
@@ -8863,6 +8881,7 @@ async fn ensure_persistent_acp_session(
         env.remove("TASKFLOW_ORCHESTRATOR_TOKEN");
     }
     inject_acp_outbound_proxy_env(&mut env, explicit_proxy).await;
+    crate::toolchain_path::inject_effective_path_if_unset(&mut env, tool_path_dirs);
 
     let client = Arc::new(
         AcpProcessClient::spawn(
@@ -11018,6 +11037,7 @@ async fn launch_acp_turn(
                     &config.control_url,
                     orchestrator_api_url.as_deref(),
                     orchestrator_token.as_deref(),
+                    &config.tool_path_dirs,
                     epoch,
                 );
                 tokio::pin!(sess_fut);
@@ -12390,6 +12410,7 @@ async fn launch_acp_turn(
                         filter_rule_ids: None,
                         manual_run: false,
                         cancel_rx: Some(guard_cancel_rx),
+                        tool_path_dirs: &config.tool_path_dirs,
                     })
                     .await;
                     guard_cancel_bridge.abort();
@@ -15358,7 +15379,7 @@ while True:
             default_thought_level: None,
             enabled: true,
         };
-        let registry = AgentProfileRegistry::discover(&[cfg], false, ws_dir).await;
+        let registry = AgentProfileRegistry::discover(&[cfg], false, ws_dir, &[]).await;
         Arc::new(RwLock::new(registry))
     }
 

@@ -3,10 +3,6 @@ use crate::runtime_resources::SecretRedactor;
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::collections::HashSet;
-#[cfg(unix)]
-use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -34,6 +30,7 @@ pub struct GuardExecutionContext<'a> {
     pub filter_rule_ids: Option<&'a [String]>,
     pub manual_run: bool,
     pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    pub tool_path_dirs: &'a [String],
 }
 
 pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardRunEvidence> {
@@ -43,90 +40,6 @@ pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardR
         GOVERNANCE_MIN_TIMEOUT_SECS,
     )
     .await
-}
-
-#[cfg(unix)]
-fn parse_nvm_version_dir(name: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = name.trim();
-    let ver = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let mut parts = ver.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
-#[cfg(unix)]
-fn find_latest_nvm_node_bin(home_dir: &Path) -> Option<PathBuf> {
-    let node_root = home_dir.join(".nvm").join("versions").join("node");
-    let entries = std::fs::read_dir(&node_root).ok()?;
-    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        let Some(ver) = parse_nvm_version_dir(&name) else {
-            continue;
-        };
-        let bin_dir = path.join("bin");
-        if !bin_dir.is_dir() {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
-            best = Some((ver, bin_dir));
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-#[cfg(unix)]
-fn build_augmented_guard_path(
-    current_path: Option<&OsStr>,
-    home_dir: Option<&Path>,
-) -> Option<OsString> {
-    let home = home_dir.filter(|p| !p.as_os_str().is_empty())?;
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    if let Some(cur) = current_path {
-        for p in std::env::split_paths(cur) {
-            if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-                dirs.push(p);
-            }
-        }
-    }
-
-    let mut candidates = vec![
-        home.join(".cargo").join("bin"),
-        home.join(".local").join("bin"),
-        home.join("go").join("bin"),
-        home.join(".volta").join("bin"),
-        home.join(".fnm").join("current").join("bin"),
-    ];
-    if let Some(nvm_bin) = find_latest_nvm_node_bin(home) {
-        candidates.push(nvm_bin);
-    }
-
-    let mut added = 0usize;
-    for cand in candidates {
-        if cand.is_dir() && seen.insert(cand.clone()) {
-            dirs.push(cand);
-            added += 1;
-        }
-    }
-    if added == 0 {
-        return None;
-    }
-    std::env::join_paths(dirs).ok()
 }
 
 fn compile_rule_globset(rule: &EffectiveGuardRule) -> Result<Option<GlobSet>, String> {
@@ -660,17 +573,15 @@ pub(crate) async fn run_governance_guards_with_limits(
             let remaining = total_budget.saturating_sub(elapsed_turn);
             let effective_timeout = Duration::from_secs(rule_secs).min(remaining);
 
+            crate::toolchain_path::inject_effective_path_if_unset(&mut env, ctx.tool_path_dirs);
+            let effective_path_for_diag = env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var("PATH").ok());
+
             let run_started = Instant::now();
             let mut cmd = build_tokio_shell_command(&rule.command, &safe_cwd, &env);
-            #[cfg(unix)]
-            if !env.contains_key("PATH")
-                && let Some(aug_path) = build_augmented_guard_path(
-                    std::env::var_os("PATH").as_deref(),
-                    std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-                )
-            {
-                cmd.env("PATH", aug_path);
-            }
             for sensitive_key in [
                 "TASKFLOW_CLUSTER_TOKEN",
                 "TASKFLOW_MASTER_KEY",
@@ -806,6 +717,10 @@ pub(crate) async fn run_governance_guards_with_limits(
                     effective_timeout.as_secs().max(1)
                 )),
                 _ if cancelled => Some("[CANCELLED] guard execution cancelled".to_string()),
+                GuardRunStatus::Failed => crate::toolchain_path::format_missing_tool_diagnostic(
+                    exit_code,
+                    effective_path_for_diag.as_deref(),
+                ),
                 _ => None,
             };
             let tail = truncate_utf8_tail_and_redact_with_prefix(
@@ -918,6 +833,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
+            tool_path_dirs: &[],
         })
         .await;
 
@@ -1006,6 +922,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
+            tool_path_dirs: &[],
         })
         .await;
 
@@ -1059,6 +976,7 @@ mod tests {
                 filter_rule_ids: None,
                 manual_run: false,
                 cancel_rx: None,
+                tool_path_dirs: &[],
             },
             10,
             1,
@@ -1113,6 +1031,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: None,
+            tool_path_dirs: &[],
         })
         .await;
         assert_eq!(res_manual.len(), 1);
@@ -1131,6 +1050,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
+            tool_path_dirs: &[],
         })
         .await;
         assert_eq!(res_err.len(), 1);
@@ -1161,6 +1081,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: None,
+            tool_path_dirs: &[],
         })
         .await;
         assert_eq!(res_ro.len(), 1);
@@ -1194,6 +1115,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
+            tool_path_dirs: &[],
         })
         .await;
         match prev_cluster_tok {
@@ -1242,6 +1164,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: Some(rx),
+            tool_path_dirs: &[],
         })
         .await;
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -1250,62 +1173,128 @@ mod tests {
         assert!(res_cancel[0].output_tail_redacted.contains("CANCELLED"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn unix_guard_path_fallback_preserves_precedence_and_discovers_user_toolchains() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let sys_bin = tmp.path().join("sys-bin");
-        let cargo_bin = home.join(".cargo/bin");
-        let local_bin = home.join(".local/bin");
-        let go_bin = home.join("go/bin");
-        let nvm_v9 = home.join(".nvm/versions/node/v9.11.2/bin");
-        let nvm_v20 = home.join(".nvm/versions/node/v20.11.0/bin");
-        let nvm_v24 = home.join(".nvm/versions/node/v24.22.3/bin");
-        let nvm_invalid = home.join(".nvm/versions/node/system/bin");
-        let nvm_no_bin = home.join(".nvm/versions/node/v99.0.0");
+    #[tokio::test]
+    async fn missing_tool_emits_explicit_env_path_requirement_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
 
-        for d in [
-            &sys_bin,
-            &cargo_bin,
-            &local_bin,
-            &go_bin,
-            &nvm_v9,
-            &nvm_v20,
-            &nvm_v24,
-            &nvm_invalid,
-            &nvm_no_bin,
-        ] {
-            std::fs::create_dir_all(d).unwrap();
+        let policy = mk_policy(vec![mk_rule(
+            "missing-tool",
+            vec![],
+            GuardCwdScope::Workspace,
+            "__taskflow_nonexistent_tool_check__",
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
+        let res = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            tool_path_dirs: &[],
+        })
+        .await;
+
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, GuardRunStatus::Failed);
+        assert!(crate::toolchain_path::is_command_not_found_exit(
+            res[0].exit_code
+        ));
+        assert!(
+            res[0]
+                .output_tail_redacted
+                .contains("[ENV_PATH_REQUIREMENT]")
+        );
+        assert!(res[0].output_tail_redacted.contains("tool_path_dirs"));
+        assert!(res[0].output_tail_redacted.contains("Environment=PATH="));
+    }
+
+    #[tokio::test]
+    async fn explicit_tool_path_dirs_enables_guard_command_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let tool_bin = dir.path().join("tool-bin");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&tool_bin).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = tool_bin.join("my_explicit_guard_tool");
+            std::fs::write(&script, "#!/bin/sh\necho explicit_tool_ok\n").unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
         }
-        // Duplicate cargo_bin already present in current PATH should stay in original slot, not duplicated.
-        let initial = std::env::join_paths([&sys_bin, &cargo_bin]).unwrap();
-        let augmented = super::build_augmented_guard_path(Some(&initial), Some(&home))
-            .expect("missing user toolchains should be discovered and appended");
-        let parts: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        #[cfg(windows)]
+        {
+            let script = tool_bin.join("my_explicit_guard_tool.cmd");
+            std::fs::write(&script, "@echo off\r\necho explicit_tool_ok\r\n").unwrap();
+        }
 
-        assert_eq!(parts[0], sys_bin, "existing PATH entries must remain first");
-        assert_eq!(
-            parts[1], cargo_bin,
-            "already-present dir must not move or duplicate"
-        );
-        assert_eq!(
-            parts.iter().filter(|p| *p == &cargo_bin).count(),
-            1,
-            "duplicate PATH dir must not be appended twice"
-        );
-        assert!(parts.contains(&local_bin));
-        assert!(parts.contains(&go_bin));
-        assert!(parts.contains(&nvm_v24), "highest semver nvm bin must win");
-        assert!(!parts.contains(&nvm_v9));
-        assert!(!parts.contains(&nvm_v20));
-        assert!(!parts.contains(&nvm_invalid));
-        assert!(!parts.contains(&home.join(".volta/bin")));
-        assert!(!parts.contains(&home.join(".fnm/current/bin")));
+        let policy = mk_policy(vec![mk_rule(
+            "explicit-tool",
+            vec![],
+            GuardCwdScope::Workspace,
+            "my_explicit_guard_tool",
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
 
-        // Calling again with already-augmented PATH returns None (nothing new added).
-        assert!(super::build_augmented_guard_path(Some(&augmented), Some(&home)).is_none());
-        // Missing HOME returns None cleanly.
-        assert!(super::build_augmented_guard_path(Some(&initial), None).is_none());
+        // Without explicit tool_path_dirs, no hidden fallback occurs -> fails with diagnostic
+        let res_without = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            tool_path_dirs: &[],
+        })
+        .await;
+        assert_eq!(res_without.len(), 1);
+        assert_eq!(res_without[0].status, GuardRunStatus::Failed);
+        assert!(crate::toolchain_path::is_command_not_found_exit(
+            res_without[0].exit_code
+        ));
+
+        // With explicit tool_path_dirs -> command succeeds cleanly
+        let tool_dirs = vec![tool_bin.to_string_lossy().to_string()];
+        let res_with = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            tool_path_dirs: &tool_dirs,
+        })
+        .await;
+        assert_eq!(res_with.len(), 1);
+        assert_eq!(res_with[0].status, GuardRunStatus::Passed);
+        assert_eq!(res_with[0].exit_code, Some(0));
+        assert!(
+            res_with[0]
+                .output_tail_redacted
+                .contains("explicit_tool_ok")
+        );
     }
 }
