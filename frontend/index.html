@@ -954,13 +954,13 @@
               <button type="button" data-cw-git="BUILTIN_MANAGED" class="seg-pill active px-3 py-1 rounded-md font-semibold">内置 Git（默认·零配置）</button>
               <button type="button" data-cw-git="EXTERNAL" class="seg-pill px-3 py-1 rounded-md font-semibold text-slate-600">外部 Git 仓库</button>
             </div>
-            <span id="cw-git-hint" class="text-[11px] text-slate-500">由内置仓库托管上下文与代码（main）</span>
+            <span id="cw-git-hint" class="text-[11px] text-slate-500">由内置仓库托管上下文与代码（master）</span>
           </div>
           <div id="ws-ext-git-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
             <div class="sm:col-span-2">
               <input id="cw-ext-url" name="external_repo_url" placeholder="外部 Git 仓库 URL *，例如 https://git.example.com/team/repo.git" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
             </div>
-            <input id="cw-ext-branch" name="git_base_ref" value="main" placeholder="基准分支（默认 main）" class="px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            <input id="cw-ext-branch" name="git_base_ref" value="master" placeholder="基准分支（默认 master）" class="px-3 py-2 border border-slate-200 rounded-lg font-mono" />
             <div class="flex gap-1.5">
               <input id="cw-ext-cred" name="credential_ref" type="password" autocomplete="new-password" placeholder="Token 或 cred:..." class="flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg font-mono" />
               <select id="cw-ext-cred-pick" aria-label="从凭据库选用外部 Git 凭据" class="w-32 px-2 py-2 border border-slate-200 rounded-lg bg-white text-[11px]">
@@ -1017,7 +1017,7 @@
                       </div>
                       <div class="sm:col-span-4">
                         <label class="block font-medium text-slate-600 mb-1">Git 分支</label>
-                        <input id="cw-pds-base-ref" value="main" placeholder="例如 main / master" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                        <input id="cw-pds-base-ref" value="master" placeholder="例如 master / main" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                       </div>
                       <div class="sm:col-span-8">
                         <label class="block font-medium text-slate-600 mb-1">迁移推送策略</label>
@@ -1735,7 +1735,7 @@
               </div>
               <div>
                 <label class="block font-medium text-slate-600 mb-1">Git 分支</label>
-                <input id="pm-pds-base-ref" value="main" placeholder="例如 main / master" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                <input id="pm-pds-base-ref" value="master" placeholder="例如 master / main" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 <p id="pm-pds-legacy-branch-note" class="hidden text-[11px] text-amber-600 mt-1"></p>
                 <button id="pm-pds-normalize-branch-btn" type="button" class="hidden mt-1.5 px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold">一键归一至主线分支</button>
               </div>

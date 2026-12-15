@@ -321,7 +321,9 @@ impl SerialHandler for StateLedgerHandler {
                                         ));
                                     }
                                 };
-                                if let Err(err) = gl.ensure_repo(&ws.workspace_id).await {
+                                if let Err(err) =
+                                    gl.ensure_repo_with_branch(&ws.workspace_id, base_ref).await
+                                {
                                     let _ = lease.delete_workspace(&ws.workspace_id).await;
                                     return reply_result::<serde_json::Value>(Err(err));
                                 }

@@ -391,15 +391,41 @@ impl BuiltinGitService {
         Ok(self.repos_dir.join(format!("{clean}.git")))
     }
 
+    fn normalize_default_branch(branch: &str) -> String {
+        let trimmed = branch.trim().trim_start_matches("refs/heads/");
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.ends_with('/')
+            || trimmed.starts_with('-')
+            || trimmed.contains("..")
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            "master".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub async fn ensure_repo(&self, workspace_id: &str) -> TaskFlowResult<PathBuf> {
+        self.ensure_repo_with_branch(workspace_id, "master").await
+    }
+
+    pub async fn ensure_repo_with_branch(
+        &self,
+        workspace_id: &str,
+        default_branch: &str,
+    ) -> TaskFlowResult<PathBuf> {
         let clean = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::normalize_default_branch(default_branch);
         let ws_lock = self.workspace_lock(&clean).await;
         let _guard = ws_lock.write_owned().await;
         let repo = self.repo_path(&clean)?;
         let repo_ret = repo.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = _guard;
-            Self::init_bare_repo_on_disk(&repo)
+            Self::init_bare_repo_on_disk_with_branch(&repo, &clean_branch)
         })
         .await
         .map_err(|e| TaskFlowError::Internal(format!("ensure_repo task failed: {e}")))??;
@@ -446,6 +472,11 @@ impl BuiltinGitService {
     }
 
     fn init_bare_repo_on_disk(repo: &Path) -> TaskFlowResult<()> {
+        Self::init_bare_repo_on_disk_with_branch(repo, "master")
+    }
+
+    fn init_bare_repo_on_disk_with_branch(repo: &Path, default_branch: &str) -> TaskFlowResult<()> {
+        let clean_branch = Self::normalize_default_branch(default_branch);
         fs::create_dir_all(repo.join("objects"))
             .map_err(|e| TaskFlowError::Internal(format!("create objects dir: {e}")))?;
         fs::create_dir_all(repo.join("refs").join("heads"))
@@ -453,7 +484,8 @@ impl BuiltinGitService {
         fs::create_dir_all(repo.join("refs").join("tags"))
             .map_err(|e| TaskFlowError::Internal(format!("create refs/tags dir: {e}")))?;
         let head = repo.join("HEAD");
-        Self::write_file_atomic_if_missing(&head, b"ref: refs/heads/main\n")
+        let head_content = format!("ref: refs/heads/{clean_branch}\n");
+        Self::write_file_atomic_if_missing(&head, head_content.as_bytes())
             .map_err(|e| TaskFlowError::Internal(format!("write HEAD: {e}")))?;
         let config_path = repo.join("config");
         Self::write_file_atomic_if_missing(
@@ -2470,7 +2502,7 @@ impl BuiltinGitService {
                 Some(
                     head_ref
                         .filter(|r| r.starts_with("refs/heads/"))
-                        .unwrap_or_else(|| "refs/heads/main".to_string()),
+                        .unwrap_or_else(|| "refs/heads/master".to_string()),
                 ),
                 None,
             );
@@ -2480,6 +2512,9 @@ impl BuiltinGitService {
             && let Some(oid) = refs.get(target)
         {
             return (Some(target.clone()), Some(oid.clone()));
+        }
+        if let Some(oid) = refs.get("refs/heads/master") {
+            return (Some("refs/heads/master".to_string()), Some(oid.clone()));
         }
         if let Some(oid) = refs.get("refs/heads/main") {
             return (Some("refs/heads/main".to_string()), Some(oid.clone()));
@@ -5784,5 +5819,54 @@ mod tests {
             .unwrap();
         assert!(files.contains_key("a.txt"));
         assert!(!files.contains_key("submod"));
+    }
+
+    #[tokio::test]
+    async fn ensure_repo_defaults_head_to_master_and_preserves_existing_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let r_default = svc.ensure_repo("WS-DEF-MASTER").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(r_default.join("HEAD")).unwrap(),
+            "ref: refs/heads/master\n"
+        );
+
+        let r_custom = svc
+            .ensure_repo_with_branch("WS-CUSTOM-BR", "develop")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(r_custom.join("HEAD")).unwrap(),
+            "ref: refs/heads/develop\n"
+        );
+
+        let r_sanitized = svc
+            .ensure_repo_with_branch("WS-BAD-BR", " ../evil branch ")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(r_sanitized.join("HEAD")).unwrap(),
+            "ref: refs/heads/master\n"
+        );
+
+        let r_legacy = svc
+            .ensure_repo_with_branch("WS-LEGACY-MAIN", "main")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(r_legacy.join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        // Re-running ensure_repo must NOT overwrite an existing bare repo's HEAD.
+        svc.ensure_repo("WS-LEGACY-MAIN").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(r_legacy.join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
     }
 }

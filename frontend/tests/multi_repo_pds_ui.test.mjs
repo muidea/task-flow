@@ -351,9 +351,20 @@ function createMultiRepoHarness(apiOverrides = {}) {
     'migrations-tbody',
     'audit-stats-strip',
     'audit-pagination',
+    'cw-git-hint',
+    'cw-submit-btn',
   ]) {
     createEl('div', id);
   }
+  const newWsFormEl = createEl('form', 'new-workspace-form');
+  createEl('input', 'cw-name');
+  createEl('textarea', 'cw-goal');
+  createEl('input', 'cw-ext-url');
+  const cwExtBranchEl = createEl('input', 'cw-ext-branch');
+  cwExtBranchEl.value = 'master';
+  const cwAcpSessionKeyEl = createEl('input', 'cw-acp-session-key');
+  cwAcpSessionKeyEl.value = 'main';
+  void newWsFormEl;
   const confirmChkEl = createEl('input', 'confirm-modal-check');
   confirmChkEl.type = 'checkbox';
   const applyInheritedEl = createEl('input', 'pm-pds-cred-apply-inherited');
@@ -372,7 +383,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
     const multiErr = createEl('div', `${prefix}-pds-multi-err`);
     createEl('input', `${prefix}-pds-url`);
     const baseRef = createEl('input', `${prefix}-pds-base-ref`);
-    baseRef.value = 'main';
+    baseRef.value = 'master';
     const policy = createEl('select', `${prefix}-pds-policy`);
     policy.value = 'AUTO_COMMIT_PUSH';
     createEl('input', `${prefix}-pds-cred`);
@@ -538,7 +549,7 @@ function createMultiRepoHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
+      '\n;globalThis.__v26Hooks = { state, feState, api, pdsFormState, evalNodeCompat, normalizePdsMountPath, deriveRepoIdFromGitUrl, parseBulkRepoUrls, deriveMultiRepoRoles, validateMultiRepoDraftRows, createEmptyPdsRow, resetCreatePdsModalUI, setCwGitSource, setPdsLayoutMode, addPdsRepoRow, applyPdsBulkUrls, removePdsRepoRow, togglePdsRepoAdv, updatePdsRowField, resetPdsFormState, renderCreatePdsPreview, readProcessDataStoreForm, populateProcessDataStoreForm, openPatchWorkspaceModal, closeModal, renderDataSyncGuidanceBanner, renderWsDetailGitStatusSection, renderWorkspaceConsoleGitPill, renderWorkspaceConsoleGitPopover, feRenderStatusBanners, feRunSearch, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderHarvestAuditModal, loadWorkspaceGitStatus, buildCanonicalContextManifestPayload, populateContextManifestForm, readContextManifestForm, buildDraftFromContextRefreshPreview, validateContextRefreshDraft, resolveMultiRepoOwnerForPath, normalizeHarvestDisplayObjFe, splitAcpAssistantHarvest, openMigrateDialog, renderMigrations, openMigrationDetailModal, openStatesModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1964,4 +1975,63 @@ test('Scene 5 remediation: harvest audit per-repo checkbox & empty preservation,
   });
   assert.equal(dupCase.ok, false);
   assert.ok(dupCase.error.includes('重复'));
+});
+
+test('create workspace modal defaults Git main branch to master while preserving ACP session_key main', async () => {
+  assert.match(indexHtmlRaw, /id="cw-ext-branch"[^>]*value="master"/);
+  assert.match(indexHtmlRaw, /id="cw-pds-base-ref"[^>]*value="master"/);
+  assert.match(indexHtmlRaw, /id="pm-pds-base-ref"[^>]*value="master"/);
+  assert.match(indexHtmlRaw, /id="cw-git-hint"[^>]*>由内置仓库托管上下文与代码（master）</);
+  assert.match(indexHtmlRaw, /id="cw-acp-session-key"[^>]*value="main"/);
+
+  const createdPayloads = [];
+  const { hooks, domById } = createMultiRepoHarness({
+    createWorkspace: async payload => {
+      createdPayloads.push(JSON.parse(JSON.stringify(payload)));
+      return { workspace_id: `WS-NEW-${createdPayloads.length}`, name: payload.name, status: 'UNBOUND' };
+    },
+    getWorkspaces: async () => [],
+    getOverview: async () => ({ status_breakdown: {} }),
+    getNodes: async () => [],
+  });
+
+  hooks.setCwGitSource('BUILTIN_MANAGED');
+  assert.equal(domById.get('cw-git-hint').textContent, '由内置仓库托管上下文与代码（master）');
+  assert.equal(domById.get('cw-ext-branch').value, 'master');
+  assert.equal(domById.get('cw-pds-base-ref').value, 'master');
+  assert.equal(domById.get('cw-acp-session-key').value, 'main');
+  assert.equal(hooks.createEmptyPdsRow().base_ref, 'master');
+
+  domById.get('cw-ext-branch').value = 'develop';
+  domById.get('cw-pds-base-ref').value = 'release';
+  hooks.resetCreatePdsModalUI();
+  assert.equal(domById.get('cw-ext-branch').value, 'master');
+  assert.equal(domById.get('cw-pds-base-ref').value, 'master');
+
+  // BUILTIN_MANAGED submission defaults base_ref to master
+  domById.get('cw-name').value = 'ws-default-master';
+  domById.get('cw-goal').value = 'verify master branch default';
+  await domById.get('new-workspace-form').dispatchEvent({ type: 'submit' });
+  assert.equal(createdPayloads.length, 1);
+  assert.deepEqual(createdPayloads[0].git_source, { source: 'BUILTIN_MANAGED', base_ref: 'master' });
+
+  // EXTERNAL with blank branch defaults to master; explicit legacy main stays preserved
+  hooks.setCwGitSource('EXTERNAL');
+  domById.get('cw-name').value = 'ws-ext-empty';
+  domById.get('cw-goal').value = 'ext blank defaults master';
+  domById.get('cw-ext-url').value = 'https://git.example.com/team/ext.git';
+  domById.get('cw-ext-branch').value = '';
+  await domById.get('new-workspace-form').dispatchEvent({ type: 'submit' });
+  assert.equal(createdPayloads.length, 2);
+  assert.equal(createdPayloads[1].git_source.base_ref, 'master');
+
+  hooks.setCwGitSource('EXTERNAL');
+  domById.get('cw-name').value = 'ws-ext-explicit-main';
+  domById.get('cw-goal').value = 'ext explicit main preserved';
+  domById.get('cw-ext-url').value = 'https://git.example.com/team/ext.git';
+  domById.get('cw-ext-branch').value = 'main';
+  await domById.get('new-workspace-form').dispatchEvent({ type: 'submit' });
+  assert.equal(createdPayloads.length, 3);
+  assert.equal(createdPayloads[2].git_source.base_ref, 'main');
+  assert.equal(domById.get('cw-acp-session-key').value, 'main');
 });

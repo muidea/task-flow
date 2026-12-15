@@ -328,12 +328,16 @@ impl DataRepoConfig {
             })
     }
 
-    /// Effective Git branch when enabled (`configured_branch()` or `"main"`).
+    /// Effective Git branch when enabled (`configured_branch()` or `default_base_ref()`).
     pub fn effective_branch(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        Some(self.configured_branch().unwrap_or("main").to_string())
+        Some(
+            self.configured_branch()
+                .map(str::to_string)
+                .unwrap_or_else(default_base_ref),
+        )
     }
 
     /// Normalized relative mount directory (`mount_path` if non-empty, else `repo_id`).
@@ -392,7 +396,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessDataStoreConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -418,6 +422,25 @@ pub struct ProcessDataStoreConfig {
     pub required_disk_mb: u64,
     #[serde(default)]
     pub storage_tags: Vec<String>,
+}
+
+impl Default for ProcessDataStoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            layout_mode: DataStoreLayoutMode::default(),
+            layout_locked: false,
+            git_repo_url: String::new(),
+            base_ref: default_base_ref(),
+            work_branch: None,
+            credential_ref: None,
+            sync_policy: DataRepoSyncPolicy::default(),
+            clone_depth: None,
+            repos: Vec::new(),
+            required_disk_mb: 0,
+            storage_tags: Vec::new(),
+        }
+    }
 }
 
 impl ProcessDataStoreConfig {
@@ -448,12 +471,16 @@ impl ProcessDataStoreConfig {
             })
     }
 
-    /// Effective Git branch when enabled (`configured_branch()` or `"main"`).
+    /// Effective Git branch when enabled (`configured_branch()` or `default_base_ref()`).
     pub fn effective_branch(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        Some(self.configured_branch().unwrap_or("main").to_string())
+        Some(
+            self.configured_branch()
+                .map(str::to_string)
+                .unwrap_or_else(default_base_ref),
+        )
     }
 
     /// Unified read-only repository list across both `SingleRoot` and `MultiSubdir`.
@@ -708,7 +735,7 @@ impl Default for GitRepoSource {
 }
 
 fn default_base_ref() -> String {
-    "main".to_string()
+    "master".to_string()
 }
 
 /// Cross-platform execution driver mode (Linux systemd + Windows Session 0 Service compatible).
@@ -2107,4 +2134,51 @@ pub struct HostedWorkspaceReport {
     pub governance_policy_revision: Option<i64>,
     #[serde(default)]
     pub governance_policy_hash: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_branch_names_are_master_for_git_source_and_pds_configs() {
+        assert_eq!(
+            GitRepoSource::default(),
+            GitRepoSource::BuiltinManaged {
+                base_ref: "master".to_string(),
+            }
+        );
+        let pds = ProcessDataStoreConfig::default();
+        assert_eq!(pds.base_ref, "master");
+
+        let sub = DataRepoConfig::default();
+        assert_eq!(sub.base_ref, "master");
+
+        let de_builtin: GitRepoSource =
+            serde_json::from_str(r#"{"source":"BUILTIN_MANAGED"}"#).unwrap();
+        assert_eq!(
+            de_builtin,
+            GitRepoSource::BuiltinManaged {
+                base_ref: "master".to_string(),
+            }
+        );
+
+        let de_pds: ProcessDataStoreConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(de_pds.base_ref, "master");
+        assert_eq!(de_pds.effective_branch().as_deref(), Some("master"));
+
+        let de_sub: DataRepoConfig = serde_json::from_str(r#"{"repo_id":"api"}"#).unwrap();
+        assert_eq!(de_sub.base_ref, "master");
+        assert_eq!(de_sub.effective_branch().as_deref(), Some("master"));
+
+        // Explicit legacy "main" remains preserved verbatim.
+        let legacy: GitRepoSource =
+            serde_json::from_str(r#"{"source":"BUILTIN_MANAGED","base_ref":"main"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            }
+        );
+    }
 }

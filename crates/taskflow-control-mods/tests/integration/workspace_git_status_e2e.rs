@@ -1841,7 +1841,7 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .unwrap();
     assert_eq!(api_flipped.role, taskflow_proto::DataRepoRole::Dependency);
     assert_eq!(extra_flipped.role, taskflow_proto::DataRepoRole::Primary);
-    assert_eq!(extra_flipped.base_ref, "main");
+    assert_eq!(extra_flipped.base_ref, "master");
 
     let _ = agent_handle
         .shutdown_checked(ShutdownOptions::default())
