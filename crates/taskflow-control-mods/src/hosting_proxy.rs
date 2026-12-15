@@ -622,7 +622,7 @@ impl HostingProxyService {
     }
 }
 
-fn classify_agent_input_conflict(text: &str) -> TaskFlowError {
+pub(crate) fn classify_agent_input_conflict(text: &str) -> TaskFlowError {
     if let Ok(api_err) = serde_json::from_str::<taskflow_proto::ApiErrorBody>(text) {
         let code = api_err.code.trim();
         if code == "ERR_CONFLICT" {

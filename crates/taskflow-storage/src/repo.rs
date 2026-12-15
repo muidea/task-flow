@@ -20,12 +20,14 @@ use taskflow_proto::{
     PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
     PendingInteraction, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
     ReportWorkspaceStatusRequest, SealedDataRepoRef, SessionMode, TaskFlowError, TaskFlowResult,
-    TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnHarvestRecord,
-    UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace,
-    WorkspaceAction, WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery,
-    WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_repo_mount_path,
-    normalize_and_validate_work_dir, sanitize_git_url_for_display, sanitize_session_key,
-    validate_process_data_store_config, validate_repo_id, validate_seed_files_batch,
+    TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef,
+    TurnHarvestRecord, UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode,
+    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceContextManifest,
+    WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
+    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus,
+    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
+    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
+    validate_repo_id, validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -59,6 +61,34 @@ pub struct TaskItemRollbackSnapshot {
     pub status: TaskItemStatus,
     pub last_error: Option<String>,
     pub completed_at: Option<String>,
+}
+
+pub const MAX_QUEUED_TURNS_PER_WORKSPACE: usize = 50;
+
+#[derive(Debug, Clone)]
+pub struct EnqueueWorkspaceQueuedTurnInput {
+    pub session_key: String,
+    pub agent_profile: String,
+    pub permission_mode: AcpPermissionMode,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub thought_level: Option<String>,
+    pub target_node_id: Option<String>,
+    pub attachments: Vec<TurnAttachmentRef>,
+    pub idempotency_key: Option<String>,
+    pub urgent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedTurnItemPrevState {
+    pub status: TaskItemStatus,
+    pub driver_config: Option<serde_json::Value>,
+    pub exec_command: String,
+    pub last_error: Option<String>,
+    pub completed_at: Option<String>,
+    pub turn_harvest_json: Option<String>,
+    pub guard_runs_json: String,
+    pub ws_last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -246,6 +276,58 @@ struct UpdateJobRow {
     error_detail: Option<String>,
     started_at: String,
     finished_at: Option<String>,
+}
+
+#[derive(FromRow)]
+struct WorkspaceQueuedTurnRow {
+    queue_id: String,
+    workspace_id: String,
+    session_key: String,
+    agent_profile: String,
+    permission_mode: String,
+    prompt: String,
+    model: Option<String>,
+    thought_level: Option<String>,
+    target_node_id: Option<String>,
+    attachments_json: String,
+    idempotency_key: Option<String>,
+    urgent: i64,
+    sort_order: i64,
+    status: String,
+    last_error: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl WorkspaceQueuedTurnRow {
+    fn into_model(self) -> TaskFlowResult<WorkspaceQueuedTurn> {
+        let attachments: Vec<TurnAttachmentRef> = if self.attachments_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&self.attachments_json).map_err(|e| {
+                TaskFlowError::Internal(format!("corrupt queued_turn attachments_json: {e}"))
+            })?
+        };
+        Ok(WorkspaceQueuedTurn {
+            queue_id: self.queue_id,
+            workspace_id: self.workspace_id,
+            session_key: self.session_key,
+            agent_profile: self.agent_profile,
+            permission_mode: AcpPermissionMode::parse(&self.permission_mode).unwrap_or_default(),
+            prompt: self.prompt,
+            model: self.model,
+            thought_level: self.thought_level,
+            target_node_id: self.target_node_id,
+            attachments,
+            idempotency_key: self.idempotency_key,
+            urgent: self.urgent != 0,
+            sort_order: self.sort_order,
+            status: WorkspaceQueuedTurnStatus::parse(&self.status).unwrap_or_default(),
+            last_error: self.last_error,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
 }
 
 impl UpdateJobRow {
@@ -815,6 +897,14 @@ impl TaskFlowRepo {
             .run(&pool)
             .await
             .map_err(|e| TaskFlowError::Internal(format!("migration failed: {e}")))?;
+
+        // Recover any queued turns left in `DISPATCHING` across an unexpected Control restart.
+        let _ = sqlx::query(
+            "UPDATE workspace_queued_turns SET status = 'QUEUED', updated_at = ? WHERE status = 'DISPATCHING'",
+        )
+        .bind(now_utc_str())
+        .execute(&pool)
+        .await;
 
         let repo = Self {
             pool,
@@ -4555,6 +4645,46 @@ impl TaskFlowRepo {
         system_context: Option<&str>,
         turn_id: Option<&str>,
     ) -> TaskFlowResult<(Workspace, WorkTask, TaskItem, bool)> {
+        let (ws, task, item, reused_idle, _, _) = self
+            .ensure_session_turn_item_internal_tx(
+                tx,
+                workspace_id,
+                session_key,
+                agent_profile,
+                permission_mode,
+                prompt,
+                model,
+                thought_level,
+                attachments,
+                system_context,
+                turn_id,
+            )
+            .await?;
+        Ok((ws, task, item, reused_idle))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_session_turn_item_internal_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        session_key: &str,
+        agent_profile: &str,
+        permission_mode: AcpPermissionMode,
+        prompt: &str,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+        attachments: &[taskflow_proto::TurnAttachmentRef],
+        system_context: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> TaskFlowResult<(
+        Workspace,
+        WorkTask,
+        TaskItem,
+        bool,
+        bool,
+        Option<QueuedTurnItemPrevState>,
+    )> {
         let prompt_trimmed = prompt.trim();
         if prompt_trimmed.is_empty() && attachments.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
@@ -4694,11 +4824,25 @@ impl TaskFlowRepo {
 
         if let Some(it) = session_idle_match {
             let task = Self::get_work_task_tx(tx, &it.task_id).await?;
-            return Ok((ws, task, it.clone(), true));
+            return Ok((ws, task, it.clone(), true, false, None));
         }
 
         let now = now_utc_str();
         if let Some(it) = pending_ready_match {
+            let prev_state = QueuedTurnItemPrevState {
+                status: it.status,
+                driver_config: it.driver_config.clone(),
+                exec_command: it.exec_command.clone(),
+                last_error: it.last_error.clone(),
+                completed_at: it.completed_at.clone(),
+                turn_harvest_json: it
+                    .turn_harvest
+                    .as_ref()
+                    .and_then(|th| serde_json::to_string(th).ok()),
+                guard_runs_json: serde_json::to_string(&it.guard_runs)
+                    .unwrap_or_else(|_| "[]".to_string()),
+                ws_last_error: ws.last_error.clone(),
+            };
             let mut cfg = it.acp_driver_config().unwrap_or_default();
             cfg.agent_profile = clean_profile;
             cfg.session_key = Some(clean_key);
@@ -4760,7 +4904,14 @@ impl TaskFlowRepo {
             let ws_latest = Self::get_workspace_tx(tx, workspace_id).await?;
             let task = Self::get_work_task_tx(tx, &it.task_id).await?;
             let updated_item = Self::get_item_tx(tx, &it.item_id).await?;
-            return Ok((ws_latest, task, updated_item, false));
+            return Ok((
+                ws_latest,
+                task,
+                updated_item,
+                false,
+                false,
+                Some(prev_state),
+            ));
         }
 
         let task_id = if let Some(row) = existing_task {
@@ -4858,7 +5009,7 @@ impl TaskFlowRepo {
         let ws_latest = Self::get_workspace_tx(tx, workspace_id).await?;
         let task = Self::get_work_task_tx(tx, &task_id).await?;
         let item = Self::get_item_tx(tx, &item_id).await?;
-        Ok((ws_latest, task, item, false))
+        Ok((ws_latest, task, item, false, true, None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4920,6 +5071,132 @@ impl TaskFlowRepo {
             .await?;
         tx.commit().await.map_err(db_err)?;
         Ok((task, item, reused_idle))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_session_turn_item_for_queued_turn(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+        agent_profile: &str,
+        permission_mode: AcpPermissionMode,
+        prompt: &str,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+        attachments: &[taskflow_proto::TurnAttachmentRef],
+        system_context: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> TaskFlowResult<(
+        WorkTask,
+        TaskItem,
+        bool,
+        bool,
+        Option<QueuedTurnItemPrevState>,
+    )> {
+        let mut tx = self.begin_write().await?;
+        let (_, task, item, reused_idle, created_new, prev_state) = self
+            .ensure_session_turn_item_internal_tx(
+                &mut tx,
+                workspace_id,
+                session_key,
+                agent_profile,
+                permission_mode,
+                prompt,
+                model,
+                thought_level,
+                attachments,
+                system_context,
+                turn_id,
+            )
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok((task, item, reused_idle, created_new, prev_state))
+    }
+
+    /// Reverts task item creation/modification performed while preparing a queued turn whose
+    /// dispatch failed before Agent accepted execution, preventing orphan `READY`/`PENDING` items.
+    pub async fn rollback_queued_turn_item_prep(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        created_new: bool,
+        prev_state: Option<QueuedTurnItemPrevState>,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let cur_status: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((st_str,)) = cur_status else {
+            return Ok(());
+        };
+        if !matches!(st_str.as_str(), "PENDING" | "READY") {
+            return Ok(());
+        }
+        let now = now_utc_str();
+        if created_new {
+            sqlx::query(
+                "DELETE FROM task_items WHERE item_id = ? AND workspace_id = ? AND status IN ('PENDING', 'READY')",
+            )
+            .bind(item_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else if let Some(prev) = prev_state {
+            let cfg_json = prev
+                .driver_config
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("serialize prev driver_config failed: {e}"))
+                })?;
+            sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = ?,
+                    last_error = ?,
+                    completed_at = ?,
+                    turn_harvest_json = ?,
+                    guard_runs_json = ?,
+                    driver_config_json = ?,
+                    exec_command = ?,
+                    updated_at = ?
+                WHERE item_id = ? AND workspace_id = ? AND status IN ('PENDING', 'READY')
+                "#,
+            )
+            .bind(prev.status.as_str())
+            .bind(&prev.last_error)
+            .bind(&prev.completed_at)
+            .bind(&prev.turn_harvest_json)
+            .bind(&prev.guard_runs_json)
+            .bind(&cfg_json)
+            .bind(&prev.exec_command)
+            .bind(&now)
+            .bind(item_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if prev.ws_last_error.is_some() {
+                sqlx::query(
+                    "UPDATE workspaces SET last_error = COALESCE(last_error, ?), updated_at = ? WHERE workspace_id = ?",
+                )
+                .bind(&prev.ws_last_error)
+                .bind(&now)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     /// Transitions a `READY`/`PENDING` item to `RUNNING` immediately upon successful dispatch
@@ -7854,6 +8131,474 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
+    }
+
+    async fn list_workspace_queued_turns_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<WorkspaceQueuedTurn>> {
+        let rows: Vec<WorkspaceQueuedTurnRow> = sqlx::query_as(
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ?
+            ORDER BY urgent DESC, sort_order ASC, created_at ASC, queue_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(WorkspaceQueuedTurnRow::into_model)
+            .collect()
+    }
+
+    pub async fn list_workspace_queued_turns(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<WorkspaceQueuedTurn>> {
+        let mut tx = self.begin_read().await?;
+        Self::list_workspace_queued_turns_tx(&mut tx, workspace_id).await
+    }
+
+    pub async fn enqueue_workspace_queued_turn(
+        &self,
+        workspace_id: &str,
+        input: EnqueueWorkspaceQueuedTurnInput,
+    ) -> TaskFlowResult<(WorkspaceQueuedTurn, bool)> {
+        let prompt_trimmed = input.prompt.trim().to_string();
+        if prompt_trimmed.is_empty() && input.attachments.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "queued turn prompt or attachments cannot both be empty".into(),
+            ));
+        }
+        let clean_key = sanitize_session_key(&input.session_key);
+        let clean_profile = if input.agent_profile.trim().is_empty() {
+            "agy".to_string()
+        } else {
+            input.agent_profile.trim().to_string()
+        };
+        let clean_idem = input
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_tl = input
+            .thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_target = input
+            .target_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let attachments_json = serde_json::to_string(&input.attachments).map_err(|e| {
+            TaskFlowError::Internal(format!("serialize queued_turn attachments failed: {e}"))
+        })?;
+
+        let mut tx = self.begin_write().await?;
+        let ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+        if matches!(
+            ws.status,
+            WorkspaceStatus::Migrating | WorkspaceStatus::Completed
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is in {:?} status and cannot accept queued turns",
+                ws.status
+            )));
+        }
+
+        if let Some(ref idem) = clean_idem {
+            let existing: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(
+                r#"
+                SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                       prompt, model, thought_level, target_node_id, attachments_json,
+                       idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+                FROM workspace_queued_turns
+                WHERE workspace_id = ? AND idempotency_key = ?
+                LIMIT 1
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(idem)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(row) = existing {
+                let model = row.into_model()?;
+                tx.commit().await.map_err(db_err)?;
+                return Ok((model, false));
+            }
+        }
+
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM workspace_queued_turns WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if count as usize >= MAX_QUEUED_TURNS_PER_WORKSPACE {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} queued turns limit ({MAX_QUEUED_TURNS_PER_WORKSPACE}) reached"
+            )));
+        }
+
+        let sort_order: i64 = if input.urgent {
+            let (min_order,): (i64,) = sqlx::query_as(
+                "SELECT COALESCE(MIN(sort_order), 0) FROM workspace_queued_turns WHERE workspace_id = ?",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            min_order.saturating_sub(10)
+        } else {
+            let (max_order,): (i64,) = sqlx::query_as(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM workspace_queued_turns WHERE workspace_id = ?",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            max_order.saturating_add(10)
+        };
+
+        let queue_id = format!(
+            "QTN-{}",
+            Uuid::new_v4().simple().to_string()[..12].to_uppercase()
+        );
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            INSERT INTO workspace_queued_turns (
+                queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                prompt, model, thought_level, target_node_id, attachments_json,
+                idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, ?, ?)
+            "#,
+        )
+        .bind(&queue_id)
+        .bind(workspace_id)
+        .bind(&clean_key)
+        .bind(&clean_profile)
+        .bind(input.permission_mode.as_str())
+        .bind(&prompt_trimmed)
+        .bind(&clean_model)
+        .bind(&clean_tl)
+        .bind(&clean_target)
+        .bind(&attachments_json)
+        .bind(&clean_idem)
+        .bind(if input.urgent { 1_i64 } else { 0_i64 })
+        .bind(sort_order)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let inserted = WorkspaceQueuedTurn {
+            queue_id,
+            workspace_id: workspace_id.to_string(),
+            session_key: clean_key,
+            agent_profile: clean_profile,
+            permission_mode: input.permission_mode,
+            prompt: prompt_trimmed,
+            model: clean_model,
+            thought_level: clean_tl,
+            target_node_id: clean_target,
+            attachments: input.attachments,
+            idempotency_key: clean_idem,
+            urgent: input.urgent,
+            sort_order,
+            status: WorkspaceQueuedTurnStatus::Queued,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok((inserted, true))
+    }
+
+    pub async fn delete_workspace_queued_turn(
+        &self,
+        workspace_id: &str,
+        queue_id: &str,
+    ) -> TaskFlowResult<WorkspaceQueuedTurn> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND queue_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(queue_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let item = row
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "queued turn {queue_id} not found in workspace {workspace_id}"
+                ))
+            })?
+            .into_model()?;
+        if item.status == WorkspaceQueuedTurnStatus::Dispatching {
+            return Err(TaskFlowError::Conflict(format!(
+                "queued turn {queue_id} is currently DISPATCHING and cannot be withdrawn"
+            )));
+        }
+        let res = sqlx::query(
+            "DELETE FROM workspace_queued_turns WHERE workspace_id = ? AND queue_id = ? AND status = 'QUEUED'",
+        )
+        .bind(workspace_id)
+        .bind(queue_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::Conflict(format!(
+                "queued turn {queue_id} is no longer QUEUED"
+            )));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(item)
+    }
+
+    pub async fn promote_workspace_queued_turn(
+        &self,
+        workspace_id: &str,
+        queue_id: &str,
+    ) -> TaskFlowResult<WorkspaceQueuedTurn> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND queue_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(queue_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let existing = row
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "queued turn {queue_id} not found in workspace {workspace_id}"
+                ))
+            })?
+            .into_model()?;
+        if existing.status == WorkspaceQueuedTurnStatus::Dispatching {
+            return Err(TaskFlowError::Conflict(format!(
+                "queued turn {queue_id} is already DISPATCHING"
+            )));
+        }
+        let (min_order,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MIN(sort_order), 0) FROM workspace_queued_turns WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let new_sort = min_order.saturating_sub(10);
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE workspace_queued_turns
+            SET urgent = 1,
+                sort_order = ?,
+                last_error = NULL,
+                updated_at = ?
+            WHERE workspace_id = ? AND queue_id = ? AND status = 'QUEUED'
+            "#,
+        )
+        .bind(new_sort)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(queue_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let updated: WorkspaceQueuedTurnRow = sqlx::query_as(
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND queue_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(queue_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        updated.into_model()
+    }
+
+    pub async fn claim_next_workspace_queued_turn(
+        &self,
+        workspace_id: &str,
+        urgent_only: bool,
+    ) -> TaskFlowResult<Option<WorkspaceQueuedTurn>> {
+        let mut tx = self.begin_write().await?;
+        let sql = if urgent_only {
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND status = 'QUEUED' AND urgent != 0
+            ORDER BY urgent DESC, sort_order ASC, created_at ASC, queue_id ASC
+            LIMIT 1
+            "#
+        } else {
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND status = 'QUEUED'
+            ORDER BY urgent DESC, sort_order ASC, created_at ASC, queue_id ASC
+            LIMIT 1
+            "#
+        };
+        let row: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(sql)
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspace_queued_turns SET status = 'DISPATCHING', updated_at = ? WHERE queue_id = ? AND status = 'QUEUED'",
+        )
+        .bind(&now)
+        .bind(&row.queue_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let mut model = row.into_model()?;
+        model.status = WorkspaceQueuedTurnStatus::Dispatching;
+        model.updated_at = now;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(model))
+    }
+
+    pub async fn complete_workspace_queued_turn(&self, queue_id: &str) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM workspace_queued_turns WHERE queue_id = ?")
+            .bind(queue_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn release_workspace_queued_turn(
+        &self,
+        queue_id: &str,
+        last_error: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        let clean_err = last_error
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(500).collect::<String>());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            r#"
+            UPDATE workspace_queued_turns
+            SET status = 'QUEUED',
+                last_error = COALESCE(?, last_error),
+                updated_at = ?
+            WHERE queue_id = ? AND status = 'DISPATCHING'
+            "#,
+        )
+        .bind(&clean_err)
+        .bind(&now)
+        .bind(queue_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn has_workspace_queued_turns(
+        &self,
+        workspace_id: &str,
+        urgent_only: bool,
+        include_dispatching: bool,
+    ) -> TaskFlowResult<bool> {
+        let sql = match (urgent_only, include_dispatching) {
+            (true, true) => {
+                "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND urgent != 0 LIMIT 1"
+            }
+            (true, false) => {
+                "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status = 'QUEUED' AND urgent != 0 LIMIT 1"
+            }
+            (false, true) => "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? LIMIT 1",
+            (false, false) => {
+                "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status = 'QUEUED' LIMIT 1"
+            }
+        };
+        let row: Option<(i64,)> = sqlx::query_as(sql)
+            .bind(workspace_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(row.is_some())
+    }
+
+    pub async fn peek_next_workspace_queued_turn(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<WorkspaceQueuedTurn>> {
+        let row: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND status = 'QUEUED'
+            ORDER BY urgent DESC, sort_order ASC, created_at ASC, queue_id ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(WorkspaceQueuedTurnRow::into_model).transpose()
     }
 }
 

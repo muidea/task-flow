@@ -3714,6 +3714,7 @@ MOCK_ACP_NODE = "node-b"
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("turn-1-key".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -3803,6 +3804,7 @@ MOCK_ACP_NODE = "node-b"
             target_node_id: None,
             idempotency_key: Some("turn-2-key".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -4057,6 +4059,7 @@ MOCK_ACP_NODE = "node-b"
             target_node_id: None,
             idempotency_key: Some("turn-4-key".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -4397,6 +4400,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-over-pty-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -4562,6 +4566,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-fail-offline-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -4670,6 +4675,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-fail-sync-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -4859,6 +4865,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("warm-turn-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -5171,6 +5178,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     target_node_id: Some("node-a".into()),
                     idempotency_key: Some("blocked-turn".into()),
                     attachments: Vec::new(),
+                    ..Default::default()
                 })
                 .send()
                 .await
@@ -5272,6 +5280,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("warm-turn-2".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -5604,6 +5613,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("warm-turn-3".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -7786,6 +7796,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("slow-turn-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -7910,6 +7921,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("urgent-turn-2".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -8163,6 +8175,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("att-bind-turn-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -8291,6 +8304,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("att-turn-2".into()),
             attachments: up.attachments.clone(),
+            ..Default::default()
         })
         .send()
         .await
@@ -9297,6 +9311,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("pty-busy-turn".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -9382,6 +9397,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("after-pty-turn".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await

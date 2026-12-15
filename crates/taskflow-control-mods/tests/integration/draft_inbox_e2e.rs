@@ -2195,6 +2195,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-main-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -2426,6 +2427,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-main-2".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -2826,6 +2828,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -3274,6 +3277,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-slow-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -3434,6 +3438,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-slow-2".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -5224,6 +5229,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-subsess-main-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -5330,6 +5336,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("turn-subsess-main-detect".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -6140,6 +6147,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: None,
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -6714,6 +6722,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("cons-slow-main-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -7537,6 +7546,7 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
             target_node_id: None,
             idempotency_key: Some("turn-seed-main-sub".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -9208,6 +9218,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("q-main-1".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -10454,6 +10465,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("v25-slow-hold".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await
@@ -11068,6 +11080,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             target_node_id: None,
             idempotency_key: Some("v25-close-main-init".into()),
             attachments: Vec::new(),
+            ..Default::default()
         })
         .send()
         .await

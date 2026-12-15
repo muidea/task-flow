@@ -750,6 +750,25 @@ pub enum AcpPermissionMode {
     ApproveAll,
 }
 
+impl AcpPermissionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AutoInWorkspace => "AUTO_IN_WORKSPACE",
+            Self::ApproveWrites => "APPROVE_WRITES",
+            Self::ApproveAll => "APPROVE_ALL",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "AUTO_IN_WORKSPACE" => Some(Self::AutoInWorkspace),
+            "APPROVE_WRITES" => Some(Self::ApproveWrites),
+            "APPROVE_ALL" => Some(Self::ApproveAll),
+            _ => None,
+        }
+    }
+}
+
 /// Session lifecycle mode for a TaskItem backed by an ACP persistent session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

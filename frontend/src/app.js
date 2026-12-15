@@ -306,6 +306,10 @@ const state = {
   nodesLoaded: false,
   workspaces: [],
   allWorkspaces: [],
+  _serverQueuedTurnsByWs: {},
+  _pendingWireQueueByWs: {},
+  _enqueueChainByWs: {},
+  _queuedTurnsInFlightWs: {},
   migrations: [],
   resources: [],
   credentials: [],
@@ -6854,12 +6858,178 @@ function resetAcpTurnTimingState() {
 
 function normalizeQueuedPromptItem(item) {
   if (item && typeof item === 'object') {
+    const queueId = String(item.queue_id ?? item.queueId ?? '').trim();
+    const sessionKey = String(item.session_key ?? item.sessionKey ?? '').trim() || 'main';
+    const text = String(item.prompt ?? item.text ?? '');
+    const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+    const modelRaw = String(item.model ?? '').trim();
+    const tlRaw = String(item.thought_level ?? item.thoughtLevel ?? '').trim();
+    const profRaw = String(item.agent_profile ?? item.agentProfile ?? '').trim();
+    const permRaw = String(item.permission_mode ?? item.permissionMode ?? '').trim();
     return {
-      text: String(item.text || ''),
-      attachments: Array.isArray(item.attachments) ? item.attachments : [],
+      queueId,
+      sessionKey,
+      text,
+      attachments,
+      model: modelRaw || undefined,
+      thoughtLevel: tlRaw || undefined,
+      agentProfile: profRaw || undefined,
+      permissionMode: permRaw || undefined,
+      urgent: Boolean(item.urgent),
+      status: String(item.status || 'QUEUED').toUpperCase(),
+      lastError: String(item.last_error ?? item.lastError ?? ''),
+      idempotencyKey: String(item.idempotency_key ?? item.idempotencyKey ?? ''),
+      createdAt: String(item.created_at ?? item.createdAt ?? ''),
+      _localOnly: !queueId,
     };
   }
-  return { text: String(item || ''), attachments: [] };
+  return {
+    queueId: '',
+    sessionKey: 'main',
+    text: String(item || ''),
+    attachments: [],
+    model: undefined,
+    thoughtLevel: undefined,
+    agentProfile: undefined,
+    permissionMode: undefined,
+    urgent: false,
+    status: 'QUEUED',
+    lastError: '',
+    idempotencyKey: '',
+    createdAt: '',
+    _localOnly: true,
+  };
+}
+
+function getMergedQueuedPromptsForWs(wsId) {
+  if (!wsId) return [];
+  const serverRows = Array.isArray(state._serverQueuedTurnsByWs?.[wsId])
+    ? state._serverQueuedTurnsByWs[wsId]
+    : [];
+  const seenIdem = new Set(serverRows.map(r => r.idempotencyKey).filter(Boolean));
+  const pendingWire = Array.isArray(state._pendingWireQueueByWs?.[wsId])
+    ? state._pendingWireQueueByWs[wsId]
+    : [];
+  const out = [...serverRows];
+  for (const w of pendingWire) {
+    if (w?.idempotencyKey && seenIdem.has(w.idempotencyKey)) continue;
+    out.push(w.displayEntry);
+  }
+  return out;
+}
+
+function syncConsoleQueuedTurnsFromServer(wsId, serverRows) {
+  if (!wsId) return;
+  if (!state._serverQueuedTurnsByWs) state._serverQueuedTurnsByWs = {};
+  if (Array.isArray(serverRows)) {
+    state._serverQueuedTurnsByWs[wsId] = serverRows.map(normalizeQueuedPromptItem);
+  }
+  const lc = state.liveConsole;
+  if (lc && lc.wsId === wsId) {
+    lc.queuedPrompts = getMergedQueuedPromptsForWs(wsId);
+    if (lc.open) {
+      renderConsolePromptQueueBar();
+      renderConsoleOutput();
+    }
+  }
+}
+
+async function refreshConsoleQueuedTurnsAsync(wsId) {
+  if (!wsId || typeof api.getWorkspaceQueuedTurns !== 'function') return;
+  if (!state._queuedTurnsInFlightWs) state._queuedTurnsInFlightWs = {};
+  if (state._queuedTurnsInFlightWs[wsId]) return;
+  state._queuedTurnsInFlightWs[wsId] = true;
+  try {
+    const res = await api.getWorkspaceQueuedTurns(wsId);
+    if (Array.isArray(res?.queued_turns)) {
+      syncConsoleQueuedTurnsFromServer(wsId, res.queued_turns);
+    }
+  } catch (_) {
+  } finally {
+    delete state._queuedTurnsInFlightWs[wsId];
+  }
+}
+
+function postWireQueueEntryOnChain(wsId, wireEntry) {
+  if (!state._enqueueChainByWs) state._enqueueChainByWs = {};
+  const prev = state._enqueueChainByWs[wsId] || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const stillPending = Array.isArray(state._pendingWireQueueByWs?.[wsId])
+        ? state._pendingWireQueueByWs[wsId].some(w => w.idempotencyKey === wireEntry.idempotencyKey)
+        : false;
+      if (!stillPending) return null;
+      try {
+        const resp = await api.submitWorkspaceTurn(wsId, {
+          prompt: wireEntry.text,
+          session_key: wireEntry.sessionKey,
+          agent_profile: wireEntry.agentProfile,
+          permission_mode: wireEntry.permissionMode,
+          model: wireEntry.model,
+          thought_level: wireEntry.thoughtLevel,
+          idempotency_key: wireEntry.idempotencyKey,
+          attachments: wireEntry.attachments,
+          queue_if_busy: true,
+          urgent: Boolean(wireEntry.urgent),
+        });
+        state._pendingWireQueueByWs[wsId] = (state._pendingWireQueueByWs[wsId] || []).filter(
+          w => w.idempotencyKey !== wireEntry.idempotencyKey
+        );
+        if (Array.isArray(resp?.queued_turns)) {
+          syncConsoleQueuedTurnsFromServer(wsId, resp.queued_turns);
+        } else if (resp?.queued_turn) {
+          const cur = Array.isArray(state._serverQueuedTurnsByWs?.[wsId])
+            ? [...state._serverQueuedTurnsByWs[wsId]]
+            : [];
+          const normQt = normalizeQueuedPromptItem(resp.queued_turn);
+          const idx = cur.findIndex(x => x.queueId && x.queueId === normQt.queueId);
+          if (idx >= 0) cur[idx] = normQt;
+          else if (normQt.urgent) cur.unshift(normQt);
+          else cur.push(normQt);
+          syncConsoleQueuedTurnsFromServer(wsId, cur);
+        } else if (typeof api.getWorkspaceQueuedTurns === 'function') {
+          await refreshConsoleQueuedTurnsAsync(wsId);
+        } else {
+          syncConsoleQueuedTurnsFromServer(wsId, null);
+        }
+        return resp;
+      } catch (err) {
+        state._pendingWireQueueByWs[wsId] = (state._pendingWireQueueByWs[wsId] || []).filter(
+          w => w.idempotencyKey !== wireEntry.idempotencyKey
+        );
+        syncConsoleQueuedTurnsFromServer(wsId, null);
+        toast(`加入排队队列失败: ${err?.message || err}`, true);
+        return null;
+      }
+    });
+  state._enqueueChainByWs[wsId] = next;
+  return next;
+}
+
+function flushPendingWireQueueForWorkspace(wsId) {
+  const list = state._pendingWireQueueByWs?.[wsId];
+  if (!Array.isArray(list) || list.length === 0) return;
+  for (const w of list) {
+    if (!w._postingStarted) {
+      w._postingStarted = true;
+      void postWireQueueEntryOnChain(wsId, w);
+    }
+  }
+}
+
+function getVisibleConsoleQueuedItems(lc) {
+  const q = Array.isArray(lc?.queuedPrompts) ? lc.queuedPrompts : [];
+  const skey = String(lc?.sessionKey || 'main').trim() || 'main';
+  const out = [];
+  for (let origIdx = 0; origIdx < q.length; origIdx += 1) {
+    const raw = q[origIdx];
+    const norm = normalizeQueuedPromptItem(raw);
+    if ((norm.sessionKey || 'main') === skey) {
+      out.push({ raw, norm, origIdx });
+    }
+  }
+  return out;
 }
 
 function formatQueuedPromptSummary(item) {
@@ -7441,6 +7611,10 @@ function drainQueuedAcpPromptIfReady() {
   if (!lc?.open || lc.channel !== 'acp' || lc._sendingTurn || lc._pendingSubmit) return;
   if (!lc.queuedPrompts || lc.queuedPrompts.length === 0) return;
   if (deriveAcpExecutionStatus().isBusy) return;
+  const headNorm = normalizeQueuedPromptItem(lc.queuedPrompts[0]);
+  if (headNorm.queueId) {
+    return;
+  }
   const wsId = lc.wsId;
   const skey = lc.sessionKey;
   const wasUrgent = Boolean(lc._urgentInterrupting);
@@ -7475,6 +7649,110 @@ function drainQueuedAcpPromptIfReady() {
       wasUrgent ? 80 : 120
     );
   }
+}
+
+async function promoteOrUrgentQueueEntry(btn) {
+  const lc = state.liveConsole;
+  const wsId = lc.wsId;
+  if (!wsId) return;
+  const { origIdx, item, norm } = resolveQueueTargetFromBtn(btn, lc);
+  if (origIdx < 0 || !item) return;
+  if (norm.status === 'DISPATCHING') {
+    toast('该排队指令正在派发中，请稍候', true);
+    return;
+  }
+  if (norm.queueId && typeof api.promoteWorkspaceQueuedTurn === 'function') {
+    if (!ensureLiveConsoleInteractive()) return;
+    try {
+      const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, { interrupt_active: true });
+      if (Array.isArray(res?.queued_turns)) {
+        syncConsoleQueuedTurnsFromServer(wsId, res.queued_turns);
+      } else {
+        await refreshConsoleQueuedTurnsAsync(wsId);
+      }
+      if (state.liveConsole.wsId === wsId && state.liveConsole.open) {
+        state.liveConsole.selectedQueueIdx = 0;
+        renderConsoleOutput();
+      }
+      toast(res?.action === 'PROMOTED_AND_DISPATCHED' ? '已置顶并开始执行' : '已发送中断并置顶到队首');
+    } catch (err) {
+      if (state.liveConsole.wsId === wsId) {
+        void refreshConsoleQueuedTurnsAsync(wsId);
+      }
+      toast(`立即提交排队指令失败: ${err?.message || err}`, true);
+    }
+    return;
+  }
+  await sendUrgentAcpWorkspaceTurn(item, { fromQueueIdx: origIdx });
+}
+
+function resolveQueueTargetFromBtn(btn, lc) {
+  const q = Array.isArray(lc?.queuedPrompts) ? lc.queuedPrompts : [];
+  const qid = String(btn?.dataset?.queueId || '').trim();
+  let origIdx = qid ? q.findIndex(x => normalizeQueuedPromptItem(x).queueId === qid) : -1;
+  if (origIdx < 0) {
+    const rawIdx = Number(btn?.dataset?.idx);
+    if (!Number.isNaN(rawIdx) && rawIdx >= 0 && rawIdx < q.length) {
+      origIdx = rawIdx;
+    }
+  }
+  const item = origIdx >= 0 ? q[origIdx] : null;
+  const norm = item !== null ? normalizeQueuedPromptItem(item) : null;
+  return { q, origIdx, item, norm };
+}
+
+async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) {
+  const lc = state.liveConsole;
+  const wsId = lc.wsId;
+  if (!wsId) return;
+  const { q, origIdx, item, norm } = resolveQueueTargetFromBtn(btn, lc);
+  if (origIdx < 0 || !item || !norm) return;
+  if (norm.status === 'DISPATCHING') {
+    toast('该排队指令正在派发中，暂不可撤销', true);
+    void refreshConsoleQueuedTurnsAsync(wsId);
+    return;
+  }
+  if (norm.queueId && typeof api.deleteWorkspaceQueuedTurn === 'function') {
+    try {
+      const res = await api.deleteWorkspaceQueuedTurn(wsId, norm.queueId);
+      syncConsoleQueuedTurnsFromServer(wsId, Array.isArray(res?.queued_turns) ? res.queued_turns : []);
+      if (restoreToComposer && state.liveConsole.wsId === wsId && state.liveConsole.open) {
+        restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
+      }
+      toast(restoreToComposer ? '已撤回该排队指令到输入框' : '已撤销该排队指令');
+    } catch (err) {
+      if (state.liveConsole.wsId === wsId) {
+        void refreshConsoleQueuedTurnsAsync(wsId);
+      }
+      toast(err?.message || '撤销排队指令失败', true);
+    }
+    return;
+  }
+  let localOffset = 0;
+  for (let i = 0; i < origIdx; i += 1) {
+    if (normalizeQueuedPromptItem(q[i])._localOnly) localOffset += 1;
+  }
+  q.splice(origIdx, 1);
+  const pendingWire = state._pendingWireQueueByWs?.[wsId];
+  if (Array.isArray(pendingWire) && pendingWire.length > 0) {
+    if (norm.idempotencyKey) {
+      state._pendingWireQueueByWs[wsId] = pendingWire.filter(
+        w => w.idempotencyKey !== norm.idempotencyKey
+      );
+    } else if (localOffset < pendingWire.length) {
+      pendingWire.splice(localOffset, 1);
+    }
+  }
+  if (origIdx === 0 && lc._urgentInterrupting) {
+    lc._urgentInterrupting = false;
+    lc._urgentSeq = (lc._urgentSeq || 0) + 1;
+  }
+  lc.selectedQueueIdx = Math.min(lc.selectedQueueIdx || 0, Math.max(0, q.length - 1));
+  if (restoreToComposer) {
+    restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
+  }
+  renderConsoleOutput();
+  toast(restoreToComposer ? '已撤回该排队指令到输入框' : '已撤销该排队指令');
 }
 
 async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
@@ -7517,7 +7795,7 @@ async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
 
   if (!st.isBusy) {
     spliceFromQueue();
-    await submitAcpWorkspaceTurn(txt, { attachments: atts });
+    await submitAcpWorkspaceTurn(txt, { attachments: atts, urgent: true });
     return;
   }
 
@@ -10035,6 +10313,9 @@ function applyFetchedConsoleState(wsId, detail, snap) {
       syncWorkspaceRecordImmutably(detail.workspace);
       lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
     }
+    if (Array.isArray(detail.queued_turns)) {
+      syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns);
+    }
   }
   if (snap) {
     lc.snapshot = snap;
@@ -12029,43 +12310,63 @@ function renderConsolePromptQueueBar() {
   const lc = state.liveConsole;
   const bar = document.getElementById('wc-prompt-queue-bar');
   if (!bar) return;
-  const q = Array.isArray(lc.queuedPrompts) ? lc.queuedPrompts : [];
-  if (!lc.open || lc.channel !== 'acp' || q.length === 0) {
+  const visible = getVisibleConsoleQueuedItems(lc);
+  if (!lc.open || lc.channel !== 'acp' || visible.length === 0) {
     bar.classList.add('hidden');
     setInnerHtmlIfChanged(bar, '');
     return;
   }
-  if (typeof lc.selectedQueueIdx !== 'number' || lc.selectedQueueIdx < 0 || lc.selectedQueueIdx >= q.length) {
-    lc.selectedQueueIdx = 0;
+  const hasSel = visible.some(v => v.origIdx === lc.selectedQueueIdx);
+  if (!hasSel) {
+    lc.selectedQueueIdx = visible[0].origIdx;
   }
   const acpSt = deriveAcpExecutionStatus();
   const canPromoteBase = Boolean(
     lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item'
   );
-  const selIsUrgentHead = lc.selectedQueueIdx === 0 && Boolean(lc._urgentInterrupting);
-  const canPromoteSelected = canPromoteBase && !selIsUrgentHead && !lc._sendingTurn;
+  const selItem = visible.find(v => v.origIdx === lc.selectedQueueIdx) || visible[0];
+  const selDisplayPos = visible.indexOf(selItem);
+  const selIsDispatching = selItem.norm.status === 'DISPATCHING';
+  const selIsUrgentHead =
+    selDisplayPos === 0 && (Boolean(lc._urgentInterrupting) || selIsDispatching);
+  const canPromoteSelected = canPromoteBase && !selIsUrgentHead && !selIsDispatching && !lc._sendingTurn;
 
-  const rowsHtml = q.map((itemRaw, idx) => {
-    const isUrgentHead = idx === 0 && Boolean(lc._urgentInterrupting);
-    const isSelected = idx === lc.selectedQueueIdx;
-    const canPromoteRow = canPromoteBase && !isUrgentHead && !lc._sendingTurn;
-    const preview = formatQueuedPromptSummary(itemRaw);
-    const titleRaw = normalizeQueuedPromptItem(itemRaw).text || preview;
+  const rowsHtml = visible.map(({ raw, norm, origIdx }, visIdx) => {
+    const isDispatching = norm.status === 'DISPATCHING';
+    const isUrgentHead = visIdx === 0 && Boolean(lc._urgentInterrupting);
+    const isSelected = origIdx === lc.selectedQueueIdx;
+    const canPromoteRow = canPromoteBase && !isUrgentHead && !isDispatching && !lc._sendingTurn;
+    const canPinRow = Boolean(norm.queueId && visIdx > 0 && !isDispatching);
+    const preview = formatQueuedPromptSummary(raw);
+    const titleRaw = norm.text || preview;
+    const qidAttr = norm.queueId ? `data-queue-id="${esc(norm.queueId)}"` : '';
+    const badges = [
+      isDispatching
+        ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-semibold shrink-0">⚡ 派发中</span>'
+        : '',
+      !isDispatching && norm.urgent
+        ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-semibold shrink-0">优先</span>'
+        : '',
+    ]
+      .filter(Boolean)
+      .join('');
     return `
-      <div data-action="wc-select-queue" data-idx="${idx}" class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
-        isUrgentHead
+      <div data-action="wc-select-queue" data-idx="${origIdx}" ${qidAttr} class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
+        isUrgentHead || isDispatching
           ? 'border-rose-200 bg-rose-50 text-rose-900'
           : isSelected
             ? 'border-indigo-400 bg-white ring-1 ring-indigo-200 text-slate-900'
             : 'border-indigo-100 bg-white/75 hover:bg-white text-slate-700'
       }">
         <input type="radio" name="wc-queue-sel" ${isSelected ? 'checked' : ''} tabindex="-1" class="accent-indigo-600 shrink-0 pointer-events-none" />
-        <span class="badge-mono text-[10px] font-bold shrink-0 ${isUrgentHead ? 'text-rose-700' : 'text-indigo-700'}">#${idx + 1}</span>
+        <span class="badge-mono text-[10px] font-bold shrink-0 ${isUrgentHead || isDispatching ? 'text-rose-700' : 'text-indigo-700'}">#${visIdx + 1}</span>
+        ${badges}
         <span class="flex-1 min-w-0 truncate" title="${esc(titleRaw)}">${isUrgentHead ? '⚡ 正在中断当前轮并立即提交：' : ''}${esc(preview)}</span>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[10px]">立即提交</button>` : ''}
-          <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-indigo-700 text-[10px]">↩ 撤回编辑</button>
-          <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 text-rose-600 text-[10px]">撤销</button>
+          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[10px]">立即提交</button>` : ''}
+          ${canPinRow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-indigo-50 text-indigo-700 text-[10px]">置顶</button>` : ''}
+          <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">↩ 撤回编辑</button>
+          <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 disabled:opacity-45 disabled:cursor-not-allowed text-rose-600 text-[10px]">撤销</button>
         </div>
       </div>
     `;
@@ -12077,12 +12378,12 @@ function renderConsolePromptQueueBar() {
     `
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2 font-semibold text-indigo-950">
-        <span>⏳ 提交队列 (${q.length})</span>
+        <span>⏳ 提交队列 (${visible.length})</span>
         <span class="text-[10px] font-normal text-indigo-700">当前轮完成后将按序自动提交，也可选中任意项立即提交</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
         <button type="button" data-action="wc-send-selected-queue-now" ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
-          ${selIsUrgentHead ? '中断并提交中...' : `⚡ 立即提交所选 (#${lc.selectedQueueIdx + 1})`}
+          ${selIsUrgentHead ? (selIsDispatching ? '派发中...' : '中断并提交中...') : `⚡ 立即提交所选 (#${selDisplayPos + 1})`}
         </button>
       </div>
     </div>
@@ -12168,7 +12469,7 @@ function renderConsoleOutput() {
       const visibleTurnOrder = bucket.turnOrder.filter(
         idx => !isTurnHiddenAsEmptyRecall(bucket.turns[idx], lc, lc.sessionKey)
       );
-      const queuedList = lc.queuedPrompts || [];
+      const queuedList = getVisibleConsoleQueuedItems(lc);
       const pendingBuf =
         lc._pendingSubmit &&
         lc._pendingSubmit.wsId === lc.wsId &&
@@ -12281,24 +12582,34 @@ function renderConsoleOutput() {
           `;
         }
         const acpSt = queuedList.length > 0 ? deriveAcpExecutionStatus() : null;
-        const queuedHtml = queuedList.map((q, idx) => {
-          const isUrgentHead = idx === 0 && Boolean(lc._urgentInterrupting);
+        const queuedHtml = queuedList.map(({ raw, norm, origIdx }, visIdx) => {
+          const isDispatching = norm.status === 'DISPATCHING';
+          const isUrgentHead = visIdx === 0 && Boolean(lc._urgentInterrupting);
           const canPromoteNow =
             !isUrgentHead &&
+            !isDispatching &&
             !lc._sendingTurn &&
             lc.interactive &&
             acpSt?.code !== 'migrating' &&
             acpSt?.code !== 'busy_other_item';
+          const canPinNow = Boolean(norm.queueId && visIdx > 0 && !isDispatching);
+          const qidAttr = norm.queueId ? `data-queue-id="${esc(norm.queueId)}"` : '';
+          const statusLabel = isUrgentHead
+            ? '⚡ 紧急插队 · 正在中断当前轮并立即提交...'
+            : isDispatching
+              ? `⚡ 正在派发 (#${visIdx + 1})...`
+              : `${norm.urgent ? '⚡ 优先队列' : '已进入提交队列'} (#${visIdx + 1})`;
           return `
           <div class="flex justify-end">
             <div class="max-w-[80%] space-y-1">
-              <div class="flex items-center justify-end gap-2 text-[10px] ${isUrgentHead ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
-                <span>${isUrgentHead ? '⚡ 紧急插队 · 正在中断当前轮并立即提交...' : `已进入提交队列 (#${idx + 1})`}</span>
-                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="text-rose-600 font-semibold hover:underline">立即提交</button>` : ''}
-                <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="text-indigo-700 hover:underline">↩ 撤回编辑</button>
-                <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="text-rose-600 hover:underline">撤销</button>
+              <div class="flex items-center justify-end gap-2 text-[10px] ${isUrgentHead || isDispatching ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
+                <span>${statusLabel}</span>
+                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} class="text-rose-600 font-semibold hover:underline">立即提交</button>` : ''}
+                ${canPinNow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} class="text-indigo-700 hover:underline">置顶</button>` : ''}
+                <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">↩ 撤回编辑</button>
+                <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${isDispatching ? 'disabled' : ''} class="text-rose-600 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">撤销</button>
               </div>
-              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(formatQueuedPromptSummary(q))}</div>
+              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead || isDispatching ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(formatQueuedPromptSummary(raw))}</div>
             </div>
           </div>
         `;
@@ -13261,6 +13572,12 @@ async function connectConsoleSse(isRetry = false) {
         if (upd.kind === 'TURN_COMPLETED') {
           refreshConsoleDetailAsync(wsId);
         }
+        if (
+          (upd.kind === 'USER_PROMPT' || upd.kind === 'TURN_COMPLETED') &&
+          (state.liveConsole.queuedPrompts || []).some(q => normalizeQueuedPromptItem(q).queueId)
+        ) {
+          void refreshConsoleQueuedTurnsAsync(wsId);
+        }
         if ((wasStreaming || upd.kind === 'TURN_COMPLETED') && !deriveAcpExecutionStatus().isBusy) {
           drainQueuedAcpPromptIfReady();
         }
@@ -13342,6 +13659,12 @@ async function connectConsoleSse(isRetry = false) {
         scheduleConsoleRender();
         if (!deriveAcpExecutionStatus().isBusy) {
           drainQueuedAcpPromptIfReady();
+        }
+        if (
+          (isIdleOrTerminalTransition || data.item_status === 'RUNNING') &&
+          (state.liveConsole.queuedPrompts || []).some(q => normalizeQueuedPromptItem(q).queueId)
+        ) {
+          void refreshConsoleQueuedTurnsAsync(wsId);
         }
         scheduleRefreshData(150);
       } catch (_) {}
@@ -13585,6 +13908,11 @@ async function openLiveConsole(wsId, opts = {}) {
     ? computeConsoleWorkspaceSyncSig(detail.workspace)
     : '';
   reconcileConsoleDetailItemsWithSnapshot(state.liveConsole, detail, snap);
+  if (Array.isArray(detail?.queued_turns)) {
+    syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns);
+  } else if (typeof api.getWorkspaceQueuedTurns === 'function') {
+    void refreshConsoleQueuedTurnsAsync(wsId);
+  }
 
   if (detail?.workspace) {
     state.liveConsole.wsStatus = detail.workspace.status;
@@ -13663,6 +13991,7 @@ async function openLiveConsole(wsId, opts = {}) {
   if (!opts.channel) {
     const activeItemObj = items.find(it => it.item_id === state.liveConsole.activeItemId);
     const hasHistory = Boolean(hist?.events?.length);
+    const hasQueuedTurns = Boolean(state.liveConsole.queuedPrompts?.length);
     if (
       (snap?.driver_mode === 'PTY_CONSOLE' || snap?.driver_mode === 'STRUCTURED_IPC') &&
       ['ACTIVE', 'AWAITING_INPUT'].includes(state.liveConsole.wsStatus)
@@ -13672,7 +14001,8 @@ async function openLiveConsole(wsId, opts = {}) {
       snap?.driver_mode === 'ACP_AGENT' ||
       activeItemObj?.driver_mode === 'ACP_AGENT' ||
       acpItems.some(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
-      hasHistory
+      hasHistory ||
+      hasQueuedTurns
     ) {
       state.liveConsole.channel = 'acp';
     } else if (state.liveConsole.wsStatus === 'ACTIVE' && snap) {
@@ -13837,28 +14167,82 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   const attachments = Array.isArray(opts.attachments) ? opts.attachments : [];
   if (!lc.wsId || (!txt && attachments.length === 0)) return;
 
-  const queueEntry = attachments.length ? { text: txt, attachments } : txt;
+  const wsId = lc.wsId;
+  const submitSessionKey = lc.sessionKey || 'main';
+  const bucket = ensureSessionBucket(submitSessionKey);
+  const selectedModel = String(bucket.pendingModel || '').trim() || undefined;
+  const selectedThoughtLevel = String(bucket.pendingThoughtLevel || '').trim() || undefined;
+  const displayEntry =
+    attachments.length || submitSessionKey !== 'main'
+      ? {
+          text: txt,
+          attachments,
+          sessionKey: submitSessionKey,
+          urgent: Boolean(opts.urgent),
+        }
+      : txt;
   const preStatus = deriveAcpExecutionStatus();
   if (preStatus.isBusy) {
-    lc.queuedPrompts = lc.queuedPrompts || [];
+    if (!state._pendingWireQueueByWs) state._pendingWireQueueByWs = {};
+    if (!state._pendingWireQueueByWs[wsId]) state._pendingWireQueueByWs[wsId] = [];
+    const idem = makeKey('qturn');
+    const wireEntry = {
+      idempotencyKey: idem,
+      sessionKey: submitSessionKey,
+      agentProfile: lc.agentProfile,
+      permissionMode: lc.permissionMode,
+      model: selectedModel,
+      thoughtLevel: selectedThoughtLevel,
+      urgent: Boolean(opts.urgent),
+      text: txt,
+      attachments,
+      displayEntry,
+      _postingStarted: false,
+    };
+    const shouldHoldForInFlight = Boolean(lc._sendingTurn);
     if (opts.urgent || opts.fromQueue) {
-      lc.queuedPrompts.unshift(queueEntry);
+      state._pendingWireQueueByWs[wsId].unshift(wireEntry);
       if (opts.urgent) lc._urgentInterrupting = true;
     } else {
-      lc.queuedPrompts.push(queueEntry);
+      state._pendingWireQueueByWs[wsId].push(wireEntry);
     }
-    renderConsoleOutput();
+    if (!state._serverQueuedTurnsByWs?.[wsId]?.length && Array.isArray(lc.queuedPrompts)) {
+      const legacy = lc.queuedPrompts.filter(x => {
+        const n = normalizeQueuedPromptItem(x);
+        return n._localOnly && !(state._pendingWireQueueByWs[wsId] || []).some(w => w.displayEntry === x);
+      });
+      if (legacy.length > 0 && !state._serverQueuedTurnsByWs?.[wsId]) {
+        // Preserve test-injected legacy entries alongside pending wire entries when no server snapshot exists.
+        const merged = [
+          ...legacy,
+          ...state._pendingWireQueueByWs[wsId].map(w => w.displayEntry),
+        ];
+        lc.queuedPrompts = merged;
+        if (lc.open) {
+          renderConsolePromptQueueBar();
+          renderConsoleOutput();
+        }
+      } else {
+        syncConsoleQueuedTurnsFromServer(wsId, null);
+      }
+    } else {
+      syncConsoleQueuedTurnsFromServer(wsId, null);
+    }
     if (!opts.fromQueue) {
       toast(
         preStatus.code === 'busy_other_session'
-          ? `当前工作区会话 ${preStatus.runningSessionKey} 正在运行，已自动加入排队队列`
-          : '当前轮仍在执行中，已自动加入对话队列'
+          ? `当前工作区会话 ${preStatus.runningSessionKey} 正在运行，已加入排队队列`
+          : '当前轮仍在执行中，已加入排队队列'
       );
     }
+    if (shouldHoldForInFlight) {
+      return;
+    }
+    wireEntry._postingStarted = true;
+    await postWireQueueEntryOnChain(wsId, wireEntry);
     return;
   }
 
-  const wsId = lc.wsId;
   const nowIso = new Date().toISOString();
   lc.channel = 'acp';
   lc.turnStreaming = true;
@@ -13873,7 +14257,6 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   lc.activeTurnStartedAt = nowIso;
   lc.lastEventAt = nowIso;
   lc.lastEventKind = 'USER_PROMPT';
-  const bucket = ensureSessionBucket(lc.sessionKey);
   const lastIdx = bucket.turnOrder.at(-1);
   const lastTurn = lastIdx ? bucket.turns[lastIdx] : null;
   const lastRecall = lastTurn ? getTurnRecallInfo(lc, lc.sessionKey, lastIdx) : null;
@@ -13933,7 +14316,6 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   }
   const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const submitSeq = (lc._submitSeq = (lc._submitSeq || 0) + 1);
-  const submitSessionKey = lc.sessionKey;
   const submitReq = {
     seq: submitSeq,
     ctrl: abortCtrl,
@@ -13946,8 +14328,6 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   renderConsoleOutput();
 
   try {
-    const selectedModel = String(bucket.pendingModel || '').trim() || undefined;
-    const selectedThoughtLevel = String(bucket.pendingThoughtLevel || '').trim() || undefined;
     const resp = await api.submitWorkspaceTurn(
       wsId,
       {
@@ -13959,6 +14339,8 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         thought_level: selectedThoughtLevel,
         idempotency_key: makeKey('turn'),
         attachments,
+        queue_if_busy: true,
+        urgent: Boolean(opts.urgent),
       },
       { signal: abortCtrl?.signal }
     );
@@ -13983,8 +14365,39 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
           }).catch(() => {});
         }
       }
+      void flushPendingWireQueueForWorkspace(wsId);
       return;
     }
+    if (resp?.dispatched_action === 'QUEUED') {
+      if (isOwner) {
+        lc._sendingTurn = false;
+        lc._turnSubmittedAt = null;
+        delete bucket.turns[nextLocalTurn];
+        bucket.turnOrder = bucket.turnOrder.filter(n => n !== nextLocalTurn);
+        lc.turnStreaming = true;
+      }
+      const qRows = Array.isArray(resp?.queued_turns)
+        ? resp.queued_turns
+        : resp?.queued_turn
+          ? [resp.queued_turn]
+          : [];
+      syncConsoleQueuedTurnsFromServer(wsId, qRows);
+      if (isOwner && state.liveConsole === lc && state.liveConsole.wsId === wsId) {
+        if (!opts.urgent && !opts.fromQueue) {
+          toast('当前工作区已有执行中的 ACP 任务，已加入服务端排队队列');
+        }
+        await refreshConsoleRuntimeSnapshotAsync(wsId, {
+          reloadHistory: !(opts.urgent || opts.fromQueue),
+          reconnectSse: true,
+        });
+      }
+      void flushPendingWireQueueForWorkspace(wsId);
+      return;
+    }
+    if (Array.isArray(resp?.queued_turns)) {
+      syncConsoleQueuedTurnsFromServer(wsId, resp.queued_turns);
+    }
+    void flushPendingWireQueueForWorkspace(wsId);
     if (!isOwner) return;
     lc._sendingTurn = false;
     lc._turnSubmittedAt = Date.now();
@@ -14038,8 +14451,10 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         lc.turnStreaming = false;
         renderConsoleOutput();
       }
+      void flushPendingWireQueueForWorkspace(wsId);
       return;
     }
+    void flushPendingWireQueueForWorkspace(wsId);
     if (!isOwner) return;
     const msg = String(err?.message || err || '');
     const isActiveConflict =
@@ -14049,27 +14464,34 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       delete bucket.turns[nextLocalTurn];
       bucket.turnOrder = bucket.turnOrder.filter(n => n !== nextLocalTurn);
       lc.turnStreaming = true;
-      lc.queuedPrompts = lc.queuedPrompts || [];
+      if (!state._pendingWireQueueByWs) state._pendingWireQueueByWs = {};
+      if (!state._pendingWireQueueByWs[wsId]) state._pendingWireQueueByWs[wsId] = [];
+      const fallbackWire = {
+        idempotencyKey: makeKey('qturn'),
+        sessionKey: submitSessionKey,
+        agentProfile: lc.agentProfile,
+        permissionMode: lc.permissionMode,
+        model: selectedModel,
+        thoughtLevel: selectedThoughtLevel,
+        urgent: Boolean(opts.urgent),
+        text: txt,
+        attachments,
+        displayEntry,
+        _postingStarted: true,
+      };
       if (opts.urgent || opts.fromQueue) {
-        lc.queuedPrompts.unshift(queueEntry);
+        state._pendingWireQueueByWs[wsId].unshift(fallbackWire);
         if (opts.urgent) lc._urgentInterrupting = true;
       } else {
-        lc.queuedPrompts.push(queueEntry);
+        state._pendingWireQueueByWs[wsId].push(fallbackWire);
         toast('当前工作区已有执行中的 ACP 任务，已自动加入排队队列');
       }
-      renderConsoleOutput();
+      syncConsoleQueuedTurnsFromServer(wsId, null);
+      await postWireQueueEntryOnChain(wsId, fallbackWire);
       await refreshConsoleRuntimeSnapshotAsync(wsId, {
         reloadHistory: !(opts.urgent || opts.fromQueue),
         reconnectSse: true,
       });
-      if ((lc.queuedPrompts || []).length > 0 && !lc._sendingTurn) {
-        setTimeout(() => {
-          const cur = state.liveConsole;
-          if (cur.open && cur.wsId === wsId && (cur.queuedPrompts || []).length > 0 && !cur._sendingTurn) {
-            refreshConsoleRuntimeSnapshotAsync(wsId, { reloadHistory: false, reconnectSse: false });
-          }
-        }, 650);
-      }
       return;
     }
     lc._turnSubmittedAt = null;
@@ -18093,32 +18515,42 @@ document.addEventListener('click', async e => {
         renderConsolePromptQueueBar();
       }
     } else if (action === 'wc-send-selected-queue-now') {
-      const q = state.liveConsole.queuedPrompts || [];
-      const idx = Math.min(Math.max(0, Number(state.liveConsole.selectedQueueIdx || 0)), q.length - 1);
-      if (idx >= 0 && idx < q.length) {
-        await sendUrgentAcpWorkspaceTurn(q[idx], { fromQueueIdx: idx });
+      const visible = getVisibleConsoleQueuedItems(state.liveConsole);
+      if (visible.length > 0) {
+        const sel = visible.find(v => v.origIdx === state.liveConsole.selectedQueueIdx) || visible[0];
+        await promoteOrUrgentQueueEntry({
+          dataset: { idx: String(sel.origIdx), queueId: sel.norm.queueId || '' },
+        });
       }
     } else if (action === 'wc-send-queued-now') {
-      const idx = Number(btn.dataset.idx);
-      const q = state.liveConsole.queuedPrompts || [];
-      if (idx >= 0 && idx < q.length) {
-        await sendUrgentAcpWorkspaceTurn(q[idx], { fromQueueIdx: idx });
+      await promoteOrUrgentQueueEntry(btn);
+    } else if (action === 'wc-promote-queue') {
+      const lc = state.liveConsole;
+      const wsId = lc.wsId;
+      const { norm } = resolveQueueTargetFromBtn(btn, lc);
+      if (wsId && norm?.queueId && typeof api.promoteWorkspaceQueuedTurn === 'function') {
+        if (norm.status === 'DISPATCHING') {
+          toast('该排队指令正在派发中，请稍候', true);
+        } else {
+          try {
+            const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, { interrupt_active: false });
+            if (Array.isArray(res?.queued_turns)) {
+              syncConsoleQueuedTurnsFromServer(wsId, res.queued_turns);
+            } else {
+              await refreshConsoleQueuedTurnsAsync(wsId);
+            }
+            if (state.liveConsole.wsId === wsId && state.liveConsole.open) {
+              state.liveConsole.selectedQueueIdx = 0;
+              renderConsoleOutput();
+            }
+            toast('已置顶该排队指令');
+          } catch (err) {
+            toast(`置顶排队指令失败: ${err?.message || err}`, true);
+          }
+        }
       }
     } else if (action === 'wc-edit-queue') {
-      const idx = Number(btn.dataset.idx);
-      const q = state.liveConsole.queuedPrompts || [];
-      if (idx >= 0 && idx < q.length) {
-        const [item] = q.splice(idx, 1);
-        if (idx === 0 && state.liveConsole._urgentInterrupting) {
-          state.liveConsole._urgentInterrupting = false;
-          state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
-        }
-        state.liveConsole.selectedQueueIdx = Math.min(state.liveConsole.selectedQueueIdx || 0, Math.max(0, q.length - 1));
-        const normItem = normalizeQueuedPromptItem(item);
-        restorePromptIntoComposer(normItem.text, uploadedRefsToPendingAtts(normItem.attachments));
-        renderConsoleOutput();
-        toast('已撤回该排队指令到输入框');
-      }
+      await handleConsoleQueueWithdrawAction(btn, true);
     } else if (action === 'wc-flush-pending-submit') {
       await flushPendingAcpSubmit();
     } else if (action === 'wc-undo-pending-submit') {
@@ -18155,18 +18587,7 @@ document.addEventListener('click', async e => {
         }
       }
     } else if (action === 'wc-cancel-queue') {
-      const idx = Number(btn.dataset.idx);
-      const q = state.liveConsole.queuedPrompts || [];
-      if (idx >= 0 && idx < q.length) {
-        q.splice(idx, 1);
-        if (idx === 0 && state.liveConsole._urgentInterrupting) {
-          state.liveConsole._urgentInterrupting = false;
-          state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
-        }
-        state.liveConsole.selectedQueueIdx = Math.min(state.liveConsole.selectedQueueIdx || 0, Math.max(0, q.length - 1));
-        renderConsoleOutput();
-        toast('已撤销该排队指令');
-      }
+      await handleConsoleQueueWithdrawAction(btn, false);
     } else if (action === 'open-files') {
       await openWorkspaceFilesView(btn.dataset.id);
     } else if (action === 'open-ws-data-files') {

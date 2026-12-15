@@ -16577,3 +16577,230 @@ async fn ensure_session_turn_item_with_context_persists_system_context_and_turn_
     assert_eq!(cfg_dispatched.system_context.as_deref(), Some("ctx-2"));
     assert_eq!(cfg_dispatched.turn_id.as_deref(), Some("trv_2"));
 }
+
+#[tokio::test]
+async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_recovery() {
+    use taskflow_proto::WorkspaceQueuedTurnStatus;
+    use taskflow_storage::{EnqueueWorkspaceQueuedTurnInput, MAX_QUEUED_TURNS_PER_WORKSPACE};
+
+    let db_path = std::env::temp_dir().join(format!(
+        "taskflow-queued-turns-unit-{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        db_path.to_string_lossy().replace('\\', "/")
+    );
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-QTURN-UNIT".into()),
+                name: "Queued Turns Storage Test".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify persisted queue".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let make_input =
+        |prompt: &str, idem: Option<&str>, urgent: bool| EnqueueWorkspaceQueuedTurnInput {
+            session_key: "main".to_string(),
+            agent_profile: "agy".to_string(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: prompt.to_string(),
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            attachments: Vec::new(),
+            idempotency_key: idem.map(str::to_string),
+            urgent,
+        };
+
+    let (q1, ins1) = repo
+        .enqueue_workspace_queued_turn(&ws.workspace_id, make_input("first", Some("k1"), false))
+        .await
+        .unwrap();
+    assert!(ins1);
+    let (q1_dup, ins1_dup) = repo
+        .enqueue_workspace_queued_turn(&ws.workspace_id, make_input("first-dup", Some("k1"), false))
+        .await
+        .unwrap();
+    assert!(!ins1_dup);
+    assert_eq!(q1_dup.queue_id, q1.queue_id);
+    assert_eq!(q1_dup.prompt, "first");
+
+    let (q2, _) = repo
+        .enqueue_workspace_queued_turn(&ws.workspace_id, make_input("second", Some("k2"), false))
+        .await
+        .unwrap();
+    let (q3, _) = repo
+        .enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            make_input("third-urgent", Some("k3"), true),
+        )
+        .await
+        .unwrap();
+
+    // Order should be urgent first: [q3, q1, q2]
+    let listed = repo
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|q| q.queue_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            q3.queue_id.as_str(),
+            q1.queue_id.as_str(),
+            q2.queue_id.as_str()
+        ]
+    );
+
+    // Promote q2 -> moves ahead of q3: [q2, q3, q1]
+    let q2_promoted = repo
+        .promote_workspace_queued_turn(&ws.workspace_id, &q2.queue_id)
+        .await
+        .unwrap();
+    assert!(q2_promoted.urgent);
+    let listed = repo
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|q| q.queue_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            q2.queue_id.as_str(),
+            q3.queue_id.as_str(),
+            q1.queue_id.as_str()
+        ]
+    );
+
+    // Claim q2 -> becomes DISPATCHING; delete and promote are rejected with 409 Conflict
+    let claimed = repo
+        .claim_next_workspace_queued_turn(&ws.workspace_id, true)
+        .await
+        .unwrap()
+        .expect("q2 should be claimed as urgent");
+    assert_eq!(claimed.queue_id, q2.queue_id);
+    assert_eq!(claimed.status, WorkspaceQueuedTurnStatus::Dispatching);
+    assert!(matches!(
+        repo.delete_workspace_queued_turn(&ws.workspace_id, &q2.queue_id)
+            .await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+    assert!(matches!(
+        repo.promote_workspace_queued_turn(&ws.workspace_id, &q2.queue_id)
+            .await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+
+    // Release q2 with last_error -> reverts to QUEUED
+    repo.release_workspace_queued_turn(&q2.queue_id, Some("transient 409"))
+        .await
+        .unwrap();
+    let listed = repo
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    let q2_released = listed.iter().find(|q| q.queue_id == q2.queue_id).unwrap();
+    assert_eq!(q2_released.status, WorkspaceQueuedTurnStatus::Queued);
+    assert_eq!(q2_released.last_error.as_deref(), Some("transient 409"));
+
+    // Claim q2 again, close repo and reopen SQLite -> DISPATCHING must auto-recover to QUEUED
+    let claimed2 = repo
+        .claim_next_workspace_queued_turn(&ws.workspace_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed2.queue_id, q2.queue_id);
+    drop(repo);
+
+    let repo_reopened = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let recovered = repo_reopened
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered
+            .iter()
+            .find(|q| q.queue_id == q2.queue_id)
+            .unwrap()
+            .status,
+        WorkspaceQueuedTurnStatus::Queued
+    );
+
+    // Delete q1 explicitly and complete q2
+    let deleted = repo_reopened
+        .delete_workspace_queued_turn(&ws.workspace_id, &q1.queue_id)
+        .await
+        .unwrap();
+    assert_eq!(deleted.queue_id, q1.queue_id);
+    repo_reopened
+        .complete_workspace_queued_turn(&q2.queue_id)
+        .await
+        .unwrap();
+
+    // Fill up to MAX_QUEUED_TURNS_PER_WORKSPACE (q3 is already 1) and check cap error
+    for i in 1..MAX_QUEUED_TURNS_PER_WORKSPACE {
+        repo_reopened
+            .enqueue_workspace_queued_turn(
+                &ws.workspace_id,
+                make_input(&format!("fill-{i}"), None, false),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        repo_reopened
+            .enqueue_workspace_queued_turn(&ws.workspace_id, make_input("overflow", None, false))
+            .await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+
+    // Delete workspace cascades queued turns cleanly
+    repo_reopened
+        .delete_workspace(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert!(
+        repo_reopened
+            .list_workspace_queued_turns(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(repo_reopened);
+    let _ = std::fs::remove_file(&db_path);
+}

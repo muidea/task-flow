@@ -20,11 +20,13 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
-    DraftDispatchMode, DraftStatus, ExecuteWorkspaceItemRequest, GitRepoSource,
-    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus,
-    TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
+    AcpDriverConfig, AcpPermissionMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse,
+    AgentWorkspaceActionRequest, CommitReason, DraftDispatchMode, DraftStatus,
+    ExecuteWorkspaceItemRequest, GitRepoSource, MigrateWorkspaceRequest, MigrationMode,
+    NodeHealthStatus, PatchTaskItemRequest, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus, TaskStatus, TurnAttachmentRef,
+    UpdateRole, WorkspaceAction, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceRuntimeSpec, WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -813,6 +815,25 @@ impl SerialHandler for StateLedgerHandler {
                                                 return reply_result::<taskflow_proto::Workspace>(
                                                     Err(err),
                                                 );
+                                            }
+                                            if preferred_item_id.is_none()
+                                                && lease
+                                                    .has_workspace_queued_turns(
+                                                        &ws_id, false, false,
+                                                    )
+                                                    .await
+                                                    .unwrap_or(false)
+                                            {
+                                                let _ = dispatch_next_runnable_item_unlocked(
+                                                    &self.repo_handle,
+                                                    self.git_handle.as_ref(),
+                                                    &self.transport,
+                                                    advertise_url.as_deref(),
+                                                    &ws_id,
+                                                    None,
+                                                    false,
+                                                )
+                                                .await;
                                             }
                                         }
                                         Ok(resp) => {
@@ -1622,6 +1643,33 @@ impl SerialHandler for StateLedgerHandler {
                             Ok(())
                         });
                     }
+                    if !msg.req.pre_checkpoint
+                        && ws.status == WorkspaceStatus::Idle
+                        && lease
+                            .has_workspace_queued_turns(&ws.workspace_id, false, false)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let dispatch_locks = self.dispatch_locks.clone();
+                        let transport = self.transport.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let ws_id = ws.workspace_id.clone();
+                        let _ = self.tasks.spawn(move |_cancel| async move {
+                            let _ = dispatch_next_runnable_item(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &dispatch_locks,
+                                &transport,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                None,
+                            )
+                            .await;
+                            Ok(())
+                        });
+                    }
                 }
                 reply_result(res.map(|(ws, _)| ws))
             }
@@ -2037,6 +2085,37 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
+    let ep = node.node.endpoint.trim_end_matches('/').to_string();
+    if taskflow_proto::is_sim_endpoint(&ep) {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+    if !only_preferred
+        && preferred_item_id.is_none()
+        && matches!(
+            fresh_ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::Idle
+        )
+        && lease
+            .has_workspace_queued_turns(workspace_id, true, false)
+            .await
+            .unwrap_or(false)
+    {
+        let attempt = dispatch_next_queued_turn_unlocked(
+            repo_handle,
+            git_handle,
+            transport,
+            control_advertise_url,
+            &lease,
+            &fresh_ws,
+            node_id,
+            &ep,
+            true,
+        )
+        .await?;
+        if matches!(attempt, DispatchAttempt::Dispatched | DispatchAttempt::Busy) {
+            return Ok(attempt);
+        }
+    }
     let next_candidate = if preferred_item_id.is_some() {
         lease
             .next_runnable_item_preferring(workspace_id, preferred_item_id)
@@ -2051,6 +2130,29 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
             .flatten()
     };
     let Some((task, item)) = next_candidate else {
+        if !only_preferred
+            && matches!(
+                fresh_ws.status,
+                WorkspaceStatus::Active | WorkspaceStatus::Idle
+            )
+            && lease
+                .has_workspace_queued_turns(workspace_id, false, false)
+                .await
+                .unwrap_or(false)
+        {
+            return dispatch_next_queued_turn_unlocked(
+                repo_handle,
+                git_handle,
+                transport,
+                control_advertise_url,
+                &lease,
+                &fresh_ws,
+                node_id,
+                &ep,
+                false,
+            )
+            .await;
+        }
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
     if only_preferred && preferred_item_id.is_some_and(|pref_id| item.item_id.as_str() != pref_id) {
@@ -2061,38 +2163,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
-    let ep = node.node.endpoint.trim_end_matches('/').to_string();
-    if taskflow_proto::is_sim_endpoint(&ep) {
-        return Ok(DispatchAttempt::IdleOrSkipped);
-    }
-    let mut heads_map = std::collections::BTreeMap::new();
-    for st in &fresh_ws.data_repos_state {
-        let is_ro = fresh_ws
-            .process_data_store
-            .as_ref()
-            .and_then(|p| {
-                p.effective_repos()
-                    .into_iter()
-                    .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
-            })
-            .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
-        if !is_ro
-            && let Some(ref sha) = st.head_sha
-            && !sha.trim().is_empty()
-        {
-            heads_map.insert(st.repo_id.clone(), sha.clone());
-        }
-    }
-    if fresh_ws.data_repo_head_sha.is_some() || !heads_map.is_empty() {
-        let _ = lease
-            .sync_draft_dispatched_data_heads_on_first_start(
-                workspace_id,
-                &item.item_id,
-                fresh_ws.data_repo_head_sha.as_deref(),
-                &heads_map,
-            )
-            .await;
-    }
+    sync_item_data_heads_before_execute(&lease, &fresh_ws, &item.item_id).await;
     let req = ExecuteWorkspaceItemRequest {
         epoch: fresh_ws.current_epoch,
         instance_token: fresh_ws.instance_token.clone().unwrap_or_default(),
@@ -2172,6 +2243,562 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 error = %err,
                 "failed dispatching next runnable TaskItem to agent"
             );
+            Err(TaskFlowError::Conflict(err_msg))
+        }
+    }
+}
+
+pub(crate) fn is_recoverable_send_turn_conflict(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no active")
+        || lower.contains("not hosted")
+        || lower.contains("not currently hosted")
+        || lower.contains("does not match expected item")
+        || lower.contains("is not acp_agent")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_acp_driver_config_patch(
+    cfg: &mut AcpDriverConfig,
+    agent_profile: &str,
+    session_key: &str,
+    permission_mode: AcpPermissionMode,
+    prompt: &str,
+    attachments: &[TurnAttachmentRef],
+    system_context: Option<String>,
+    model: Option<&str>,
+    thought_level: Option<&str>,
+) {
+    cfg.agent_profile = agent_profile.to_string();
+    cfg.session_key = Some(session_key.to_string());
+    cfg.permission_mode = permission_mode;
+    cfg.prompt = prompt.to_string();
+    cfg.attachments = attachments.to_vec();
+    cfg.system_context = system_context;
+    cfg.turn_id = None;
+    if let Some(m) = model {
+        cfg.model = Some(m.to_string());
+        if m.to_ascii_lowercase().contains("orchestrator") && thought_level.is_none() {
+            cfg.thought_level = None;
+        }
+    }
+    if let Some(tl) = thought_level {
+        cfg.thought_level = Some(tl.to_string());
+    }
+}
+
+async fn sync_item_data_heads_before_execute(
+    lease: &TaskFlowRepo,
+    fresh_ws: &taskflow_proto::Workspace,
+    item_id: &str,
+) {
+    let mut heads_map = std::collections::BTreeMap::new();
+    for st in &fresh_ws.data_repos_state {
+        let is_ro = fresh_ws
+            .process_data_store
+            .as_ref()
+            .and_then(|p| {
+                p.effective_repos()
+                    .into_iter()
+                    .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+            })
+            .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
+        if !is_ro
+            && let Some(ref sha) = st.head_sha
+            && !sha.trim().is_empty()
+        {
+            heads_map.insert(st.repo_id.clone(), sha.clone());
+        }
+    }
+    if fresh_ws.data_repo_head_sha.is_some() || !heads_map.is_empty() {
+        let _ = lease
+            .sync_draft_dispatched_data_heads_on_first_start(
+                &fresh_ws.workspace_id,
+                item_id,
+                fresh_ws.data_repo_head_sha.as_deref(),
+                &heads_map,
+            )
+            .await;
+    }
+}
+
+async fn restore_idle_item_after_failed_queued_turn(
+    lease: &TaskFlowRepo,
+    item_id: &str,
+    prev_cfg: Option<serde_json::Value>,
+    prev_exec: String,
+) {
+    let _ = lease
+        .patch_task_item(
+            item_id,
+            PatchTaskItemRequest {
+                driver_config: prev_cfg,
+                exec_command: Some(prev_exec),
+                ..Default::default()
+            },
+        )
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_next_queued_turn_unlocked(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    lease: &TaskFlowRepo,
+    fresh_ws: &taskflow_proto::Workspace,
+    node_id: &str,
+    ep: &str,
+    urgent_only: bool,
+) -> Result<DispatchAttempt, TaskFlowError> {
+    let workspace_id = &fresh_ws.workspace_id;
+    if !matches!(
+        fresh_ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::Idle
+    ) || taskflow_proto::is_sim_endpoint(ep)
+    {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+
+    let Some(qt) = lease
+        .claim_next_workspace_queued_turn(workspace_id, urgent_only)
+        .await?
+    else {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    };
+
+    let main_system_context = if qt.session_key == "main" {
+        crate::subsession_lifecycle::build_workspace_subsession_status_context(lease, workspace_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let (task, item, reused_idle, created_new, prev_state) = match lease
+        .ensure_session_turn_item_for_queued_turn(
+            workspace_id,
+            &qt.session_key,
+            &qt.agent_profile,
+            qt.permission_mode,
+            &qt.prompt,
+            qt.model.as_deref(),
+            qt.thought_level.as_deref(),
+            &qt.attachments,
+            main_system_context.as_deref(),
+            None,
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = lease
+                .release_workspace_queued_turn(&qt.queue_id, Some(&err.to_string()))
+                .await;
+            return Err(err);
+        }
+    };
+
+    if reused_idle {
+        let prev_cfg = item.driver_config.clone();
+        let prev_exec = item.exec_command.clone();
+        let mut cfg = item.acp_driver_config().unwrap_or_default();
+        apply_acp_driver_config_patch(
+            &mut cfg,
+            &qt.agent_profile,
+            &qt.session_key,
+            qt.permission_mode,
+            &qt.prompt,
+            &qt.attachments,
+            main_system_context.clone(),
+            qt.model.as_deref(),
+            qt.thought_level.as_deref(),
+        );
+        let updated_item = match lease
+            .patch_task_item(
+                &item.item_id,
+                PatchTaskItemRequest {
+                    driver_config: serde_json::to_value(&cfg).ok(),
+                    exec_command: Some(qt.prompt.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(it) => it,
+            Err(err) => {
+                let _ = lease
+                    .release_workspace_queued_turn(&qt.queue_id, Some(&err.to_string()))
+                    .await;
+                return Err(err);
+            }
+        };
+
+        if let Some(ref data_sha) = fresh_ws.data_repo_head_sha {
+            let _ = lease
+                .backfill_draft_dispatched_data_sha_if_missing(
+                    workspace_id,
+                    &updated_item.item_id,
+                    data_sha,
+                )
+                .await;
+        }
+        let marked_running_seq = lease
+            .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
+            .await
+            .ok()
+            .flatten();
+
+        let idem = qt
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| format!("qturn-{}", qt.queue_id));
+        let cmd = WorkspaceInputCommand {
+            expected_epoch: fresh_ws.current_epoch,
+            idempotency_key: idem,
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: qt.session_key.clone(),
+                item_id: Some(updated_item.item_id.clone()),
+                prompt: qt.prompt.clone(),
+                model: qt.model.clone(),
+                thought_level: qt.thought_level.clone(),
+                attachments: qt.attachments.clone(),
+                system_context: main_system_context,
+                turn_id: None,
+            },
+        };
+        let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
+        let need_fallback = match transport
+            .post_json(node_id, &input_path, &cmd, Some(Duration::from_secs(30)))
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                return Ok(DispatchAttempt::Dispatched);
+            }
+            Ok(resp) => {
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if st.as_u16() == 404 {
+                    true
+                } else if st.as_u16() == 409 {
+                    let classified = crate::hosting_proxy::classify_agent_input_conflict(&body);
+                    let is_recov = matches!(
+                        classified,
+                        TaskFlowError::Conflict(ref msg) | TaskFlowError::EpochFenced(ref msg)
+                            if is_recoverable_send_turn_conflict(msg)
+                    );
+                    if is_recov {
+                        true
+                    } else {
+                        if marked_running_seq.is_some() {
+                            let _ = lease
+                                .revert_running_item_to_session_idle_with_seq(
+                                    workspace_id,
+                                    &updated_item.item_id,
+                                    marked_running_seq,
+                                )
+                                .await;
+                        }
+                        restore_idle_item_after_failed_queued_turn(
+                            lease,
+                            &updated_item.item_id,
+                            prev_cfg,
+                            prev_exec,
+                        )
+                        .await;
+                        let err_msg = format!("node {node_id} {input_path} returned {st}: {body}");
+                        let _ = lease
+                            .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                            .await;
+                        return Ok(DispatchAttempt::Busy);
+                    }
+                } else {
+                    if marked_running_seq.is_some() {
+                        let _ = lease
+                            .revert_running_item_to_session_idle_with_seq(
+                                workspace_id,
+                                &updated_item.item_id,
+                                marked_running_seq,
+                            )
+                            .await;
+                    }
+                    restore_idle_item_after_failed_queued_turn(
+                        lease,
+                        &updated_item.item_id,
+                        prev_cfg,
+                        prev_exec,
+                    )
+                    .await;
+                    let err_msg = format!("node {node_id} {input_path} returned {st}: {body}");
+                    let _ = lease
+                        .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                        .await;
+                    return Err(decode_agent_http_error(st, &body, err_msg));
+                }
+            }
+            Err(err) => {
+                if marked_running_seq.is_some() {
+                    let _ = lease
+                        .revert_running_item_to_session_idle_with_seq(
+                            workspace_id,
+                            &updated_item.item_id,
+                            marked_running_seq,
+                        )
+                        .await;
+                }
+                restore_idle_item_after_failed_queued_turn(
+                    lease,
+                    &updated_item.item_id,
+                    prev_cfg,
+                    prev_exec,
+                )
+                .await;
+                let err_msg = format!("node {node_id} {input_path}: {err}");
+                let _ = lease
+                    .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                    .await;
+                return Err(TaskFlowError::GitSyncFailed(err_msg));
+            }
+        };
+
+        if need_fallback {
+            if marked_running_seq.is_some() {
+                let _ = lease
+                    .revert_running_item_to_session_idle_with_seq(
+                        workspace_id,
+                        &updated_item.item_id,
+                        marked_running_seq,
+                    )
+                    .await;
+            }
+            let exec_path = format!("/agent/v1/workspaces/{workspace_id}/items/execute");
+            let exec_req = ExecuteWorkspaceItemRequest {
+                epoch: fresh_ws.current_epoch,
+                instance_token: fresh_ws.instance_token.clone().unwrap_or_default(),
+                task,
+                item: updated_item.clone(),
+            };
+            match transport
+                .post_json(
+                    node_id,
+                    &exec_path,
+                    &exec_req,
+                    Some(Duration::from_secs(30)),
+                )
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let _ = lease
+                        .mark_item_dispatched_running(
+                            workspace_id,
+                            &updated_item.item_id,
+                            fresh_ws.current_epoch,
+                        )
+                        .await;
+                    let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                    return Ok(DispatchAttempt::Dispatched);
+                }
+                Ok(resp) if resp.status().as_u16() == 404 => {
+                    let _ = lease
+                        .apply_task_item_action(&updated_item.item_id, TaskItemAction::Pause, None)
+                        .await;
+                    let _ = lease
+                        .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
+                        .await;
+                    let effective_adv = transport
+                        .resolve_control_base_for_node(control_advertise_url, node_id)
+                        .await;
+                    let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
+                        git_handle,
+                        &fresh_ws.git_source,
+                        workspace_id,
+                        node_id,
+                        fresh_ws.current_epoch,
+                        effective_adv.as_deref(),
+                    )
+                    .await;
+                    match reactivate_fenced_workspace(
+                        repo_handle,
+                        transport,
+                        effective_adv.as_deref(),
+                        ep,
+                        workspace_id,
+                        node_id,
+                        fresh_ws.current_epoch,
+                        fresh_ws.instance_token.as_deref(),
+                        repo_url,
+                        base_ref,
+                        scoped_tok,
+                        Some(updated_item.item_id.as_str()),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                            return Ok(DispatchAttempt::Dispatched);
+                        }
+                        Err(err) => {
+                            restore_idle_item_after_failed_queued_turn(
+                                lease,
+                                &updated_item.item_id,
+                                prev_cfg,
+                                prev_exec,
+                            )
+                            .await;
+                            let _ = lease
+                                .release_workspace_queued_turn(&qt.queue_id, Some(&err.to_string()))
+                                .await;
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let err_msg = format!("node {node_id} {exec_path} returned {st}: {body}");
+                    restore_idle_item_after_failed_queued_turn(
+                        lease,
+                        &updated_item.item_id,
+                        prev_cfg,
+                        prev_exec,
+                    )
+                    .await;
+                    let _ = lease
+                        .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                        .await;
+                    if st.as_u16() == 409 {
+                        return Ok(DispatchAttempt::Busy);
+                    }
+                    return Err(decode_agent_http_error(st, &body, err_msg));
+                }
+                Err(err) => {
+                    let err_msg = format!("node {node_id} {exec_path}: {err}");
+                    restore_idle_item_after_failed_queued_turn(
+                        lease,
+                        &updated_item.item_id,
+                        prev_cfg,
+                        prev_exec,
+                    )
+                    .await;
+                    let _ = lease
+                        .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                        .await;
+                    return Err(TaskFlowError::Conflict(err_msg));
+                }
+            }
+        }
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+
+    sync_item_data_heads_before_execute(lease, fresh_ws, &item.item_id).await;
+    let exec_req = ExecuteWorkspaceItemRequest {
+        epoch: fresh_ws.current_epoch,
+        instance_token: fresh_ws.instance_token.clone().unwrap_or_default(),
+        task,
+        item: item.clone(),
+    };
+    let exec_path = format!("/agent/v1/workspaces/{workspace_id}/items/execute");
+    match transport
+        .post_json(
+            node_id,
+            &exec_path,
+            &exec_req,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let _ = lease
+                .mark_item_dispatched_running(workspace_id, &item.item_id, fresh_ws.current_epoch)
+                .await;
+            let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+            Ok(DispatchAttempt::Dispatched)
+        }
+        Ok(resp) if resp.status().as_u16() == 404 => {
+            let effective_adv = transport
+                .resolve_control_base_for_node(control_advertise_url, node_id)
+                .await;
+            let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
+                git_handle,
+                &fresh_ws.git_source,
+                workspace_id,
+                node_id,
+                fresh_ws.current_epoch,
+                effective_adv.as_deref(),
+            )
+            .await;
+            match reactivate_fenced_workspace(
+                repo_handle,
+                transport,
+                effective_adv.as_deref(),
+                ep,
+                workspace_id,
+                node_id,
+                fresh_ws.current_epoch,
+                fresh_ws.instance_token.as_deref(),
+                repo_url,
+                base_ref,
+                scoped_tok,
+                Some(item.item_id.as_str()),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                    Ok(DispatchAttempt::Dispatched)
+                }
+                Err(err) => {
+                    let _ = lease
+                        .rollback_queued_turn_item_prep(
+                            workspace_id,
+                            &item.item_id,
+                            created_new,
+                            prev_state,
+                        )
+                        .await;
+                    let _ = lease
+                        .release_workspace_queued_turn(&qt.queue_id, Some(&err.to_string()))
+                        .await;
+                    Err(err)
+                }
+            }
+        }
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let err_msg = format!("node {node_id} {exec_path} returned {st}: {body}");
+            let _ = lease
+                .rollback_queued_turn_item_prep(
+                    workspace_id,
+                    &item.item_id,
+                    created_new,
+                    prev_state,
+                )
+                .await;
+            let _ = lease
+                .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                .await;
+            if st.as_u16() == 409 {
+                return Ok(DispatchAttempt::Busy);
+            }
+            Err(decode_agent_http_error(st, &body, err_msg))
+        }
+        Err(err) => {
+            let err_msg = format!("node {node_id} {exec_path}: {err}");
+            let _ = lease
+                .rollback_queued_turn_item_prep(
+                    workspace_id,
+                    &item.item_id,
+                    created_new,
+                    prev_state,
+                )
+                .await;
+            let _ = lease
+                .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                .await;
             Err(TaskFlowError::Conflict(err_msg))
         }
     }

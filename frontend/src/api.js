@@ -1059,4 +1059,27 @@ export class TaskFlowApiClient {
       body: JSON.stringify(payload || {}),
     });
   }
+
+  getWorkspaceQueuedTurns(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/queued-turns`);
+  }
+
+  deleteWorkspaceQueuedTurn(wsId, queueId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/queued-turns/${encodeURIComponent(queueId)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  }
+
+  promoteWorkspaceQueuedTurn(wsId, queueId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/queued-turns/${encodeURIComponent(queueId)}/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
 }

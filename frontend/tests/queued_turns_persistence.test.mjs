@@ -1,0 +1,543 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+function loadAppSource() {
+  const raw = fs
+    .readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8')
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .replace(/\bbootstrap\(\);?\s*$/, '');
+  return `${raw}
+;globalThis.__qt = {
+  state,
+  openLiveConsole,
+  renderConsoleOutput,
+  renderConsolePromptQueueBar,
+  submitAcpWorkspaceTurn,
+  drainQueuedAcpPromptIfReady,
+  ingestSessionUpdate,
+  syncConsoleQueuedTurnsFromServer,
+  normalizeQueuedPromptItem,
+};`;
+}
+
+function createQueuedTurnsHarness(opts = {}) {
+  const store = {
+    'WS-A': {
+      ws: {
+        workspace_id: 'WS-A',
+        name: 'Workspace A',
+        status: 'ACTIVE',
+        version: 1,
+        assigned_node_id: 'node-1',
+        current_epoch: 1,
+        active_item_id: 'ITM-A1',
+      },
+      items: [{ item_id: 'ITM-A1', status: 'RUNNING', driver_mode: 'ACP_AGENT', driver_config: { session_key: 'main', agent_profile: 'agy' } }],
+      queued_turns: [...(opts.initialQueueA || [])],
+    },
+    'WS-B': {
+      ws: {
+        workspace_id: 'WS-B',
+        name: 'Workspace B',
+        status: 'IDLE',
+        version: 1,
+        assigned_node_id: 'node-1',
+        current_epoch: 1,
+        active_item_id: null,
+      },
+      items: [],
+      queued_turns: [...(opts.initialQueueB || [])],
+    },
+  };
+
+  let qSeq = 1;
+  const apiCalls = [];
+  const toasts = [];
+  const domById = new Map();
+
+  const createEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      className: '',
+      value: '',
+      textContent: '',
+      _innerHTML: '',
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+      },
+      disabled: false,
+      title: '',
+      options: [],
+      selectedIndex: 0,
+      style: {},
+      dataset: {},
+      scrollTop: 0,
+      scrollHeight: 400,
+      clientHeight: 200,
+      parentNode: null,
+      children: [],
+      listeners: new Map(),
+      attributes: new Map(),
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      get nextElementSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 && idx + 1 < this.parentNode.children.length
+          ? this.parentNode.children[idx + 1]
+          : null;
+      },
+      classList: {
+        _set: new Set(),
+        add(...xs) { xs.forEach(x => this._set.add(x)); },
+        remove(...xs) { xs.forEach(x => this._set.delete(x)); },
+        toggle(x, force) {
+          if (force === true) { this._set.add(x); return true; }
+          if (force === false) { this._set.delete(x); return false; }
+          if (this._set.has(x)) { this._set.delete(x); return false; }
+          this._set.add(x);
+          return true;
+        },
+        contains(x) { return this._set.has(x); },
+      },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      async dispatchEvent(ev) {
+        const list = this.listeners.get(ev.type) || [];
+        for (const fn of list) await fn({ preventDefault() {}, stopPropagation() {}, target: this, ...ev });
+      },
+      appendChild(c) {
+        if (c.parentNode && c.parentNode !== this) {
+          c.parentNode.children = c.parentNode.children.filter(x => x !== c);
+        }
+        c.parentNode = this;
+        this.children.push(c);
+        if (this.id === 'toast-box') {
+          toasts.push({ msg: c.textContent, isError: String(c.className || '').includes('bg-rose-700') });
+        }
+        return c;
+      },
+      insertBefore(newNode, refNode) {
+        if (!refNode) return this.appendChild(newNode);
+        this.children = this.children.filter(x => x !== newNode);
+        const idx = this.children.indexOf(refNode);
+        newNode.parentNode = this;
+        if (idx >= 0) this.children.splice(idx, 0, newNode);
+        else this.children.push(newNode);
+        return newNode;
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter(x => x !== this);
+          this.parentNode = null;
+        }
+      },
+      closest() { return null; },
+      contains() { return false; },
+      querySelector(sel) {
+        if (sel.includes('data-queued-prompts-host')) {
+          return this.children.find(c => c.attributes.get('data-queued-prompts-host') === '1') || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === ':scope > [data-turn-card]') {
+          return this.children.filter(c => c.attributes.has('data-turn-card'));
+        }
+        return [];
+      },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      hasAttribute(k) { return this.attributes.has(k); },
+      removeAttribute(k) { this.attributes.delete(k); },
+      focus() {},
+      scrollTo() {},
+    };
+    if (id) domById.set(id, el);
+    return el;
+  };
+
+  for (const id of [
+    'wc-composer-input',
+    'wc-composer-form',
+    'wc-primary-viewport',
+    'wc-prompt-queue-bar',
+    'wc-queued-items-bar',
+    'wc-subsessions-bar',
+    'wc-banner',
+    'wc-interaction-box',
+    'wc-composer-attachments',
+    'wc-acp-status-bar',
+    'wc-acp-model-effort-pill',
+    'wc-jump-bottom-btn',
+    'wc-stop-turn-btn',
+    'wc-send-btn',
+    'wc-send-urgent-btn',
+    'wc-composer-attach-btn',
+    'wc-perm-select',
+    'wc-session-select',
+    'wc-profile-select',
+    'wc-agent-profile',
+    'wc-tools-pane',
+    'toast-box',
+  ]) {
+    createEl('div', id);
+  }
+  const tabPanel = createEl('div', 'tab-workspace-console');
+  tabPanel.classList.add('hidden');
+  domById.set('wc-composer-input', createEl('textarea', 'wc-composer-input'));
+
+  const doc = {
+    body: createEl('body'),
+    documentElement: createEl('html'),
+    activeElement: null,
+    listeners: new Map(),
+    getElementById(id) { return domById.get(id) || null; },
+    createElement(tag) { return createEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    async dispatchEvent(ev) {
+      const list = this.listeners.get(ev.type) || [];
+      for (const fn of list) await fn({ preventDefault() {}, stopPropagation() {}, ...ev });
+    },
+  };
+
+  let deferredResolveA = null;
+  const mockApi = {
+    token: 'tok',
+    setToken() {},
+    getWorkspaces: async () => Object.values(store).map(s => s.ws),
+    getNodes: async () => [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY', tunnel_connected: true }],
+    getOverview: async () => ({ status_breakdown: {} }),
+    getDrafts: async () => [],
+    getMigrations: async () => [],
+    getWorkspaceResources: async () => null,
+    getWorkspaceGovernance: async () => null,
+    getWorkspaceRuntime: async wsId => ({
+      workspace_id: wsId,
+      workspace_status: store[wsId]?.ws?.status || 'IDLE',
+      driver_mode: 'ACP_AGENT',
+      sessions: [],
+      executions: [],
+    }),
+    getWorkspaceSessionHistory: async () => ({ events: [] }),
+    getWorkspaceDetail: async wsId => ({
+      workspace: store[wsId].ws,
+      items: store[wsId].items,
+      tasks: [],
+      linked_drafts: [],
+      queued_turns: [...store[wsId].queued_turns],
+    }),
+    getWorkspaceQueuedTurns: async wsId => {
+      apiCalls.push({ op: 'list', wsId });
+      return { workspace_id: wsId, queued_turns: [...store[wsId].queued_turns] };
+    },
+    submitWorkspaceTurn: async (wsId, payload) => {
+      apiCalls.push({ op: 'submit', wsId, payload });
+      if (opts.deferFirstTurn && wsId === 'WS-A' && !payload.queue_if_busy) {
+        return await new Promise(res => { deferredResolveA = res; });
+      }
+      if (opts.deferWhenIdleWsA && wsId === 'WS-A' && store['WS-A'].ws.status === 'IDLE' && store['WS-A'].items.length === 0) {
+        return await new Promise(res => { deferredResolveA = res; });
+      }
+      const wsRec = store[wsId];
+      const busy = wsRec.items.some(i => i.status === 'RUNNING') || wsRec.queued_turns.length > 0;
+      if (payload.queue_if_busy && busy) {
+        const dup = payload.idempotency_key && wsRec.queued_turns.find(q => q.idempotency_key === payload.idempotency_key);
+        if (dup) {
+          return { workspace_id: wsId, task_id: '', item_id: '', session_key: payload.session_key || 'main', dispatched_action: 'QUEUED', epoch: 1, queued_turn: dup, queued_turns: [...wsRec.queued_turns] };
+        }
+        const qt = {
+          queue_id: `QTN-${qSeq++}`,
+          workspace_id: wsId,
+          session_key: payload.session_key || 'main',
+          agent_profile: payload.agent_profile || 'agy',
+          permission_mode: payload.permission_mode || 'AUTO_IN_WORKSPACE',
+          prompt: payload.prompt,
+          attachments: payload.attachments || [],
+          idempotency_key: payload.idempotency_key || null,
+          urgent: Boolean(payload.urgent),
+          sort_order: payload.urgent ? -10 : qSeq * 10,
+          status: 'QUEUED',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        if (qt.urgent) wsRec.queued_turns.unshift(qt);
+        else wsRec.queued_turns.push(qt);
+        return {
+          workspace_id: wsId,
+          task_id: '',
+          item_id: '',
+          session_key: qt.session_key,
+          dispatched_action: 'QUEUED',
+          epoch: 1,
+          queued_turn: qt,
+          queued_turns: [...wsRec.queued_turns],
+        };
+      }
+      return {
+        workspace_id: wsId,
+        task_id: 'TSK-1',
+        item_id: 'ITM-NEW',
+        session_key: payload.session_key || 'main',
+        dispatched_action: 'DISPATCH_ITEM',
+        epoch: 1,
+        queued_turns: [...wsRec.queued_turns],
+      };
+    },
+    deleteWorkspaceQueuedTurn: async (wsId, queueId) => {
+      apiCalls.push({ op: 'delete', wsId, queueId });
+      const wsRec = store[wsId];
+      const idx = wsRec.queued_turns.findIndex(q => q.queue_id === queueId);
+      assert.ok(idx >= 0, `expected queued item ${queueId}`);
+      if (wsRec.queued_turns[idx].status === 'DISPATCHING') {
+        const err = new Error('queued turn is DISPATCHING and cannot be withdrawn');
+        err.status = 409;
+        throw err;
+      }
+      const [removed] = wsRec.queued_turns.splice(idx, 1);
+      return { workspace_id: wsId, deleted: true, queued_turn: removed, queued_turns: [...wsRec.queued_turns] };
+    },
+    promoteWorkspaceQueuedTurn: async (wsId, queueId, payload) => {
+      apiCalls.push({ op: 'promote', wsId, queueId, payload });
+      const wsRec = store[wsId];
+      const idx = wsRec.queued_turns.findIndex(q => q.queue_id === queueId);
+      assert.ok(idx >= 0, `expected queued item ${queueId}`);
+      if (wsRec.queued_turns[idx].status === 'DISPATCHING') {
+        const err = new Error('queued turn is DISPATCHING');
+        err.status = 409;
+        throw err;
+      }
+      const [item] = wsRec.queued_turns.splice(idx, 1);
+      item.urgent = true;
+      wsRec.queued_turns.unshift(item);
+      return {
+        workspace_id: wsId,
+        queue_id: queueId,
+        action: payload?.interrupt_active ? 'PROMOTED_AND_INTERRUPTED' : 'PROMOTED',
+        queued_turns: [...wsRec.queued_turns],
+      };
+    },
+    issueStreamTicket: async () => ({ ticket: 'tkt' }),
+    buildStreamUrl: () => '/stream',
+  };
+
+  class MockEventSource {
+    addEventListener() {}
+    close() {}
+  }
+
+  const sandbox = {
+    window: { scrollTo() {}, addEventListener() {}, location: { hash: '' } },
+    document: doc,
+    api: mockApi,
+    initDraftsModule: () => ({}),
+    Event: class Event { constructor(t) { this.type = t; } },
+    history: { replaceState() {}, pushState() {} },
+    TaskFlowApiClient: class MockClient {
+      constructor() {
+        Object.assign(this, mockApi);
+      }
+    },
+    navigator: {},
+    localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) || null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    location: { hash: '' },
+    EventSource: MockEventSource,
+    toast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: cb => cb(),
+    cancelAnimationFrame: () => {},
+    FormData: class {},
+    URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
+    DOMParser: class { parseFromString() { return doc; } },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    console,
+    setImmediate,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.document = doc;
+  vm.createContext(sandbox);
+  vm.runInContext(loadAppSource(), sandbox, { filename: 'app.js' });
+
+  async function clickAction(action, extra = {}) {
+    const btn = createEl('button');
+    btn.dataset = { action, ...extra };
+    btn.closest = sel => (sel === '[data-action]' ? btn : null);
+    await doc.dispatchEvent({ type: 'click', target: btn });
+    await new Promise(r => setImmediate(r));
+  }
+
+  return {
+    qt: sandbox.__qt,
+    store,
+    apiCalls,
+    toasts,
+    domById,
+    clickAction,
+    resolveDeferredA: val => deferredResolveA && deferredResolveA(val),
+  };
+}
+
+test('Server queued turns survive workspace switch and render session-isolated bar + viewport', async () => {
+  const { qt, store, domById } = createQueuedTurnsHarness();
+  await qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  await qt.submitAcpWorkspaceTurn('主会话排队-1');
+  await qt.submitAcpWorkspaceTurn('主会话排队-2');
+  assert.equal(store['WS-A'].queued_turns.length, 2);
+
+  // Add a sub-1 queued item on server
+  store['WS-A'].queued_turns.push({
+    queue_id: 'QTN-SUB1',
+    workspace_id: 'WS-A',
+    session_key: 'sub-1',
+    agent_profile: 'agy',
+    permission_mode: 'AUTO_IN_WORKSPACE',
+    prompt: '子会话专属指令',
+    attachments: [],
+    urgent: false,
+    status: 'QUEUED',
+  });
+
+  // Switch away to WS-B and back to WS-A
+  await qt.openLiveConsole('WS-B', { sessionKey: 'main', channel: 'acp' });
+  assert.equal(qt.state.liveConsole.queuedPrompts.length, 0);
+
+  await qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+  const barMain = domById.get('wc-prompt-queue-bar').innerHTML;
+  assert.ok(barMain.includes('主会话排队-1'));
+  assert.ok(barMain.includes('主会话排队-2'));
+  assert.ok(!barMain.includes('子会话专属指令'), 'sub-1 item must NOT leak into main bar');
+  assert.ok(barMain.includes('置顶'));
+
+  // Switching to sub-1 shows only sub-1 item
+  await qt.openLiveConsole('WS-A', { sessionKey: 'sub-1', channel: 'acp' });
+  const barSub = domById.get('wc-prompt-queue-bar').innerHTML;
+  assert.ok(barSub.includes('子会话专属指令'));
+  assert.ok(!barSub.includes('主会话排队-1'));
+});
+
+test('Withdraw, cancel, promote, DISPATCHING 409 guard, and drainQueuedAcpPromptIfReady server bypass', async () => {
+  const { qt, store, apiCalls, toasts, domById, clickAction } = createQueuedTurnsHarness({
+    initialQueueA: [
+      {
+        queue_id: 'QTN-100',
+        workspace_id: 'WS-A',
+        session_key: 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: '第一条',
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      },
+      {
+        queue_id: 'QTN-200',
+        workspace_id: 'WS-A',
+        session_key: 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: '第二条',
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      },
+    ],
+  });
+  await qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  // Server-backed items must NOT be drained by frontend even if WS becomes idle
+  store['WS-A'].ws.status = 'IDLE';
+  store['WS-A'].items = [];
+  qt.state.liveConsole.wsStatus = 'IDLE';
+  qt.state.liveConsole.detail = { workspace: store['WS-A'].ws, items: [] };
+  qt.state.liveConsole.turnStreaming = false;
+  qt.drainQueuedAcpPromptIfReady();
+  assert.equal(apiCalls.filter(c => c.op === 'submit').length, 0, 'frontend must NOT double-submit server-backed queueId items');
+
+  // Promote QTN-200 without interrupting -> moves to front
+  await clickAction('wc-promote-queue', { idx: '1', queueId: 'QTN-200' });
+  assert.deepEqual(store['WS-A'].queued_turns.map(q => q.queue_id), ['QTN-200', 'QTN-100']);
+
+  // Mark QTN-200 DISPATCHING on server before client knows -> clicking edit hits 409 and refuses to clobber input
+  store['WS-A'].queued_turns[0].status = 'DISPATCHING';
+  const inp = domById.get('wc-composer-input');
+  inp.value = '用户当前草稿';
+  await clickAction('wc-edit-queue', { idx: '0', queueId: 'QTN-200' });
+  assert.equal(inp.value, '用户当前草稿', '409 DISPATCHING must never clobber composer input');
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('DISPATCHING')));
+
+  // Edit QTN-100 succeeds -> deletes on server & restores text
+  inp.value = '';
+  await clickAction('wc-edit-queue', { idx: '1', queueId: 'QTN-100' });
+  assert.equal(inp.value, '第一条');
+  assert.deepEqual(store['WS-A'].queued_turns.map(q => q.queue_id), ['QTN-200']);
+});
+
+test('Rapid consecutive submit flushes pending wire item to WS-A even after switching to WS-B', async () => {
+  const { qt, store, apiCalls, resolveDeferredA } = createQueuedTurnsHarness({
+    deferWhenIdleWsA: true,
+  });
+  store['WS-A'].ws.status = 'IDLE';
+  store['WS-A'].items = [];
+
+  await qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+  // Msg 1 starts in-flight HTTP call (deferred)
+  const p1 = qt.submitAcpWorkspaceTurn('极速消息1');
+  assert.equal(qt.state.liveConsole._sendingTurn, true);
+
+  // Msg 2 submitted immediately while Msg 1 is in-flight
+  await qt.submitAcpWorkspaceTurn('极速消息2');
+  assert.equal(qt.state.liveConsole.queuedPrompts.length, 1);
+
+  // User immediately switches to WS-B BEFORE Msg 1 HTTP resolves!
+  await qt.openLiveConsole('WS-B', { sessionKey: 'main', channel: 'acp' });
+  assert.equal(qt.state.liveConsole.wsId, 'WS-B');
+
+  // Now Msg 1 HTTP resolves -> Msg 2 must flush to WS-A server queue in the background!
+  store['WS-A'].items = [{ item_id: 'ITM-1', status: 'RUNNING', driver_mode: 'ACP_AGENT' }];
+  resolveDeferredA({
+    workspace_id: 'WS-A',
+    task_id: 'TSK-1',
+    item_id: 'ITM-1',
+    session_key: 'main',
+    dispatched_action: 'DISPATCH_ITEM',
+    epoch: 1,
+    queued_turns: [],
+  });
+  await p1;
+  await new Promise(r => setTimeout(r, 30));
+
+  const submitMsg2 = apiCalls.find(
+    c => c.op === 'submit' && c.wsId === 'WS-A' && c.payload.prompt === '极速消息2'
+  );
+  assert.ok(submitMsg2, 'Msg 2 must be persisted to WS-A after switching to WS-B');
+  assert.equal(submitMsg2.payload.queue_if_busy, true);
+  assert.equal(store['WS-A'].queued_turns.length, 1);
+  assert.equal(store['WS-A'].queued_turns[0].prompt, '极速消息2');
+});

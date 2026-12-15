@@ -2052,6 +2052,7 @@ async fn dispatch_draft_inner(
                     target_node_id: None,
                     idempotency_key: None,
                     attachments: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await?,
@@ -2677,6 +2678,7 @@ async fn reroute_draft(
                 target_node_id: None,
                 idempotency_key: None,
                 attachments: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;

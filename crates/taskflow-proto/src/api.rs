@@ -824,6 +824,9 @@ pub struct WorkspaceDetailResponse {
     /// Lightweight summary of drafts linked to this workspace (for unified sub-session management).
     #[serde(default)]
     pub linked_drafts: Vec<WorkspaceLinkedDraftSummary>,
+    /// Persisted server-side queued ACP turns waiting to execute sequentially on this workspace.
+    #[serde(default)]
+    pub queued_turns: Vec<WorkspaceQueuedTurn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -927,7 +930,102 @@ pub struct PatchTaskItemRequest {
     pub cross_platform: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceQueuedTurnStatus {
+    #[default]
+    Queued,
+    Dispatching,
+}
+
+impl WorkspaceQueuedTurnStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "QUEUED",
+            Self::Dispatching => "DISPATCHING",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "QUEUED" => Some(Self::Queued),
+            "DISPATCHING" => Some(Self::Dispatching),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceQueuedTurn {
+    pub queue_id: String,
+    pub workspace_id: String,
+    pub session_key: String,
+    pub agent_profile: String,
+    pub permission_mode: AcpPermissionMode,
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thought_level: Option<String>,
+    #[serde(default)]
+    pub target_node_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<TurnAttachmentRef>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub urgent: bool,
+    pub sort_order: i64,
+    #[serde(default)]
+    pub status: WorkspaceQueuedTurnStatus,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListWorkspaceQueuedTurnsResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub queued_turns: Vec<WorkspaceQueuedTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteWorkspaceQueuedTurnResponse {
+    pub workspace_id: String,
+    pub deleted: bool,
+    pub queued_turn: WorkspaceQueuedTurn,
+    #[serde(default)]
+    pub queued_turns: Vec<WorkspaceQueuedTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteWorkspaceQueuedTurnRequest {
+    #[serde(default = "default_true_flag")]
+    pub interrupt_active: bool,
+}
+
+impl Default for PromoteWorkspaceQueuedTurnRequest {
+    fn default() -> Self {
+        Self {
+            interrupt_active: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteWorkspaceQueuedTurnResponse {
+    pub workspace_id: String,
+    pub queue_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub queued_turns: Vec<WorkspaceQueuedTurn>,
+    #[serde(default)]
+    pub dispatched_turn: Option<SubmitWorkspaceTurnResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SubmitWorkspaceTurnRequest {
     #[serde(default)]
     pub prompt: String,
@@ -947,6 +1045,13 @@ pub struct SubmitWorkspaceTurnRequest {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub attachments: Vec<TurnAttachmentRef>,
+    /// When true and workspace currently has an active/blocking serial turn (or already has
+    /// persisted queued turns ahead), enqueue into server-side SQLite FIFO instead of 409.
+    #[serde(default)]
+    pub queue_if_busy: bool,
+    /// When true and queued, places the item at the urgent front of the workspace queue.
+    #[serde(default)]
+    pub urgent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -963,6 +1068,10 @@ pub struct SubmitWorkspaceTurnResponse {
     pub session_key: String,
     pub dispatched_action: String,
     pub epoch: i64,
+    #[serde(default)]
+    pub queued_turn: Option<WorkspaceQueuedTurn>,
+    #[serde(default)]
+    pub queued_turns: Option<Vec<WorkspaceQueuedTurn>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -438,11 +438,21 @@ impl SerialHandler for AutoSchedulerHandler {
                     {
                         return Ok(Arc::new(()));
                     }
-                    let Ok(Some((_, next_item))) =
-                        lease.next_auto_dispatchable_item(&ws.workspace_id).await
-                    else {
-                        return Ok(Arc::new(()));
-                    };
+                    let preferred_item_id =
+                        match lease.next_auto_dispatchable_item(&ws.workspace_id).await {
+                            Ok(Some((_, next_item))) => Some(next_item.item_id),
+                            _ => {
+                                if lease
+                                    .has_workspace_queued_turns(&ws.workspace_id, false, false)
+                                    .await
+                                    .unwrap_or(false)
+                                {
+                                    None
+                                } else {
+                                    return Ok(Arc::new(()));
+                                }
+                            }
+                        };
                     self.idle_dispatch_cooldowns.insert(
                         ws.workspace_id.clone(),
                         now + ChronoDuration::seconds(IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS),
@@ -451,15 +461,15 @@ impl SerialHandler for AutoSchedulerHandler {
                         workspace_id = %ws.workspace_id,
                         status = ?ws.status,
                         node_id = %node_id,
-                        item_id = %next_item.item_id,
-                        "auto-scheduler recovering missed runnable item on hosted workspace"
+                        item_id = ?preferred_item_id,
+                        "auto-scheduler recovering missed runnable item or queued turn on hosted workspace"
                     );
                     let _ = ctx.event_hub.command(
                         CONTROL_WORKSPACES_DISPATCH_NEXT,
                         Destination::Component(ComponentRef::module("state-ledger")),
                         WorkspaceDispatchNextMsg {
                             workspace_id: ws.workspace_id.clone(),
-                            preferred_item_id: Some(next_item.item_id),
+                            preferred_item_id,
                         },
                         MessageOptions {
                             lane_key: Some(format!("dispatch:{}", ws.workspace_id)),
@@ -472,16 +482,21 @@ impl SerialHandler for AutoSchedulerHandler {
                 if ws.status != WorkspaceStatus::Unbound {
                     return Ok(Arc::new(()));
                 }
-                let Ok(Some((_, next_item))) =
+                let required_acp_profile = if let Ok(Some((_, next_item))) =
                     lease.next_auto_dispatchable_item(&ws.workspace_id).await
-                else {
-                    return Ok(Arc::new(()));
-                };
-                let required_acp_profile = if next_item.driver_mode == ExecutionDriverMode::AcpAgent
                 {
-                    next_item.acp_driver_config().map(|c| c.agent_profile)
+                    if next_item.driver_mode == ExecutionDriverMode::AcpAgent {
+                        next_item.acp_driver_config().map(|c| c.agent_profile)
+                    } else {
+                        None
+                    }
+                } else if let Ok(Some(qt)) = lease
+                    .peek_next_workspace_queued_turn(&ws.workspace_id)
+                    .await
+                {
+                    Some(qt.agent_profile)
                 } else {
-                    None
+                    return Ok(Arc::new(()));
                 };
 
                 if let Ok(nodes) = lease.list_nodes().await {

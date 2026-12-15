@@ -3,9 +3,10 @@ use crate::{
     agent_tunnel::AgentTunnelHub,
     builtin_git::BuiltinGitService,
     messages::{
-        MigrationExecuteMsg, MigrationGcMsg, WorkspaceHandoverMsg, decode_reply, extract_payload,
-        reply_result,
+        MigrationExecuteMsg, MigrationGcMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg,
+        decode_reply, extract_payload, reply_result,
     },
+    state_ledger::CONTROL_WORKSPACES_DISPATCH_NEXT,
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
@@ -1172,7 +1173,7 @@ async fn run_migration_workflow(
     let Some(target_id) = updated_order.target_node_id.clone() else {
         return;
     };
-    let _ = activate_on_target(
+    if activate_on_target(
         &repo_handle,
         &git_handle,
         &tasks,
@@ -1183,7 +1184,26 @@ async fn run_migration_workflow(
         &target_id,
         preferred_item_id.as_deref(),
     )
-    .await;
+    .await
+    .is_ok()
+        && lease
+            .has_workspace_queued_turns(&ws_after.workspace_id, false, false)
+            .await
+            .unwrap_or(false)
+    {
+        let _ = hub.command(
+            CONTROL_WORKSPACES_DISPATCH_NEXT,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceDispatchNextMsg {
+                workspace_id: ws_after.workspace_id.clone(),
+                preferred_item_id: None,
+            },
+            MessageOptions {
+                lane_key: Some(format!("dispatch:{}", ws_after.workspace_id)),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1617,6 +1637,15 @@ async fn activate_on_target(
                             iid,
                             primary_sha,
                             &heads_map,
+                        )
+                        .await;
+                }
+                if act_resp.status == WorkspaceStatus::Active {
+                    let _ = lease
+                        .mark_item_dispatched_running(
+                            &ws_after.workspace_id,
+                            iid,
+                            act_req.new_epoch,
                         )
                         .await;
                 }
