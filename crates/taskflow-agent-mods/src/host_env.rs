@@ -1874,7 +1874,7 @@ fn parse_passwd_line(line: &str) -> Option<(String, String, Option<String>, Opti
     Some((username, uid, home, shell))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn parse_macos_dscl_user_output(output: &str) -> (Option<PathBuf>, Option<String>) {
     let mut shell = None;
     let mut home = None;
@@ -2609,16 +2609,40 @@ HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environ
             extract_required_executables("python3 -m pytest || python -m pytest"),
             Vec::<String>::new()
         );
-        assert_eq!(
-            extract_required_executables(
-                "if [ -f Cargo.toml ]; then foo; else bar; fi && cargo test"
-            ),
-            vec!["cargo"]
-        );
-        assert_eq!(
-            extract_required_executables("case $OS in Linux) foo;; esac && cargo fmt"),
-            vec!["cargo"]
-        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                extract_required_executables(
+                    "if [ -f Cargo.toml ]; then foo; else bar; fi && cargo test"
+                ),
+                vec!["cargo"]
+            );
+            assert_eq!(
+                extract_required_executables("case $OS in Linux) foo;; esac && cargo fmt"),
+                vec!["cargo"]
+            );
+            assert_eq!(
+                extract_required_executables("[ -f Cargo.toml ] && cargo test"),
+                vec!["cargo"]
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                extract_required_executables("if exist Cargo.toml cargo test && cargo fmt"),
+                vec!["cargo"]
+            );
+            assert_eq!(
+                extract_required_executables(
+                    "@echo off\r\n:: batch comment\r\n@cargo fmt && call cargo clippy"
+                ),
+                vec!["cargo"]
+            );
+            assert_eq!(
+                extract_required_executables("set PATH=C:\\tools;%PATH% && mytool"),
+                Vec::<String>::new()
+            );
+        }
         assert_eq!(
             extract_required_executables("cargo build && ./target/debug/tool"),
             vec!["cargo"]
@@ -2630,10 +2654,6 @@ HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environ
         assert_eq!(
             extract_required_executables("export PATH=\"$HOME/x:$PATH\" && mytool"),
             Vec::<String>::new()
-        );
-        assert_eq!(
-            extract_required_executables("[ -f Cargo.toml ] && cargo test"),
-            vec!["cargo"]
         );
     }
 

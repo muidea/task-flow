@@ -357,6 +357,9 @@ mod tests {
         #[cfg(not(windows))]
         let file_name = "__taskflow_probe_cli__";
         let bin_path = derived_bin.join(file_name);
+        #[cfg(windows)]
+        std::fs::write(&bin_path, "@echo off\r\nexit /b 0\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
