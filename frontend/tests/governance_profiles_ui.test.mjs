@@ -1519,3 +1519,114 @@ test('Scene 5: Harvest Audit run-guards card rendering & Promote Lesson dry_run/
   assert.ok(calls.getWorkspaceGovernance.length > govCallsBefore, 'apply must refresh wsGovernanceById');
   assert.ok(calls.getWorkspaceHarvestAudit.length > auditCallsBefore, 'apply must refresh open harvest-audit-modal');
 });
+
+test('Host env preflight: patch-workspace missing dependency toast, toolchain_preflight card & expanded guard banner', async () => {
+  const wsList = [
+    {
+      workspace_id: 'WS-PF',
+      name: 'Preflight Workspace',
+      work_dir: 'WS-PF',
+      owner_group: 'default',
+      common_goal: 'Check preflight diagnostics',
+      priority: 'P1',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      default_input_timeout: { policy: 'KEEP_WAITING' },
+      affinity_tags: [],
+      routing_keywords: [],
+      context_manifest: { metadata_version: 1, features: [], tier2_index_files: [], tier3_archive_files: [], locked_paths: [] },
+      process_data_store: { enabled: false },
+    },
+  ];
+  const { hooks, domById, toasts, dispatchDocEvent } = createGovernanceHarness({
+    getWorkspaces: async () => wsList,
+    putWorkspaceGovernanceBindings: async (wsId, payload) => ({
+      governance: {
+        workspace_id: wsId,
+        governance_policy_revision: 5,
+        bindings: payload.bindings || [],
+        effective_policy: { compiled_hash: 'aa112233', t0_compiled_anchor: '[T0 Policy]', guard_rules: [] },
+        latest_guard_runs: [],
+      },
+      sync_result: { workspace_id: wsId, status: 'SYNCED', detail: null },
+      preflight: {
+        ok: false,
+        node_id: 'node-pf',
+        platform: 'linux',
+        env_source: 'shell:/bin/bash -lic',
+        effective_path_summary: '/usr/local/bin:/usr/bin',
+        checked_tools: ['node'],
+        missing: [
+          {
+            command: 'node',
+            required_by: ['前端语法与单元测试 (fe-syntax-and-tests)'],
+            guidance: '1) 安装方式：请按 Node.js 官方默认方式安装',
+          },
+        ],
+        summary: '托管节点 node-pf 执行前依赖预检发现 1 项缺失工具：node',
+      },
+    }),
+    getWorkspaceHarvestAudit: async wsId => ({
+      workspace_id: wsId,
+      level: 'ATTENTION',
+      pending_dispatched_drafts: 0,
+      awaiting_review_drafts: 0,
+      checks: [
+        {
+          key: 'governance_guards',
+          title: '共享规程与托管门禁',
+          status: 'WARN',
+          summary: '1 条 REQUIRED 客观门禁最近执行失败',
+          details: ['REQUIRED `fe-syntax-and-tests` 失败：status=ERROR'],
+        },
+        {
+          key: 'toolchain_preflight',
+          title: '托管节点工具依赖预检',
+          status: 'WARN',
+          summary: '托管节点 node-pf 执行前依赖预检发现 1 项缺失工具：node',
+          details: ['缺少命令 `node`：请按 Node.js 官方默认方式安装 <script>alert(1)</script>'],
+        },
+      ],
+    }),
+    runWorkspaceGuards: async () => ({
+      guard_runs: [
+        {
+          rule_id: 'fe-syntax-and-tests',
+          rule_name: '前端语法与单元测试',
+          enforcement: 'REQUIRED',
+          status: 'ERROR',
+          exit_code: null,
+          duration_ms: 0,
+          output_tail_redacted: '[PREFLIGHT_MISSING_DEPENDENCY] 使用前依赖预检未通过：当前托管节点缺少必需命令 `node`',
+        },
+      ],
+    }),
+  });
+
+  await hooks.refreshData();
+  hooks.openPatchWorkspaceModal('WS-PF');
+  await new Promise(r => setTimeout(r, 10));
+  const addSel = domById.get('pw-gov-add-select');
+  addSel.value = 'gov-frontend-web';
+  await domById.get('pw-gov-add-btn').click();
+  await domById.get('patch-workspace-form').dispatchEvent({ type: 'submit', target: domById.get('patch-workspace-form') });
+
+  const warnToast = toasts.find(t => t.isError && t.msg.includes('缺少门禁依赖工具 (node)'));
+  assert.ok(warnToast, 'saving bindings with failing preflight must emit warning toast mentioning missing tool');
+  const pwSync = domById.get('pw-gov-sync-status');
+  assert.ok(pwSync.textContent.includes('缺少：node'));
+
+  hooks.openModal('harvest-audit-modal');
+  hooks.state.wsHarvestAuditModalWsId = 'WS-PF';
+  hooks.state.wsHarvestAuditById['WS-PF'] = await hooks.api.getWorkspaceHarvestAudit('WS-PF');
+  hooks.renderHarvestAuditModal('WS-PF');
+  const auditBody = domById.get('harvest-audit-modal-body');
+  assert.ok(auditBody.innerHTML.includes('toolchain_preflight'));
+  assert.ok(auditBody.innerHTML.includes('托管节点工具依赖预检'));
+  assert.equal(auditBody.innerHTML.includes('<script>alert(1)</script>'), false, 'details must be HTML escaped');
+
+  const runBtn = auditBody.querySelector('[data-harvest-action="run-guards"]');
+  await dispatchDocEvent({ type: 'click', target: runBtn });
+  assert.ok(auditBody.innerHTML.includes('<details open class="mt-1">'), 'preflight missing evidence must expand immediately');
+  assert.ok(auditBody.innerHTML.includes('使用前依赖预检失败详情与排查指引'));
+  assert.equal(/\bon[a-z]+\s*=/i.test(auditBody.innerHTML), false, 'rendered preflight HTML must stay zero-inline CSP');
+});

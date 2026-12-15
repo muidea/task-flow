@@ -294,7 +294,11 @@ impl AcpProcessClient {
         env: &BTreeMap<String, String>,
         sandboxed: bool,
     ) -> TaskFlowResult<Self> {
-        let mut cmd = Command::new(command);
+        let resolved_command =
+            crate::host_env::resolve_executable_from_env_map(command, env, Some(workspace_dir))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| command.to_string());
+        let mut cmd = Command::new(&resolved_command);
         cmd.args(args)
             .current_dir(workspace_dir)
             .stdin(Stdio::piped())
@@ -1690,6 +1694,18 @@ async fn handle_server_request(
             authorize_client_tool_action(bridge_slot, "execute", &format!("run {cmd_summary}"))
                 .await?;
 
+            let mut term_env = ws_env.clone();
+            if let Some(arr) = params.get("env").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let (Some(k), Some(v)) = (
+                        entry.get("name").and_then(|x| x.as_str()),
+                        entry.get("value").and_then(|x| x.as_str()),
+                    ) {
+                        term_env.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+
             let mut cmd = if args.is_empty() {
                 #[cfg(windows)]
                 {
@@ -1704,7 +1720,14 @@ async fn handle_server_request(
                     c
                 }
             } else {
-                let mut c = Command::new(command);
+                let resolved_term_cmd = crate::host_env::resolve_executable_from_env_map(
+                    command,
+                    &term_env,
+                    Some(&cwd),
+                )
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| command.to_string());
+                let mut c = Command::new(&resolved_term_cmd);
                 c.args(&args);
                 c
             };
@@ -1722,22 +1745,12 @@ async fn handle_server_request(
                 "TASKFLOW_RESOURCES_FILE",
                 "TASKFLOW_SSH_CONFIG",
             ] {
-                if !ws_env.contains_key(key) {
+                if !term_env.contains_key(key) {
                     cmd.env_remove(key);
                 }
             }
-            for (k, v) in ws_env {
+            for (k, v) in &term_env {
                 cmd.env(k, v);
-            }
-            if let Some(arr) = params.get("env").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    if let (Some(k), Some(v)) = (
-                        entry.get("name").and_then(|x| x.as_str()),
-                        entry.get("value").and_then(|x| x.as_str()),
-                    ) {
-                        cmd.env(k, v);
-                    }
-                }
             }
 
             let mut child = cmd

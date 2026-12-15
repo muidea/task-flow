@@ -30,7 +30,7 @@ pub struct GuardExecutionContext<'a> {
     pub filter_rule_ids: Option<&'a [String]>,
     pub manual_run: bool,
     pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
-    pub tool_path_dirs: &'a [String],
+    pub host_env: Option<&'a crate::host_env::HostEnvCache>,
 }
 
 pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardRunEvidence> {
@@ -409,11 +409,7 @@ pub(crate) async fn run_governance_guards_with_limits(
 ) -> Vec<GuardRunEvidence> {
     let turn_started = Instant::now();
     let total_budget = Duration::from_secs(total_budget_secs.max(1));
-    let current_os = if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "linux"
-    };
+    let current_os = crate::host_env::current_os_tag();
 
     let mut out = Vec::new();
     let mut cancel_rx_opt = ctx.cancel_rx.clone();
@@ -573,12 +569,76 @@ pub(crate) async fn run_governance_guards_with_limits(
             let remaining = total_budget.saturating_sub(elapsed_turn);
             let effective_timeout = Duration::from_secs(rule_secs).min(remaining);
 
-            crate::toolchain_path::inject_effective_path_if_unset(&mut env, ctx.tool_path_dirs);
-            let effective_path_for_diag = env
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-                .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var("PATH").ok());
+            let host_env_cache = match ctx.host_env {
+                Some(h) => h,
+                None => crate::host_env::global_host_env(),
+            };
+            let base_env = env.clone();
+            let mut host_snapshot = host_env_cache.snapshot().await;
+            let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+            host_snapshot.inject_into_env(&mut env);
+
+            let required_cmds = crate::host_env::extract_required_executables(&rule.command);
+            if !required_cmds.is_empty() {
+                let mut did_refresh_host_env = false;
+                let mut missing_cmds: Vec<String> = required_cmds
+                    .iter()
+                    .filter(|c| {
+                        crate::host_env::resolve_executable_from_env_map(c, &env, Some(&safe_cwd))
+                            .is_none()
+                    })
+                    .cloned()
+                    .collect();
+                if !missing_cmds.is_empty() && !caller_supplied_path {
+                    let (refreshed_snap, did_refresh) =
+                        host_env_cache.refresh_if_allowed(false).await;
+                    if did_refresh {
+                        host_snapshot = refreshed_snap;
+                        did_refresh_host_env = true;
+                        env = base_env;
+                        host_snapshot.inject_into_env(&mut env);
+                        missing_cmds = required_cmds
+                            .iter()
+                            .filter(|c| {
+                                crate::host_env::resolve_executable_from_env_map(
+                                    c,
+                                    &env,
+                                    Some(&safe_cwd),
+                                )
+                                .is_none()
+                            })
+                            .cloned()
+                            .collect();
+                    }
+                }
+                if !missing_cmds.is_empty() {
+                    let banner = crate::host_env::format_preflight_missing_banner(
+                        &format!("规则：{} ({})", rule.name, rule.rule_id),
+                        &missing_cmds,
+                        &host_snapshot,
+                        did_refresh_host_env,
+                    );
+                    let tail = truncate_utf8_tail_and_redact_with_prefix(
+                        &[],
+                        ctx.secret_redactor,
+                        Some(&banner),
+                    );
+                    out.push(GuardRunEvidence {
+                        rule_id: rule.rule_id.clone(),
+                        rule_name: rule.name.clone(),
+                        source_profile_slug: rule.source_profile_slug.clone(),
+                        enforcement: rule.enforcement,
+                        status: GuardRunStatus::Error,
+                        exit_code: None,
+                        duration_ms: 0,
+                        matched_files: target.matched_files,
+                        repo_id: target.repo_id,
+                        output_tail_redacted: tail,
+                        executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    });
+                    continue;
+                }
+            }
 
             let run_started = Instant::now();
             let mut cmd = build_tokio_shell_command(&rule.command, &safe_cwd, &env);
@@ -717,10 +777,9 @@ pub(crate) async fn run_governance_guards_with_limits(
                     effective_timeout.as_secs().max(1)
                 )),
                 _ if cancelled => Some("[CANCELLED] guard execution cancelled".to_string()),
-                GuardRunStatus::Failed => crate::toolchain_path::format_missing_tool_diagnostic(
-                    exit_code,
-                    effective_path_for_diag.as_deref(),
-                ),
+                GuardRunStatus::Failed => {
+                    crate::host_env::format_runtime_not_found_diagnostic(exit_code, &host_snapshot)
+                }
                 _ => None,
             };
             let tail = truncate_utf8_tail_and_redact_with_prefix(
@@ -833,7 +892,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
 
@@ -922,7 +981,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
 
@@ -976,7 +1035,7 @@ mod tests {
                 filter_rule_ids: None,
                 manual_run: false,
                 cancel_rx: None,
-                tool_path_dirs: &[],
+                host_env: None,
             },
             10,
             1,
@@ -1031,7 +1090,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
         assert_eq!(res_manual.len(), 1);
@@ -1050,7 +1109,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
         assert_eq!(res_err.len(), 1);
@@ -1081,7 +1140,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
         assert_eq!(res_ro.len(), 1);
@@ -1115,7 +1174,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: false,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
         match prev_cluster_tok {
@@ -1164,7 +1223,7 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: Some(rx),
-            tool_path_dirs: &[],
+            host_env: None,
         })
         .await;
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -1174,16 +1233,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_tool_emits_explicit_env_path_requirement_diagnostic() {
+    async fn preflight_blocks_missing_tool_before_spawn_with_actionable_guidance() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
+        let host_env =
+            crate::host_env::HostEnvCache::with_static_snapshot(crate::host_env::HostEnvSnapshot {
+                path: "/usr/local/bin:/usr/bin".to_string(),
+                inherited_vars: BTreeMap::new(),
+                source: "test:static".to_string(),
+                warning: None,
+                captured_at: Instant::now(),
+            });
         let policy = mk_policy(vec![mk_rule(
             "missing-tool",
             vec![],
             GuardCwdScope::Workspace,
-            "__taskflow_nonexistent_tool_check__",
+            "__taskflow_nonexistent_tool_check__ --version",
             GuardEnforcementMode::Required,
         )]);
         let redactor = SecretRedactor::empty();
@@ -1199,26 +1266,32 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: Some(&host_env),
         })
         .await;
 
         assert_eq!(res.len(), 1);
-        assert_eq!(res[0].status, GuardRunStatus::Failed);
-        assert!(crate::toolchain_path::is_command_not_found_exit(
-            res[0].exit_code
-        ));
+        assert_eq!(res[0].status, GuardRunStatus::Error);
+        assert_eq!(res[0].exit_code, None);
         assert!(
             res[0]
                 .output_tail_redacted
-                .contains("[ENV_PATH_REQUIREMENT]")
+                .contains(crate::host_env::PREFLIGHT_MISSING_DEPENDENCY_TAG)
         );
-        assert!(res[0].output_tail_redacted.contains("tool_path_dirs"));
-        assert!(res[0].output_tail_redacted.contains("Environment=PATH="));
+        assert!(
+            res[0]
+                .output_tail_redacted
+                .contains("__taskflow_nonexistent_tool_check__")
+        );
+        assert!(res[0].output_tail_redacted.contains("安装与排查指引"));
+        assert!(res[0].output_tail_redacted.contains("无需重启 Agent"));
     }
 
     #[tokio::test]
-    async fn explicit_tool_path_dirs_enables_guard_command_discovery() {
+    async fn preflight_refresh_on_miss_discovers_newly_installed_tool_and_passes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let tool_bin = dir.path().join("tool-bin");
@@ -1226,31 +1299,61 @@ mod tests {
         std::fs::create_dir_all(&tool_bin).unwrap();
 
         #[cfg(unix)]
-        {
+        let script = {
             use std::os::unix::fs::PermissionsExt;
-            let script = tool_bin.join("my_explicit_guard_tool");
-            std::fs::write(&script, "#!/bin/sh\necho explicit_tool_ok\n").unwrap();
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            let p = tool_bin.join("my_auto_discovered_guard_tool");
+            std::fs::write(&p, "#!/bin/sh\necho auto_env_tool_ok\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
         #[cfg(windows)]
-        {
-            let script = tool_bin.join("my_explicit_guard_tool.cmd");
-            std::fs::write(&script, "@echo off\r\necho explicit_tool_ok\r\n").unwrap();
-        }
+        let script = {
+            let p = tool_bin.join("my_auto_discovered_guard_tool.cmd");
+            std::fs::write(&p, "@echo off\r\necho auto_env_tool_ok\r\n").unwrap();
+            p
+        };
+        let _ = &script;
+
+        let include_tool_dir = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&include_tool_dir);
+        let tool_bin_str = tool_bin.to_string_lossy().to_string();
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let cache = crate::host_env::HostEnvCache::with_prober(
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+            move || {
+                let with_tool = flag_clone.load(Ordering::SeqCst);
+                let tb = tool_bin_str.clone();
+                let bp = base_path.clone();
+                Box::pin(async move {
+                    let path = if with_tool {
+                        crate::host_env::merge_paths(Some(&tb), Some(&bp))
+                    } else {
+                        bp
+                    };
+                    crate::host_env::HostEnvSnapshot {
+                        path,
+                        inherited_vars: BTreeMap::new(),
+                        source: "test:dynamic-prober".to_string(),
+                        warning: None,
+                        captured_at: Instant::now(),
+                    }
+                })
+            },
+        );
 
         let policy = mk_policy(vec![mk_rule(
-            "explicit-tool",
+            "auto-env-tool",
             vec![],
             GuardCwdScope::Workspace,
-            "my_explicit_guard_tool",
+            "my_auto_discovered_guard_tool",
             GuardEnforcementMode::Required,
         )]);
         let redactor = SecretRedactor::empty();
 
-        // Without explicit tool_path_dirs, no hidden fallback occurs -> fails with diagnostic
-        let res_without = run_governance_guards(GuardExecutionContext {
+        let res_missing = run_governance_guards(GuardExecutionContext {
             policy: &policy,
             workspace_dir: &ws,
             data_dir: None,
@@ -1262,39 +1365,40 @@ mod tests {
             filter_rule_ids: None,
             manual_run: true,
             cancel_rx: None,
-            tool_path_dirs: &[],
+            host_env: Some(&cache),
         })
         .await;
-        assert_eq!(res_without.len(), 1);
-        assert_eq!(res_without[0].status, GuardRunStatus::Failed);
-        assert!(crate::toolchain_path::is_command_not_found_exit(
-            res_without[0].exit_code
-        ));
-
-        // With explicit tool_path_dirs -> command succeeds cleanly
-        let tool_dirs = vec![tool_bin.to_string_lossy().to_string()];
-        let res_with = run_governance_guards(GuardExecutionContext {
-            policy: &policy,
-            workspace_dir: &ws,
-            data_dir: None,
-            process_data_store: None,
-            ws_changed_files: &[],
-            data_changed_files: &[],
-            changed_files_error: None,
-            secret_redactor: &redactor,
-            filter_rule_ids: None,
-            manual_run: true,
-            cancel_rx: None,
-            tool_path_dirs: &tool_dirs,
-        })
-        .await;
-        assert_eq!(res_with.len(), 1);
-        assert_eq!(res_with[0].status, GuardRunStatus::Passed);
-        assert_eq!(res_with[0].exit_code, Some(0));
+        assert_eq!(res_missing.len(), 1);
+        assert_eq!(res_missing[0].status, GuardRunStatus::Error);
+        assert_eq!(res_missing[0].exit_code, None);
         assert!(
-            res_with[0]
+            res_missing[0]
                 .output_tail_redacted
-                .contains("explicit_tool_ok")
+                .contains("my_auto_discovered_guard_tool")
         );
+
+        // Enable tool path in host prober and wait past cooldown -> agent refreshes automatically & passes.
+        include_tool_dir.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let res_ok = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            host_env: Some(&cache),
+        })
+        .await;
+        assert_eq!(res_ok.len(), 1);
+        assert_eq!(res_ok[0].status, GuardRunStatus::Passed);
+        assert_eq!(res_ok[0].exit_code, Some(0));
+        assert!(res_ok[0].output_tail_redacted.contains("auto_env_tool_ok"));
     }
 }

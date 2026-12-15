@@ -600,11 +600,56 @@ pub struct PutWorkspaceGovernanceBindingsRequest {
     pub sync_if_online: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PreflightCommandCheckItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PreflightToolsRequest {
+    #[serde(default)]
+    pub rules: Vec<PreflightCommandCheckItem>,
+    #[serde(default)]
+    pub extra_tools: Vec<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightMissingDependency {
+    pub command: String,
+    #[serde(default)]
+    pub required_by: Vec<String>,
+    pub guidance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightToolsResponse {
+    pub ok: bool,
+    pub node_id: String,
+    pub platform: String,
+    pub env_source: String,
+    pub effective_path_summary: String,
+    #[serde(default)]
+    pub checked_tools: Vec<String>,
+    #[serde(default)]
+    pub missing: Vec<PreflightMissingDependency>,
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutWorkspaceGovernanceBindingsResponse {
     pub governance: WorkspaceGovernanceResponse,
     #[serde(default)]
     pub sync_result: Option<GovernanceSyncWorkspaceResult>,
+    #[serde(default)]
+    pub preflight: Option<PreflightToolsResponse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

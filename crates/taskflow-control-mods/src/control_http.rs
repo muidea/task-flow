@@ -64,6 +64,7 @@ use taskflow_proto::{
     NamedDataRepoStatusSummary, NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus,
     NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
     PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PreflightCommandCheckItem, PreflightToolsRequest, PreflightToolsResponse,
     PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
     PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PromoteGovernanceLessonRequest,
     PromoteGovernanceLessonResponse, PushDataRepoRequest, PushDataRepoResponse,
@@ -7196,6 +7197,45 @@ async fn get_workspace_harvest_audit(
                     details: Vec::new(),
                 });
             }
+
+            if let Some(n) = live_node
+                && !active_bindings.is_empty()
+                && let Some(ref eff) = gov.effective_policy
+                && !eff.guard_rules.is_empty()
+                && let Some(pf) =
+                    probe_workspace_governance_preflight(&s, &n.node.node_id, eff, q.refresh).await
+            {
+                if !pf.ok && !pf.missing.is_empty() {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                    let mut details = vec![
+                        format!("环境派生来源：{}", pf.env_source),
+                        format!("当前生效 PATH（节选）：{}", pf.effective_path_summary),
+                    ];
+                    for m in &pf.missing {
+                        let req_by = if m.required_by.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（被规则 {} 依赖）", m.required_by.join("、"))
+                        };
+                        details.push(format!("缺少命令 `{}`{req_by}：{}", m.command, m.guidance));
+                    }
+                    checks.push(HarvestAuditCheckItem {
+                        key: "toolchain_preflight".into(),
+                        title: "托管节点工具依赖预检".into(),
+                        status: "WARN".into(),
+                        summary: pf.summary,
+                        details,
+                    });
+                } else if !pf.checked_tools.is_empty() {
+                    checks.push(HarvestAuditCheckItem {
+                        key: "toolchain_preflight".into(),
+                        title: "托管节点工具依赖预检".into(),
+                        status: "OK".into(),
+                        summary: pf.summary,
+                        details: Vec::new(),
+                    });
+                }
+            }
         }
         Err(_) => {
             checks.push(HarvestAuditCheckItem {
@@ -10562,6 +10602,45 @@ async fn get_workspace_governance(
     Ok(Json(lease.get_workspace_governance(&ws_id).await?))
 }
 
+async fn probe_workspace_governance_preflight(
+    s: &HttpState,
+    node_id: &str,
+    effective_policy: &EffectiveGovernancePolicy,
+    refresh: bool,
+) -> Option<PreflightToolsResponse> {
+    if effective_policy.guard_rules.is_empty() || !s.transport.is_tunnel_connected(node_id).await {
+        return None;
+    }
+    let req = PreflightToolsRequest {
+        rules: effective_policy
+            .guard_rules
+            .iter()
+            .map(|r| PreflightCommandCheckItem {
+                id: r.rule_id.clone(),
+                name: r.name.clone(),
+                command: r.command.clone(),
+                platforms: r.platforms.clone(),
+            })
+            .collect(),
+        extra_tools: Vec::new(),
+        refresh,
+    };
+    let resp = s
+        .transport
+        .post_json(
+            node_id,
+            "/agent/v1/preflight/tools",
+            &req,
+            Some(Duration::from_secs(4)),
+        )
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<PreflightToolsResponse>().await.ok()
+}
+
 async fn put_workspace_governance_bindings(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -10588,9 +10667,26 @@ async fn put_workspace_governance_bindings(
     } else {
         None
     };
+    let mut preflight = None;
+    if let Some(ref eff) = governance.effective_policy
+        && !eff.guard_rules.is_empty()
+        && let Ok(ws) = lease.get_workspace(&ws_id).await
+        && let Some(ref node_id) = ws.assigned_node_id
+        && let Ok(nv) = lease.get_node(node_id).await
+    {
+        let ep = nv.node.endpoint.trim();
+        if !ep.is_empty()
+            && !taskflow_proto::is_sim_endpoint(ep)
+            && nv.node.admin_status != NodeAdminStatus::Offline
+            && nv.node.health_status == NodeHealthStatus::Healthy
+        {
+            preflight = probe_workspace_governance_preflight(&s, node_id, eff, false).await;
+        }
+    }
     Ok(Json(PutWorkspaceGovernanceBindingsResponse {
         governance,
         sync_result,
+        preflight,
     }))
 }
 

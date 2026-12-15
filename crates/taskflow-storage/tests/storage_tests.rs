@@ -8457,12 +8457,47 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
         hb_completed_idle.response.fenced_workspace_ids
     );
 
+    // Idle owner on COMPLETED workspace with in-flight OutcomeCommitGuard (has_active_execution=true) must also NOT be fenced.
+    let hb_completed_idle_committing = repo
+        .record_heartbeat(
+            "node-sync",
+            NodeHeartbeatRequest {
+                report_seq: 5,
+                cpu_usage_pct: 2.0,
+                mem_usage_pct: 8.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Idle,
+                    active_item_id: None,
+                    local_context_revision: 1,
+                    local_head_sha: None,
+                    has_active_execution: true,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hb_completed_idle_committing
+            .response
+            .fenced_workspace_ids
+            .is_empty(),
+        "idle owner on COMPLETED workspace with has_active_execution=true (committing outcome) must not be fenced: {:?}",
+        hb_completed_idle_committing.response.fenced_workspace_ids
+    );
+
     // Active report on a COMPLETED workspace must still be fenced.
     let hb_completed_active = repo
         .record_heartbeat(
             "node-sync",
             NodeHeartbeatRequest {
-                report_seq: 5,
+                report_seq: 6,
                 cpu_usage_pct: 2.0,
                 mem_usage_pct: 8.0,
                 disk_total_mb: 50000,

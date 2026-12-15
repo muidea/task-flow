@@ -99,8 +99,6 @@ pub struct SessionSupervisorConfig {
     #[serde(default)]
     pub acp_http_proxy: Option<String>,
     #[serde(default)]
-    pub tool_path_dirs: Vec<String>,
-    #[serde(default)]
     pub agent_profiles: Vec<AgentProfileConfig>,
     #[serde(skip)]
     pub acp_prompt_timeout_override: Option<crate::acp_driver::AcpPromptTimeoutConfig>,
@@ -140,7 +138,6 @@ impl Default for SessionSupervisorConfig {
             auto_detect_acp_agents: default_true_flag(),
             session_idle_ttl_secs: default_session_idle_ttl_secs(),
             acp_http_proxy: None,
-            tool_path_dirs: Vec::new(),
             agent_profiles: Vec::new(),
             acp_prompt_timeout_override: None,
         }
@@ -925,21 +922,27 @@ impl Lifecycle for SessionSupervisorModule {
             .acquire()
             .map(|l| l.workspace_root().to_path_buf())
             .unwrap_or_else(|_| std::env::temp_dir());
-        for warning in
-            crate::toolchain_path::validate_configured_tool_path_dirs(&self.config.tool_path_dirs)
-        {
-            tracing::warn!(%warning, "invalid configured tool_path_dirs entry");
-        }
+        let env_snap = crate::host_env::global_host_env().snapshot().await;
         tracing::info!(
-            configured_tool_path_dirs = ?self.config.tool_path_dirs,
-            effective_path = ?crate::toolchain_path::effective_path_string(&self.config.tool_path_dirs),
-            "agent execution PATH resolved"
+            env_source = %env_snap.source,
+            env_warning = ?env_snap.warning,
+            effective_path = %env_snap.effective_path_summary(400),
+            "host working environment derived for agent execution"
         );
+        if env_snap.resolve_executable("git", None).is_none() {
+            let git_banner = crate::host_env::format_preflight_missing_banner(
+                "Agent 启动核心依赖：git",
+                &["git".to_string()],
+                &env_snap,
+                false,
+            );
+            tracing::warn!(%git_banner, "git executable missing during agent startup preflight");
+        }
         let discovered = AgentProfileRegistry::discover(
             &self.config.agent_profiles,
             self.config.auto_detect_acp_agents,
             &probe_dir,
-            &self.config.tool_path_dirs,
+            crate::host_env::global_host_env(),
         )
         .await;
         tracing::info!(
@@ -2796,7 +2799,7 @@ async fn handle_run_workspace_guards(
         filter_rule_ids: filter_ids,
         manual_run: true,
         cancel_rx: None,
-        tool_path_dirs: &config.tool_path_dirs,
+        host_env: None,
     })
     .await;
 
@@ -3294,7 +3297,10 @@ async fn spawn_item_into_runtime(
     env.insert("TMPDIR".into(), tmp_str.clone());
     env.insert("TEMP".into(), tmp_str.clone());
     env.insert("TMP".into(), tmp_str);
-    crate::toolchain_path::inject_effective_path_if_unset(&mut env, &config.tool_path_dirs);
+    crate::host_env::global_host_env()
+        .snapshot()
+        .await
+        .inject_into_env(&mut env);
     let hook_env = env.clone();
 
     let pre_pty_ws_sha = if guard.workspace_dir.exists() {
@@ -3757,7 +3763,7 @@ async fn spawn_item_into_runtime(
                 filter_rule_ids: None,
                 manual_run: false,
                 cancel_rx: Some(guard_cancel_rx),
-                tool_path_dirs: &config.tool_path_dirs,
+                host_env: None,
             })
             .await;
             guard_cancel_bridge.abort();
@@ -8759,7 +8765,6 @@ async fn ensure_persistent_acp_session(
     default_control_url: &str,
     orchestrator_api_url: Option<&str>,
     orchestrator_token: Option<&str>,
-    tool_path_dirs: &[String],
     expected_epoch: i64,
 ) -> TaskFlowResult<EnsuredAcpSession> {
     let current_data_fp = pds_topology_fingerprint(process_data_store);
@@ -8881,11 +8886,49 @@ async fn ensure_persistent_acp_session(
         env.remove("TASKFLOW_ORCHESTRATOR_TOKEN");
     }
     inject_acp_outbound_proxy_env(&mut env, explicit_proxy).await;
-    crate::toolchain_path::inject_effective_path_if_unset(&mut env, tool_path_dirs);
+
+    let host_env_cache = crate::host_env::global_host_env();
+    let base_env = env.clone();
+    let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    let mut env_snap = host_env_cache.snapshot().await;
+    env_snap.inject_into_env(&mut env);
+
+    let mut resolved_acp_cmd = crate::host_env::resolve_executable_from_env_map(
+        &profile.config.command,
+        &env,
+        Some(workspace_dir),
+    );
+    let mut did_refresh = false;
+    if resolved_acp_cmd.is_none() && !caller_supplied_path {
+        let (refreshed_snap, refreshed_flag) = host_env_cache.refresh_if_allowed(false).await;
+        if refreshed_flag {
+            env_snap = refreshed_snap;
+            did_refresh = true;
+            env = base_env;
+            env_snap.inject_into_env(&mut env);
+            resolved_acp_cmd = crate::host_env::resolve_executable_from_env_map(
+                &profile.config.command,
+                &env,
+                Some(workspace_dir),
+            );
+        }
+    }
+    let resolved_acp_path = match resolved_acp_cmd {
+        Some(p) => p.to_string_lossy().to_string(),
+        None => {
+            let banner = crate::host_env::format_preflight_missing_banner(
+                &format!("ACP 智能体：{}", profile.info.id),
+                std::slice::from_ref(&profile.config.command),
+                &env_snap,
+                did_refresh,
+            );
+            return Err(TaskFlowError::InvalidRequest(banner));
+        }
+    };
 
     let client = Arc::new(
         AcpProcessClient::spawn(
-            &profile.config.command,
+            &resolved_acp_path,
             &profile.config.args,
             workspace_dir,
             &env,
@@ -11037,7 +11080,6 @@ async fn launch_acp_turn(
                     &config.control_url,
                     orchestrator_api_url.as_deref(),
                     orchestrator_token.as_deref(),
-                    &config.tool_path_dirs,
                     epoch,
                 );
                 tokio::pin!(sess_fut);
@@ -12410,7 +12452,7 @@ async fn launch_acp_turn(
                         filter_rule_ids: None,
                         manual_run: false,
                         cancel_rx: Some(guard_cancel_rx),
-                        tool_path_dirs: &config.tool_path_dirs,
+                        host_env: None,
                     })
                     .await;
                     guard_cancel_bridge.abort();
@@ -15379,7 +15421,13 @@ while True:
             default_thought_level: None,
             enabled: true,
         };
-        let registry = AgentProfileRegistry::discover(&[cfg], false, ws_dir, &[]).await;
+        let registry = AgentProfileRegistry::discover(
+            &[cfg],
+            false,
+            ws_dir,
+            crate::host_env::global_host_env(),
+        )
+        .await;
         Arc::new(RwLock::new(registry))
     }
 

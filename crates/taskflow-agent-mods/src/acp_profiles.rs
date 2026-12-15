@@ -75,8 +75,9 @@ impl AgentProfileRegistry {
         configured: &[AgentProfileConfig],
         auto_detect: bool,
         probe_cwd: &Path,
-        tool_path_dirs: &[String],
+        host_env: &crate::host_env::HostEnvCache,
     ) -> Self {
+        let mut snap = host_env.snapshot().await;
         let mut ordered_configs: Vec<(AgentProfileConfig, &'static str)> = Vec::new();
         let mut seen = HashSet::new();
 
@@ -99,7 +100,15 @@ impl AgentProfileRegistry {
         }
 
         if auto_detect && !seen.contains("agy") {
-            if let Some(agy_path) = detect_executable_path_with_dirs("agy", tool_path_dirs) {
+            let mut agy_opt = snap.resolve_executable("agy", None);
+            if agy_opt.is_none() {
+                let (refreshed, did_refresh) = host_env.refresh_if_allowed(false).await;
+                if did_refresh {
+                    snap = refreshed;
+                    agy_opt = snap.resolve_executable("agy", None);
+                }
+            }
+            if let Some(agy_path) = agy_opt {
                 ordered_configs.push((
                     AgentProfileConfig {
                         id: "agy".to_string(),
@@ -115,9 +124,17 @@ impl AgentProfileRegistry {
                     "auto",
                 ));
             } else {
+                let path_summary = snap.effective_path_summary(240);
+                let guidance = crate::host_env::build_missing_dependency_guidance(
+                    "agy",
+                    &snap.source,
+                    &path_summary,
+                );
                 tracing::info!(
-                    effective_path = ?crate::toolchain_path::effective_path_string(tool_path_dirs),
-                    "ACP agent 'agy' not found in effective PATH; to enable auto-detection under systemd/service hosts, set Environment=PATH=... in the service unit or configure [modules.session-supervisor.config].tool_path_dirs in agent.toml"
+                    env_source = %snap.source,
+                    effective_path = %path_summary,
+                    guidance = %guidance,
+                    "ACP agent 'agy' not found in derived host environment"
                 );
             }
         }
@@ -130,7 +147,31 @@ impl AgentProfileRegistry {
 
         let mut profiles = BTreeMap::new();
         for (cfg, source) in ordered_configs {
-            let cmd_resolved = resolve_command_exists_with_dirs(&cfg.command, tool_path_dirs);
+            let caller_supplied_path = cfg.env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+            let mut probe_env = cfg.env.clone();
+            snap.inject_into_env(&mut probe_env);
+
+            let mut resolved_bin = crate::host_env::resolve_executable_from_env_map(
+                &cfg.command,
+                &probe_env,
+                Some(&probe_dir),
+            );
+            let mut did_refresh = false;
+            if resolved_bin.is_none() && !caller_supplied_path {
+                let (refreshed, refreshed_flag) = host_env.refresh_if_allowed(false).await;
+                if refreshed_flag {
+                    snap = refreshed;
+                    did_refresh = true;
+                    probe_env = cfg.env.clone();
+                    snap.inject_into_env(&mut probe_env);
+                    resolved_bin = crate::host_env::resolve_executable_from_env_map(
+                        &cfg.command,
+                        &probe_env,
+                        Some(&probe_dir),
+                    );
+                }
+            }
+
             let mut info = AgentProfileInfo {
                 id: cfg.id.clone(),
                 name: cfg.name.clone().unwrap_or_else(|| cfg.id.clone()),
@@ -144,13 +185,9 @@ impl AgentProfileRegistry {
                 embedded_context: false,
             };
 
-            if cmd_resolved {
-                let mut probe_env = cfg.env.clone();
-                crate::toolchain_path::inject_effective_path_if_unset(
-                    &mut probe_env,
-                    tool_path_dirs,
-                );
-                match probe_acp_server(&cfg.command, &cfg.args, &probe_dir, &probe_env).await {
+            if let Some(bin_path) = resolved_bin {
+                let bin_str = bin_path.to_string_lossy().to_string();
+                match probe_acp_server(&bin_str, &cfg.args, &probe_dir, &probe_env).await {
                     Ok(init) => {
                         info.available = true;
                         info.version = init.server_version;
@@ -166,18 +203,25 @@ impl AgentProfileRegistry {
                     Err(err) => {
                         tracing::warn!(
                             profile_id = %cfg.id,
-                            command = %cfg.command,
+                            command = %bin_str,
                             error = %err,
                             "ACP agent profile probe failed; marking unavailable"
                         );
                     }
                 }
             } else {
+                let banner = crate::host_env::format_preflight_missing_banner(
+                    &format!("ACP 智能体：{}", cfg.id),
+                    std::slice::from_ref(&cfg.command),
+                    &snap,
+                    did_refresh,
+                );
                 tracing::warn!(
                     profile_id = %cfg.id,
                     command = %cfg.command,
-                    effective_path = ?crate::toolchain_path::effective_path_string(tool_path_dirs),
-                    "ACP agent command not found in host effective PATH; declare its directory in systemd Environment=PATH or agent.toml tool_path_dirs"
+                    env_source = %snap.source,
+                    banner = %banner,
+                    "ACP agent command failed pre-use dependency preflight"
                 );
             }
 
@@ -204,72 +248,93 @@ impl AgentProfileRegistry {
     }
 }
 
-fn resolve_command_exists_with_dirs(cmd: &str, tool_path_dirs: &[String]) -> bool {
-    let p = Path::new(cmd);
-    if p.components().count() > 1 {
-        return p.is_file();
-    }
-    detect_executable_path_with_dirs(cmd, tool_path_dirs).is_some()
-}
-
-/// Detects an executable strictly within inherited `PATH`.
+/// Detects an executable from the derived cached host environment `PATH` (if warm) or
+/// current process `PATH`.
 pub fn detect_executable_path(bin_name: &str) -> Option<PathBuf> {
-    detect_executable_path_with_dirs(bin_name, &[])
-}
-
-/// Detects an executable strictly within explicit `tool_path_dirs` followed by inherited `PATH`
-/// without heuristic directory guessing.
-pub fn detect_executable_path_with_dirs(
-    bin_name: &str,
-    tool_path_dirs: &[String],
-) -> Option<PathBuf> {
-    let effective = crate::toolchain_path::build_effective_path(
-        tool_path_dirs,
-        std::env::var_os("PATH").as_deref(),
-    )?;
-    let candidate_dirs: Vec<PathBuf> = std::env::split_paths(&effective).collect();
-
-    #[cfg(windows)]
-    let exts: Vec<String> = vec!["".into(), ".exe".into(), ".cmd".into(), ".bat".into()];
-    #[cfg(not(windows))]
-    let exts: Vec<String> = vec!["".into()];
-
-    for dir in candidate_dirs {
-        for ext in &exts {
-            let candidate = dir.join(format!("{bin_name}{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+    if let Some(snap) = crate::host_env::global_host_env().cached_snapshot_sync() {
+        return snap.resolve_executable(bin_name, None);
     }
-    None
+    let path_str = std::env::var("PATH").unwrap_or_default();
+    let pathext = std::env::var("PATHEXT").ok();
+    crate::host_env::resolve_executable_in_path(bin_name, &path_str, pathext.as_deref(), None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_executable_path_with_dirs, read_agy_settings_default_model_from_path};
+    use super::{
+        AgentProfileConfig, AgentProfileRegistry, read_agy_settings_default_model_from_path,
+    };
+    use crate::host_env::{HostEnvCache, HostEnvSnapshot};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+    use taskflow_proto::AcpPermissionMode;
 
-    #[test]
-    fn detect_executable_path_with_dirs_uses_only_explicit_dirs_and_path() {
+    #[tokio::test]
+    async fn discover_resolves_profile_command_from_derived_host_env() {
         let tmp = tempfile::tempdir().unwrap();
-        let explicit_dir = tmp.path().join("explicit-bin");
-        std::fs::create_dir_all(&explicit_dir).unwrap();
+        let derived_bin = tmp.path().join("derived-bin");
+        std::fs::create_dir_all(&derived_bin).unwrap();
+
         #[cfg(windows)]
         let file_name = "__taskflow_probe_cli__.cmd";
         #[cfg(not(windows))]
         let file_name = "__taskflow_probe_cli__";
-        let bin_path = explicit_dir.join(file_name);
-        std::fs::write(&bin_path, "echo ok").unwrap();
+        let bin_path = derived_bin.join(file_name);
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).unwrap();
+        }
 
+        let host_env_missing = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
+            path: "/usr/bin".to_string(),
+            inherited_vars: BTreeMap::new(),
+            source: "test:minimal".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        });
         assert_eq!(
-            detect_executable_path_with_dirs("__taskflow_probe_cli__", &[]),
+            host_env_missing
+                .snapshot()
+                .await
+                .resolve_executable("__taskflow_probe_cli__", None),
             None
         );
-        let dirs = vec![explicit_dir.to_string_lossy().to_string()];
+
+        let host_env_derived = HostEnvCache::with_static_snapshot(HostEnvSnapshot {
+            path: derived_bin.to_string_lossy().to_string(),
+            inherited_vars: BTreeMap::new(),
+            source: "test:derived".to_string(),
+            warning: None,
+            captured_at: Instant::now(),
+        });
         assert_eq!(
-            detect_executable_path_with_dirs("__taskflow_probe_cli__", &dirs),
+            host_env_derived
+                .snapshot()
+                .await
+                .resolve_executable("__taskflow_probe_cli__", None),
             Some(bin_path)
         );
+
+        // Even with non-ACP test binary failing handshake, discovery attempts probe without panicking
+        // and configured profile stays inspectable.
+        let cfg = AgentProfileConfig {
+            id: "custom-probe".to_string(),
+            name: Some("Custom Probe".to_string()),
+            command: "__taskflow_probe_cli__".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+            default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+            default_model: None,
+            default_thought_level: None,
+            enabled: true,
+        };
+        let reg =
+            AgentProfileRegistry::discover(&[cfg], false, tmp.path(), &host_env_derived).await;
+        assert!(reg.get("custom-probe").is_some());
     }
 
     #[test]

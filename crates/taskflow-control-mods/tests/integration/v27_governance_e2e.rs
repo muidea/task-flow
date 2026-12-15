@@ -1772,3 +1772,216 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    let adm = "adm-gov-pf-e2e";
+    let cls = "cls-gov-pf-e2e";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), false).await;
+    let (agent_h, _) = start_agent(
+        "node-pf-e2e",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-pf-e2e").await;
+
+    let missing_tool = "taskflow_preflight_missing_cli_e2e";
+    let missing_prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "pf-missing-cli-prof".into(),
+            name: "Preflight Missing CLI Profile".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description:
+                "Verifies pre-use dependency preflight on binding, harvest audit & guard runner"
+                    .into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy::default(),
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "missing-cli-guard".into(),
+                    name: "Missing CLI Check".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: format!("{missing_tool} --version"),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Create workspace & host it on node-pf-e2e before binding governance profile.
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&base_ws_req("ws-preflight-e2e", vec![]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-pf-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "host workspace for preflight e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 1. PUT governance bindings must probe node preflight & report missing CLI with guidance.
+    let put_resp: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: missing_prof.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 1,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let pf = put_resp
+        .preflight
+        .expect("PUT governance bindings on online healthy node must include preflight report");
+    assert!(!pf.ok);
+    assert_eq!(pf.node_id, "node-pf-e2e");
+    assert!(!pf.env_source.is_empty());
+    assert!(pf.checked_tools.iter().any(|t| t == missing_tool));
+    let missing_entry = pf
+        .missing
+        .iter()
+        .find(|m| m.command == missing_tool)
+        .expect("preflight must report missing tool");
+    assert!(
+        missing_entry
+            .required_by
+            .iter()
+            .any(|r| r.contains("missing-cli-guard"))
+    );
+    assert!(!missing_entry.guidance.trim().is_empty());
+
+    // 2. GET harvest-audit must expose toolchain_preflight WARN & escalate overall level.
+    let audit: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit.level, HarvestAuditLevel::Attention);
+    let pf_chk = audit
+        .checks
+        .iter()
+        .find(|c| c.key == "toolchain_preflight")
+        .expect("harvest-audit must include toolchain_preflight check");
+    assert_eq!(pf_chk.status, "WARN");
+    assert!(pf_chk.summary.contains(missing_tool));
+    assert!(pf_chk.details.iter().any(|d| d.contains(missing_tool)));
+
+    // 3. POST run-guards must block BEFORE spawning shell (exit_code = None, status = ERROR)
+    //    and include [PREFLIGHT_MISSING_DEPENDENCY] banner.
+    let manual_run: RunWorkspaceGuardsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/run-guards",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&RunWorkspaceGuardsApiRequest { rule_ids: vec![] })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manual_run.guard_runs.len(), 1);
+    assert_eq!(manual_run.guard_runs[0].status, GuardRunStatus::Error);
+    assert_eq!(manual_run.guard_runs[0].exit_code, None);
+    assert!(
+        manual_run.guard_runs[0]
+            .output_tail_redacted
+            .contains("[PREFLIGHT_MISSING_DEPENDENCY]")
+    );
+    assert!(
+        manual_run.guard_runs[0]
+            .output_tail_redacted
+            .contains(missing_tool)
+    );
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

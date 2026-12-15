@@ -20,8 +20,6 @@ CLUSTER_TOKEN_EXPLICIT=0
 ZONE="default"
 MAX_SLOTS=""
 TAGS="Process,Git-Sync,linux"
-SERVICE_PATH=""
-TOOL_PATH=""
 ENABLE_SYSTEMD=0
 START_NOW=0
 UNINSTALL=0
@@ -57,10 +55,6 @@ Options:
   --zone <ZONE>                Scheduling zone label (default: default)
   --max-slots <N>              Max concurrent task slots (default: CPU cores clamped 1..64)
   --tags <T1,T2,...>           Comma-separated capability tags (default: Process,Git-Sync,linux)
-  --service-path <PATH>        Explicit Environment=PATH=... for systemd service
-                               (default: current shell PATH merged with system dirs)
-  --tool-path <DIR1:DIR2>      Explicit colon-separated absolute dirs written to
-                               [modules.session-supervisor.config].tool_path_dirs
   --systemd                    Install & enable systemd service taskflow-agent.service
   --start                      Start daemon in background if --systemd is not used
   --uninstall                  Stop and remove service/binaries (preserves data directory)
@@ -89,26 +83,6 @@ normalize_node_id() {
 
 escape_toml() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
-}
-
-normalize_service_path() {
-  local raw="$1"
-  local base="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  local combined="${raw:+${raw}:}${base}"
-  awk -v raw_in="${combined}" 'BEGIN {
-    n = split(raw_in, arr, ":");
-    out = "";
-    for (i = 1; i <= n; i++) {
-      p = arr[i];
-      gsub(/^[ \t]+|[ \t]+$/, "", p);
-      if (p == "" || substr(p, 1, 1) != "/") continue;
-      if (!(p in seen)) {
-        seen[p] = 1;
-        out = (out == "" ? p : out ":" p);
-      }
-    }
-    printf "%s", out;
-  }'
 }
 
 read_toml_string_key() {
@@ -707,8 +681,6 @@ while [[ $# -gt 0 ]]; do
     --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
     --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
     --tags) require_arg "$1" "$#"; TAGS="$2"; shift 2 ;;
-    --service-path) require_arg "$1" "$#"; SERVICE_PATH="$2"; shift 2 ;;
-    --tool-path) require_arg "$1" "$#"; TOOL_PATH="$2"; shift 2 ;;
     --systemd) ENABLE_SYSTEMD=1; shift ;;
     --start) START_NOW=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -1042,27 +1014,6 @@ if [[ -n "${CLUSTER_TOKEN}" ]]; then
   CLUSTER_TOKEN_TOML="$(escape_toml "${CLUSTER_TOKEN}")"
   CLUSTER_TOKEN_LINE=$'\n'"cluster_token = \"${CLUSTER_TOKEN_TOML}\""
 fi
-TOOL_PATH_LINE=""
-if [[ -n "${TOOL_PATH}" ]]; then
-  TOOL_PATH_ITEMS=()
-  IFS=':' read -ra _raw_tool_dirs <<< "${TOOL_PATH}"
-  for _dir in "${_raw_tool_dirs[@]}"; do
-    _dir="${_dir#"${_dir%%[![:space:]]*}"}"
-    _dir="${_dir%"${_dir##*[![:space:]]}"}"
-    [[ -z "${_dir}" ]] && continue
-    if [[ "${_dir}" != /* ]]; then
-      echo "ERROR: --tool-path entries must be absolute paths starting with '/': ${_dir}" >&2
-      exit 1
-    fi
-    TOOL_PATH_ITEMS+=("\"$(escape_toml "${_dir}")\"")
-  done
-  if [[ "${#TOOL_PATH_ITEMS[@]}" -eq 0 ]]; then
-    echo "ERROR: --tool-path must contain at least one valid absolute directory." >&2
-    exit 1
-  fi
-  TOOL_PATH_JOINED="$(IFS=', '; printf '%s' "${TOOL_PATH_ITEMS[*]}")"
-  TOOL_PATH_LINE=$'\n'"tool_path_dirs = [${TOOL_PATH_JOINED}]"
-fi
 
 cat > "${INSTALL_DIR}/config/agent.toml" <<EOF
 [application]
@@ -1082,7 +1033,7 @@ enabled = true
 [modules.session-supervisor.config]
 node_id = "${NODE_ID_TOML}"
 control_url = "${CTRL_TOML}"
-safepoint_interval_secs = 10${TOOL_PATH_LINE}${CLUSTER_TOKEN_LINE}
+safepoint_interval_secs = 10${CLUSTER_TOKEN_LINE}
 
 [modules.heartbeat-reporter]
 enabled = true
@@ -1140,7 +1091,6 @@ echo "  Control    : ${CONTROL_URL}"
 echo "  Advertise  : ${ADVERTISE_ENDPOINT} (owner=${RUN_USER}:${RUN_GROUP})"
 
 if [[ "${ENABLE_SYSTEMD}" -eq 1 ]]; then
-  EFFECTIVE_SERVICE_PATH="$(normalize_service_path "${SERVICE_PATH:-${PATH:-}}")"
   UNIT_PATH="/etc/systemd/system/taskflow-agent.service"
   cat > "${UNIT_PATH}" <<EOF
 [Unit]
@@ -1153,7 +1103,6 @@ Type=simple
 User=${RUN_USER}
 Group=${RUN_GROUP}
 Environment=HOME=${USER_HOME}
-Environment=PATH=${EFFECTIVE_SERVICE_PATH}
 Environment=RUST_LOG=info,taskflow_agent=info,modorch=info
 WorkingDirectory=${INSTALL_DIR}
 ExecStart="${TARGET_BIN}" --config "${INSTALL_DIR}/config/agent.toml" --hosting-mode systemd
@@ -1169,10 +1118,6 @@ EOF
   systemctl enable taskflow-agent.service
   systemctl restart taskflow-agent.service
   echo "[install] Systemd service taskflow-agent.service enabled and started."
-  echo "[install] Service PATH : ${EFFECTIVE_SERVICE_PATH}"
-  if [[ -z "${SERVICE_PATH}" && -n "${SUDO_USER:-}" ]]; then
-    echo "[install] NOTICE: sudo may reset \$PATH (secure_path). If tools (cargo/node/agy) live under ${USER_HOME}, re-run with --service-path \"\$PATH\" (captured before sudo) or --tool-path \"<dir1>:<dir2>\" (or edit tool_path_dirs in ${INSTALL_DIR}/config/agent.toml)."
-  fi
 elif [[ "${START_NOW}" -eq 1 ]]; then
   if [[ "${EUID}" -eq 0 && "${RUN_USER}" != "root" ]]; then
     if command -v runuser >/dev/null 2>&1; then

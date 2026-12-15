@@ -49,15 +49,16 @@ use taskflow_proto::{
     DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
     ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
     HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
-    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
-    RuntimeSnapshotQuery, SyncDataRepoConfigRequest, SyncDataRepoConfigResponse,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest,
-    SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    TaskFlowError, TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PreflightToolsRequest,
+    PreflightToolsResponse, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceRequest,
+    QuiesceWorkspaceResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
+    RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, RuntimeSnapshotQuery,
+    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
+    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
+    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
     WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
@@ -369,6 +370,7 @@ impl Module for AgentRpcModule {
             local_health_url: local_health_url.clone(),
             ephemeral_listen_port: self.ephemeral_listen_port,
             control_url: control_url.clone(),
+            node_id: node_id.clone(),
             cluster_token: self.config.cluster_token.trim().to_string(),
             upgrade_in_progress: Arc::new(AtomicBool::new(false)),
         };
@@ -448,6 +450,7 @@ impl Module for AgentRpcModule {
                 post(post_workspace_git_status),
             )
             .route("/agent/v1/triage/run", post(post_triage_run))
+            .route("/agent/v1/preflight/tools", post(post_preflight_tools))
             .route("/agent/v1/upgrade", post(post_upgrade))
             .with_state(rpc_state.clone());
 
@@ -551,6 +554,7 @@ struct AgentRpcState {
     local_health_url: String,
     ephemeral_listen_port: bool,
     control_url: String,
+    node_id: String,
     cluster_token: String,
     upgrade_in_progress: Arc<AtomicBool>,
 }
@@ -1841,6 +1845,21 @@ async fn post_run_workspace_guards(
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_preflight_tools(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    Json(req): Json<PreflightToolsRequest>,
+) -> Result<Json<PreflightToolsResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let resp = crate::host_env::preflight_tools_request(
+        crate::host_env::global_host_env(),
+        &s.node_id,
+        &req,
+    )
+    .await;
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Default, Deserialize)]

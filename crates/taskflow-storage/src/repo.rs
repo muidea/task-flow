@@ -1401,10 +1401,13 @@ impl TaskFlowRepo {
                 continue;
             }
 
+            // Do not require `!report.has_active_execution` here: while `OutcomeCommitGuard`
+            // drops after committing a fast task transition to `COMPLETED`, `report()` emits
+            // `status = Idle` with `has_active_execution = is_busy_for_upgrade() = true`.
+            // Runaway `WorkspaceStatus::Active` reports on `COMPLETED` workspaces are still fenced.
             let completed_idle_owner = owner_match
                 && status == "COMPLETED"
                 && !just_completed_migration
-                && !report.has_active_execution
                 && report.status == WorkspaceStatus::Idle;
             let valid_owner = owner_match
                 && (!matches!(status.as_str(), "UNBOUND" | "PAUSED" | "COMPLETED")

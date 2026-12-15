@@ -5992,8 +5992,10 @@ function renderHarvestAuditModal(wsId, opts = {}) {
                   : r.status === 'PASSED'
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
                     : 'border-slate-200 bg-white text-slate-600';
+                const tailStr = String(r.output_tail_redacted || '');
+                const isPreflightMissing = tailStr.includes('[PREFLIGHT_MISSING_DEPENDENCY]');
                 const tailHtml = r.output_tail_redacted
-                  ? `<details class="mt-1"><summary class="cursor-pointer text-[10px] text-slate-500">查看命令输出尾日志</summary><pre class="gov-guard-tail mt-1">${esc(r.output_tail_redacted)}</pre></details>`
+                  ? `<details${isPreflightMissing ? ' open' : ''} class="mt-1"><summary class="cursor-pointer text-[10px] text-slate-500">${isPreflightMissing ? '使用前依赖预检失败详情与排查指引' : '查看命令输出尾日志'}</summary><pre class="gov-guard-tail mt-1">${esc(r.output_tail_redacted)}</pre></details>`
                   : '';
                 return `<div class="p-2 rounded-lg border border-slate-200 bg-white text-[10.5px] space-y-0.5"><div class="flex flex-wrap items-center justify-between gap-1.5"><span class="badge-mono font-semibold text-slate-800">${esc(r.rule_name || r.rule_id)} <span class="text-slate-400">(${esc(r.rule_id)} · ${esc(r.enforcement || 'REQUIRED')})</span></span><span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${rBadge}">${esc(r.status)}${r.exit_code != null ? ` (exit=${esc(r.exit_code)})` : ''} · ${esc(r.duration_ms ?? 0)}ms</span></div>${Array.isArray(r.matched_files) && r.matched_files.length ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(r.matched_files.join(', '))}</div>` : ''}${tailHtml}</div>`;
               })
@@ -16510,6 +16512,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     state.patchInitialPdsJson = JSON.stringify(pdsPayload);
     const pwSyncEl = document.getElementById('pw-gov-sync-status');
     let govSyncNote = '';
+    let govMissingTools = '';
     if (!state.pwGovLoading && !state.pwGovLoadError && state.pwGovInitialJson !== null) {
       const pwGovPayload = buildPwGovBindingsPayload();
       const nextGovJson = JSON.stringify(pwGovPayload);
@@ -16532,6 +16535,25 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
               pwSyncEl.textContent = `规程绑定已保存（同步态：${putRes.sync_result.status}）`;
             }
           }
+          if (
+            putRes?.preflight &&
+            putRes.preflight.ok === false &&
+            Array.isArray(putRes.preflight.missing) &&
+            putRes.preflight.missing.length > 0
+          ) {
+            const missingNames = putRes.preflight.missing
+              .map(m => String(m?.command || '').trim())
+              .filter(Boolean)
+              .join(', ');
+            if (missingNames) {
+              govMissingTools = missingNames;
+              govSyncNote += ` · 缺少工具：${missingNames}`;
+              if (pwSyncEl) {
+                pwSyncEl.className = 'p-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px]';
+                pwSyncEl.textContent = `规程绑定已保存，但节点工具依赖预检缺少：${missingNames}（请打开「收尾审计」查看安装与排查指引）`;
+              }
+            }
+          }
         } catch (govErr) {
           if (pwSyncEl) {
             pwSyncEl.className = 'p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]';
@@ -16547,7 +16569,11 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       govSyncNote = ' · 规程绑定因加载失败未修改';
     }
     closeModal('patch-workspace-modal');
-    toast(`已更新 ${wsId} 配置${govSyncNote}`);
+    if (govMissingTools) {
+      toast(`已更新 ${wsId} 配置，但节点缺少门禁依赖工具 (${govMissingTools})，请打开「收尾审计」查看安装与排查指引`, true);
+    } else {
+      toast(`已更新 ${wsId} 配置${govSyncNote}`);
+    }
     if (state.openWsId === wsId) await openWsDetail(wsId);
     await refreshData();
     if (feState.open && feState.wsId === wsId) {

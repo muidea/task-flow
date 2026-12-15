@@ -1271,6 +1271,39 @@ fn normalize_workspace_path(path: PathBuf) -> PathBuf {
     path
 }
 
+async fn build_tokio_git_command(cwd: &Path) -> Command {
+    let snap = crate::host_env::global_host_env().snapshot().await;
+    let git_bin = snap
+        .resolve_executable("git", Some(cwd))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "git".to_string());
+    let mut cmd = Command::new(git_bin);
+    cmd.current_dir(cwd);
+    if !snap.path.trim().is_empty() {
+        cmd.env("PATH", &snap.path);
+    }
+    cmd
+}
+
+fn build_std_git_command(cwd: &Path) -> std::process::Command {
+    if let Some(snap) = crate::host_env::global_host_env().cached_snapshot_sync() {
+        let git_bin = snap
+            .resolve_executable("git", Some(cwd))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "git".to_string());
+        let mut cmd = std::process::Command::new(git_bin);
+        cmd.current_dir(cwd);
+        if !snap.path.trim().is_empty() {
+            cmd.env("PATH", &snap.path);
+        }
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(cwd);
+        cmd
+    }
+}
+
 impl GitWorkspaceService {
     pub fn new(cfg: &GitWorkspaceConfig) -> Self {
         let raw_root = PathBuf::from(&cfg.workspace_root);
@@ -1849,9 +1882,8 @@ impl GitWorkspaceService {
         args: &[&str],
         timeout: Duration,
     ) -> TaskFlowResult<String> {
-        let mut cmd = Command::new("git");
-        cmd.current_dir(cwd)
-            .kill_on_drop(true)
+        let mut cmd = build_tokio_git_command(cwd).await;
+        cmd.kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
@@ -1867,21 +1899,37 @@ impl GitWorkspaceService {
                 .map(|a| sanitize_git_url_for_display(a))
                 .collect()
         };
-        let out = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| {
-                TaskFlowError::GitSyncFailed(format!(
+        let out = match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    let (snap, did_refresh) = crate::host_env::global_host_env()
+                        .refresh_if_allowed(false)
+                        .await;
+                    let banner = crate::host_env::format_preflight_missing_banner(
+                        "Git 仓库同步",
+                        &["git".to_string()],
+                        &snap,
+                        did_refresh,
+                    );
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "failed spawning git {:?}: {e}\n{banner}",
+                        redacted_args()
+                    )));
+                }
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "failed spawning git {:?}: {e}",
+                    redacted_args()
+                )));
+            }
+            Err(_) => {
+                return Err(TaskFlowError::GitSyncFailed(format!(
                     "git {:?} timed out after {}s",
                     redacted_args(),
                     timeout.as_secs()
-                ))
-            })?
-            .map_err(|e| {
-                TaskFlowError::GitSyncFailed(format!(
-                    "failed spawning git {:?}: {e}",
-                    redacted_args()
-                ))
-            })?;
+                )));
+            }
+        };
         if !out.status.success() {
             let stderr =
                 sanitize_git_error_summary(String::from_utf8_lossy(&out.stderr).trim(), 400);
@@ -3254,8 +3302,8 @@ impl GitWorkspaceService {
                 let mut auto_committed = false;
                 if dirty_count > 0 {
                     self.run_git(data_dir, &[], &["add", "-A"]).await?;
-                    let has_staged = Command::new("git")
-                        .current_dir(data_dir)
+                    let has_staged = build_tokio_git_command(data_dir)
+                        .await
                         .args(["diff", "--cached", "--quiet"])
                         .stdin(std::process::Stdio::null())
                         .status()
@@ -7141,8 +7189,8 @@ impl GitWorkspaceService {
                                     .is_ok();
                                 if exists_local
                                     && exists_remote
-                                    && let Ok(remote_bytes) = Command::new("git")
-                                        .current_dir(&dir)
+                                    && let Ok(remote_bytes) = build_tokio_git_command(&dir)
+                                        .await
                                         .args(["show", &spec_remote])
                                         .stdin(std::process::Stdio::null())
                                         .output()
@@ -7549,8 +7597,7 @@ impl GitWorkspaceService {
         if rel_paths.is_empty() || !repo_root.join(".git").exists() {
             return HashSet::new();
         }
-        let Ok(mut child) = std::process::Command::new("git")
-            .current_dir(repo_root)
+        let Ok(mut child) = build_std_git_command(repo_root)
             .args(["check-ignore", "--stdin", "-z"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
