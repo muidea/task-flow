@@ -87,10 +87,13 @@ fn truncate_utf8_tail_and_redact_with_prefix(
 ) -> String {
     let text = String::from_utf8_lossy(raw);
     let redacted = redactor.redact_str(text.as_ref());
-    let notice = notice_prefix.map(str::trim).filter(|s| !s.is_empty());
-    let prefix_with_nl = match notice {
+    let redacted_notice = notice_prefix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redactor.redact_str(s));
+    let prefix_with_nl = match redacted_notice {
         Some(n) if !redacted.is_empty() => format!("{n}\n"),
-        Some(n) => n.to_string(),
+        Some(n) => n,
         None => String::new(),
     };
     if prefix_with_nl.len() + redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES {
@@ -590,8 +593,9 @@ pub(crate) async fn run_governance_guards_with_limits(
                     .cloned()
                     .collect();
                 if !missing_cmds.is_empty() && !caller_supplied_path {
-                    let (refreshed_snap, did_refresh) =
-                        host_env_cache.refresh_if_allowed(false).await;
+                    let (refreshed_snap, did_refresh) = host_env_cache
+                        .refresh_if_allowed(false, Some(host_snapshot.captured_at))
+                        .await;
                     if did_refresh {
                         host_snapshot = refreshed_snap;
                         did_refresh_host_env = true;
@@ -1400,5 +1404,19 @@ mod tests {
         assert_eq!(res_ok[0].status, GuardRunStatus::Passed);
         assert_eq!(res_ok[0].exit_code, Some(0));
         assert!(res_ok[0].output_tail_redacted.contains("auto_env_tool_ok"));
+    }
+
+    #[test]
+    fn truncate_utf8_tail_and_redact_with_prefix_redacts_notice_secrets() {
+        let secret = "tf_super_secret_token_987654";
+        let redactor = SecretRedactor::from_entries(&[taskflow_proto::ResolvedSecretEntry {
+            alias: "token".to_string(),
+            value: secret.to_string(),
+        }]);
+        let prefix = format!("Notice containing secret={secret}");
+        let out =
+            truncate_utf8_tail_and_redact_with_prefix(b"tail output ok", &redactor, Some(&prefix));
+        assert!(!out.contains(secret));
+        assert!(out.contains("tail output ok"));
     }
 }

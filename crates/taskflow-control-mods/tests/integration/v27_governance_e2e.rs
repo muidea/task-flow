@@ -1878,6 +1878,23 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
         .unwrap();
     wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
 
+    // 0. Prime the 30s harvest-audit DB cache before binding so we can prove PUT invalidates it.
+    let primed_audit: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!primed_audit.cached);
+
     // 1. PUT governance bindings must probe node preflight & report missing CLI with guidance.
     let put_resp: PutWorkspaceGovernanceBindingsResponse = client
         .put(format!(
@@ -1906,6 +1923,12 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
         .await
         .unwrap();
 
+    assert_eq!(
+        put_resp.sync_result.as_ref().map(|r| r.status.as_str()),
+        Some("SYNCED"),
+        "expected SYNCED governance hot sync on online node: {:?}",
+        put_resp.sync_result
+    );
     let pf = put_resp
         .preflight
         .expect("PUT governance bindings on online healthy node must include preflight report");
@@ -1926,10 +1949,11 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
     );
     assert!(!missing_entry.guidance.trim().is_empty());
 
-    // 2. GET harvest-audit must expose toolchain_preflight WARN & escalate overall level.
+    // 2. GET harvest-audit?refresh=false must observe cache invalidation from PUT and report
+    //    live toolchain_preflight WARN & escalate overall level.
     let audit: WorkspaceHarvestAuditReport = client
         .get(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=false",
             ws.workspace_id
         ))
         .bearer_auth(adm)
@@ -1941,6 +1965,10 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
         .json()
         .await
         .unwrap();
+    assert!(
+        !audit.cached,
+        "PUT bindings must invalidate 30s harvest-audit DB cache"
+    );
     assert_eq!(audit.level, HarvestAuditLevel::Attention);
     let pf_chk = audit
         .checks
@@ -1981,6 +2009,102 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
             .output_tail_redacted
             .contains(missing_tool)
     );
+
+    // 4. Switch to an installed tool (`git --version`) -> preflight.ok=true, toolchain_preflight=OK,
+    //    and harvest-audit converges to Healthy.
+    let ok_prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "pf-ok-git-prof".into(),
+            name: "Preflight OK Git Profile".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "Verifies green toolchain_preflight with installed git binary".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy::default(),
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "git-version-guard".into(),
+                    name: "Git Version Check".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "git --version".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let put_ok: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: ok_prof.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 1,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pf_ok = put_ok
+        .preflight
+        .expect("PUT with installed git must return preflight");
+    assert!(pf_ok.ok, "expected git to pass preflight: {pf_ok:?}");
+    assert!(pf_ok.missing.is_empty());
+    assert!(pf_ok.checked_tools.iter().any(|t| t == "git"));
+
+    let audit_ok: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_ok.level, HarvestAuditLevel::Healthy);
+    let pf_chk_ok = audit_ok
+        .checks
+        .iter()
+        .find(|c| c.key == "toolchain_preflight")
+        .expect("harvest-audit must report toolchain_preflight OK");
+    assert_eq!(pf_chk_ok.status, "OK");
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;

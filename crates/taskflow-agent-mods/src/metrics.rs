@@ -111,7 +111,20 @@ async fn read_hostname() -> String {
 }
 
 async fn read_git_version() -> Option<String> {
-    let out = Command::new("git").arg("--version").output().await.ok()?;
+    let mut cmd = if let Some(snap) = crate::host_env::global_host_env().cached_snapshot_sync() {
+        let git_bin = snap
+            .resolve_executable("git", None)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "git".to_string());
+        let mut c = Command::new(git_bin);
+        if !snap.path.trim().is_empty() {
+            c.env("PATH", &snap.path);
+        }
+        c
+    } else {
+        Command::new("git")
+    };
+    let out = cmd.arg("--version").output().await.ok()?;
     if !out.status.success() {
         return None;
     }

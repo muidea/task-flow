@@ -284,17 +284,6 @@ pub fn is_ephemeral_subsession_key(session_key: &str) -> bool {
     lower.starts_with("sub-") || lower.starts_with("draft-")
 }
 
-/// Returns true only for ephemeral L0 draft triage sessions (`draft-*`),
-/// which parse inbox drafts and must not trigger project source Guard Runner rules.
-/// Controlled subsessions (`sub-*`) are excluded so code-modifying subsession turns
-/// still execute matching governance guards.
-pub fn is_draft_triage_session_key(session_key: &str) -> bool {
-    session_key
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("draft-")
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AttachmentHandoverStatus {
@@ -1363,15 +1352,9 @@ mod tests {
     }
 
     #[test]
-    fn draft_triage_session_key_distinguishes_draft_from_controlled_subsessions() {
-        assert!(is_draft_triage_session_key("draft-1"));
-        assert!(is_draft_triage_session_key(" DRAFT-abc "));
-        assert!(!is_draft_triage_session_key("sub-1"));
-        assert!(!is_draft_triage_session_key("SUB-xyz"));
-        assert!(!is_draft_triage_session_key("main"));
-        assert!(!is_draft_triage_session_key(""));
-
+    fn ephemeral_subsession_key_covers_sub_and_draft_prefixes() {
         assert!(is_ephemeral_subsession_key("sub-1"));
         assert!(is_ephemeral_subsession_key("draft-1"));
+        assert!(!is_ephemeral_subsession_key("main"));
     }
 }

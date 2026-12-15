@@ -9376,7 +9376,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       /cancel/i.test(String(payload.error || ''));
     const isEffectiveError = Boolean(payload.error) && !(recallRec && isCancelledStop);
     if (isEffectiveError && !turn.assistantText) {
-      turn.assistantText = `**执行失败**：\`${payload.error}\``;
+      turn.assistantText = formatMarkdownErrorBlock('执行失败', payload.error);
     }
     if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
@@ -11587,7 +11587,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     idx => !isTurnHiddenAsEmptyRecall(bucketForSig.turns[idx], lc, lc.sessionKey)
   );
   const guardSig = resolveTurnGuardRuns(lc, turn, bucketForSig, visibleOrderForSig)
-    .map(g => `${g.rule_id}:${g.status}:${g.duration_ms}`)
+    .map(g => `${g.rule_id}:${g.status}:${g.duration_ms}:${isPreflightMissingGuardRun(g) ? 1 : 0}`)
     .join(',');
   return [
     lc.wsId || '',
@@ -11607,7 +11607,11 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     lc._openThoughts?.[turn.turnIndex] ? 1 : 0,
     lc._openSysCtx?.[turn.turnIndex] ? 1 : 0,
     lc._openHarvest?.[turn.turnIndex] ? 1 : 0,
-    lc._openTurnGuards?.[turn.turnIndex] ? 1 : 0,
+    Object.prototype.hasOwnProperty.call(lc._openTurnGuards || {}, turn.turnIndex)
+      ? lc._openTurnGuards[turn.turnIndex]
+        ? 1
+        : 0
+      : -1,
     lc._expandedExecTurns?.[turn.turnIndex] ? 1 : 0,
     (turn.userText || '').length,
     (turn.systemContext || '').length,
@@ -14075,7 +14079,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       failedTurn.completed = true;
       failedTurn.optimisticFailed = true;
       if (!failedTurn.assistantText) {
-        failedTurn.assistantText = `**发送失败**：\`${msg.replace(/`/g, "'")}\``;
+        failedTurn.assistantText = formatMarkdownErrorBlock('发送失败', msg);
       }
     }
     toast(`发送 ACP 对话失败: ${msg}`, true);
@@ -16512,11 +16516,13 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     state.patchInitialPdsJson = JSON.stringify(pdsPayload);
     const pwSyncEl = document.getElementById('pw-gov-sync-status');
     let govSyncNote = '';
-    let govMissingTools = '';
+    let govMissingPreflight = null;
+    let govBindingsChanged = false;
     if (!state.pwGovLoading && !state.pwGovLoadError && state.pwGovInitialJson !== null) {
       const pwGovPayload = buildPwGovBindingsPayload();
       const nextGovJson = JSON.stringify(pwGovPayload);
       if (nextGovJson !== state.pwGovInitialJson) {
+        govBindingsChanged = true;
         try {
           const putRes = await callGovApi('putWorkspaceGovernanceBindings', wsId, {
             bindings: pwGovPayload,
@@ -16528,11 +16534,12 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
           } else {
             state.pwGovInitialJson = nextGovJson;
           }
-          if (putRes?.sync_result?.status) {
-            govSyncNote = ` · 规程同步：${putRes.sync_result.status}`;
+          const syncStatus = String(putRes?.sync_result?.status || '').trim();
+          if (syncStatus) {
+            govSyncNote = ` · 规程同步：${syncStatus}`;
             if (pwSyncEl) {
               pwSyncEl.className = 'p-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]';
-              pwSyncEl.textContent = `规程绑定已保存（同步态：${putRes.sync_result.status}）`;
+              pwSyncEl.textContent = `规程绑定已保存（同步态：${syncStatus}）`;
             }
           }
           if (
@@ -16546,11 +16553,42 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
               .filter(Boolean)
               .join(', ');
             if (missingNames) {
-              govMissingTools = missingNames;
+              govMissingPreflight = { missingNames, preflight: putRes.preflight, syncStatus };
               govSyncNote += ` · 缺少工具：${missingNames}`;
               if (pwSyncEl) {
-                pwSyncEl.className = 'p-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px]';
-                pwSyncEl.textContent = `规程绑定已保存，但节点工具依赖预检缺少：${missingNames}（请打开「收尾审计」查看安装与排查指引）`;
+                const pf = putRes.preflight;
+                const syncBadge = syncStatus ? `同步态：${esc(syncStatus)} · ` : '';
+                const envSrc = pf.env_source
+                  ? `<div class="text-[10.5px]">环境派生来源：<code class="font-mono">${esc(pf.env_source)}</code></div>`
+                  : '';
+                const effPath = pf.effective_path_summary
+                  ? `<div class="text-[10.5px] truncate">生效 PATH（节选）：<code class="font-mono">${esc(pf.effective_path_summary)}</code></div>`
+                  : '';
+                const itemsHtml = pf.missing
+                  .map(m => {
+                    const cmdName = String(m?.command || '').trim();
+                    if (!cmdName) return '';
+                    const reqBy =
+                      Array.isArray(m.required_by) && m.required_by.length
+                        ? ` <span class="text-amber-700">(${esc(m.required_by.join('、'))})</span>`
+                        : '';
+                    const guide = m.guidance
+                      ? `<div class="text-[10.5px] text-amber-900 mt-0.5 whitespace-pre-wrap">${esc(m.guidance)}</div>`
+                      : '';
+                    return `<li class="space-y-0.5"><div><code class="font-mono font-semibold">${esc(cmdName)}</code>${reqBy}</div>${guide}</li>`;
+                  })
+                  .filter(Boolean)
+                  .join('');
+                pwSyncEl.className = 'p-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] space-y-1.5';
+                pwSyncEl.innerHTML = `
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="font-semibold">规程绑定已保存（${syncBadge}缺少：${esc(missingNames)}）</div>
+                    <button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 text-[10.5px] font-semibold">打开收尾审计查看</button>
+                  </div>
+                  ${envSrc}
+                  ${effPath}
+                  ${itemsHtml ? `<ul class="list-disc pl-4 space-y-1">${itemsHtml}</ul>` : ''}
+                `;
               }
             }
           }
@@ -16568,16 +16606,30 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     } else if (state.pwGovLoadError) {
       govSyncNote = ' · 规程绑定因加载失败未修改';
     }
-    closeModal('patch-workspace-modal');
-    if (govMissingTools) {
-      toast(`已更新 ${wsId} 配置，但节点缺少门禁依赖工具 (${govMissingTools})，请打开「收尾审计」查看安装与排查指引`, true);
-    } else {
-      toast(`已更新 ${wsId} 配置${govSyncNote}`);
+    if (govMissingPreflight) {
+      toast(
+        `已更新 ${wsId} 配置${govSyncNote}，请按弹窗内指引安装与排查缺失工具 (${govMissingPreflight.missingNames})`,
+        true
+      );
+      if (state.openWsId === wsId) await openWsDetail(wsId).catch(() => {});
+      await refreshData().catch(() => {});
+      if (feState.open && feState.wsId === wsId) {
+        await loadWorkspaceFilesTree({ preservePath: true }).catch(() => {});
+      }
+      if (state.liveConsole?.open && state.liveConsole.wsId === wsId) {
+        loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
+      }
+      return;
     }
+    closeModal('patch-workspace-modal');
+    toast(`已更新 ${wsId} 配置${govSyncNote}`);
     if (state.openWsId === wsId) await openWsDetail(wsId);
     await refreshData();
     if (feState.open && feState.wsId === wsId) {
       await loadWorkspaceFilesTree({ preservePath: true });
+    }
+    if (govBindingsChanged && state.liveConsole?.open && state.liveConsole.wsId === wsId) {
+      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
     }
   };
   const runPatchAttempt = async (forceRemoveDirty = false) => {
@@ -24799,6 +24851,10 @@ document.addEventListener('click', async e => {
   const harvestBtn = e.target.closest('[data-open-harvest-audit]');
   if (harvestBtn) {
     const wsId = harvestBtn.getAttribute('data-open-harvest-audit');
+    const patchModal = document.getElementById('patch-workspace-modal');
+    if (patchModal && !patchModal.classList.contains('hidden')) {
+      closeModal('patch-workspace-modal');
+    }
     if (wsId) openHarvestAuditModal(wsId);
     return;
   }
@@ -30273,6 +30329,7 @@ function parseGovLines(raw) {
 function resetCreateWorkspaceGovernanceUI() {
   clearTimeout(state.cwGovPreviewTimer);
   state.cwGovPreviewTimer = null;
+  state.cwGovCatalogReqSeq = Number(state.cwGovCatalogReqSeq || 0) + 1;
   state.cwGovPreviewReqSeq = Number(state.cwGovPreviewReqSeq || 0) + 1;
   state.cwGovBindings = [];
   state.cwGovUserTouched = false;
@@ -30295,12 +30352,12 @@ function resetCreateWorkspaceGovernanceUI() {
 }
 
 function applyCreateWorkspaceDefaultGovernance() {
-  if (state.cwGovUserTouched || (state.cwGovBindings || []).length > 0) return;
+  if (state.cwGovUserTouched || (state.cwGovBindings || []).length > 0) return false;
   const profiles = (state.governanceProfiles || []).filter(p => p && p.enabled);
   const core =
     profiles.find(p => p.profile_id === 'gov-core-engineering') ||
     profiles.find(p => String(p.category || '').toUpperCase() === 'CORE');
-  if (!core) return;
+  if (!core) return false;
   state.cwGovBindings = [
     {
       profile_id: core.profile_id,
@@ -30313,11 +30370,18 @@ function applyCreateWorkspaceDefaultGovernance() {
     },
   ];
   renderCwGovernanceCard();
+  const pill = document.getElementById('cw-gov-budget-pill');
+  if (pill) {
+    pill.textContent = `已选 ${state.cwGovBindings.length} 条 · 正在计算预算...`;
+    pill.className = 'px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-mono font-semibold';
+  }
   refreshCwGovernancePreviewNow();
+  return true;
 }
 
 function prepareCreateWorkspaceGovernance() {
   resetCreateWorkspaceGovernanceUI();
+  const reqSeq = state.cwGovCatalogReqSeq;
   if ((state.governanceProfiles || []).length) {
     applyCreateWorkspaceDefaultGovernance();
     return;
@@ -30326,11 +30390,11 @@ function prepareCreateWorkspaceGovernance() {
     .then(list => {
       if (!Array.isArray(list)) return;
       state.governanceProfiles = list;
+      if (reqSeq !== state.cwGovCatalogReqSeq) return;
       const modal = document.getElementById('create-workspace-modal');
-      if (modal && !modal.classList.contains('hidden')) {
-        applyCreateWorkspaceDefaultGovernance();
-      }
-      renderCwGovernanceCard();
+      if (!modal || modal.classList.contains('hidden')) return;
+      const applied = applyCreateWorkspaceDefaultGovernance();
+      if (!applied) renderCwGovernanceCard();
     })
     .catch(() => {});
 }
@@ -30910,17 +30974,34 @@ function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
   return [];
 }
 
+function isPreflightMissingGuardRun(g) {
+  return String(g?.output_tail_redacted || '').includes('[PREFLIGHT_MISSING_DEPENDENCY]');
+}
+
+function formatMarkdownErrorBlock(label, rawError) {
+  const raw = String(rawError ?? '');
+  if (raw.includes('\n') || raw.includes('\r') || raw.includes('`')) {
+    const safeBody = raw.replace(/~~~~/g, '~~~');
+    return `**${label}**：\n\n~~~~text\n${safeBody}\n~~~~`;
+  }
+  return `**${label}**：\`${raw}\``;
+}
+
 function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
   if (!Array.isArray(guardRuns) || !guardRuns.length) return '';
   const reqFail = guardRuns.filter(g => g.enforcement === 'REQUIRED' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
   const advFail = guardRuns.filter(g => g.enforcement === 'ADVISORY' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const preflightMissingCount = guardRuns.filter(isPreflightMissingGuardRun).length;
   const passed = guardRuns.filter(g => g.status === 'PASSED').length;
   const skipped = guardRuns.filter(g => g.status === 'SKIPPED_NO_MATCH' || g.status === 'SKIPPED_UNSUPPORTED_PLATFORM').length;
   const total = guardRuns.length;
 
   let badgeCls = 'border-emerald-200 bg-emerald-50 text-emerald-800';
   let summaryTxt = `门禁 ${passed}/${total} 通过${skipped ? ` (${skipped} 跳过)` : ''}`;
-  if (reqFail > 0) {
+  if (preflightMissingCount > 0) {
+    badgeCls = reqFail > 0 ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-amber-200 bg-amber-50 text-amber-800';
+    summaryTxt = `依赖预检缺失 (${preflightMissingCount} 项) · 门禁 ${passed}/${total} 通过`;
+  } else if (reqFail > 0) {
     badgeCls = 'border-rose-200 bg-rose-50 text-rose-800';
     summaryTxt = `门禁拦截 ${reqFail} 项 REQUIRED 失败 (${passed}/${total} 通过)`;
   } else if (advFail > 0) {
@@ -30928,7 +31009,13 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
     summaryTxt = `门禁 ${passed}/${total} 通过 · ${advFail} 项 ADVISORY 告警`;
   }
 
-  const isOpen = Boolean(lc?._openTurnGuards?.[turnIndex]);
+  const hasExplicitOpenState = Object.prototype.hasOwnProperty.call(
+    lc?._openTurnGuards || {},
+    turnIndex
+  );
+  const isOpen = hasExplicitOpenState
+    ? Boolean(lc._openTurnGuards[turnIndex])
+    : preflightMissingCount > 0;
   return `
     <details data-turn-guards="${turnIndex}" ${isOpen ? 'open' : ''} class="rounded-xl border ${badgeCls} px-3 py-1.5 text-[11px] space-y-1.5">
       <summary class="cursor-pointer font-semibold select-none flex items-center justify-between gap-2">
@@ -30939,6 +31026,7 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
         ${guardRuns
           .map(g => {
             const fail = ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status);
+            const pfMissing = isPreflightMissingGuardRun(g);
             const stCls = fail
               ? g.enforcement === 'REQUIRED'
                 ? 'bg-rose-100 text-rose-800 border-rose-300'
@@ -30946,11 +31034,14 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
               : g.status === 'PASSED'
                 ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                 : 'bg-slate-100 text-slate-600 border-slate-200';
+            const pfPill = pfMissing
+              ? '<span class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 text-[10px] font-semibold">依赖预检失败</span>'
+              : '';
             return `
               <div class="p-2 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-1">
                 <div class="flex flex-wrap items-center justify-between gap-1.5">
                   <span class="badge-mono font-semibold">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>
-                  <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${esc(g.exit_code)})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span>
+                  <div class="flex items-center gap-1.5 shrink-0">${pfPill}<span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${esc(g.exit_code)})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span></div>
                 </div>
                 ${Array.isArray(g.matched_files) && g.matched_files.length ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(g.matched_files.join(', '))}</div>` : ''}
                 ${g.output_tail_redacted ? `<pre class="gov-guard-tail">${esc(g.output_tail_redacted)}</pre>` : ''}

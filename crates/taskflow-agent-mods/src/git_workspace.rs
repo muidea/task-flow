@@ -1271,18 +1271,35 @@ fn normalize_workspace_path(path: PathBuf) -> PathBuf {
     path
 }
 
-async fn build_tokio_git_command(cwd: &Path) -> Command {
-    let snap = crate::host_env::global_host_env().snapshot().await;
+fn apply_host_snapshot_to_tokio_git_cmd(
+    cmd: &mut Command,
+    snap: &crate::host_env::HostEnvSnapshot,
+) {
+    for (k, v) in &snap.inherited_vars {
+        cmd.env(k, v);
+    }
+    if !snap.path.trim().is_empty() {
+        cmd.env("PATH", &snap.path);
+    }
+}
+
+fn build_tokio_git_command_with_snap(
+    cwd: &Path,
+    snap: &crate::host_env::HostEnvSnapshot,
+) -> Command {
     let git_bin = snap
         .resolve_executable("git", Some(cwd))
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "git".to_string());
     let mut cmd = Command::new(git_bin);
     cmd.current_dir(cwd);
-    if !snap.path.trim().is_empty() {
-        cmd.env("PATH", &snap.path);
-    }
+    apply_host_snapshot_to_tokio_git_cmd(&mut cmd, snap);
     cmd
+}
+
+async fn build_tokio_git_command(cwd: &Path) -> Command {
+    let snap = crate::host_env::global_host_env().snapshot().await;
+    build_tokio_git_command_with_snap(cwd, &snap)
 }
 
 fn build_std_git_command(cwd: &Path) -> std::process::Command {
@@ -1293,6 +1310,9 @@ fn build_std_git_command(cwd: &Path) -> std::process::Command {
             .unwrap_or_else(|| "git".to_string());
         let mut cmd = std::process::Command::new(git_bin);
         cmd.current_dir(cwd);
+        for (k, v) in &snap.inherited_vars {
+            cmd.env(k, v);
+        }
         if !snap.path.trim().is_empty() {
             cmd.env("PATH", &snap.path);
         }
@@ -1882,34 +1902,80 @@ impl GitWorkspaceService {
         args: &[&str],
         timeout: Duration,
     ) -> TaskFlowResult<String> {
-        let mut cmd = build_tokio_git_command(cwd).await;
-        cmd.kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .env("GCM_INTERACTIVE", "never");
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        for a in args {
-            cmd.arg(a);
-        }
+        let prepare_cmd = |snap: &crate::host_env::HostEnvSnapshot| -> Command {
+            let mut c = build_tokio_git_command_with_snap(cwd, snap);
+            c.kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "")
+                .env("GCM_INTERACTIVE", "never");
+            for (k, v) in extra_env {
+                c.env(k, v);
+            }
+            for a in args {
+                c.arg(a);
+            }
+            c
+        };
         let redacted_args = || -> Vec<String> {
             args.iter()
                 .map(|a| sanitize_git_url_for_display(a))
                 .collect()
         };
+        let initial_snap = crate::host_env::global_host_env().snapshot().await;
+        let mut cmd = prepare_cmd(&initial_snap);
         let out = match tokio::time::timeout(timeout, cmd.output()).await {
             Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    let (snap, did_refresh) = crate::host_env::global_host_env()
-                        .refresh_if_allowed(false)
-                        .await;
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !cwd.exists() {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "failed spawning git {:?} in missing cwd '{}': {e}",
+                        redacted_args(),
+                        cwd.display()
+                    )));
+                }
+                let (refreshed_snap, did_refresh) = crate::host_env::global_host_env()
+                    .refresh_if_allowed(false, Some(initial_snap.captured_at))
+                    .await;
+                if refreshed_snap
+                    .resolve_executable("git", Some(cwd))
+                    .is_some()
+                {
+                    let mut retry_cmd = prepare_cmd(&refreshed_snap);
+                    match tokio::time::timeout(timeout, retry_cmd.output()).await {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(e2)) => {
+                            let suffix = if e2.kind() == std::io::ErrorKind::NotFound {
+                                format!(
+                                    "\n{}",
+                                    crate::host_env::format_preflight_missing_banner(
+                                        "Git 仓库同步",
+                                        &["git".to_string()],
+                                        &refreshed_snap,
+                                        did_refresh,
+                                    )
+                                )
+                            } else {
+                                String::new()
+                            };
+                            return Err(TaskFlowError::GitSyncFailed(format!(
+                                "failed spawning git {:?}: {e2}{suffix}",
+                                redacted_args()
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(TaskFlowError::GitSyncFailed(format!(
+                                "git {:?} timed out after {}s",
+                                redacted_args(),
+                                timeout.as_secs()
+                            )));
+                        }
+                    }
+                } else {
                     let banner = crate::host_env::format_preflight_missing_banner(
                         "Git 仓库同步",
                         &["git".to_string()],
-                        &snap,
+                        &refreshed_snap,
                         did_refresh,
                     );
                     return Err(TaskFlowError::GitSyncFailed(format!(
@@ -1917,6 +1983,8 @@ impl GitWorkspaceService {
                         redacted_args()
                     )));
                 }
+            }
+            Ok(Err(e)) => {
                 return Err(TaskFlowError::GitSyncFailed(format!(
                     "failed spawning git {:?}: {e}",
                     redacted_args()

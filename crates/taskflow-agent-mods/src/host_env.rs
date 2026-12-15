@@ -29,6 +29,8 @@ const UNIX_LOGIN_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 const PROBE_STREAM_LIMIT_BYTES: usize = 512 * 1024;
+#[cfg(unix)]
+const UNIX_PROBE_STDERR_MAX_CHARS: usize = 256;
 
 /// Non-secret runtime and toolchain environment keys safe to propagate from the host
 /// working environment into managed execution environments when not explicitly overridden.
@@ -69,15 +71,25 @@ const SAFE_INHERITED_ENV_KEYS: &[&str] = &[
     "PATHEXT",
 ];
 
+#[cfg(windows)]
+fn scrub_sensitive_env_from_std_cmd(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if is_disallowed_env_key(&key_str) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 #[cfg(unix)]
-const SCRUB_SENSITIVE_PROBE_KEYS: &[&str] = &[
-    "TASKFLOW_CLUSTER_TOKEN",
-    "TASKFLOW_MASTER_KEY",
-    "TASKFLOW_GITHUB_TOKEN",
-    "TASKFLOW_GIT_TOKEN",
-    "TASKFLOW_ORCHESTRATOR_TOKEN",
-    "TASKFLOW_ADMIN_TOKEN",
-];
+fn scrub_sensitive_env_from_tokio_cmd(cmd: &mut tokio::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if is_disallowed_env_key(&key_str) {
+            cmd.env_remove(&k);
+        }
+    }
+}
 
 pub type BoxHostEnvFuture = Pin<Box<dyn Future<Output = HostEnvSnapshot> + Send>>;
 type HostEnvProber = Arc<dyn Fn() -> BoxHostEnvFuture + Send + Sync>;
@@ -236,14 +248,20 @@ impl HostEnvCache {
     }
 
     /// Refreshes the cached snapshot if `force` is true or `refresh_cooldown` has elapsed.
-    /// Returns `(snapshot, did_refresh)`.
-    pub async fn refresh_if_allowed(&self, force: bool) -> (HostEnvSnapshot, bool) {
+    /// Returns `(snapshot, updated)` where `updated` is true when a fresh probe ran or
+    /// when a concurrent caller already advanced the cached snapshot past `known_captured_at`.
+    pub async fn refresh_if_allowed(
+        &self,
+        force: bool,
+        known_captured_at: Option<Instant>,
+    ) -> (HostEnvSnapshot, bool) {
         let _refresh_guard = self.refresh_lock.lock().await;
         if !force
             && let Some(existing) = self.cache.read().await.as_ref()
             && existing.captured_at.elapsed() < self.refresh_cooldown
         {
-            return (existing.clone(), false);
+            let updated_by_peer = known_captured_at.is_some_and(|prev| existing.captured_at > prev);
+            return (existing.clone(), updated_by_peer);
         }
         let fresh = (self.prober)().await;
         *self.cache.write().await = Some(fresh.clone());
@@ -341,7 +359,8 @@ pub fn merge_paths(primary: Option<&str>, secondary: Option<&str>) -> String {
 }
 
 /// Parses stdout delimited by `__TF_HOST_ENV_BEGIN__` and `__TF_HOST_ENV_END__`,
-/// discarding MOTD banners or extraneous trailing output.
+/// discarding MOTD banners, extraneous trailing output, indented function bodies,
+/// and multiline exported bash functions (`BASH_FUNC_*%%=() { ... }`).
 pub fn parse_sentinel_env_output(
     stdout: &str,
     begin_marker: &str,
@@ -349,6 +368,7 @@ pub fn parse_sentinel_env_output(
 ) -> Option<BTreeMap<String, String>> {
     let mut in_block = false;
     let mut found_end = false;
+    let mut in_bash_func = false;
     let mut vars = BTreeMap::new();
 
     for raw_line in stdout.lines() {
@@ -363,11 +383,25 @@ pub fn parse_sentinel_env_output(
             found_end = true;
             break;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            if is_valid_env_key(key) {
-                vars.insert(key.to_string(), v.to_string());
+        if in_bash_func {
+            if line == "}" {
+                in_bash_func = false;
             }
+            continue;
+        }
+        if line.starts_with("BASH_FUNC_")
+            && let Some((_, v)) = line.split_once('=')
+        {
+            let trimmed_v = v.trim();
+            if trimmed_v.starts_with("()") && trimmed_v.ends_with('{') && !trimmed_v.contains('}') {
+                in_bash_func = true;
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && is_valid_env_key(k)
+        {
+            vars.insert(k.to_string(), v.to_string());
         }
     }
 
@@ -376,6 +410,96 @@ pub fn parse_sentinel_env_output(
     } else {
         None
     }
+}
+
+fn insert_case_insensitive_env(map: &mut BTreeMap<String, String>, key: String, val: String) {
+    let old_keys: Vec<String> = map
+        .keys()
+        .filter(|existing| existing.eq_ignore_ascii_case(&key))
+        .cloned()
+        .collect();
+    for old_k in old_keys {
+        map.remove(&old_k);
+    }
+    map.insert(key, val);
+}
+
+pub type WindowsRegistryScopes = (BTreeMap<String, String>, BTreeMap<String, String>);
+
+/// Parses PowerShell registry JSON output, tolerating UTF-8 BOM emitted by PowerShell 5.1.
+pub fn parse_windows_registry_json(raw: &[u8]) -> Result<WindowsRegistryScopes, String> {
+    let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let parsed: serde_json::Value = serde_json::from_slice(stripped)
+        .map_err(|e| format!("parse powershell json failed: {e}"))?;
+    let parse_obj = |field: &str| -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        if let Some(obj) = parsed.get(field).and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str()
+                    && !s.trim().is_empty()
+                    && is_valid_env_key(k)
+                {
+                    map.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        map
+    };
+    Ok((parse_obj("machine"), parse_obj("user")))
+}
+
+/// Case-insensitively merges HKLM -> HKCU raw registry variables (HKCU wins), expands
+/// `%VAR%` references against non-Path merged variables + process env fallback, and merges `PATH`.
+pub fn merge_windows_registry_env(
+    machine_vars: &BTreeMap<String, String>,
+    user_vars: &BTreeMap<String, String>,
+    fallback_path: Option<&str>,
+) -> (String, BTreeMap<String, String>) {
+    let mut combined_lookup = BTreeMap::new();
+    for (k, v) in machine_vars {
+        insert_case_insensitive_env(&mut combined_lookup, k.clone(), v.clone());
+    }
+    for (k, v) in user_vars {
+        insert_case_insensitive_env(&mut combined_lookup, k.clone(), v.clone());
+    }
+
+    let mut non_path_lookup = BTreeMap::new();
+    for (k, v) in &combined_lookup {
+        if !k.eq_ignore_ascii_case("Path") {
+            non_path_lookup.insert(k.clone(), v.clone());
+        }
+    }
+    let pass1_lookup = non_path_lookup.clone();
+    for val in non_path_lookup.values_mut() {
+        let once = expand_windows_percent_vars(val, &pass1_lookup);
+        *val = expand_windows_percent_vars(&once, &pass1_lookup);
+    }
+
+    let expand_twice = |raw: &str| -> String {
+        let once = expand_windows_percent_vars(raw, &non_path_lookup);
+        expand_windows_percent_vars(&once, &non_path_lookup)
+    };
+
+    let machine_path = machine_vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Path"))
+        .map(|(_, v)| expand_twice(v));
+    let user_path = user_vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Path"))
+        .map(|(_, v)| expand_twice(v));
+
+    let reg_merged = merge_paths(machine_path.as_deref(), user_path.as_deref());
+    let final_path = merge_paths(Some(&reg_merged), fallback_path);
+
+    let mut raw_vars = BTreeMap::new();
+    for (k, v) in &combined_lookup {
+        if !k.eq_ignore_ascii_case("Path") {
+            raw_vars.insert(k.clone(), expand_twice(v));
+        }
+    }
+
+    (final_path, filter_safe_inherited_vars(&raw_vars))
 }
 
 /// Parses `reg query` output lines (`REG_SZ` / `REG_EXPAND_SZ`) preserving spaces in values.
@@ -466,6 +590,30 @@ pub fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
+fn resolve_actual_disk_path(candidate: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let (Some(parent), Some(target_name)) = (
+            candidate.parent(),
+            candidate.file_name().and_then(|s| s.to_str()),
+        ) && let Ok(entries) = std::fs::read_dir(parent)
+        {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.eq_ignore_ascii_case(target_name)
+                {
+                    return parent.join(entry.file_name());
+                }
+            }
+        }
+        candidate.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.to_path_buf()
+    }
+}
+
 pub fn resolve_executable_in_path(
     command: &str,
     path_str: &str,
@@ -488,16 +636,14 @@ pub fn resolve_executable_in_path(
         } else {
             p
         };
-        if is_executable_file(&base) {
-            return Some(base);
-        }
-        #[cfg(windows)]
         for ext in &candidate_exts {
-            if !ext.is_empty() {
-                let with_ext = PathBuf::from(format!("{}{}", base.display(), ext));
-                if is_executable_file(&with_ext) {
-                    return Some(with_ext);
-                }
+            let cand = if ext.is_empty() {
+                base.clone()
+            } else {
+                PathBuf::from(format!("{}{}", base.display(), ext))
+            };
+            if is_executable_file(&cand) {
+                return Some(resolve_actual_disk_path(&cand));
             }
         }
         return None;
@@ -510,48 +656,63 @@ pub fn resolve_executable_in_path(
         for ext in &candidate_exts {
             let candidate = dir.join(format!("{trimmed}{ext}"));
             if is_executable_file(&candidate) {
-                return Some(candidate);
+                return Some(resolve_actual_disk_path(&candidate));
             }
         }
     }
     None
 }
 
-fn executable_extensions_for_name(command: &str, _pathext: Option<&str>) -> Vec<String> {
-    #[cfg(windows)]
-    {
-        if Path::new(command).extension().is_some() {
+pub fn parse_windows_pathext(pathext: Option<&str>) -> Vec<String> {
+    let mut exts: Vec<String> = pathext
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_string()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect();
+    if exts.is_empty() {
+        exts = vec![
+            ".COM".to_string(),
+            ".EXE".to_string(),
+            ".BAT".to_string(),
+            ".CMD".to_string(),
+        ];
+    }
+    exts
+}
+
+pub fn windows_candidate_extensions_for_name(command: &str, pathext: Option<&str>) -> Vec<String> {
+    let exts = parse_windows_pathext(pathext);
+    if let Some(ext) = Path::new(command).extension() {
+        let ext_str = ext.to_string_lossy();
+        if exts.iter().any(|allowed| {
+            allowed
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(&ext_str)
+        }) {
             return vec![String::new()];
         }
-        let mut exts: Vec<String> = _pathext
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.starts_with('.') {
-                    s.to_string()
-                } else {
-                    format!(".{s}")
-                }
-            })
-            .collect();
-        if exts.is_empty() {
-            exts = vec![
-                ".COM".to_string(),
-                ".EXE".to_string(),
-                ".BAT".to_string(),
-                ".CMD".to_string(),
-            ];
-        }
-        exts.insert(0, String::new());
-        exts
+    }
+    exts
+}
+
+fn executable_extensions_for_name(command: &str, pathext: Option<&str>) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows_candidate_extensions_for_name(command, pathext)
     }
     #[cfg(not(windows))]
     {
-        let _ = command;
+        let _ = (command, pathext);
         vec![String::new()]
     }
 }
@@ -599,29 +760,123 @@ pub fn extract_bare_or_abs_executables(command_line: &str) -> Vec<String> {
     extract_required_executables_inner(command_line, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentConnector {
+    Start,
+    Seq,
+    And,
+    Or,
+    Pipe,
+    Background,
+}
+
+#[derive(Debug, Clone)]
+struct ShellSegment {
+    text: String,
+    preceded_by: SegmentConnector,
+    followed_by_or: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SegmentCommandHead {
+    External(String),
+    Probe,
+    CwdChange,
+    EnvMutation,
+    CaseStart,
+    CaseEnd,
+    IfStart,
+    IfEnd,
+    BuiltinOther,
+}
+
 fn extract_required_executables_inner(
     command_line: &str,
     include_relative_paths: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut in_case_depth: usize = 0;
+    let mut in_if_depth: usize = 0;
+    let mut seen_cwd_change = false;
+    let mut seen_env_mutation = false;
+    let mut prev_was_probe = false;
 
-    for segment in split_shell_segments(command_line) {
-        let tokens = tokenize_shell_segment(&segment);
-        if let Some(cmd) = extract_command_head_from_tokens(&tokens) {
-            if !include_relative_paths {
-                let has_sep = cmd.contains('/') || (cfg!(windows) && cmd.contains('\\'));
-                if has_sep && !Path::new(&cmd).is_absolute() {
+    for (seg_idx, segment) in split_shell_segments(command_line).into_iter().enumerate() {
+        let tokens = tokenize_shell_segment(&segment.text);
+        let head = extract_command_head_from_tokens(&tokens);
+
+        match head {
+            SegmentCommandHead::CaseStart => {
+                in_case_depth += 1;
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::CaseEnd => {
+                in_case_depth = in_case_depth.saturating_sub(1);
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::IfStart => {
+                in_if_depth += 1;
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::IfEnd => {
+                in_if_depth = in_if_depth.saturating_sub(1);
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::CwdChange => {
+                seen_cwd_change = true;
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::EnvMutation => {
+                seen_env_mutation = true;
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::Probe => {
+                prev_was_probe = true;
+                continue;
+            }
+            SegmentCommandHead::BuiltinOther => {
+                prev_was_probe = false;
+                continue;
+            }
+            SegmentCommandHead::External(cmd) => {
+                let is_fallback_or =
+                    segment.preceded_by == SegmentConnector::Or || segment.followed_by_or;
+                let is_gated_by_probe =
+                    prev_was_probe && segment.preceded_by == SegmentConnector::And;
+                prev_was_probe = false;
+
+                if in_case_depth > 0
+                    || in_if_depth > 0
+                    || seen_env_mutation
+                    || is_fallback_or
+                    || is_gated_by_probe
+                {
                     continue;
                 }
-            }
-            let dedup_key = if cfg!(windows) {
-                cmd.to_ascii_lowercase()
-            } else {
-                cmd.clone()
-            };
-            if seen.insert(dedup_key) {
-                out.push(cmd);
+
+                let has_sep = cmd.contains('/') || (cfg!(windows) && cmd.contains('\\'));
+                if has_sep
+                    && !Path::new(&cmd).is_absolute()
+                    && (!include_relative_paths || seen_cwd_change || seg_idx > 0)
+                {
+                    continue;
+                }
+
+                let dedup_key = if cfg!(windows) {
+                    cmd.to_ascii_lowercase()
+                } else {
+                    cmd.clone()
+                };
+                if seen.insert(dedup_key) {
+                    out.push(cmd);
+                }
             }
         }
     }
@@ -629,13 +884,102 @@ fn extract_required_executables_inner(
     out
 }
 
-fn split_shell_segments(command_line: &str) -> Vec<String> {
-    let mut segments = Vec::new();
+fn read_heredoc_delimiter(chars: &[char], start_idx: usize) -> Option<String> {
+    let mut j = start_idx;
+    while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+        j += 1;
+    }
+    let mut delim = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    while j < chars.len() {
+        let c = chars[j];
+        if !in_single
+            && !in_double
+            && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>'))
+        {
+            break;
+        }
+        if !in_double && c == '\'' {
+            in_single = !in_single;
+            j += 1;
+            continue;
+        }
+        if !in_single && c == '"' {
+            in_double = !in_double;
+            j += 1;
+            continue;
+        }
+        if cfg!(not(windows)) && !in_single && c == '\\' && j + 1 < chars.len() {
+            delim.push(chars[j + 1]);
+            j += 2;
+            continue;
+        }
+        delim.push(c);
+        j += 1;
+    }
+    if delim.is_empty() { None } else { Some(delim) }
+}
+
+fn consume_heredoc_bodies(
+    chars: &[char],
+    mut i: usize,
+    pending: &mut Vec<(String, bool)>,
+) -> usize {
+    while !pending.is_empty() && i < chars.len() {
+        let (delim, strip_tabs) = pending.remove(0);
+        while i < chars.len() {
+            let line_start = i;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            let raw_line: String = chars[line_start..i].iter().collect();
+            if i < chars.len() && chars[i] == '\n' {
+                i += 1;
+            }
+            let mut trimmed = raw_line.trim_end_matches('\r');
+            if strip_tabs {
+                trimmed = trimmed.trim_start_matches('\t');
+            }
+            if trimmed == delim {
+                break;
+            }
+        }
+    }
+    pending.clear();
+    i
+}
+
+fn split_shell_segments(command_line: &str) -> Vec<ShellSegment> {
+    let mut segments: Vec<ShellSegment> = Vec::new();
     let mut cur = String::new();
+    let mut preceded_by = SegmentConnector::Start;
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
     let chars: Vec<char> = command_line.chars().collect();
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+
+    let push_segment = |segments: &mut Vec<ShellSegment>,
+                        cur: &mut String,
+                        preceded_by: &mut SegmentConnector,
+                        next_conn: SegmentConnector| {
+        if next_conn == SegmentConnector::Or
+            && let Some(prev) = segments.last_mut()
+            && cur.trim().is_empty()
+        {
+            prev.followed_by_or = true;
+        }
+        let text = std::mem::take(cur);
+        if !text.trim().is_empty() {
+            segments.push(ShellSegment {
+                text,
+                preceded_by: *preceded_by,
+                followed_by_or: next_conn == SegmentConnector::Or,
+            });
+        }
+        *preceded_by = next_conn;
+    };
 
     while i < chars.len() {
         let c = chars[i];
@@ -662,44 +1006,87 @@ fn split_shell_segments(command_line: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
-            // Preserve redirection operators like 2>&1, >&2, &>, >& instead of splitting on '&'
-            if c == '>' && i + 1 < chars.len() && chars[i + 1] == '&' {
+            // Skip Unix shell comments starting with unquoted '#' at word boundary.
+            if c == '#'
+                && (i == 0
+                    || chars[i - 1].is_whitespace()
+                    || matches!(chars[i - 1], ';' | '|' | '&' | '(' | '{' | '\n' | '\r'))
+            {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Skip Windows batch '::' comments at start of segment/line.
+            if cfg!(windows) && c == ':' && chars.get(i + 1) == Some(&':') && cur.trim().is_empty()
+            {
+                while i < chars.len() && !matches!(chars[i], '\n' | '\r') {
+                    i += 1;
+                }
+                continue;
+            }
+            // Track heredoc delimiter (<<EOF / <<-EOF), but leave here-strings (<<<) alone.
+            if c == '<' && chars.get(i + 1) == Some(&'<') {
+                if chars.get(i + 2) == Some(&'<') {
+                    cur.push_str("<<<");
+                    i += 3;
+                    continue;
+                }
+                let strip_tabs = chars.get(i + 2) == Some(&'-');
+                let delim_start = i + if strip_tabs { 3 } else { 2 };
+                if let Some(delim) = read_heredoc_delimiter(&chars, delim_start) {
+                    pending_heredocs.push((delim, strip_tabs));
+                }
+                cur.push_str("<<");
+                if strip_tabs {
+                    cur.push('-');
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+                continue;
+            }
+            // Preserve redirection operators like 2>&1, >&2, &>, <&0, >| without splitting on '&' or '|'.
+            if (matches!(c, '>' | '<') && chars.get(i + 1) == Some(&'&'))
+                || (c == '&' && chars.get(i + 1) == Some(&'>'))
+                || (c == '>' && chars.get(i + 1) == Some(&'|'))
+            {
                 cur.push(c);
                 cur.push(chars[i + 1]);
                 i += 2;
                 continue;
             }
-            if c == '&' && i + 1 < chars.len() && chars[i + 1] == '>' {
-                cur.push(c);
-                cur.push(chars[i + 1]);
+            if c == '&' && chars.get(i + 1) == Some(&'&') {
+                push_segment(
+                    &mut segments,
+                    &mut cur,
+                    &mut preceded_by,
+                    SegmentConnector::And,
+                );
                 i += 2;
                 continue;
             }
-            if c == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
-                if !cur.trim().is_empty() {
-                    segments.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                i += 2;
-                continue;
-            }
-            if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
-                if !cur.trim().is_empty() {
-                    segments.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
+            if c == '|' && chars.get(i + 1) == Some(&'|') {
+                push_segment(
+                    &mut segments,
+                    &mut cur,
+                    &mut preceded_by,
+                    SegmentConnector::Or,
+                );
                 i += 2;
                 continue;
             }
             if matches!(c, ';' | '|' | '&' | '\n' | '\r') {
-                if !cur.trim().is_empty() {
-                    segments.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
+                let conn = match c {
+                    '|' => SegmentConnector::Pipe,
+                    '&' => SegmentConnector::Background,
+                    _ => SegmentConnector::Seq,
+                };
+                push_segment(&mut segments, &mut cur, &mut preceded_by, conn);
                 i += 1;
+                if c == '\n' && !pending_heredocs.is_empty() {
+                    i = consume_heredoc_bodies(&chars, i, &mut pending_heredocs);
+                }
                 continue;
             }
         }
@@ -707,7 +1094,11 @@ fn split_shell_segments(command_line: &str) -> Vec<String> {
         i += 1;
     }
     if !cur.trim().is_empty() {
-        segments.push(cur);
+        segments.push(ShellSegment {
+            text: cur,
+            preceded_by,
+            followed_by_or: false,
+        });
     }
     segments
 }
@@ -716,6 +1107,7 @@ fn split_shell_segments(command_line: &str) -> Vec<String> {
 struct ShellToken {
     value: String,
     was_quoted: bool,
+    key_was_quoted: bool,
 }
 
 fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
@@ -723,6 +1115,7 @@ fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
     let mut cur = String::new();
     let mut in_token = false;
     let mut was_quoted = false;
+    let mut key_was_quoted = false;
     let mut in_single = false;
     let mut in_double = false;
     let chars: Vec<char> = segment.chars().collect();
@@ -743,6 +1136,9 @@ fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
         if !in_double && c == '\'' {
             in_token = true;
             was_quoted = true;
+            if !cur.contains('=') {
+                key_was_quoted = true;
+            }
             in_single = !in_single;
             i += 1;
             continue;
@@ -750,6 +1146,9 @@ fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
         if !in_single && c == '"' {
             in_token = true;
             was_quoted = true;
+            if !cur.contains('=') {
+                key_was_quoted = true;
+            }
             in_double = !in_double;
             i += 1;
             continue;
@@ -759,9 +1158,11 @@ fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
                 tokens.push(ShellToken {
                     value: std::mem::take(&mut cur),
                     was_quoted,
+                    key_was_quoted,
                 });
                 in_token = false;
                 was_quoted = false;
+                key_was_quoted = false;
             }
             i += 1;
             continue;
@@ -774,25 +1175,32 @@ fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
         tokens.push(ShellToken {
             value: cur,
             was_quoted,
+            key_was_quoted,
         });
     }
     tokens
 }
 
-fn is_env_assignment_token(tok: &str) -> bool {
-    let Some((k, _)) = tok.split_once('=') else {
-        return false;
-    };
-    is_valid_env_key(k)
+fn is_env_assignment_token(tok: &ShellToken) -> Option<&str> {
+    if tok.key_was_quoted {
+        return None;
+    }
+    let (k, _) = tok.value.split_once('=')?;
+    if is_valid_env_key(k) { Some(k) } else { None }
 }
 
 fn is_redirection_token(tok: &str) -> Option<bool> {
-    // Returns Some(needs_next_target_arg)
+    if let Some(after) = tok.strip_prefix("&>>").or_else(|| tok.strip_prefix("&>")) {
+        return Some(after.is_empty());
+    }
     let stripped = tok.trim_start_matches(|c: char| c.is_ascii_digit());
     if !(stripped.starts_with('>') || stripped.starts_with('<')) {
         return None;
     }
-    if stripped == ">" || stripped == ">>" || stripped == "<" || stripped == "<<" {
+    if matches!(
+        stripped,
+        ">" | ">>" | ">|" | "<" | "<<" | "<<-" | "<<<" | "<>" | ">&" | "<&"
+    ) {
         return Some(true);
     }
     Some(false)
@@ -927,8 +1335,10 @@ fn is_shell_builtin(cmd: &str) -> bool {
     }
 }
 
-fn extract_command_head_from_tokens(tokens: &[ShellToken]) -> Option<String> {
+fn extract_command_head_from_tokens(tokens: &[ShellToken]) -> SegmentCommandHead {
     let mut i = 0;
+    let mut saw_path_assign = false;
+
     while i < tokens.len() {
         let mut val = tokens[i].value.trim();
         let was_quoted = tokens[i].was_quoted;
@@ -936,7 +1346,26 @@ fn extract_command_head_from_tokens(tokens: &[ShellToken]) -> Option<String> {
             i += 1;
             continue;
         }
+        if let Some(env_key) = is_env_assignment_token(&tokens[i]) {
+            if env_key == "PATH" || (cfg!(windows) && env_key.eq_ignore_ascii_case("PATH")) {
+                saw_path_assign = true;
+            }
+            i += 1;
+            continue;
+        }
         if !was_quoted {
+            if cfg!(windows) {
+                while let Some(rest) = val.strip_prefix('@') {
+                    val = rest.trim();
+                }
+                if val.is_empty() {
+                    i += 1;
+                    continue;
+                }
+            }
+            if val.starts_with("((") {
+                return SegmentCommandHead::BuiltinOther;
+            }
             while let Some(rest) = val.strip_prefix('(').or_else(|| val.strip_prefix('{')) {
                 val = rest.trim();
             }
@@ -947,41 +1376,90 @@ fn extract_command_head_from_tokens(tokens: &[ShellToken]) -> Option<String> {
                 i += 1;
                 continue;
             }
-            if matches!(
-                val,
-                "if" | "elif" | "else" | "then" | "do" | "while" | "until"
-            ) {
+            if cfg!(not(windows)) && val == "case" {
+                return SegmentCommandHead::CaseStart;
+            }
+            if cfg!(not(windows)) && val == "esac" {
+                return SegmentCommandHead::CaseEnd;
+            }
+            if cfg!(not(windows)) && val == "if" {
+                return SegmentCommandHead::IfStart;
+            }
+            if cfg!(not(windows)) && val == "fi" {
+                return SegmentCommandHead::IfEnd;
+            }
+            if cfg!(windows) && val.eq_ignore_ascii_case("if") {
+                return SegmentCommandHead::BuiltinOther;
+            }
+            if matches!(val, "then" | "else") {
                 i += 1;
                 continue;
             }
-            if matches!(val, "for" | "case" | "select" | "function") {
-                return None;
+            if cfg!(not(windows)) && val == "elif" {
+                return SegmentCommandHead::BuiltinOther;
+            }
+            if matches!(val, "do" | "while" | "until") {
+                i += 1;
+                continue;
+            }
+            if matches!(val, "for" | "select" | "function") {
+                return SegmentCommandHead::BuiltinOther;
             }
             if let Some(needs_next) = is_redirection_token(val) {
                 i += if needs_next { 2 } else { 1 };
                 continue;
             }
-            if is_env_assignment_token(val) {
-                i += 1;
-                continue;
+            if matches!(val, "cd" | "pushd" | "popd")
+                || (cfg!(windows) && val.eq_ignore_ascii_case("chdir"))
+            {
+                return SegmentCommandHead::CwdChange;
+            }
+            if matches!(val, "source" | "." | "export")
+                || (cfg!(windows) && matches!(val.to_ascii_lowercase().as_str(), "set" | "path"))
+            {
+                return SegmentCommandHead::EnvMutation;
+            }
+            if matches!(val, "which" | "type" | "hash") {
+                return SegmentCommandHead::Probe;
             }
             if val == "env" {
                 i += 1;
                 while i < tokens.len() {
                     let arg = tokens[i].value.as_str();
-                    if arg.starts_with('-') || is_env_assignment_token(arg) {
+                    if arg.starts_with('-') {
                         if matches!(arg, "-u" | "-C" | "-S") {
                             i += 2;
                         } else {
                             i += 1;
                         }
+                    } else if let Some(env_key) = is_env_assignment_token(&tokens[i]) {
+                        if env_key == "PATH"
+                            || (cfg!(windows) && env_key.eq_ignore_ascii_case("PATH"))
+                        {
+                            saw_path_assign = true;
+                        }
+                        i += 1;
                     } else {
                         break;
                     }
                 }
                 continue;
             }
-            if matches!(val, "exec" | "nohup" | "time" | "command") {
+            if val == "command" {
+                let mut is_probe = false;
+                i += 1;
+                while i < tokens.len() && tokens[i].value.starts_with('-') {
+                    if tokens[i].value.contains('v') || tokens[i].value.contains('V') {
+                        is_probe = true;
+                    }
+                    i += 1;
+                }
+                if is_probe {
+                    return SegmentCommandHead::Probe;
+                }
+                continue;
+            }
+            if matches!(val, "exec" | "nohup" | "time") {
                 i += 1;
                 while i < tokens.len() && tokens[i].value.starts_with('-') {
                     i += 1;
@@ -993,19 +1471,27 @@ fn extract_command_head_from_tokens(tokens: &[ShellToken]) -> Option<String> {
                     i += 1;
                     continue;
                 }
-                return None;
+                return SegmentCommandHead::BuiltinOther;
             }
         }
         if is_dynamic_command_token(val) {
-            return None;
+            return SegmentCommandHead::BuiltinOther;
         }
         let cleaned = val.trim_end_matches([')', '}']);
         if cleaned.is_empty() || is_shell_builtin(cleaned) || is_dynamic_command_token(cleaned) {
-            return None;
+            return SegmentCommandHead::BuiltinOther;
         }
-        return Some(cleaned.to_string());
+        if saw_path_assign {
+            return SegmentCommandHead::EnvMutation;
+        }
+        return SegmentCommandHead::External(cleaned.to_string());
     }
-    None
+
+    if saw_path_assign {
+        SegmentCommandHead::EnvMutation
+    } else {
+        SegmentCommandHead::BuiltinOther
+    }
 }
 
 fn tool_install_hint(command: &str) -> &'static str {
@@ -1150,7 +1636,7 @@ pub async fn preflight_tools_request(
     }
 
     let mut snap = if req.refresh {
-        cache.refresh_if_allowed(true).await.0
+        cache.refresh_if_allowed(true, None).await.0
     } else {
         cache.snapshot().await
     };
@@ -1168,7 +1654,9 @@ pub async fn preflight_tools_request(
 
     let mut missing_cmds = find_missing(&snap);
     if !missing_cmds.is_empty() && !req.refresh {
-        let (refreshed_snap, did_refresh) = cache.refresh_if_allowed(false).await;
+        let (refreshed_snap, did_refresh) = cache
+            .refresh_if_allowed(false, Some(snap.captured_at))
+            .await;
         if did_refresh {
             snap = refreshed_snap;
             missing_cmds = find_missing(&snap);
@@ -1358,40 +1846,176 @@ fn read_current_euid() -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn detect_unix_login_shell_and_home() -> (PathBuf, Option<String>) {
-    let euid_str = read_current_euid().map(|u| u.to_string());
-    let env_user = std::env::var("USER")
+fn parse_passwd_line(line: &str) -> Option<(String, String, Option<String>, Option<PathBuf>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() < 7 {
+        return None;
+    }
+    let username = parts[0].trim().to_string();
+    let uid = parts[2].trim().to_string();
+    let home = {
+        let h = parts[5].trim();
+        if h.is_empty() {
+            None
+        } else {
+            Some(h.to_string())
+        }
+    };
+    let shell_str = parts[6].trim();
+    let shell = if shell_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(shell_str))
+    };
+    Some((username, uid, home, shell))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_dscl_user_output(output: &str) -> (Option<PathBuf>, Option<String>) {
+    let mut shell = None;
+    let mut home = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("UserShell:") {
+            let s = rest.trim();
+            if !s.is_empty() {
+                shell = Some(PathBuf::from(s));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("NFSHomeDirectory:") {
+            let h = rest.trim();
+            if !h.is_empty() {
+                home = Some(h.to_string());
+            }
+        }
+    }
+    (shell, home)
+}
+
+#[cfg(unix)]
+fn detect_current_unix_username() -> Option<String> {
+    std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_dscl_entry(username: &str) -> (Option<PathBuf>, Option<String>) {
+    let Ok(out) = std::process::Command::new("dscl")
+        .args([
+            ".",
+            "-read",
+            &format!("/Users/{username}"),
+            "UserShell",
+            "NFSHomeDirectory",
+        ])
+        .output()
+    else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let (shell_opt, home_opt) = parse_macos_dscl_user_output(&String::from_utf8_lossy(&out.stdout));
+    (shell_opt.filter(|s| is_valid_unix_shell(s)), home_opt)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn query_nss_passwd_entry(key: &str) -> (Option<String>, Option<PathBuf>) {
+    let Ok(out) = std::process::Command::new("getent")
+        .args(["passwd", key])
+        .output()
+    else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some((_, _, home, shell_opt)) = parse_passwd_line(line) {
+            return (home, shell_opt.filter(|s| is_valid_unix_shell(s)));
+        }
+    }
+    (None, None)
+}
+
+#[cfg(unix)]
+fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = s.chars().take(keep).collect();
+    format!("{prefix}…")
+}
+
+#[cfg(unix)]
+fn detect_unix_login_shell_and_home() -> (PathBuf, Option<String>) {
+    let euid_str = read_current_euid().map(|u| u.to_string());
+    let env_user = detect_current_unix_username();
 
     let mut passwd_home: Option<String> = None;
     let mut passwd_shell: Option<PathBuf> = None;
 
-    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+    #[cfg(target_os = "macos")]
+    if let Some(ref user) = env_user {
+        let (dscl_shell, dscl_home) = query_macos_dscl_entry(user);
+        if dscl_home.is_some() {
+            passwd_home = dscl_home;
+        }
+        if dscl_shell.is_some() {
+            passwd_shell = dscl_shell;
+        }
+    }
+
+    if (passwd_shell.is_none() || passwd_home.is_none())
+        && let Ok(passwd) = std::fs::read_to_string("/etc/passwd")
+    {
         for line in passwd.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let Some((username, uid, home, shell_opt)) = parse_passwd_line(line) else {
                 continue;
-            }
-            let parts: Vec<&str> = trimmed.split(':').collect();
-            if parts.len() < 7 {
-                continue;
-            }
-            let uid_matches = euid_str.as_deref().is_some_and(|uid| parts[2] == uid);
+            };
+            let uid_matches = euid_str.as_deref().is_some_and(|u| uid == u);
             let user_matches =
-                euid_str.is_none() && env_user.as_deref().is_some_and(|u| parts[0] == u);
+                euid_str.is_none() && env_user.as_deref().is_some_and(|u| username == u);
             if uid_matches || user_matches {
-                let h = parts[5].trim();
-                if !h.is_empty() {
-                    passwd_home = Some(h.to_string());
+                if passwd_home.is_none() {
+                    passwd_home = home;
                 }
-                let s = PathBuf::from(parts[6].trim());
-                if is_valid_unix_shell(&s) {
-                    passwd_shell = Some(s);
+                if passwd_shell.is_none() {
+                    passwd_shell = shell_opt.filter(|s| is_valid_unix_shell(s));
                 }
                 break;
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if passwd_shell.is_none() || passwd_home.is_none() {
+        let nss_key = euid_str.as_deref().or(env_user.as_deref());
+        if let Some(key) = nss_key {
+            let (nss_home, nss_shell) = query_nss_passwd_entry(key);
+            if passwd_home.is_none() {
+                passwd_home = nss_home;
+            }
+            if passwd_shell.is_none() {
+                passwd_shell = nss_shell;
             }
         }
     }
@@ -1435,14 +2059,64 @@ fn detect_unix_login_shell_and_home() -> (PathBuf, Option<String>) {
 }
 
 #[cfg(unix)]
-async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
+async fn read_bounded_stdout_until_marker<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    shared: Arc<tokio::sync::Mutex<Vec<u8>>>,
+) {
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let done = {
+                    let mut buf = shared.lock().await;
+                    let total = buf.len() + n;
+                    if total > PROBE_STREAM_LIMIT_BYTES {
+                        let drop_len = (total - PROBE_STREAM_LIMIT_BYTES).min(buf.len());
+                        if drop_len > 0 {
+                            buf.drain(..drop_len);
+                        }
+                        let keep_n = n.min(PROBE_STREAM_LIMIT_BYTES);
+                        buf.extend_from_slice(&chunk[n - keep_n..n]);
+                    } else {
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    if buf
+                        .windows(UNIX_SHELL_END_MARKER.len())
+                        .any(|w| w == UNIX_SHELL_END_MARKER.as_bytes())
+                    {
+                        let text = String::from_utf8_lossy(&buf);
+                        parse_sentinel_env_output(
+                            &text,
+                            UNIX_SHELL_BEGIN_MARKER,
+                            UNIX_SHELL_END_MARKER,
+                        )
+                        .is_some()
+                    } else {
+                        false
+                    }
+                };
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_bounded_stderr<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    shared: Arc<tokio::sync::Mutex<Vec<u8>>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut buf = shared.lock().await;
                 let remain = PROBE_STREAM_LIMIT_BYTES.saturating_sub(buf.len());
                 if remain == 0 {
                     continue;
@@ -1451,7 +2125,6 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> 
             }
         }
     }
-    buf
 }
 
 #[cfg(unix)]
@@ -1488,9 +2161,7 @@ pub async fn probe_unix_shell(
         .kill_on_drop(true)
         .process_group(0)
         .env("TERM", "dumb");
-    for secret_key in SCRUB_SENSITIVE_PROBE_KEYS {
-        cmd.env_remove(secret_key);
-    }
+    scrub_sensitive_env_from_tokio_cmd(&mut cmd);
     if std::env::var_os("HOME").is_none_or(|v| v.is_empty())
         && let Some(home) = home_fallback.filter(|h| !h.trim().is_empty())
     {
@@ -1501,14 +2172,16 @@ pub async fn probe_unix_shell(
         .spawn()
         .map_err(|e| format!("spawn {} failed: {e}", shell.display()))?;
     let pid_opt = child.id();
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|s| tokio::spawn(read_bounded_stream(s)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|s| tokio::spawn(read_bounded_stream(s)));
+    let stdout_buf = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let stdout_task = child.stdout.take().map(|s| {
+        let buf = Arc::clone(&stdout_buf);
+        tokio::spawn(read_bounded_stdout_until_marker(s, buf))
+    });
+    let stderr_task = child.stderr.take().map(|s| {
+        let buf = Arc::clone(&stderr_buf);
+        tokio::spawn(read_bounded_stderr(s, buf))
+    });
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(st)) => st,
@@ -1537,26 +2210,33 @@ pub async fn probe_unix_shell(
         }
     };
 
-    let stdout_bytes = match stdout_task {
-        Some(t) => tokio::time::timeout(Duration::from_millis(500), t)
+    if let Some(mut t) = stdout_task {
+        if tokio::time::timeout(Duration::from_millis(500), &mut t)
             .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let stderr_bytes = match stderr_task {
-        Some(t) => tokio::time::timeout(Duration::from_millis(500), t)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
+            .is_err()
+        {
+            t.abort();
+        }
+    }
+    if let Some(mut t) = stderr_task {
+        let stderr_wait = if status.success() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        };
+        if tokio::time::timeout(stderr_wait, &mut t).await.is_err() {
+            t.abort();
+        }
+    }
+
+    let stdout_bytes = stdout_buf.lock().await.clone();
+    let stderr_bytes = stderr_buf.lock().await.clone();
 
     let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     if !status.success() {
-        let stderr_tail = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let stderr_raw = String::from_utf8_lossy(&stderr_bytes);
+        let stderr_tail =
+            truncate_chars_with_ellipsis(stderr_raw.trim(), UNIX_PROBE_STDERR_MAX_CHARS);
         return Err(format!(
             "exited {:?}{}",
             status.code(),
@@ -1603,32 +2283,8 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
         },
     };
 
-    let mut combined_lookup = BTreeMap::new();
-    for (k, v) in &machine_vars {
-        combined_lookup.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &user_vars {
-        combined_lookup.insert(k.clone(), v.clone());
-    }
-
-    let machine_path = machine_vars
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Path"))
-        .map(|(_, v)| expand_windows_percent_vars(v, &combined_lookup));
-    let user_path = user_vars
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Path"))
-        .map(|(_, v)| expand_windows_percent_vars(v, &combined_lookup));
-
-    let reg_merged = merge_paths(machine_path.as_deref(), user_path.as_deref());
-    let final_path = merge_paths(Some(&reg_merged), fallback_path.as_deref());
-
-    let mut raw_vars = BTreeMap::new();
-    for (k, v) in &combined_lookup {
-        if !k.eq_ignore_ascii_case("Path") {
-            raw_vars.insert(k.clone(), expand_windows_percent_vars(v, &combined_lookup));
-        }
-    }
+    let (final_path, inherited_vars) =
+        merge_windows_registry_env(&machine_vars, &user_vars, fallback_path.as_deref());
 
     let mut warning = err_note;
     if is_windows_system_account() {
@@ -1641,7 +2297,7 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
 
     HostEnvSnapshot {
         path: final_path,
-        inherited_vars: filter_safe_inherited_vars(&raw_vars),
+        inherited_vars,
         source: method_note.to_string(),
         warning,
         captured_at: Instant::now(),
@@ -1651,25 +2307,37 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
 #[cfg(windows)]
 async fn probe_windows_registry_powershell(
     timeout: Duration,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
+) -> Result<WindowsRegistryScopes, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$readScope = {
-  param($scope)
+    let script = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$readReg = {
+  param($hive, $subKey)
   $out = @{}
-  foreach ($entry in ([Environment]::GetEnvironmentVariables($scope)).GetEnumerator()) {
-    $k = [string]$entry.Key
-    $v = [string]$entry.Value
-    if (-not [string]::IsNullOrWhiteSpace($k) -and -not [string]::IsNullOrWhiteSpace($v)) {
-      $out[$k] = [Environment]::ExpandEnvironmentVariables($v)
+  $rk = $null
+  try {
+    $rk = $hive.OpenSubKey($subKey, $false)
+    if ($null -ne $rk) {
+      foreach ($name in $rk.GetValueNames()) {
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        $raw = $rk.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -ne $raw) {
+          $s = [string]$raw
+          if (-not [string]::IsNullOrWhiteSpace($s)) { $out[$name] = $s }
+        }
+      }
     }
+  } finally {
+    if ($null -ne $rk) { $rk.Close() }
   }
   return $out
 }
-@{ machine = (& $readScope 'Machine'); user = (& $readScope 'User') } | ConvertTo-Json -Depth 3 -Compress"#;
+@{
+  machine = (& $readReg ([Microsoft.Win32.Registry]::LocalMachine) 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+  user = (& $readReg ([Microsoft.Win32.Registry]::CurrentUser) 'Environment')
+} | ConvertTo-Json -Depth 3 -Compress"#;
 
     let mut std_cmd = std::process::Command::new("powershell.exe");
     std_cmd
@@ -1678,6 +2346,7 @@ $readScope = {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
+    scrub_sensitive_env_from_std_cmd(&mut std_cmd);
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
 
@@ -1696,28 +2365,13 @@ $readScope = {
         ));
     }
 
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("parse powershell json failed: {e}"))?;
-    let parse_obj = |field: &str| -> BTreeMap<String, String> {
-        let mut map = BTreeMap::new();
-        if let Some(obj) = parsed.get(field).and_then(|v| v.as_object()) {
-            for (k, v) in obj {
-                if let Some(s) = v.as_str()
-                    && is_valid_env_key(k)
-                {
-                    map.insert(k.clone(), s.to_string());
-                }
-            }
-        }
-        map
-    };
-    Ok((parse_obj("machine"), parse_obj("user")))
+    parse_windows_registry_json(&out.stdout)
 }
 
 #[cfg(windows)]
 async fn probe_windows_registry_reg_exe(
     timeout: Duration,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
+) -> Result<WindowsRegistryScopes, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1733,6 +2387,7 @@ async fn probe_windows_registry_reg_exe(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
+        scrub_sensitive_env_from_std_cmd(&mut std_cmd);
         let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| format!("spawn reg failed: {e}"))?;
@@ -1917,7 +2572,227 @@ HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environ
         );
         assert_eq!(
             extract_required_executables("cd sub && ./scripts/check.sh && npm test"),
+            vec!["npm"]
+        );
+        assert_eq!(
+            extract_required_executables("./scripts/check.sh && npm test"),
             vec!["./scripts/check.sh", "npm"]
+        );
+        // P1-2: quoted env assignments, comments, heredocs, arithmetic, redirections, fallbacks, conditionals, env mutations
+        assert_eq!(
+            extract_required_executables("RUSTFLAGS=\"-D warnings\" cargo clippy"),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            extract_required_executables("# leading comment\ncargo test # inline comment"),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            extract_required_executables(
+                "cat <<'EOF'\nfake_heredoc_cmd arg\nEOF\ncargo fmt --check"
+            ),
+            vec!["cat", "cargo"]
+        );
+        assert_eq!(
+            extract_required_executables("(( count++ )) && cargo test"),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            extract_required_executables("&>out.log cmd_one <&0 >| out.txt && cmd_two"),
+            vec!["cmd_one", "cmd_two"]
+        );
+        assert_eq!(
+            extract_required_executables("command -v pnpm >/dev/null && pnpm test || npm test"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_required_executables("python3 -m pytest || python -m pytest"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_required_executables(
+                "if [ -f Cargo.toml ]; then foo; else bar; fi && cargo test"
+            ),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            extract_required_executables("case $OS in Linux) foo;; esac && cargo fmt"),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            extract_required_executables("cargo build && ./target/debug/tool"),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            extract_required_executables("source .venv/bin/activate && pytest"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_required_executables("export PATH=\"$HOME/x:$PATH\" && mytool"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_required_executables("[ -f Cargo.toml ] && cargo test"),
+            vec!["cargo"]
+        );
+    }
+
+    #[test]
+    fn windows_pathext_and_registry_helpers_behave_accurately() {
+        assert_eq!(
+            windows_candidate_extensions_for_name("npm", None),
+            vec![".COM", ".EXE", ".BAT", ".CMD"]
+        );
+        assert_eq!(
+            windows_candidate_extensions_for_name("python3.12", None),
+            vec![".COM", ".EXE", ".BAT", ".CMD"]
+        );
+        assert_eq!(
+            windows_candidate_extensions_for_name("git.EXE", None),
+            vec![""]
+        );
+
+        let mut raw_with_bom = vec![0xEF, 0xBB, 0xBF];
+        raw_with_bom.extend_from_slice(
+            br#"{"machine":{"JAVA_HOME":"%BASE_ROOT%/jdk-m","Path":"%JAVA_HOME%/bin"},"user":{"java_home":"/jdk-u","CARGO_HOME":"%BASE_ROOT%/cargo","Path":"%CARGO_HOME%/bin"}}"#,
+        );
+        let (machine, user) =
+            parse_windows_registry_json(&raw_with_bom).expect("BOM JSON must parse cleanly");
+        assert_eq!(
+            machine.get("JAVA_HOME").map(String::as_str),
+            Some("%BASE_ROOT%/jdk-m")
+        );
+        assert_eq!(user.get("java_home").map(String::as_str), Some("/jdk-u"));
+
+        let mut machine_exp = BTreeMap::new();
+        machine_exp.insert("JAVA_HOME".to_string(), "/machine-jdk".to_string());
+        machine_exp.insert("Path".to_string(), "%JAVA_HOME%/bin".to_string());
+        let mut user_exp = BTreeMap::new();
+        user_exp.insert("java_home".to_string(), "/user-jdk".to_string());
+        user_exp.insert("CARGO_HOME".to_string(), "%java_home%/cargo".to_string());
+        let (_, safe_vars) = merge_windows_registry_env(&machine_exp, &user_exp, None);
+        assert_eq!(
+            safe_vars.get("java_home").map(String::as_str),
+            Some("/user-jdk")
+        );
+        assert!(!safe_vars.contains_key("JAVA_HOME"));
+        assert_eq!(
+            safe_vars.get("CARGO_HOME").map(String::as_str),
+            Some("/user-jdk/cargo")
+        );
+    }
+
+    #[test]
+    fn parse_sentinel_env_ignores_indented_lines_and_bash_funcs() {
+        let raw = "\
+__TF_HOST_ENV_BEGIN__
+BASH_FUNC_evil%%=() {
+PATH=/evil/bin
+    CARGO_HOME=/evil
+}
+    PATH=/indented/evil
+PATH=/real/bin
+CARGO_HOME=/real/cargo
+__TF_HOST_ENV_END__
+";
+        let parsed = parse_sentinel_env_output(raw, "__TF_HOST_ENV_BEGIN__", "__TF_HOST_ENV_END__")
+            .expect("must parse");
+        assert_eq!(parsed.get("PATH").map(String::as_str), Some("/real/bin"));
+        assert_eq!(
+            parsed.get("CARGO_HOME").map(String::as_str),
+            Some("/real/cargo")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_passwd_and_dscl_parsers_handle_nss_and_macos() {
+        let (user, uid, home, shell) =
+            parse_passwd_line("alice:x:1001:1001:Alice:/home/alice:/bin/zsh").unwrap();
+        assert_eq!(user, "alice");
+        assert_eq!(uid, "1001");
+        assert_eq!(home.as_deref(), Some("/home/alice"));
+        assert_eq!(shell.as_deref(), Some(Path::new("/bin/zsh")));
+
+        let (dscl_shell, dscl_home) =
+            parse_macos_dscl_user_output("UserShell: /bin/zsh\nNFSHomeDirectory: /Users/bob\n");
+        assert_eq!(dscl_shell.as_deref(), Some(Path::new("/bin/zsh")));
+        assert_eq!(dscl_home.as_deref(), Some("/Users/bob"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_probe_shell_handles_lingering_background_stdout_holder() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let shell_script = tmp.path().join("linger-shell.sh");
+        let script = r#"#!/bin/sh
+cmd="$2"
+(sleep 5) >/dev/null 2>&1 &
+(sleep 5) &
+eval "$cmd"
+"#;
+        std::fs::write(&shell_script, script).unwrap();
+        let mut perms = std::fs::metadata(&shell_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shell_script, perms).unwrap();
+
+        let started = Instant::now();
+        let ok = probe_unix_shell(&shell_script, None, false, Duration::from_secs(2))
+            .await
+            .expect("sentinel must succeed despite lingering child");
+        assert!(ok.contains_key("PATH"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "should return promptly after sentinel end marker without waiting 5s"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_if_allowed_notifies_concurrent_peer_waiters() {
+        use std::sync::atomic::AtomicBool;
+        let expose = Arc::new(AtomicBool::new(false));
+        let expose_clone = Arc::clone(&expose);
+        let cache = Arc::new(HostEnvCache::with_prober(
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            move || {
+                let flag = Arc::clone(&expose_clone);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let path = if flag.load(Ordering::SeqCst) {
+                        "/new/bin".to_string()
+                    } else {
+                        "/old/bin".to_string()
+                    };
+                    HostEnvSnapshot {
+                        path,
+                        inherited_vars: BTreeMap::new(),
+                        source: "concurrent_test".to_string(),
+                        warning: None,
+                        captured_at: Instant::now(),
+                    }
+                })
+            },
+        ));
+
+        let initial = cache.snapshot().await;
+        assert_eq!(initial.path, "/old/bin");
+        expose.store(true, Ordering::SeqCst);
+
+        let c1 = Arc::clone(&cache);
+        let c2 = Arc::clone(&cache);
+        let prev = initial.captured_at;
+        let (r1, r2) = tokio::join!(
+            c1.refresh_if_allowed(true, Some(prev)),
+            c2.refresh_if_allowed(false, Some(prev)),
+        );
+        assert_eq!(r1.0.path, "/new/bin");
+        assert!(r1.1);
+        assert_eq!(r2.0.path, "/new/bin");
+        assert!(
+            r2.1,
+            "peer caller entering within cooldown must observe updated=true relative to stale snapshot"
         );
     }
 

@@ -66,10 +66,10 @@ pub struct FeatureContextEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceContextManifest {
-    #[serde(default = "default_tier0_files")]
-    pub tier0_charter_files: Vec<String>, // 默认 ["artifacts/product_spec_and_ui_invariants.md"]
+    #[serde(default)]
+    pub tier0_charter_files: Vec<String>, // 默认为空 []（项目无关；按需声明工作区 T0 契约文件）
     #[serde(default = "default_tier2_files")]
-    pub tier2_index_files: Vec<String>,   // 默认 ["README.md", "artifacts/delivery_status_and_release_checklist.md"]
+    pub tier2_index_files: Vec<String>,   // 默认 ["README.md"]
     #[serde(default)]
     pub feature_context_map: Vec<FeatureContextEntry>,
     #[serde(default = "default_reanchor_turn_interval")]
@@ -139,7 +139,7 @@ pub struct WorkspaceContextManifest {
 - **锚点模板（严格按 T0/T1/T2 槽位预算截断）**：
   ```text
   [TaskFlow Goal & Contract Anchor]
-  [T0 Charter (Weight 100)] Goal: <common_goal> | Must obey: <tier0_charter_files> (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion).
+  [T0 Charter (Weight 100)] Goal: <common_goal> | Must obey: <tier0_charter_files> (no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion).
   [T1 Scope (Weight 80)] task=<task_id> item=<item_id> draft=<draft_id|-> | Matched features: <feature_keys & spec_files> | Guard: <test_commands> | Accept: <first <=3 unchecked items>
   [T2 Memory (Weight 50)] Index: <tier2_index_files> | Recent: <up to 3 compact deliveries & open_items>
   [Harvest Contract] If this turn completes a task/sub-step, end with a `taskflow-harvest` JSON block (scope, goal_alignment, summary, deliverables, verification, open_items).

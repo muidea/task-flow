@@ -8830,6 +8830,12 @@ async fn ensure_persistent_acp_session(
         g.session_anchor_cursors.remove(session_key);
     }
 
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        profile_registry,
+        Some(profile_id),
+        crate::host_env::global_host_env(),
+    )
+    .await;
     let profile = profile_registry
         .read()
         .await
@@ -8900,7 +8906,9 @@ async fn ensure_persistent_acp_session(
     );
     let mut did_refresh = false;
     if resolved_acp_cmd.is_none() && !caller_supplied_path {
-        let (refreshed_snap, refreshed_flag) = host_env_cache.refresh_if_allowed(false).await;
+        let (refreshed_snap, refreshed_flag) = host_env_cache
+            .refresh_if_allowed(false, Some(env_snap.captured_at))
+            .await;
         if refreshed_flag {
             env_snap = refreshed_snap;
             did_refresh = true;
@@ -10850,6 +10858,12 @@ async fn spawn_acp_item_into_runtime(
         ));
     }
 
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        &profile_registry,
+        Some(&acp_cfg.agent_profile),
+        crate::host_env::global_host_env(),
+    )
+    .await;
     if profile_registry
         .read()
         .await
@@ -12352,9 +12366,7 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
-            let acp_guard_runs: Vec<GuardRunEvidence> = if turn_res.is_ok()
-                && !taskflow_proto::is_draft_triage_session_key(&session_key)
-            {
+            let acp_guard_runs: Vec<GuardRunEvidence> = if turn_res.is_ok() {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
                     let redactor = build_guard_secret_redactor(
@@ -13613,6 +13625,12 @@ async fn handle_acp_send_turn(
         (task, item, cfg, g.epoch)
     };
 
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        profile_registry,
+        Some(&acp_cfg.agent_profile),
+        crate::host_env::global_host_env(),
+    )
+    .await;
     if profile_registry
         .read()
         .await
@@ -15112,9 +15130,20 @@ async fn handle_sandboxed_acp_triage(
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     req: &AgentTriageRequest,
 ) -> TaskFlowResult<AgentTriageResponse> {
+    let requested = req.agent_profile.trim();
+    let requested_opt = if requested.is_empty() {
+        None
+    } else {
+        Some(requested)
+    };
+    crate::acp_profiles::refresh_profile_registry_if_needed(
+        profile_registry,
+        requested_opt,
+        crate::host_env::global_host_env(),
+    )
+    .await;
     let profile = {
         let reg = profile_registry.read().await;
-        let requested = req.agent_profile.trim();
         let chosen = if !requested.is_empty() {
             reg.get(requested)
                 .filter(|p| p.info.available)
@@ -15136,11 +15165,53 @@ async fn handle_sandboxed_acp_triage(
     };
 
     let sandbox_dir = EphemeralTriageDir::create(&req.draft_id)?;
-    let client = AcpProcessClient::spawn_sandboxed(
+    let host_env_cache = crate::host_env::global_host_env();
+    let base_env = profile.config.env.clone();
+    let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    let mut env_snap = host_env_cache.snapshot().await;
+    let mut triage_env = base_env.clone();
+    env_snap.inject_into_env(&mut triage_env);
+
+    let mut resolved_cmd = crate::host_env::resolve_executable_from_env_map(
         &profile.config.command,
+        &triage_env,
+        Some(&sandbox_dir.0),
+    );
+    let mut did_refresh = false;
+    if resolved_cmd.is_none() && !caller_supplied_path {
+        let (refreshed_snap, refreshed_flag) = host_env_cache
+            .refresh_if_allowed(false, Some(env_snap.captured_at))
+            .await;
+        if refreshed_flag {
+            env_snap = refreshed_snap;
+            did_refresh = true;
+            triage_env = base_env;
+            env_snap.inject_into_env(&mut triage_env);
+            resolved_cmd = crate::host_env::resolve_executable_from_env_map(
+                &profile.config.command,
+                &triage_env,
+                Some(&sandbox_dir.0),
+            );
+        }
+    }
+    let resolved_bin = match resolved_cmd {
+        Some(p) => p.to_string_lossy().to_string(),
+        None => {
+            let banner = crate::host_env::format_preflight_missing_banner(
+                &format!("草案智能整理 ACP 智能体：{}", profile.info.id),
+                std::slice::from_ref(&profile.config.command),
+                &env_snap,
+                did_refresh,
+            );
+            return Err(TaskFlowError::InvalidRequest(banner));
+        }
+    };
+
+    let client = AcpProcessClient::spawn_sandboxed(
+        &resolved_bin,
         &profile.config.args,
         &sandbox_dir.0,
-        &profile.config.env,
+        &triage_env,
     )
     .await?;
 

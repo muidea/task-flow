@@ -253,6 +253,9 @@ function createGovernanceHarness(apiOverrides = {}) {
       },
       set innerHTML(v) {
         this._innerHTML = String(v ?? '');
+        this._textContent = unescapeHtml(
+          this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+        );
         this._parsed = parseHtmlElements(this._innerHTML);
         if (this.tagName === 'SELECT') {
           const opts = [];
@@ -789,7 +792,7 @@ function createGovernanceHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, computeAcpTurnRenderSig, renderAcpTurnCard, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
+      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1537,6 +1540,7 @@ test('Host env preflight: patch-workspace missing dependency toast, toolchain_pr
       process_data_store: { enabled: false },
     },
   ];
+  const pfAuditCalls = [];
   const { hooks, domById, toasts, dispatchDocEvent } = createGovernanceHarness({
     getWorkspaces: async () => wsList,
     putWorkspaceGovernanceBindings: async (wsId, payload) => ({
@@ -1547,7 +1551,7 @@ test('Host env preflight: patch-workspace missing dependency toast, toolchain_pr
         effective_policy: { compiled_hash: 'aa112233', t0_compiled_anchor: '[T0 Policy]', guard_rules: [] },
         latest_guard_runs: [],
       },
-      sync_result: { workspace_id: wsId, status: 'SYNCED', detail: null },
+      sync_result: { workspace_id: wsId, status: 'PENDING_OFFLINE', detail: null },
       preflight: {
         ok: false,
         node_id: 'node-pf',
@@ -1559,34 +1563,37 @@ test('Host env preflight: patch-workspace missing dependency toast, toolchain_pr
           {
             command: 'node',
             required_by: ['前端语法与单元测试 (fe-syntax-and-tests)'],
-            guidance: '1) 安装方式：请按 Node.js 官方默认方式安装',
+            guidance: '1) 安装方式：请按 Node.js 官方默认方式安装 <img src=x onerror=alert(1)>',
           },
         ],
         summary: '托管节点 node-pf 执行前依赖预检发现 1 项缺失工具：node',
       },
     }),
-    getWorkspaceHarvestAudit: async wsId => ({
-      workspace_id: wsId,
-      level: 'ATTENTION',
-      pending_dispatched_drafts: 0,
-      awaiting_review_drafts: 0,
-      checks: [
-        {
-          key: 'governance_guards',
-          title: '共享规程与托管门禁',
-          status: 'WARN',
-          summary: '1 条 REQUIRED 客观门禁最近执行失败',
-          details: ['REQUIRED `fe-syntax-and-tests` 失败：status=ERROR'],
-        },
-        {
-          key: 'toolchain_preflight',
-          title: '托管节点工具依赖预检',
-          status: 'WARN',
-          summary: '托管节点 node-pf 执行前依赖预检发现 1 项缺失工具：node',
-          details: ['缺少命令 `node`：请按 Node.js 官方默认方式安装 <script>alert(1)</script>'],
-        },
-      ],
-    }),
+    getWorkspaceHarvestAudit: async (wsId, opts) => {
+      pfAuditCalls.push({ wsId, opts });
+      return {
+        workspace_id: wsId,
+        level: 'ATTENTION',
+        pending_dispatched_drafts: 0,
+        awaiting_review_drafts: 0,
+        checks: [
+          {
+            key: 'governance_guards',
+            title: '共享规程与托管门禁',
+            status: 'WARN',
+            summary: '1 条 REQUIRED 客观门禁最近执行失败',
+            details: ['REQUIRED `fe-syntax-and-tests` 失败：status=ERROR'],
+          },
+          {
+            key: 'toolchain_preflight',
+            title: '托管节点工具依赖预检',
+            status: 'WARN',
+            summary: '托管节点 node-pf 执行前依赖预检发现 1 项缺失工具：node',
+            details: ['缺少命令 `node`：请按 Node.js 官方默认方式安装 <script>alert(1)</script>'],
+          },
+        ],
+      };
+    },
     runWorkspaceGuards: async () => ({
       guard_runs: [
         {
@@ -1603,6 +1610,8 @@ test('Host env preflight: patch-workspace missing dependency toast, toolchain_pr
   });
 
   await hooks.refreshData();
+  hooks.state.liveConsole.open = true;
+  hooks.state.liveConsole.wsId = 'WS-PF';
   hooks.openPatchWorkspaceModal('WS-PF');
   await new Promise(r => setTimeout(r, 10));
   const addSel = domById.get('pw-gov-add-select');
@@ -1610,13 +1619,28 @@ test('Host env preflight: patch-workspace missing dependency toast, toolchain_pr
   await domById.get('pw-gov-add-btn').click();
   await domById.get('patch-workspace-form').dispatchEvent({ type: 'submit', target: domById.get('patch-workspace-form') });
 
-  const warnToast = toasts.find(t => t.isError && t.msg.includes('缺少门禁依赖工具 (node)'));
-  assert.ok(warnToast, 'saving bindings with failing preflight must emit warning toast mentioning missing tool');
+  assert.equal(
+    domById.get('patch-workspace-modal').classList.contains('hidden'),
+    false,
+    'modal must remain OPEN when preflight.ok === false with missing tools'
+  );
+  const warnToast = toasts.find(
+    t => t.isError && t.msg.includes('PENDING_OFFLINE') && t.msg.includes('缺失工具 (node)')
+  );
+  assert.ok(warnToast, 'warning toast must preserve sync status PENDING_OFFLINE and missing tool');
   const pwSync = domById.get('pw-gov-sync-status');
   assert.ok(pwSync.textContent.includes('缺少：node'));
+  assert.ok(pwSync.textContent.includes('PENDING_OFFLINE'));
+  assert.ok(pwSync.innerHTML.includes('shell:/bin/bash -lic'));
+  assert.equal(pwSync.innerHTML.includes('<img src=x onerror=alert(1)>'), false, 'preflight guidance in modal must be escaped');
+  assert.ok(pfAuditCalls.some(c => c.wsId === 'WS-PF' && c.opts?.refresh === true), 'open live console harvest audit must refresh');
 
-  hooks.openModal('harvest-audit-modal');
-  hooks.state.wsHarvestAuditModalWsId = 'WS-PF';
+  const openAuditFromPatch = pwSync.querySelector('[data-open-harvest-audit="WS-PF"]');
+  assert.ok(openAuditFromPatch, '#pw-gov-sync-status must render data-open-harvest-audit button');
+  await dispatchDocEvent({ type: 'click', target: openAuditFromPatch });
+  assert.equal(domById.get('patch-workspace-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('harvest-audit-modal').classList.contains('hidden'), false);
+
   hooks.state.wsHarvestAuditById['WS-PF'] = await hooks.api.getWorkspaceHarvestAudit('WS-PF');
   hooks.renderHarvestAuditModal('WS-PF');
   const auditBody = domById.get('harvest-audit-modal-body');
@@ -1629,4 +1653,112 @@ test('Host env preflight: patch-workspace missing dependency toast, toolchain_pr
   assert.ok(auditBody.innerHTML.includes('<details open class="mt-1">'), 'preflight missing evidence must expand immediately');
   assert.ok(auditBody.innerHTML.includes('使用前依赖预检失败详情与排查指引'));
   assert.equal(/\bon[a-z]+\s*=/i.test(auditBody.innerHTML), false, 'rendered preflight HTML must stay zero-inline CSP');
+
+  // Turn Card [PREFLIGHT_MISSING_DEPENDENCY] auto-expand + tri-state collapse + safe error fencing
+  hooks.state.liveConsole.wsId = 'WS-PF';
+  hooks.state.liveConsole.sessionKey = 'main';
+  hooks.state.liveConsole._openTurnGuards = {};
+  const pfTurn = {
+    turnIndex: 9,
+    itemId: 'ITM-PF',
+    completed: true,
+    userPrompt: 'Run guard',
+    assistantText: hooks.formatMarkdownErrorBlock(
+      '执行失败',
+      '[PREFLIGHT_MISSING_DEPENDENCY] 缺少 `agy` CLI\n第二行指引'
+    ),
+    thoughtText: '',
+    blocks: [],
+    guardRuns: [
+      {
+        rule_id: 'fe-syntax-and-tests',
+        rule_name: '前端测试',
+        enforcement: 'REQUIRED',
+        status: 'ERROR',
+        exit_code: null,
+        duration_ms: 0,
+        output_tail_redacted: '[PREFLIGHT_MISSING_DEPENDENCY] 缺少命令 `node`',
+      },
+    ],
+  };
+  assert.ok(pfTurn.assistantText.includes('~~~~text\n[PREFLIGHT_MISSING_DEPENDENCY]'));
+  const pfTurnOpenHtml = hooks.renderAcpTurnCard(pfTurn);
+  assert.ok(pfTurnOpenHtml.includes('依赖预检缺失 (1 项)'), 'Turn Card badge must distinguish preflight missing dependency');
+  assert.ok(pfTurnOpenHtml.includes('依赖预检失败'), 'Turn Card rule must render preflight pill');
+  assert.ok(pfTurnOpenHtml.includes('data-turn-guards="9" open'), 'Turn Card preflight details must auto-expand by default');
+  hooks.state.liveConsole._openTurnGuards[9] = false;
+  const pfTurnCollapsedHtml = hooks.renderAcpTurnCard(pfTurn);
+  assert.equal(pfTurnCollapsedHtml.includes('data-turn-guards="9" open'), false, 'explicit collapse must stick');
+});
+
+test('Scene 2c: prepareCreateWorkspaceGovernance async race cancellation, CORE fallback & empty catalog', async () => {
+  let resolveList;
+  const slowListPromise = new Promise(r => {
+    resolveList = r;
+  });
+  const altCoreProfiles = [
+    {
+      profile_id: 'gov-core-engineering',
+      slug: 'core-engineering',
+      name: 'Disabled Primary Core',
+      category: 'CORE',
+      enabled: false,
+      revision: 1,
+      spec: { guard_rules: [] },
+    },
+    {
+      profile_id: 'gov-alt-core',
+      slug: 'alt-core',
+      name: 'Backup Core Standard',
+      category: 'CORE',
+      enabled: true,
+      revision: 3,
+      spec: { guard_rules: [] },
+    },
+  ];
+  const { hooks, domById } = createGovernanceHarness({
+    listGovernanceProfiles: async () => slowListPromise,
+    previewEffectiveGovernance: async () => ({
+      total_anchor_budget: 1920,
+      t0_char_count: 55,
+      t0_budget_max: 280,
+      effective_policy: { compiled_hash: 'alt', t0_compiled_anchor: '[T0 Policy alt]', guard_rules: [] },
+    }),
+  });
+  hooks.state.governanceProfiles = [];
+  hooks.openModal('create-workspace-modal');
+  hooks.prepareCreateWorkspaceGovernance();
+  // Reset while catalog fetch is in flight -> cancels stale callback!
+  hooks.resetCreateWorkspaceGovernanceUI();
+  resolveList(altCoreProfiles);
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(hooks.state.cwGovBindings.length, 0, 'cancelled catalog fetch must not apply default bindings');
+
+  // Fresh cold open resolves disabled gov-core-engineering -> falls back to enabled CORE profile.
+  const h2 = createGovernanceHarness({
+    listGovernanceProfiles: async () => altCoreProfiles,
+    previewEffectiveGovernance: async () => ({
+      total_anchor_budget: 1920,
+      t0_char_count: 55,
+      t0_budget_max: 280,
+      effective_policy: { compiled_hash: 'alt', t0_compiled_anchor: '[T0 Policy alt]', guard_rules: [] },
+    }),
+  });
+  h2.hooks.state.governanceProfiles = [];
+  h2.hooks.openModal('create-workspace-modal');
+  h2.hooks.prepareCreateWorkspaceGovernance();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(h2.hooks.state.cwGovBindings.length, 1);
+  assert.equal(h2.hooks.state.cwGovBindings[0].profile_id, 'gov-alt-core');
+
+  // Empty catalog leaves 0 bindings cleanly without error.
+  const h3 = createGovernanceHarness({
+    listGovernanceProfiles: async () => [],
+  });
+  h3.hooks.state.governanceProfiles = [];
+  h3.hooks.openModal('create-workspace-modal');
+  h3.hooks.prepareCreateWorkspaceGovernance();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(h3.hooks.state.cwGovBindings.length, 0);
+  assert.ok(h3.domById.get('cw-gov-profiles-list').innerHTML.includes('暂无可用的共享工程规程'));
 });

@@ -330,7 +330,12 @@ impl AcpProcessClient {
                     cmd.env(key, val);
                 }
             }
-            for dir_key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            // Pin sandbox directories LAST so neither derived host_env (e.g. XDG_*) nor caller env
+            // can escape the isolated workspace/triage sandbox.
+            for dir_key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
                 cmd.env(dir_key, workspace_dir);
             }
             let tmp_env_dir = env
@@ -356,12 +361,12 @@ impl AcpProcessClient {
                     cmd.env_remove(key);
                 }
             }
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
         }
         #[cfg(unix)]
         cmd.process_group(0);
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
 
         let mut child = cmd.spawn().map_err(|e| {
             TaskFlowError::Internal(format!("spawn ACP command '{command}' failed: {e}"))
@@ -1701,6 +1706,16 @@ async fn handle_server_request(
                         entry.get("name").and_then(|x| x.as_str()),
                         entry.get("value").and_then(|x| x.as_str()),
                     ) {
+                        if cfg!(windows) {
+                            let old_keys: Vec<String> = term_env
+                                .keys()
+                                .filter(|existing| existing.eq_ignore_ascii_case(k))
+                                .cloned()
+                                .collect();
+                            for old_k in old_keys {
+                                term_env.remove(&old_k);
+                            }
+                        }
                         term_env.insert(k.to_string(), v.to_string());
                     }
                 }
@@ -2992,5 +3007,65 @@ for line in sys.stdin:
         );
         assert!(client.is_unhealthy());
         assert!(!client.is_alive().await);
+    }
+
+    #[tokio::test]
+    async fn spawn_sandboxed_pins_isolation_dirs_over_injected_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_env_probe.py");
+        let out_file = dir.path().join("sandbox_env.json");
+        std::fs::write(
+            &script,
+            r#"import os, sys, json
+out_path = sys.argv[1]
+with open(out_path, "w") as f:
+    json.dump({
+        "HOME": os.environ.get("HOME"),
+        "XDG_CONFIG_HOME": os.environ.get("XDG_CONFIG_HOME"),
+        "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME"),
+        "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME"),
+        "CUSTOM_TOOL_VAR": os.environ.get("CUSTOM_TOOL_VAR"),
+    }, f)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"protocolVersion": 1}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let py = find_python_bin_for_test();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), "/escaped/home".to_string());
+        env.insert("XDG_CONFIG_HOME".to_string(), "/escaped/cfg".to_string());
+        env.insert("XDG_CACHE_HOME".to_string(), "/escaped/cache".to_string());
+        env.insert("XDG_DATA_HOME".to_string(), "/escaped/data".to_string());
+        env.insert("CUSTOM_TOOL_VAR".to_string(), "kept".to_string());
+
+        let client = AcpProcessClient::spawn_sandboxed(
+            &py,
+            &[
+                script.to_string_lossy().to_string(),
+                out_file.to_string_lossy().to_string(),
+            ],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let _ = client.initialize().await.unwrap();
+        client.terminate().await;
+
+        let captured: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+        let expected_ws = dir.path().to_string_lossy().to_string();
+        assert_eq!(captured["HOME"], expected_ws);
+        assert_eq!(captured["XDG_CONFIG_HOME"], expected_ws);
+        assert_eq!(captured["XDG_CACHE_HOME"], expected_ws);
+        assert_eq!(captured["XDG_DATA_HOME"], expected_ws);
+        assert_eq!(captured["CUSTOM_TOOL_VAR"], "kept");
     }
 }

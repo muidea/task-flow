@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use taskflow_proto::{AcpPermissionMode, AgentProfileInfo};
+use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfileConfig {
@@ -40,9 +43,27 @@ pub struct ResolvedAgentProfile {
     pub info: AgentProfileInfo,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentProfileRegistry {
     profiles: BTreeMap<String, ResolvedAgentProfile>,
+    configured: Vec<AgentProfileConfig>,
+    auto_detect: bool,
+    probe_cwd: Option<PathBuf>,
+    last_rediscover_at: Option<Instant>,
+    rediscover_cooldown: Duration,
+}
+
+impl Default for AgentProfileRegistry {
+    fn default() -> Self {
+        Self {
+            profiles: BTreeMap::new(),
+            configured: Vec::new(),
+            auto_detect: false,
+            probe_cwd: None,
+            last_rediscover_at: None,
+            rediscover_cooldown: Duration::from_secs(5),
+        }
+    }
 }
 
 /// Reads the `model` field from an Antigravity CLI (`agy`) `settings.json` file.
@@ -102,18 +123,20 @@ impl AgentProfileRegistry {
         if auto_detect && !seen.contains("agy") {
             let mut agy_opt = snap.resolve_executable("agy", None);
             if agy_opt.is_none() {
-                let (refreshed, did_refresh) = host_env.refresh_if_allowed(false).await;
+                let (refreshed, did_refresh) = host_env
+                    .refresh_if_allowed(false, Some(snap.captured_at))
+                    .await;
                 if did_refresh {
                     snap = refreshed;
                     agy_opt = snap.resolve_executable("agy", None);
                 }
             }
-            if let Some(agy_path) = agy_opt {
+            if agy_opt.is_some() {
                 ordered_configs.push((
                     AgentProfileConfig {
                         id: "agy".to_string(),
                         name: Some("Antigravity CLI (ACP)".to_string()),
-                        command: agy_path.to_string_lossy().to_string(),
+                        command: "agy".to_string(),
                         args: vec!["acp".to_string()],
                         env: BTreeMap::new(),
                         default_permission_mode: AcpPermissionMode::AutoInWorkspace,
@@ -158,7 +181,9 @@ impl AgentProfileRegistry {
             );
             let mut did_refresh = false;
             if resolved_bin.is_none() && !caller_supplied_path {
-                let (refreshed, refreshed_flag) = host_env.refresh_if_allowed(false).await;
+                let (refreshed, refreshed_flag) = host_env
+                    .refresh_if_allowed(false, Some(snap.captured_at))
+                    .await;
                 if refreshed_flag {
                     snap = refreshed;
                     did_refresh = true;
@@ -228,7 +253,19 @@ impl AgentProfileRegistry {
             profiles.insert(cfg.id.clone(), ResolvedAgentProfile { config: cfg, info });
         }
 
-        Self { profiles }
+        Self {
+            profiles,
+            configured: configured.to_vec(),
+            auto_detect,
+            probe_cwd: Some(probe_cwd.to_path_buf()),
+            last_rediscover_at: Some(Instant::now()),
+            rediscover_cooldown: Duration::from_secs(5),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rediscover_cooldown_for_test(&mut self, cooldown: Duration) {
+        self.rediscover_cooldown = cooldown;
     }
 
     pub fn list_infos(&self) -> Vec<AgentProfileInfo> {
@@ -246,6 +283,46 @@ impl AgentProfileRegistry {
             .map(|p| format!("acp:{}", p.info.id))
             .collect()
     }
+}
+
+/// Cooldown-gated on-demand profile rediscovery when a requested profile (or any profile)
+/// is missing or currently marked unavailable (e.g. tool installed after Agent startup).
+pub async fn refresh_profile_registry_if_needed(
+    registry: &Arc<RwLock<AgentProfileRegistry>>,
+    requested_id: Option<&str>,
+    host_env: &crate::host_env::HostEnvCache,
+) -> bool {
+    let (configured, auto_detect, probe_cwd, cooldown) = {
+        let reg = registry.read().await;
+        let already_ready = match requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => reg.get(id).is_some_and(|p| p.info.available),
+            None => reg.profiles.values().any(|p| p.info.available),
+        };
+        if already_ready {
+            return false;
+        }
+        if reg.configured.is_empty() && !reg.auto_detect {
+            return false;
+        }
+        if reg
+            .last_rediscover_at
+            .is_some_and(|ts| ts.elapsed() < reg.rediscover_cooldown)
+        {
+            return false;
+        }
+        (
+            reg.configured.clone(),
+            reg.auto_detect,
+            reg.probe_cwd.clone().unwrap_or_else(std::env::temp_dir),
+            reg.rediscover_cooldown,
+        )
+    };
+
+    let mut fresh =
+        AgentProfileRegistry::discover(&configured, auto_detect, &probe_cwd, host_env).await;
+    fresh.rediscover_cooldown = cooldown;
+    *registry.write().await = fresh;
+    true
 }
 
 /// Detects an executable from the derived cached host environment `PATH` (if warm) or
@@ -311,13 +388,20 @@ mod tests {
             warning: None,
             captured_at: Instant::now(),
         });
-        assert_eq!(
-            host_env_derived
-                .snapshot()
-                .await
-                .resolve_executable("__taskflow_probe_cli__", None),
-            Some(bin_path)
+        let resolved_bin = host_env_derived
+            .snapshot()
+            .await
+            .resolve_executable("__taskflow_probe_cli__", None)
+            .expect("derived binary must resolve");
+        #[cfg(windows)]
+        assert!(
+            resolved_bin
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&bin_path.to_string_lossy()),
+            "expected case-insensitive match: resolved={resolved_bin:?}, bin={bin_path:?}"
         );
+        #[cfg(not(windows))]
+        assert_eq!(resolved_bin, bin_path);
 
         // Even with non-ACP test binary failing handshake, discovery attempts probe without panicking
         // and configured profile stays inspectable.
@@ -335,6 +419,76 @@ mod tests {
         let reg =
             AgentProfileRegistry::discover(&[cfg], false, tmp.path(), &host_env_derived).await;
         assert!(reg.get("custom-probe").is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_profile_registry_picks_up_late_auto_detected_agy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::RwLock;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_dir = tmp.path().join("empty");
+        let late_dir = tmp.path().join("late-bin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&late_dir).unwrap();
+
+        #[cfg(windows)]
+        let agy_name = "agy.cmd";
+        #[cfg(not(windows))]
+        let agy_name = "agy";
+        let agy_bin = late_dir.join(agy_name);
+        std::fs::write(&agy_bin, "echo not-acp\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&agy_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&agy_bin, perms).unwrap();
+        }
+
+        let expose = Arc::new(AtomicBool::new(false));
+        let expose_clone = Arc::clone(&expose);
+        let empty_str = empty_dir.to_string_lossy().to_string();
+        let late_str = late_dir.to_string_lossy().to_string();
+        let cache = HostEnvCache::with_prober(
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+            move || {
+                let p = if expose_clone.load(Ordering::SeqCst) {
+                    late_str.clone()
+                } else {
+                    empty_str.clone()
+                };
+                Box::pin(async move {
+                    HostEnvSnapshot {
+                        path: p,
+                        inherited_vars: BTreeMap::new(),
+                        source: "test:late_agy".to_string(),
+                        warning: None,
+                        captured_at: Instant::now(),
+                    }
+                })
+            },
+        );
+
+        let mut initial = AgentProfileRegistry::discover(&[], true, tmp.path(), &cache).await;
+        assert!(initial.get("agy").is_none());
+        initial.set_rediscover_cooldown_for_test(Duration::from_millis(10));
+        let registry = Arc::new(RwLock::new(initial));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        expose.store(true, Ordering::SeqCst);
+
+        let refreshed =
+            super::refresh_profile_registry_if_needed(&registry, Some("agy"), &cache).await;
+        assert!(refreshed);
+        let guard = registry.read().await;
+        let agy = guard
+            .get("agy")
+            .expect("auto-detected agy must appear after refresh");
+        assert_eq!(agy.config.command, "agy");
     }
 
     #[test]
