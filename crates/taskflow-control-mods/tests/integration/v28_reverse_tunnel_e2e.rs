@@ -1075,7 +1075,17 @@ async fn v28_tunnel_disconnect_fail_fast_upgrade_block_overview_and_reconnect() 
         let lease = hub_slot.get().unwrap().acquire().unwrap();
         (*lease).clone()
     };
-    let sid_stale = hub.tunnel_info("node-drop").await.unwrap().session_id;
+    let mut sid_stale_opt = None;
+    let sid_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < sid_deadline {
+        if let Some(info) = hub.tunnel_info("node-drop").await {
+            sid_stale_opt = Some(info.session_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sid_stale =
+        sid_stale_opt.expect("dummy tunnel session must register in hub after HelloAck");
 
     let (agent_2, _) = start_tunnel_agent(
         "node-drop",

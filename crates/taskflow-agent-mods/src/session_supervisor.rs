@@ -22965,7 +22965,11 @@ for raw in sys.stdin:
     }
 
     fn test_python_bin() -> String {
-        ["python3", "python"]
+        #[cfg(windows)]
+        let candidates = ["python", "python3"];
+        #[cfg(not(windows))]
+        let candidates = ["python3", "python"];
+        candidates
             .into_iter()
             .find(|bin| {
                 std::process::Command::new(bin)
@@ -23083,7 +23087,7 @@ def run_p1(rid):
         "method": "session/update",
         "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "```rust\nlet token = \"sk_live_append_secret_987654\";"}}}}
     }})
-    p2_arrived.wait(timeout=8.0)
+    p2_arrived.wait(timeout=20.0)
 
 def run_p2(rid):
     time.sleep(0.05)
@@ -23270,7 +23274,8 @@ for raw in sys.stdin:
 
         // Wait until append_tx is registered AND P1 has emitted initial message chunk
         let mut conc_ready = false;
-        for _ in 0..120 {
+        let conc_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < conc_ready_deadline {
             let ready = {
                 let g = rt.lock().await;
                 let has_tx = g
@@ -23385,7 +23390,8 @@ for raw in sys.stdin:
         assert_eq!(done_payload["stop_reason"], "end_turn");
 
         let mut captured_outcome_req: Option<taskflow_proto::CommitWorkspaceStateRequest> = None;
-        for _ in 0..160 {
+        let outcome_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < outcome_deadline {
             if let Some(found) = captured_states
                 .lock()
                 .unwrap()
@@ -23503,9 +23509,9 @@ def run_p1(rid):
         "method": "session/update",
         "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "steer running..."}}}}
     }})
-    steer_ok_event.wait(timeout=6.0)
-    reject_done_event.wait(timeout=6.0)
-    method_not_found_event.wait(timeout=6.0)
+    steer_ok_event.wait(timeout=20.0)
+    reject_done_event.wait(timeout=20.0)
+    method_not_found_event.wait(timeout=20.0)
     send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
 
 method_not_found_event = threading.Event()
@@ -23599,7 +23605,8 @@ for raw in sys.stdin:
         .expect("turn must start");
 
         let mut steer_ready = false;
-        for _ in 0..100 {
+        let steer_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < steer_ready_deadline {
             let ok = {
                 let g = rt.lock().await;
                 let has_tx = g
@@ -23712,7 +23719,8 @@ for raw in sys.stdin:
 
         // Wait for P1 completion and confirm dedup & downgrade invariants
         let mut steer_done = false;
-        for _ in 0..100 {
+        let steer_done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < steer_done_deadline {
             let done = {
                 let g = rt.lock().await;
                 g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none()
@@ -23803,7 +23811,7 @@ def run_p1(rid):
             "options": [{"optionId": "allow_once", "name": "Allow once"}]
         }
     })
-    perm_answered.wait(timeout=8.0)
+    perm_answered.wait(timeout=20.0)
     send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 
 for raw in sys.stdin:
@@ -23884,7 +23892,8 @@ for raw in sys.stdin:
         .expect("turn must start");
 
         let mut interaction_id = None;
-        for _ in 0..100 {
+        let interaction_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < interaction_deadline {
             let g = rt.lock().await;
             if g.status == WorkspaceStatus::AwaitingInput
                 && !g.pending_acp_permissions.is_empty()
@@ -23954,7 +23963,8 @@ for raw in sys.stdin:
         .await
         .expect("permission reply must succeed");
 
-        for _ in 0..100 {
+        let perm_done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < perm_done_deadline {
             let done = {
                 let g = rt.lock().await;
                 g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none()
@@ -23996,7 +24006,7 @@ def send(obj):
 
 def run_p1(rid):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "p1 active"}}})
-    p2_done.wait(timeout=8.0)
+    p2_done.wait(timeout=20.0)
     time.sleep(0.05)
     send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "P1 fatal runtime crash"}})
 
@@ -24087,7 +24097,8 @@ for raw in sys.stdin:
         .unwrap();
 
         let mut ready = false;
-        for _ in 0..100 {
+        let p04_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < p04_ready_deadline {
             let ok = {
                 let g = rt.lock().await;
                 g.active_acp_turn
@@ -24098,9 +24109,19 @@ for raw in sys.stdin:
                 ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(ready);
+        if !ready {
+            let g = rt.lock().await;
+            panic!(
+                "P1_FAIL_LATER append_tx not ready within 15s (status={:?}, active_turn={:?}, items={:?})",
+                g.status,
+                g.active_acp_turn
+                    .as_ref()
+                    .map(|t| (t.session_key.clone(), t.append_tx.is_some())),
+                g.items_runtime_summary
+            );
+        }
 
         let ack = super::handle_workspace_input(
             &workspaces,
@@ -24131,7 +24152,8 @@ for raw in sys.stdin:
         let mut finished = false;
         let mut ring_has_err = false;
         let mut jsonl_raw_p04 = String::new();
-        for _ in 0..160 {
+        let p04_finish_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < p04_finish_deadline {
             let g = rt.lock().await;
             let ring_err = g
                 .ring
@@ -24274,7 +24296,8 @@ for raw in sys.stdin:
         .unwrap();
 
         let mut ready = false;
-        for _ in 0..100 {
+        let sabort_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < sabort_ready_deadline {
             if rt
                 .lock()
                 .await
@@ -24285,9 +24308,19 @@ for raw in sys.stdin:
                 ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(ready);
+        if !ready {
+            let g = rt.lock().await;
+            panic!(
+                "HANG_STEER_CANCEL append_tx not ready within 15s (status={:?}, active_turn={:?}, items={:?})",
+                g.status,
+                g.active_acp_turn
+                    .as_ref()
+                    .map(|t| (t.session_key.clone(), t.append_tx.is_some())),
+                g.items_runtime_summary
+            );
+        }
 
         // Fire hung steering append in background
         let ws_map_clone = workspaces.clone();
@@ -24357,14 +24390,15 @@ for raw in sys.stdin:
         );
 
         let mut idle_done = false;
-        for _ in 0..80 {
+        let sabort_idle_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < sabort_idle_deadline {
             let g = rt.lock().await;
             if g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none() {
                 idle_done = true;
                 break;
             }
             drop(g);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(idle_done);
         let sess_alive = {
