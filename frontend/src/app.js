@@ -334,6 +334,7 @@ const state = {
   wsHarvestAuditDraftInputs: {},
   wsHarvestAuditErrorToast: {},
   cwGovBindings: [],
+  cwGovUserTouched: false,
   cwGovPreviewReqSeq: 0,
   cwGovPreviewTimer: null,
   cwGovPreviewData: null,
@@ -2723,11 +2724,8 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
   renderPdsLayoutUI(prefix);
 }
 
-const DEFAULT_TIER0_CHARTER_FILES = ['artifacts/product_spec_and_ui_invariants.md'];
-const DEFAULT_TIER2_INDEX_FILES = [
-  'README.md',
-  'artifacts/delivery_status_and_release_checklist.md',
-];
+const DEFAULT_TIER0_CHARTER_FILES = [];
+const DEFAULT_TIER2_INDEX_FILES = ['README.md'];
 const DEFAULT_TIER_WEIGHTS = Object.freeze({ t0: 100, t1: 80, t2: 50, t3: 10 });
 const MAX_MANIFEST_FILES_PER_TIER = 32;
 const MAX_MANIFEST_FEATURE_ENTRIES = 64;
@@ -16130,17 +16128,7 @@ document.getElementById('open-create-workspace-btn')?.addEventListener('click', 
     }
   });
   renderCwResSummary();
-  resetCreateWorkspaceGovernanceUI();
-  if (!state.governanceProfiles.length) {
-    callGovApi('listGovernanceProfiles')
-      .then(list => {
-        if (Array.isArray(list)) {
-          state.governanceProfiles = list;
-          renderCwGovernanceCard();
-        }
-      })
-      .catch(() => {});
-  }
+  prepareCreateWorkspaceGovernance();
   populateCredentialPickers();
   updateCreateDefaultsUI();
   resetCreatePdsModalUI();
@@ -27615,17 +27603,7 @@ function openCreateWorkspacePrefill(draft) {
   if (goalEl) goalEl.value = draft?.organized_summary || draft?.raw_content || '';
   if (kwEl) kwEl.value = (draft?.tags || []).join(',');
   renderCwResSummary();
-  resetCreateWorkspaceGovernanceUI();
-  if (!state.governanceProfiles.length) {
-    callGovApi('listGovernanceProfiles')
-      .then(list => {
-        if (Array.isArray(list)) {
-          state.governanceProfiles = list;
-          renderCwGovernanceCard();
-        }
-      })
-      .catch(() => {});
-  }
+  prepareCreateWorkspaceGovernance();
   populateCredentialPickers();
   updateCreateDefaultsUI();
   resetCreatePdsModalUI();
@@ -28565,16 +28543,17 @@ function simulateContextAnchorPreview(draft, preview, ws) {
 
   const existingT0 = (draft.tier0Files || []).filter(Boolean);
   const charterFiles =
-    existingT0.join(',') ||
-    (draft.createStarterCharter
-      ? 'artifacts/charter.md'
-      : 'artifacts/product_spec_and_ui_invariants.md');
+    existingT0.join(',') || (draft.createStarterCharter ? 'artifacts/charter.md' : '');
   const cleanGoal = clipUnicodeChars(String(draft.commonGoal || ws?.common_goal || '').trim() || '-', 260);
   const charterNotes = (draft.charterNotes || [])
     .map(s => clipUnicodeChars(s, 120))
     .filter(Boolean)
     .slice(0, 5);
-  const t0BaseRaw = `[T0 Charter (Weight ${w.t0})] Goal: ${cleanGoal} | Must obey: ${charterFiles} (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion).`;
+  const baselineRule =
+    'no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion';
+  const t0BaseRaw = charterFiles
+    ? `[T0 Charter (Weight ${w.t0})] Goal: ${cleanGoal} | Must obey: ${charterFiles} (${baselineRule}).`
+    : `[T0 Charter (Weight ${w.t0})] Goal: ${cleanGoal} | Rules: ${baselineRule}.`;
   let t0Line;
   if (!charterNotes.length) {
     t0Line = clipUnicodeChars(t0BaseRaw, budgets.t0Max);
@@ -30270,6 +30249,7 @@ function resetCreateWorkspaceGovernanceUI() {
   state.cwGovPreviewTimer = null;
   state.cwGovPreviewReqSeq = Number(state.cwGovPreviewReqSeq || 0) + 1;
   state.cwGovBindings = [];
+  state.cwGovUserTouched = false;
   state.cwGovPreviewData = null;
   const extraEl = document.getElementById('cw-gov-extra-charter');
   if (extraEl) {
@@ -30286,6 +30266,47 @@ function resetCreateWorkspaceGovernanceUI() {
   if (stats) stats.textContent = '0 / 280 字符';
   const box = document.getElementById('cw-gov-preview-box');
   if (box) box.textContent = '未挂载共享工程规程：保持 1600 字默认 T0/T1/T2 锚点预算。';
+}
+
+function applyCreateWorkspaceDefaultGovernance() {
+  if (state.cwGovUserTouched || (state.cwGovBindings || []).length > 0) return;
+  const profiles = (state.governanceProfiles || []).filter(p => p && p.enabled);
+  const core =
+    profiles.find(p => p.profile_id === 'gov-core-engineering') ||
+    profiles.find(p => String(p.category || '').toUpperCase() === 'CORE');
+  if (!core) return;
+  state.cwGovBindings = [
+    {
+      profile_id: core.profile_id,
+      version_mode: 'FOLLOW_LATEST',
+      pinned_revision: Number(core.revision || 1),
+      enabled: true,
+      disabled_guard_rule_ids: [],
+      extra_charter_rules: [],
+      sort_order: 1,
+    },
+  ];
+  renderCwGovernanceCard();
+  refreshCwGovernancePreviewNow();
+}
+
+function prepareCreateWorkspaceGovernance() {
+  resetCreateWorkspaceGovernanceUI();
+  if ((state.governanceProfiles || []).length) {
+    applyCreateWorkspaceDefaultGovernance();
+    return;
+  }
+  callGovApi('listGovernanceProfiles')
+    .then(list => {
+      if (!Array.isArray(list)) return;
+      state.governanceProfiles = list;
+      const modal = document.getElementById('create-workspace-modal');
+      if (modal && !modal.classList.contains('hidden')) {
+        applyCreateWorkspaceDefaultGovernance();
+      }
+      renderCwGovernanceCard();
+    })
+    .catch(() => {});
 }
 
 function formatGovHotSyncToast(prefix, res) {
@@ -31291,6 +31312,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
 document.getElementById('cw-gov-profiles-list')?.addEventListener('change', e => {
   const chk = e.target.closest('[data-cw-gov-check]');
   if (chk) {
+    state.cwGovUserTouched = true;
     const pid = chk.getAttribute('data-cw-gov-check');
     const rev = Number(chk.getAttribute('data-cw-gov-rev') || 1);
     if (chk.checked) {
@@ -31306,6 +31328,7 @@ document.getElementById('cw-gov-profiles-list')?.addEventListener('change', e =>
   }
   const sel = e.target.closest('[data-cw-gov-mode]');
   if (sel) {
+    state.cwGovUserTouched = true;
     const pid = sel.getAttribute('data-cw-gov-mode');
     const row = state.cwGovBindings.find(b => b.profile_id === pid);
     if (row) {
@@ -31314,7 +31337,10 @@ document.getElementById('cw-gov-profiles-list')?.addEventListener('change', e =>
     }
   }
 });
-document.getElementById('cw-gov-extra-charter')?.addEventListener('input', () => refreshCwGovernancePreview());
+document.getElementById('cw-gov-extra-charter')?.addEventListener('input', () => {
+  state.cwGovUserTouched = true;
+  refreshCwGovernancePreview();
+});
 document.getElementById('cw-gov-toggle-preview-btn')?.addEventListener('click', () => refreshCwGovernancePreviewNow());
 
 // Patch Workspace Governance Listeners

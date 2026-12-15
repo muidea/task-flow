@@ -22,9 +22,9 @@ use taskflow_proto::{
     ExecutionDriverMode, GitRepoSource, GovernanceGuardRule, GovernanceProfile,
     GovernanceProfileCategory, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
     GovernanceProfileSpec, GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope,
-    GuardEnforcementMode, GuardRunStatus, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
-    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
+    GuardEnforcementMode, GuardRunStatus, HarvestAuditLevel, InteractionTimeoutPolicy,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus,
+    NodeHealthStatus, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
     PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
     PromoteGovernanceLessonSection, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, ResourceBindingTarget, RunWorkspaceGuardsApiRequest,
@@ -422,6 +422,43 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
         .unwrap();
     assert_eq!(unbound_preview.total_anchor_budget, 1600);
     assert!(unbound_preview.effective_policy.is_none());
+
+    // Fresh workspace with zero bindings emits unescalated INFO on `governance_guards`
+    // while keeping overall audit level Healthy.
+    let ws_unbound: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&base_ws_req("ws-gov-unbound-audit", vec![]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unbound_audit: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws_unbound.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unbound_audit.level, HarvestAuditLevel::Healthy);
+    let unbound_gov_chk = unbound_audit
+        .checks
+        .iter()
+        .find(|c| c.key == "governance_guards")
+        .expect("6th check governance_guards must exist on unbound workspace");
+    assert_eq!(unbound_gov_chk.status, "INFO");
+    assert!(unbound_gov_chk.summary.contains("未挂载共享工程规程"));
 
     let core_profile = initial
         .iter()

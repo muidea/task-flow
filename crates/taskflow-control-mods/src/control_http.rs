@@ -7103,9 +7103,11 @@ async fn get_workspace_harvest_audit(
                     checks.push(HarvestAuditCheckItem {
                         key: "governance_guards".into(),
                         title: "共享规程与托管门禁".into(),
-                        status: "OK".into(),
-                        summary: "未挂载共享工程规程（按默认基线运行）".into(),
-                        details: Vec::new(),
+                        status: "INFO".into(),
+                        summary: "未挂载共享工程规程（按默认基线运行，建议在工作区设置中挂载通用研发底座与技术栈规程）".into(),
+                        details: vec![
+                            "当前工作区未启用 [T0 Policy] 注入、P2=INFO 停止标准及 Agent 托管 Guard Runner；可前往「工作区设置 → 共享工程规程」按需挂载。".into(),
+                        ],
                     });
                 }
             } else if !required_failures.is_empty() {

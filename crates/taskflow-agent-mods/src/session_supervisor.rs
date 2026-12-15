@@ -8217,11 +8217,14 @@ fn compose_budgeted_goal_anchor_with_meta(
     };
 
     let isolated = taskflow_proto::is_ephemeral_subsession_key(inp.session_key);
-    let charter_files = if inp.manifest.tier0_charter_files.is_empty() {
-        "artifacts/product_spec_and_ui_invariants.md".to_string()
-    } else {
-        inp.manifest.tier0_charter_files.join(",")
-    };
+    let charter_files = inp
+        .manifest
+        .tier0_charter_files
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
     let clean_goal = clip_chars_budget(inp.common_goal, 260);
     let charter_notes: Vec<String> = inp
         .manifest
@@ -8231,14 +8234,19 @@ fn compose_budgeted_goal_anchor_with_meta(
         .filter(|s| !s.is_empty())
         .take(5)
         .collect();
-    let t0_base_raw = if isolated {
+    let baseline_rule = if isolated {
+        "respect workspace charter, secret redaction, three-dir isolation & manual draft completion"
+    } else {
+        "no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion"
+    };
+    let t0_base_raw = if charter_files.is_empty() {
         format!(
-            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (respect CSP/redaction, three-dir isolation & manual draft completion).",
+            "[T0 Charter (Weight {})] Goal: {clean_goal} | Rules: {baseline_rule}.",
             tw.t0
         )
     } else {
         format!(
-            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion).",
+            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} ({baseline_rule}).",
             tw.t0
         )
     };
@@ -12283,7 +12291,7 @@ async fn launch_acp_turn(
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
             let acp_guard_runs: Vec<GuardRunEvidence> = if turn_res.is_ok()
-                && !taskflow_proto::is_ephemeral_subsession_key(&session_key)
+                && !taskflow_proto::is_draft_triage_session_key(&session_key)
             {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
@@ -19068,6 +19076,7 @@ while True:
         .unwrap();
 
         let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
             feature_context_map: vec![
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "harvest-audit".into(),
@@ -19190,6 +19199,57 @@ while True:
         assert_ne!(fp1, fp2);
         assert!(super::should_inject_goal_anchor(
             5, false, "ITM-10", false, &fp2, 4096, &manifest, &cursor
+        ));
+    }
+
+    #[test]
+    fn neutral_default_manifest_omits_taskflow_specific_charter_and_ui_invariants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_manifest = taskflow_proto::WorkspaceContextManifest::default();
+        assert!(default_manifest.tier0_charter_files.is_empty());
+        assert_eq!(default_manifest.tier2_index_files, vec!["README.md"]);
+
+        let empty_facts = json!({ "recent_deliveries": [] });
+        let anchor_default = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: "Generic Go microservice",
+            manifest: &default_manifest,
+            task_id: "TSK-1",
+            item_id: "ITM-1",
+            item_name: "Fix API handler",
+            prompt_text: "Check timeout budget",
+            workspace_dir: tmp.path(),
+            shared_facts: &empty_facts,
+            inherited_feature_keys: &[],
+            is_multi_repo: false,
+            effective_governance_policy: None,
+        });
+        assert!(!anchor_default.contains("artifacts/product_spec_and_ui_invariants.md"));
+        assert!(!anchor_default.contains("queue/preview UI invariants"));
+        assert!(!anchor_default.contains("Must obey:"));
+        assert!(anchor_default.contains(
+            "| Rules: no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion."
+        ));
+
+        let mut explicit_manifest = default_manifest;
+        explicit_manifest.tier0_charter_files =
+            vec!["artifacts/product_spec_and_ui_invariants.md".into()];
+        let anchor_explicit = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: "TaskFlow development",
+            manifest: &explicit_manifest,
+            task_id: "TSK-2",
+            item_id: "ITM-2",
+            item_name: "Update invariants",
+            prompt_text: "Check charter",
+            workspace_dir: tmp.path(),
+            shared_facts: &empty_facts,
+            inherited_feature_keys: &[],
+            is_multi_repo: false,
+            effective_governance_policy: None,
+        });
+        assert!(anchor_explicit.contains(
+            "| Must obey: artifacts/product_spec_and_ui_invariants.md (no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion)."
         ));
     }
 
@@ -19691,6 +19751,7 @@ while True:
         .unwrap();
 
         let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
             feature_context_map: vec![
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "git-sync".into(),
@@ -21196,6 +21257,7 @@ while True:
         .unwrap();
 
         let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
             feature_context_map: vec![
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "auth-service".into(),

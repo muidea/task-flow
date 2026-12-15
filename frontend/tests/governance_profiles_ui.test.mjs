@@ -1077,11 +1077,28 @@ test('Scene 2: Create Workspace modal scrollTop reset, governance binding, live 
   await domById.get('open-create-workspace-btn').click();
   await hooks.refreshCwGovernancePreviewNow();
   assert.equal(domById.get('cw-modal-body').scrollTop, 0, '#cw-modal-body.scrollTop must reset to 0 on open');
+
+  // Opt-out default pre-selects enabled gov-core-engineering with expanded 1920 preview.
+  assert.equal(hooks.state.cwGovBindings.length, 1);
+  assert.equal(hooks.state.cwGovBindings[0].profile_id, 'gov-core-engineering');
+  assert.equal(domById.get('cw-gov-extra-charter').disabled, false);
+  assert.ok(domById.get('cw-gov-budget-pill').textContent.includes('1920'));
+  assert.ok(domById.get('cw-gov-preview-box').textContent.includes('[T0 Policy'));
+
+  // Explicit opt-out unchecks gov-core-engineering and restores 1600 baseline UI.
+  const cwList = domById.get('cw-gov-profiles-list');
+  const chkOptOut = cwList.querySelector('[data-cw-gov-check="gov-core-engineering"]');
+  assert.ok(chkOptOut);
+  assert.equal(chkOptOut.checked, true);
+  chkOptOut.checked = false;
+  await cwList.dispatchEvent({ type: 'change', target: chkOptOut });
+  assert.equal(hooks.state.cwGovUserTouched, true);
+  assert.equal(hooks.state.cwGovBindings.length, 0);
   assert.equal(domById.get('cw-gov-budget-pill').textContent, '未挂载 · 1600 字基线');
   assert.equal(domById.get('cw-gov-char-stats').textContent, '0 / 280 字符');
   assert.equal(domById.get('cw-gov-extra-charter').disabled, true, '#cw-gov-extra-charter must be disabled when 0 profiles bound');
 
-  const cwList = domById.get('cw-gov-profiles-list');
+  // Re-check gov-core-engineering, switch to PINNED_REVISION, add extra rule & submit.
   const chk = cwList.querySelector('[data-cw-gov-check="gov-core-engineering"]');
   assert.ok(chk);
   chk.checked = true;
@@ -1096,7 +1113,7 @@ test('Scene 2: Create Workspace modal scrollTop reset, governance binding, live 
   domById.get('cw-gov-extra-charter').value = 'must pass';
   await hooks.refreshCwGovernancePreviewNow();
 
-  assert.ok(calls.previewEffectiveGovernance.length >= 2);
+  assert.ok(calls.previewEffectiveGovernance.length >= 3);
   const lastPreview = calls.previewEffectiveGovernance.at(-1);
   assert.equal(lastPreview.bindings[0].version_mode, 'PINNED_REVISION');
   assert.equal(lastPreview.bindings[0].pinned_revision, 2);
@@ -1127,7 +1144,7 @@ test('Scene 2b: resetCreateWorkspaceGovernanceUI on prefill/close and stale prev
   const { hooks, domById } = createGovernanceHarness({
     previewEffectiveGovernance: () => {
       previewCalls += 1;
-      if (previewCalls === 1) return slowPromise;
+      if (previewCalls === 2) return slowPromise;
       return Promise.resolve({
         total_anchor_budget: 1920,
         t0_char_count: 90,
@@ -1138,13 +1155,22 @@ test('Scene 2b: resetCreateWorkspaceGovernanceUI on prefill/close and stale prev
   });
   await hooks.refreshData();
   await hooks.openCreateWorkspacePrefill({ name: 'Pre', goal: 'Test' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(hooks.state.cwGovBindings.length, 1, 'prefill must also apply default gov-core-engineering opt-out binding');
+
   const cwList = domById.get('cw-gov-profiles-list');
+  const chkOptOut = cwList.querySelector('[data-cw-gov-check="gov-core-engineering"]');
+  chkOptOut.checked = false;
+  await cwList.dispatchEvent({ type: 'change', target: chkOptOut });
+  assert.equal(hooks.state.cwGovBindings.length, 0);
+
   const chk = cwList.querySelector('[data-cw-gov-check="gov-core-engineering"]');
   chk.checked = true;
   const slowTrigger = cwList.dispatchEvent({ type: 'change', target: chk });
 
   hooks.resetCreateWorkspaceGovernanceUI();
   assert.equal(hooks.state.cwGovBindings.length, 0);
+  assert.equal(hooks.state.cwGovUserTouched, false);
   assert.equal(domById.get('cw-gov-extra-charter').disabled, true);
   assert.equal(domById.get('cw-gov-char-stats').textContent, '0 / 280 字符');
 

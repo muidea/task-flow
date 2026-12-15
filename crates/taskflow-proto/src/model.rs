@@ -827,14 +827,11 @@ fn default_metadata_version() -> i64 {
 }
 
 fn default_tier0_charter_files() -> Vec<String> {
-    vec!["artifacts/product_spec_and_ui_invariants.md".to_string()]
+    Vec::new()
 }
 
 fn default_tier2_index_files() -> Vec<String> {
-    vec![
-        "README.md".to_string(),
-        "artifacts/delivery_status_and_release_checklist.md".to_string(),
-    ]
+    vec!["README.md".to_string()]
 }
 
 fn default_reanchor_turn_interval() -> u32 {

@@ -3,6 +3,10 @@ use crate::runtime_resources::SecretRedactor;
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -39,6 +43,90 @@ pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardR
         GOVERNANCE_MIN_TIMEOUT_SECS,
     )
     .await
+}
+
+#[cfg(unix)]
+fn parse_nvm_version_dir(name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = name.trim();
+    let ver = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+#[cfg(unix)]
+fn find_latest_nvm_node_bin(home_dir: &Path) -> Option<PathBuf> {
+    let node_root = home_dir.join(".nvm").join("versions").join("node");
+    let entries = std::fs::read_dir(&node_root).ok()?;
+    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(ver) = parse_nvm_version_dir(&name) else {
+            continue;
+        };
+        let bin_dir = path.join("bin");
+        if !bin_dir.is_dir() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
+            best = Some((ver, bin_dir));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(unix)]
+fn build_augmented_guard_path(
+    current_path: Option<&OsStr>,
+    home_dir: Option<&Path>,
+) -> Option<OsString> {
+    let home = home_dir.filter(|p| !p.as_os_str().is_empty())?;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some(cur) = current_path {
+        for p in std::env::split_paths(cur) {
+            if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+                dirs.push(p);
+            }
+        }
+    }
+
+    let mut candidates = vec![
+        home.join(".cargo").join("bin"),
+        home.join(".local").join("bin"),
+        home.join("go").join("bin"),
+        home.join(".volta").join("bin"),
+        home.join(".fnm").join("current").join("bin"),
+    ];
+    if let Some(nvm_bin) = find_latest_nvm_node_bin(home) {
+        candidates.push(nvm_bin);
+    }
+
+    let mut added = 0usize;
+    for cand in candidates {
+        if cand.is_dir() && seen.insert(cand.clone()) {
+            dirs.push(cand);
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 fn compile_rule_globset(rule: &EffectiveGuardRule) -> Result<Option<GlobSet>, String> {
@@ -574,6 +662,15 @@ pub(crate) async fn run_governance_guards_with_limits(
 
             let run_started = Instant::now();
             let mut cmd = build_tokio_shell_command(&rule.command, &safe_cwd, &env);
+            #[cfg(unix)]
+            if !env.contains_key("PATH")
+                && let Some(aug_path) = build_augmented_guard_path(
+                    std::env::var_os("PATH").as_deref(),
+                    std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                )
+            {
+                cmd.env("PATH", aug_path);
+            }
             for sensitive_key in [
                 "TASKFLOW_CLUSTER_TOKEN",
                 "TASKFLOW_MASTER_KEY",
@@ -1151,5 +1248,64 @@ mod tests {
         assert_eq!(res_cancel.len(), 1);
         assert_eq!(res_cancel[0].status, GuardRunStatus::Error);
         assert!(res_cancel[0].output_tail_redacted.contains("CANCELLED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_guard_path_fallback_preserves_precedence_and_discovers_user_toolchains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let sys_bin = tmp.path().join("sys-bin");
+        let cargo_bin = home.join(".cargo/bin");
+        let local_bin = home.join(".local/bin");
+        let go_bin = home.join("go/bin");
+        let nvm_v9 = home.join(".nvm/versions/node/v9.11.2/bin");
+        let nvm_v20 = home.join(".nvm/versions/node/v20.11.0/bin");
+        let nvm_v24 = home.join(".nvm/versions/node/v24.22.3/bin");
+        let nvm_invalid = home.join(".nvm/versions/node/system/bin");
+        let nvm_no_bin = home.join(".nvm/versions/node/v99.0.0");
+
+        for d in [
+            &sys_bin,
+            &cargo_bin,
+            &local_bin,
+            &go_bin,
+            &nvm_v9,
+            &nvm_v20,
+            &nvm_v24,
+            &nvm_invalid,
+            &nvm_no_bin,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Duplicate cargo_bin already present in current PATH should stay in original slot, not duplicated.
+        let initial = std::env::join_paths([&sys_bin, &cargo_bin]).unwrap();
+        let augmented = super::build_augmented_guard_path(Some(&initial), Some(&home))
+            .expect("missing user toolchains should be discovered and appended");
+        let parts: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+
+        assert_eq!(parts[0], sys_bin, "existing PATH entries must remain first");
+        assert_eq!(
+            parts[1], cargo_bin,
+            "already-present dir must not move or duplicate"
+        );
+        assert_eq!(
+            parts.iter().filter(|p| *p == &cargo_bin).count(),
+            1,
+            "duplicate PATH dir must not be appended twice"
+        );
+        assert!(parts.contains(&local_bin));
+        assert!(parts.contains(&go_bin));
+        assert!(parts.contains(&nvm_v24), "highest semver nvm bin must win");
+        assert!(!parts.contains(&nvm_v9));
+        assert!(!parts.contains(&nvm_v20));
+        assert!(!parts.contains(&nvm_invalid));
+        assert!(!parts.contains(&home.join(".volta/bin")));
+        assert!(!parts.contains(&home.join(".fnm/current/bin")));
+
+        // Calling again with already-augmented PATH returns None (nothing new added).
+        assert!(super::build_augmented_guard_path(Some(&augmented), Some(&home)).is_none());
+        // Missing HOME returns None cleanly.
+        assert!(super::build_augmented_guard_path(Some(&initial), None).is_none());
     }
 }

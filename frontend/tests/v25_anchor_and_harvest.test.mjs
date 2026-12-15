@@ -2442,6 +2442,25 @@ test('context force-refresh wizard closes P1-11..P1-16, P2-1, P2-7..P2-10 harden
   assert.ok(Array.from(sim).length <= 1600);
   assert.ok(sim.includes('[Harvest Contract]'));
 
+  // Neutral project-agnostic T0 default omits TaskFlow-specific invariants when tier0Files is empty and createStarterCharter is false
+  const neutralSim = app.simulateContextAnchorPreview(
+    {
+      commonGoal: 'Generic Go Service',
+      tier0Files: [],
+      tier2Files: ['README.md'],
+      createStarterCharter: false,
+      charterNotes: [],
+      pinnedT2Notes: [],
+      features: [],
+      tierWeights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+    },
+    { recent_deliveries: [] },
+    wsObj
+  );
+  assert.equal(neutralSim.includes('artifacts/product_spec_and_ui_invariants.md'), false);
+  assert.equal(neutralSim.includes('queue/preview UI invariants'), false);
+  assert.ok(neutralSim.includes('| Rules: no silent violation of workspace architecture, secret redaction, three-dir isolation, or manual draft completion.'));
+
   // P1-12 & P2-9: submitting blocks Escape close; forced mid-flight close still syncs state & re-renders open Context Drawer without double-fetching
   app.state.ctxRefreshWizard.draft.commonGoal = 'HOLD_SLOW';
   app.state.openCtxWsId = 'WS-HARDEN-FE';
