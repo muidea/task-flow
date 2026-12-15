@@ -23,6 +23,7 @@ function loadAppSource() {
   submitAcpWorkspaceTurn,
   drainQueuedAcpPromptIfReady,
   ingestSessionUpdate,
+  renderAcpTurnCard,
   syncConsoleQueuedTurnsFromServer,
   refreshConsoleQueuedTurnsAsync,
   normalizeQueuedPromptItem,
@@ -345,12 +346,17 @@ function createQueuedTurnsHarness(opts = {}) {
       const [item] = wsRec.queued_turns.splice(idx, 1);
       item.urgent = true;
       wsRec.queued_turns.unshift(item);
+      const mode = payload?.delivery_mode || (payload?.interrupt_active ? 'INTERRUPT_ACTIVE' : 'PIN_ONLY');
       return {
         workspace_id: wsId,
         queue_id: queueId,
-        action: payload?.interrupt_active ? 'PROMOTED_AND_INTERRUPTED' : 'PROMOTED',
+        action: mode === 'INTERRUPT_ACTIVE' ? 'PROMOTED_AND_INTERRUPTED' : 'PROMOTED',
         queued_turns: [...wsRec.queued_turns],
       };
+    },
+    postWorkspaceInput: async (wsId, payload) => {
+      apiCalls.push({ op: 'input', wsId, payload });
+      return { accepted: true, deduplicated: false, epoch: 1, created_item_ids: [] };
     },
     issueStreamTicket: async () => ({ ticket: 'tkt' }),
     buildStreamUrl: () => '/stream',
@@ -782,4 +788,181 @@ test('P1-12, P1-13, P1-15, P1-16 & P2-8: stale queueId never falls back to idx, 
   await h.qt.postWireQueueEntryOnChain('WS-A', wire);
   assert.equal(h.qt.state.liveConsole.epoch, 3);
   assert.equal(h.qt.state.liveConsole.activeItemId, 'ITM-DIRECT-WIRE');
+});
+
+test('Mid-turn append keeps button labels, sends APPEND_ACTIVE without INTERRUPT, handles fallback, and renders/dedups appended USER_PROMPT', async () => {
+  let promoteBehavior = 'append';
+  let h;
+  h = createQueuedTurnsHarness({
+    initialQueueA: [
+      {
+        queue_id: 'QTN-APP-1',
+        workspace_id: 'WS-A',
+        session_key: 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: '轮中追加第一条',
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      },
+      {
+        queue_id: 'QTN-APP-2',
+        workspace_id: 'WS-A',
+        session_key: 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: '降级置顶第二条',
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      },
+    ],
+    onPromote: async (wsId, queueId, payload) => {
+      const wsRec = h.store[wsId];
+      const idx = wsRec.queued_turns.findIndex(q => q.queue_id === queueId);
+      assert.ok(idx >= 0);
+      assert.equal(payload?.delivery_mode, 'APPEND_ACTIVE');
+      assert.equal(payload?.interrupt_active, undefined);
+      if (promoteBehavior === 'append') {
+        wsRec.queued_turns.splice(idx, 1);
+        return {
+          workspace_id: wsId,
+          queue_id: queueId,
+          action: 'PROMOTED_AND_APPENDED',
+          queued_turns: [...wsRec.queued_turns],
+        };
+      }
+      const [item] = wsRec.queued_turns.splice(idx, 1);
+      item.urgent = true;
+      wsRec.queued_turns.unshift(item);
+      return {
+        workspace_id: wsId,
+        queue_id: queueId,
+        action: 'PROMOTED_FALLBACK_QUEUED',
+        fallback_reason: '当前会话正在等待审批或交互输入，已置顶待确认后优先执行',
+        queued_turns: [...wsRec.queued_turns],
+      };
+    },
+  });
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  // 1. Verify exact preserved button labels
+  const barHtml = h.domById.get('wc-prompt-queue-bar').innerHTML;
+  assert.ok(barHtml.includes('立即提交'), 'queue row must keep 立即提交 label');
+  assert.ok(barHtml.includes('⚡ 立即提交所选 (#1)'), 'header button must keep ⚡ 立即提交所选 label');
+  assert.ok(!barHtml.includes('中断并插队'), 'must NOT introduce interrupt button copy');
+
+  // 2. Clicking wc-send-queued-now -> PROMOTED_AND_APPENDED (zero INTERRUPT)
+  await h.clickAction('wc-send-queued-now', { idx: '0', queueId: 'QTN-APP-1' });
+  const promoteCalls = h.apiCalls.filter(c => c.op === 'promote');
+  assert.equal(promoteCalls.length, 1);
+  assert.equal(promoteCalls[0].payload.delivery_mode, 'APPEND_ACTIVE');
+  assert.equal(h.store['WS-A'].queued_turns.length, 1);
+  assert.ok(h.toasts.some(t => !t.isError && t.msg === '已追加到当前执行轮'));
+
+  // 3. Clicking wc-send-selected-queue-now when agent falls back -> PROMOTED_FALLBACK_QUEUED preserves item & shows reason
+  promoteBehavior = 'fallback';
+  await h.clickAction('wc-send-selected-queue-now', {});
+  assert.equal(h.apiCalls.filter(c => c.op === 'promote').length, 2);
+  assert.equal(h.store['WS-A'].queued_turns.length, 1);
+  assert.ok(h.toasts.some(t => !t.isError && t.msg.includes('等待审批或交互输入')));
+
+  // 4. Local-only fallback (!queueId) while busy moves to front WITHOUT interrupting
+  h.qt.state.liveConsole.queuedPrompts = [
+    { text: '本地第一条', sessionKey: 'main' },
+    { text: '本地第二条', sessionKey: 'main' },
+  ];
+  await h.clickAction('wc-send-queued-now', { idx: '1' });
+  assert.equal(h.qt.state.liveConsole.queuedPrompts[0].text, '本地第二条');
+  assert.ok(h.toasts.some(t => !t.isError && t.msg === '已置顶到队首，当前轮结束后将优先执行'));
+  assert.equal(h.qt.state.liveConsole._urgentInterrupting, false);
+
+  // 5. ingestSessionUpdate + renderAcpTurnCard for USER_PROMPT (appended: true) live SSE + fromHistory dedup
+  const lc = h.qt.state.liveConsole;
+  lc.activeItemId = 'ITM-A1';
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 10,
+      turn_index: 3,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T09:00:00Z',
+      payload: { prompt: '初始主指令' },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 11,
+      turn_index: 3,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T09:00:02Z',
+      payload: {
+        prompt: '补充追加细节',
+        appended: true,
+        attachments: [
+          {
+            rel_path: 'chat-attachments/t1/spec.png',
+            filename: 'spec.png',
+            mime_type: 'image/png',
+            size_bytes: 2048,
+          },
+        ],
+      },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  // Duplicate replay from history must NOT duplicate appended bubble or split turn slot
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 11,
+      turn_index: 3,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'USER_PROMPT',
+      timestamp: '2026-12-15T09:00:02Z',
+      payload: {
+        prompt: '补充追加细节',
+        appended: true,
+        attachments: [
+          {
+            rel_path: 'chat-attachments/t1/spec.png',
+            filename: 'spec.png',
+            mime_type: 'image/png',
+            size_bytes: 2048,
+          },
+        ],
+      },
+    },
+    { fromHistory: true, expectedWsId: 'WS-A', expectedLc: lc }
+  );
+  h.qt.ingestSessionUpdate(
+    {
+      seq: 12,
+      turn_index: 3,
+      session_key: 'main',
+      item_id: 'ITM-A1',
+      kind: 'AGENT_MESSAGE_CHUNK',
+      timestamp: '2026-12-15T09:00:03Z',
+      payload: { content: { text: '已结合追加需求完成处理。' } },
+    },
+    { expectedWsId: 'WS-A', expectedLc: lc }
+  );
+
+  const bucket = lc.turnsBySession.main;
+  assert.deepEqual([...bucket.turnOrder], [3], 'appended prompt must stay in same turn_index slot');
+  assert.equal(bucket.turns[3].userText, '初始主指令');
+  assert.equal(bucket.turns[3].appendedPrompts.length, 1);
+
+  const cardHtml = h.qt.renderAcpTurnCard(bucket.turns[3]);
+  assert.ok(cardHtml.includes('初始主指令'));
+  assert.ok(cardHtml.includes('补充追加细节'));
+  assert.ok(cardHtml.includes('>追加<'));
+  assert.ok(cardHtml.includes('data-action="wc-open-turn-att"'));
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(cardHtml), 'rendered turn card must remain strictly CSP-safe');
+  assert.equal(h.apiCalls.filter(c => c.op === 'input').length, 0, 'append flow must never call INTERRUPT input');
 });

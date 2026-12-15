@@ -8689,20 +8689,50 @@ impl TaskFlowRepo {
         updated.into_model()
     }
 
+    async fn has_dispatching_queued_turn_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let already_dispatching: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status = 'DISPATCHING' LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(already_dispatching.is_some())
+    }
+
+    async fn claim_queued_turn_row_tx(
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        row: WorkspaceQueuedTurnRow,
+    ) -> TaskFlowResult<Option<WorkspaceQueuedTurn>> {
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspace_queued_turns SET status = 'DISPATCHING', updated_at = ? WHERE queue_id = ? AND status = 'QUEUED'",
+        )
+        .bind(&now)
+        .bind(&row.queue_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let mut model = row.into_model()?;
+        model.status = WorkspaceQueuedTurnStatus::Dispatching;
+        model.updated_at = now;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(model))
+    }
+
     pub async fn claim_next_workspace_queued_turn(
         &self,
         workspace_id: &str,
         urgent_only: bool,
     ) -> TaskFlowResult<Option<WorkspaceQueuedTurn>> {
         let mut tx = self.begin_write().await?;
-        let already_dispatching: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status = 'DISPATCHING' LIMIT 1",
-        )
-        .bind(workspace_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if already_dispatching.is_some() {
+        if Self::has_dispatching_queued_turn_tx(&mut tx, workspace_id).await? {
             return Ok(None);
         }
         let sql = if urgent_only {
@@ -8734,23 +8764,39 @@ impl TaskFlowRepo {
         let Some(row) = row else {
             return Ok(None);
         };
-        let now = now_utc_str();
-        let res = sqlx::query(
-            "UPDATE workspace_queued_turns SET status = 'DISPATCHING', updated_at = ? WHERE queue_id = ? AND status = 'QUEUED'",
-        )
-        .bind(&now)
-        .bind(&row.queue_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if res.rows_affected() == 0 {
+        Self::claim_queued_turn_row_tx(tx, row).await
+    }
+
+    /// Atomically claims a specific `QUEUED` turn for dispatch as `DISPATCHING`, returning `None`
+    /// if another turn in the workspace is already `DISPATCHING` or the entry is not `QUEUED`.
+    pub async fn claim_workspace_queued_turn_by_id(
+        &self,
+        workspace_id: &str,
+        queue_id: &str,
+    ) -> TaskFlowResult<Option<WorkspaceQueuedTurn>> {
+        let mut tx = self.begin_write().await?;
+        if Self::has_dispatching_queued_turn_tx(&mut tx, workspace_id).await? {
             return Ok(None);
         }
-        let mut model = row.into_model()?;
-        model.status = WorkspaceQueuedTurnStatus::Dispatching;
-        model.updated_at = now;
-        tx.commit().await.map_err(db_err)?;
-        Ok(Some(model))
+        let row: Option<WorkspaceQueuedTurnRow> = sqlx::query_as(
+            r#"
+            SELECT queue_id, workspace_id, session_key, agent_profile, permission_mode,
+                   prompt, model, thought_level, target_node_id, attachments_json,
+                   idempotency_key, urgent, sort_order, status, last_error, created_at, updated_at
+            FROM workspace_queued_turns
+            WHERE workspace_id = ? AND queue_id = ? AND status = 'QUEUED'
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(queue_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Self::claim_queued_turn_row_tx(tx, row).await
     }
 
     pub async fn complete_workspace_queued_turn(&self, queue_id: &str) -> TaskFlowResult<bool> {

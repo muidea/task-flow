@@ -7748,7 +7748,9 @@ async function promoteOrUrgentQueueEntry(btn) {
   if (norm.queueId && typeof api.promoteWorkspaceQueuedTurn === 'function') {
     if (!ensureLiveConsoleInteractive()) return;
     try {
-      const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, { interrupt_active: true });
+      const res = await api.promoteWorkspaceQueuedTurn(wsId, norm.queueId, {
+        delivery_mode: 'APPEND_ACTIVE',
+      });
       if (Array.isArray(res?.queued_turns)) {
         syncConsoleQueuedTurnsFromServer(wsId, res.queued_turns);
       } else {
@@ -7758,7 +7760,15 @@ async function promoteOrUrgentQueueEntry(btn) {
         lc.selectedQueueIdx = 0;
         renderConsoleOutput();
       }
-      toast(res?.action === 'PROMOTED_AND_DISPATCHED' ? '已置顶并开始执行' : '已发送中断并置顶到队首');
+      if (res?.action === 'PROMOTED_AND_APPENDED') {
+        toast('已追加到当前执行轮');
+      } else if (res?.action === 'PROMOTED_AND_DISPATCHED') {
+        toast('已置顶并开始执行');
+      } else if (res?.action === 'PROMOTED_FALLBACK_QUEUED') {
+        toast(res?.fallback_reason || '当前无法轮中追加，已置顶待本轮结束后优先执行');
+      } else {
+        toast('已置顶到队首，当前轮结束后将优先执行');
+      }
     } catch (err) {
       if (state.liveConsole === lc && lc.wsId === wsId) {
         void refreshConsoleQueuedTurnsAsync(wsId);
@@ -7767,7 +7777,31 @@ async function promoteOrUrgentQueueEntry(btn) {
     }
     return;
   }
-  await sendUrgentAcpWorkspaceTurn(item, { fromQueueIdx: origIdx });
+  const st = deriveAcpExecutionStatus();
+  if (st.code === 'migrating') {
+    toast('工作区正在迁移中，请稍候', true);
+    return;
+  }
+  if (st.code === 'busy_other_item') {
+    toast('当前工作区正在运行非 ACP 任务项，请在下方状态栏点击「结束终端」或「停止任务」后再发起 ACP 对话', true);
+    return;
+  }
+  if (!ensureLiveConsoleInteractive()) return;
+  if (!st.isBusy) {
+    if (Array.isArray(lc.queuedPrompts) && origIdx >= 0 && origIdx < lc.queuedPrompts.length) {
+      lc.queuedPrompts.splice(origIdx, 1);
+      lc.selectedQueueIdx = Math.max(0, Math.min(lc.selectedQueueIdx || 0, lc.queuedPrompts.length - 1));
+    }
+    await submitAcpWorkspaceTurn(norm.text, { attachments: norm.attachments, urgent: true });
+    return;
+  }
+  if (Array.isArray(lc.queuedPrompts) && origIdx >= 0 && origIdx < lc.queuedPrompts.length) {
+    const [moved] = lc.queuedPrompts.splice(origIdx, 1);
+    lc.queuedPrompts.unshift(moved);
+    lc.selectedQueueIdx = 0;
+    renderConsoleOutput();
+  }
+  toast('已置顶到队首，当前轮结束后将优先执行');
 }
 
 function resolveQueueTargetFromBtn(btn, lc) {
@@ -9423,11 +9457,18 @@ function ingestSessionUpdate(rec, opts = {}) {
   const turnIdx = Number(rec.turn_index || 1);
   bucket._activeTurnSlotByIndex = bucket._activeTurnSlotByIndex || {};
   let slotKey = bucket._activeTurnSlotByIndex[turnIdx] ?? turnIdx;
+  const isAppendedPrompt = kind === 'USER_PROMPT' && Boolean(payload?.appended);
   let parsedUserPrompt = null;
   const incomingSeq = Number(rec.seq || 0);
   const incomingTs = String(rec.timestamp || '');
   let splitSlotAllocated = false;
-  if (kind === 'USER_PROMPT') {
+  if (isAppendedPrompt) {
+    parsedUserPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
+    const curKey =
+      bucket._activeTurnSlotByIndex[turnIdx] ?? (bucket.turns[turnIdx] ? turnIdx : null);
+    slotKey = curKey ?? turnIdx;
+    bucket._activeTurnSlotByIndex[turnIdx] = slotKey;
+  } else if (kind === 'USER_PROMPT') {
     parsedUserPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
     const incomingUserText = parsedUserPrompt.userText || '';
     const existingKeysForIdx = bucket.turnOrder.filter(
@@ -9471,6 +9512,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       slotKey,
       turnIndex: turnIdx,
       userText: '',
+      appendedPrompts: [],
       thoughtText: '',
       assistantText: '',
       planEntries: [],
@@ -9510,7 +9552,43 @@ function ingestSessionUpdate(rec, opts = {}) {
     }
   }
 
-  if (kind === 'USER_PROMPT') {
+  if (kind === 'USER_PROMPT' && isAppendedPrompt) {
+    const parsedAppended =
+      parsedUserPrompt || splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
+    const appText = parsedAppended.userText || '';
+    const appAtts = Array.isArray(payload?.attachments) ? payload.attachments : [];
+    turn.appendedPrompts = Array.isArray(turn.appendedPrompts) ? turn.appendedPrompts : [];
+    const dupAppended = turn.appendedPrompts.some(a => {
+      if (incomingSeq > 0 && a.seq > 0) return a.seq === incomingSeq;
+      return a.timestamp === incomingTs && a.text === appText;
+    });
+    if (!dupAppended && (appText || appAtts.length > 0)) {
+      turn.appendedPrompts.push({
+        text: appText,
+        attachments: appAtts,
+        timestamp: incomingTs,
+        seq: incomingSeq,
+      });
+    }
+    if (!fromHistory && !turn.hasCompletionEvent) {
+      turn.completed = false;
+    }
+    if (!fromHistory && rec.item_id) {
+      if (skey === lc.sessionKey || !lc.activeItemId) {
+        lc.activeItemId = rec.item_id;
+      }
+      if (lc.wsId && skey === 'main') {
+        scheduleConsoleDetailRefresh(lc.wsId, 300);
+      }
+    }
+    if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
+      lc.turnStreaming = true;
+    }
+    if (!fromHistory && skey !== 'main') {
+      renderConsoleSubSessionsBar();
+      if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
+    }
+  } else if (kind === 'USER_PROMPT') {
     const existingRecall = getTurnRecallInfo(lc, skey, turnIdx);
     const hasPendingNewerOptimistic = bucket.turnOrder.some(
       n => n > turnIdx && bucket.turns[n] && !bucket.turns[n].itemId && !bucket.turns[n].hasCompletionEvent
@@ -11983,6 +12061,9 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
   const attSig = (turn.attachments || [])
     .map(a => `${a.rel_path || ''}:${a.filename || ''}:${a.size_bytes || 0}`)
     .join(',');
+  const appendedSig = (turn.appendedPrompts || [])
+    .map(a => `${a.seq || 0}:${(a.text || '').length}:${(a.attachments || []).length}`)
+    .join(',');
   const planSig = (turn.planEntries || [])
     .map(p => `${p.status || ''}:${p.content || p.title || ''}`)
     .join(',');
@@ -12027,6 +12108,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     (turn.userText || '').length,
     (turn.systemContext || '').length,
     attSig,
+    appendedSig,
     (turn.thoughtText || '').length,
     planSig,
     execSig,
@@ -12063,18 +12145,41 @@ function renderAcpTurnCard(turn) {
       </details>
     `;
   })() : '';
-  const turnAtts = Array.isArray(turn.attachments) ? turn.attachments : [];
-  const userAttsHtml = turnAtts.length
-    ? `<div class="flex flex-wrap justify-end gap-1.5 mt-1">${turnAtts
-        .map(
-          a => `<button type="button" data-action="wc-open-turn-att" data-path="${esc(a.rel_path || '')}" class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] max-w-[240px]" title="${esc(a.rel_path || a.filename || '')}">
+  const renderTurnAttButtonsHtml = atts =>
+    Array.isArray(atts) && atts.length
+      ? `<div class="flex flex-wrap justify-end gap-1.5 mt-1">${atts
+          .map(
+            a => `<button type="button" data-action="wc-open-turn-att" data-path="${esc(a.rel_path || '')}" class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] max-w-[240px]" title="${esc(a.rel_path || a.filename || '')}">
             <span>${String(a.mime_type || '').startsWith('image/') ? '🖼' : '📄'}</span>
             <span class="truncate badge-mono">${esc(a.filename || '附件')}</span>
             <span class="text-[10px] text-indigo-500 shrink-0">${Math.max(1, Math.round((a.size_bytes || 0) / 1024))}KB</span>
           </button>`
-        )
-        .join('')}</div>`
-    : '';
+          )
+          .join('')}</div>`
+      : '';
+  const turnAtts = Array.isArray(turn.attachments) ? turn.attachments : [];
+  const userAttsHtml = renderTurnAttButtonsHtml(turnAtts);
+  const appendedList = Array.isArray(turn.appendedPrompts) ? turn.appendedPrompts : [];
+  const appendedHtml = appendedList
+    .map(appItem => {
+      const appText = String(appItem?.text || '');
+      const appAtts = Array.isArray(appItem?.attachments) ? appItem.attachments : [];
+      if (!appText && !appAtts.length) return '';
+      const appAttsHtml = renderTurnAttButtonsHtml(appAtts);
+      return `
+    <div class="flex justify-end">
+      <div class="max-w-[82%] space-y-1">
+        <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+          <span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">追加</span>
+          <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${appItem.timestamp ? `· ${formatTimeHtml(appItem.timestamp)}` : ''}</span>
+        </div>
+        ${appText ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-500 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(appText)}</div>` : ''}
+        ${appAttsHtml}
+      </div>
+    </div>
+  `;
+    })
+    .join('');
   const bucketForTurn = ensureSessionBucket(lc.sessionKey);
   const rawRecallInfo = getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex);
   const recallInfo = isTurnRecallCommitted(rawRecallInfo) ? rawRecallInfo : null;
@@ -12326,7 +12431,7 @@ function renderAcpTurnCard(turn) {
     </div>
   ` : '';
 
-  return userHtml + assistantHtml;
+  return userHtml + appendedHtml + assistantHtml;
 }
 
 const CONSOLE_INPUT_HISTORY_STORAGE_KEY = 'taskflow_console_input_history_v1';

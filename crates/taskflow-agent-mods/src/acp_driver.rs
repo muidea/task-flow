@@ -20,6 +20,14 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AcpMidTurnAppendMode {
+    #[default]
+    Unsupported,
+    SteeringExtension,
+    ConcurrentPrompt,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AcpServerInitInfo {
     pub protocol_version: u64,
@@ -30,6 +38,7 @@ pub struct AcpServerInitInfo {
     pub embedded_context: bool,
     pub prompt_image: bool,
     pub prompt_audio: bool,
+    pub mid_turn_append: AcpMidTurnAppendMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -813,6 +822,20 @@ impl AcpProcessClient {
         .await
     }
 
+    pub async fn session_steer_blocks(
+        &self,
+        acp_session_id: &str,
+        blocks: Vec<Value>,
+        timeout: Duration,
+    ) -> TaskFlowResult<Value> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "prompt": blocks,
+        });
+        touch_activity(self.started_at, &self.last_activity_ms);
+        self.call("_session/steering", params, timeout).await
+    }
+
     pub async fn session_prompt_blocks(
         &self,
         acp_session_id: &str,
@@ -1346,6 +1369,36 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         .and_then(|pc| pc.get("audio"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let steering_supported = caps
+        .and_then(|c| c.get("_meta"))
+        .and_then(|m| m.get("steering"))
+        .and_then(|s| s.get("supported"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || caps
+            .and_then(|c| c.get("steering"))
+            .and_then(|s| s.get("supported"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+    let concurrent_prompt_supported = caps
+        .and_then(|c| c.get("_meta"))
+        .and_then(|m| m.get("antigravity"))
+        .is_some()
+        || caps
+            .and_then(|c| c.get("_meta"))
+            .and_then(|m| m.get("concurrentPrompt"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        || server_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("antigravity"));
+    let mid_turn_append = if steering_supported {
+        AcpMidTurnAppendMode::SteeringExtension
+    } else if concurrent_prompt_supported {
+        AcpMidTurnAppendMode::ConcurrentPrompt
+    } else {
+        AcpMidTurnAppendMode::Unsupported
+    };
 
     AcpServerInitInfo {
         protocol_version,
@@ -1356,6 +1409,7 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         embedded_context,
         prompt_image,
         prompt_audio,
+        mid_turn_append,
     }
 }
 
@@ -3067,5 +3121,65 @@ for line in sys.stdin:
         assert_eq!(captured["XDG_CACHE_HOME"], expected_ws);
         assert_eq!(captured["XDG_DATA_HOME"], expected_ws);
         assert_eq!(captured["CUSTOM_TOOL_VAR"], "kept");
+    }
+
+    #[test]
+    fn parse_init_info_negotiates_mid_turn_append_modes() {
+        use super::{AcpMidTurnAppendMode, parse_init_info};
+
+        let steering_meta = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Claude Code ACP", "version": "1.0" },
+            "agentCapabilities": {
+                "_meta": { "steering": { "supported": true } }
+            }
+        });
+        assert_eq!(
+            parse_init_info(&steering_meta).mid_turn_append,
+            AcpMidTurnAppendMode::SteeringExtension
+        );
+
+        let steering_direct = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "steering": { "supported": true }
+            }
+        });
+        assert_eq!(
+            parse_init_info(&steering_direct).mid_turn_append,
+            AcpMidTurnAppendMode::SteeringExtension
+        );
+
+        let antigravity_meta = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+            "agentCapabilities": {
+                "_meta": { "antigravity": { "tier": true } }
+            }
+        });
+        assert_eq!(
+            parse_init_info(&antigravity_meta).mid_turn_append,
+            AcpMidTurnAppendMode::ConcurrentPrompt
+        );
+
+        let antigravity_name_only = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+            "agentCapabilities": {}
+        });
+        assert_eq!(
+            parse_init_info(&antigravity_name_only).mid_turn_append,
+            AcpMidTurnAppendMode::ConcurrentPrompt
+        );
+
+        let generic = json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Generic ACP", "version": "0.1" },
+            "agentCapabilities": { "loadSession": true }
+        });
+        assert_eq!(
+            parse_init_info(&generic).mid_turn_append,
+            AcpMidTurnAppendMode::Unsupported
+        );
     }
 }

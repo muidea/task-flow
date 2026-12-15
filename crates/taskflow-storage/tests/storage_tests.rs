@@ -17261,6 +17261,49 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
         .unwrap();
     assert_eq!(del_failed.status, WorkspaceQueuedTurnStatus::Failed);
 
+    // Mid-turn append exact claim by queue_id + single DISPATCHING guard + clean release
+    let (ca, _) = repo
+        .enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            make_input("claim-first", Some("k-claim-1"), false),
+        )
+        .await
+        .unwrap();
+    let (cb, _) = repo
+        .enqueue_workspace_queued_turn(
+            &ws.workspace_id,
+            make_input("claim-second", Some("k-claim-2"), true),
+        )
+        .await
+        .unwrap();
+    let claimed_exact = repo
+        .claim_workspace_queued_turn_by_id(&ws.workspace_id, &ca.queue_id)
+        .await
+        .unwrap()
+        .expect("should claim specific QUEUED row by queue_id");
+    assert_eq!(claimed_exact.queue_id, ca.queue_id);
+    assert_eq!(claimed_exact.status, WorkspaceQueuedTurnStatus::Dispatching);
+    assert!(
+        repo.claim_workspace_queued_turn_by_id(&ws.workspace_id, &cb.queue_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "must refuse claiming second row while DISPATCHING exists"
+    );
+    repo.release_workspace_queued_turn(&ca.queue_id, None)
+        .await
+        .unwrap();
+    let list_after_rel = repo
+        .list_workspace_queued_turns(&ws.workspace_id)
+        .await
+        .unwrap();
+    let ca_after = list_after_rel
+        .iter()
+        .find(|q| q.queue_id == ca.queue_id)
+        .unwrap();
+    assert_eq!(ca_after.status, WorkspaceQueuedTurnStatus::Queued);
+    assert!(ca_after.last_error.is_none());
+
     drop(pool);
     drop(repo);
     let _ = std::fs::remove_dir_all(&tmp_dir);

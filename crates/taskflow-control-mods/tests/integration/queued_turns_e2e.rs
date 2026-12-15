@@ -28,10 +28,11 @@ use taskflow_proto::{
     CreateWorkTaskRequest, CreateWorkspaceRequest, DeleteWorkspaceQueuedTurnResponse,
     ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRepoSource, HostedWorkspaceSnapshot,
     ListWorkspaceQueuedTurnsResponse, NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest,
-    PromoteWorkspaceQueuedTurnResponse, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
-    TaskItem, TaskItemStatus, TaskPriority, WorkTask, WorkerNodeView, WorkspaceAction,
-    WorkspaceActionRequest, WorkspaceDetailResponse, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus,
+    PromoteWorkspaceQueuedTurnResponse, ReportWorkspaceStatusRequest, SubmitWorkspaceTurnRequest,
+    SubmitWorkspaceTurnResponse, TaskItem, TaskItemStatus, TaskPriority, WorkTask, WorkerNodeView,
+    WorkspaceAction, WorkspaceActionRequest, WorkspaceDetailResponse, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceQueuedTurnStatus,
+    WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -185,6 +186,17 @@ impl MockAgentRecorder {
             .lock()
             .unwrap()
             .iter()
+            .filter(|(k, _)| k != "append_turn")
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    fn append_prompts(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == "append_turn")
             .map(|(_, p)| p.clone())
             .collect()
     }
@@ -348,6 +360,36 @@ async fn spawn_mock_acp_agent_tunnel(
                         serde_json::to_value(WorkspaceInputAck {
                             accepted: true,
                             deduplicated,
+                            epoch: cmd.expected_epoch,
+                            created_item_ids: Vec::new(),
+                        })
+                        .unwrap(),
+                    ),
+                )
+            }
+            WorkspaceInputPayload::AppendTurn {
+                session_key,
+                prompt,
+                ..
+            } => {
+                if prompt.contains("[SIM_NO_APPEND]") {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(
+                            json!({ "error": { "code": "CONFLICT", "message": "ACP agent does not support mid-turn append" } }),
+                        ),
+                    );
+                }
+                rec.events
+                    .lock()
+                    .unwrap()
+                    .push(("append_turn".to_string(), format!("{session_key}:{prompt}")));
+                (
+                    StatusCode::OK,
+                    Json(
+                        serde_json::to_value(WorkspaceInputAck {
+                            accepted: true,
+                            deduplicated: false,
                             epoch: cmd.expected_epoch,
                             created_item_ids: Vec::new(),
                         })
@@ -1559,5 +1601,282 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
 
     guard1.shutdown().await;
     guard2.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn queued_turns_e2e_append_active_delivery_and_graceful_fallback_without_interrupt() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec1, guard1) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-app1").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Append Active E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "mid-turn append e2e".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Start base running turn on main session
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "base-running-turn".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_prompt_count(&rec1, 1).await;
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+
+    // Enqueue: (1) appendable main turn, (2) agent-rejected main turn, (3) cross-session sub-1 turn
+    for (sess, p) in [
+        ("main", "append-me-live"),
+        ("main", "[SIM_NO_APPEND] reject-me-gracefully"),
+        ("sub-1", "other-session-queued"),
+    ] {
+        client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: p.into(),
+                session_key: Some(sess.into()),
+                queue_if_busy: true,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    let q_list: ListWorkspaceQueuedTurnsResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let find_qid = |needle: &str| {
+        q_list
+            .queued_turns
+            .iter()
+            .find(|q| q.prompt.contains(needle))
+            .unwrap()
+            .queue_id
+            .clone()
+    };
+    let q_append = find_qid("append-me-live");
+    let q_reject = find_qid("[SIM_NO_APPEND]");
+    let q_sub = find_qid("other-session-queued");
+
+    // 1. APPEND_ACTIVE on matching main session -> PROMOTED_AND_APPENDED with ZERO interrupt
+    let res_ok: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_append}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_ok.action, "PROMOTED_AND_APPENDED");
+    assert!(res_ok.fallback_reason.is_none());
+    assert!(!res_ok.queued_turns.iter().any(|q| q.queue_id == q_append));
+    assert_eq!(
+        rec1.append_prompts(),
+        vec!["main:append-me-live".to_string()]
+    );
+    assert_eq!(rec1.interrupt_count(), 0);
+
+    // 2. Agent rejects append ([SIM_NO_APPEND]) -> PROMOTED_FALLBACK_QUEUED, urgent+QUEUED, last_error=None, ZERO interrupt
+    let res_rej: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_reject}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_rej.action, "PROMOTED_FALLBACK_QUEUED");
+    let rej_reason = res_rej.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        rej_reason.contains("不支持轮中追加"),
+        "unexpected fallback reason: {rej_reason}"
+    );
+    let rej_item = res_rej
+        .queued_turns
+        .iter()
+        .find(|q| q.queue_id == q_reject)
+        .unwrap();
+    assert_eq!(rej_item.status, WorkspaceQueuedTurnStatus::Queued);
+    assert!(rej_item.urgent);
+    assert!(rej_item.last_error.is_none());
+    assert_eq!(rec1.interrupt_count(), 0);
+
+    // 3. Cross-session APPEND_ACTIVE (sub-1 while main running) -> immediate eligibility fallback without interrupting
+    let res_cross: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_sub}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_cross.action, "PROMOTED_FALLBACK_QUEUED");
+    let cross_reason = res_cross.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        cross_reason.contains("main") && cross_reason.contains("sub-1"),
+        "expected session mismatch explanation: {cross_reason}"
+    );
+    assert_eq!(rec1.interrupt_count(), 0);
+
+    // 4. AwaitingInput workspace state -> APPEND_ACTIVE cleanly falls back without interrupting
+    let detail_now: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_item = detail_now
+        .items
+        .iter()
+        .find(|it| it.status == TaskItemStatus::Running)
+        .unwrap()
+        .clone();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail_now.workspace.current_epoch,
+            instance_token: detail_now.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::AwaitingInput),
+            active_task_id: Some(active_item.task_id.clone()),
+            active_item_id: Some(active_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::AwaitingInput),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: detail_now.workspace.runtime_seq + 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let submit_await: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "await-promote".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_await = submit_await.queued_turn.unwrap().queue_id;
+    let res_await: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_await}/promote",
+            ws.workspace_id
+        ))
+        .json(&json!({ "delivery_mode": "APPEND_ACTIVE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_await.action, "PROMOTED_FALLBACK_QUEUED");
+    let await_reason = res_await.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        await_reason.contains("审批"),
+        "expected approval wait reason: {await_reason}"
+    );
+    assert_eq!(rec1.interrupt_count(), 0);
+
+    guard1.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

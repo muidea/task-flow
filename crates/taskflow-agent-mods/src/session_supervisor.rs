@@ -1,8 +1,8 @@
 use crate::{
     acp_driver::{
-        AcpNotificationEvent, AcpPermissionPrompt, AcpProcessClient, AcpSessionOpenResult,
-        AcpSessionRuntimeMeta, ActiveTurnBridge, PermissionReplyTx, merge_runtime_meta_from_update,
-        resolve_acp_model_and_thought_hint,
+        AcpMidTurnAppendMode, AcpNotificationEvent, AcpPermissionPrompt, AcpProcessClient,
+        AcpSessionOpenResult, AcpSessionRuntimeMeta, ActiveTurnBridge, PermissionReplyTx,
+        merge_runtime_meta_from_update, resolve_acp_model_and_thought_hint,
     },
     acp_profiles::{AgentProfileConfig, AgentProfileRegistry, detect_agy_settings_default_model},
     git_workspace::{CheckpointPushOutput, GitWorkspaceService},
@@ -439,6 +439,7 @@ struct PersistentAcpSession {
     runtime_meta: AcpSessionRuntimeMeta,
     prompt_image: bool,
     embedded_context: bool,
+    mid_turn_append: AcpMidTurnAppendMode,
     turn_count: u32,
     last_used_at: DateTime<Utc>,
     last_prompt_at: Option<String>,
@@ -467,12 +468,33 @@ impl PersistentAcpSession {
     }
 }
 
+struct PendingAppendTurn {
+    prompt: String,
+    attachments: Vec<TurnAttachmentRef>,
+    reply_tx: oneshot::Sender<TaskFlowResult<()>>,
+}
+
+struct PendingConcurrentAppendAck {
+    prompt: String,
+    attachments: Vec<TurnAttachmentRef>,
+    ack_deadline: tokio::time::Instant,
+    reply_tx: oneshot::Sender<TaskFlowResult<()>>,
+}
+
+struct SteeringTaskOutcome {
+    prompt: String,
+    attachments: Vec<TurnAttachmentRef>,
+    reply_tx: oneshot::Sender<TaskFlowResult<()>>,
+    result: TaskFlowResult<Value>,
+}
+
 struct ActiveAcpTurn {
     session_key: String,
     acp_session_id: Option<String>,
     client: Option<Arc<AcpProcessClient>>,
     session_mode: SessionMode,
     stop_tx: Option<tokio::sync::mpsc::UnboundedSender<StopReason>>,
+    append_tx: Option<tokio::sync::mpsc::UnboundedSender<PendingAppendTurn>>,
     finished_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -4870,6 +4892,7 @@ async fn quiesce_workspace_inner_impl(
                 client: turn.client,
                 session_mode: turn.session_mode,
                 stop_tx: None,
+                append_tx: None,
                 finished_rx: None,
             });
         }
@@ -5567,6 +5590,7 @@ async fn stop_active_item_keep_hosted(
                 client: turn.client,
                 session_mode: turn.session_mode,
                 stop_tx: None,
+                append_tx: None,
                 finished_rx: None,
             });
         }
@@ -5945,6 +5969,24 @@ async fn handle_workspace_input(
             )
             .await
         }
+        WorkspaceInputPayload::AppendTurn {
+            session_key,
+            item_id,
+            prompt,
+            attachments,
+            turn_id: _,
+        } => {
+            handle_acp_append_turn(
+                &rt,
+                workspace_id,
+                &cmd,
+                session_key,
+                item_id.as_deref(),
+                prompt,
+                attachments,
+            )
+            .await
+        }
         WorkspaceInputPayload::CompleteSessionTurn {
             session_key,
             item_id,
@@ -6223,6 +6265,7 @@ async fn handle_workspace_input_inner(
             }
         }
         WorkspaceInputPayload::SendTurn { .. }
+        | WorkspaceInputPayload::AppendTurn { .. }
         | WorkspaceInputPayload::CompleteSessionTurn { .. }
         | WorkspaceInputPayload::CloseSession { .. }
         | WorkspaceInputPayload::SetSessionConfigOption { .. } => {
@@ -9042,6 +9085,7 @@ async fn ensure_persistent_acp_session(
         runtime_meta,
         prompt_image: _init_info.prompt_image,
         embedded_context: _init_info.embedded_context,
+        mid_turn_append: _init_info.mid_turn_append,
         turn_count: prior_turn_count,
         last_used_at: now,
         last_prompt_at: None,
@@ -10977,6 +11021,7 @@ async fn launch_acp_turn(
             client: None,
             session_mode,
             stop_tx: Some(stop_tx),
+            append_tx: None,
             finished_rx: Some(finished_rx),
         });
         let start_seq = g.next_item_runtime_seq(&item.item_id);
@@ -11433,7 +11478,7 @@ async fn launch_acp_turn(
             } else {
                 None
             };
-            let raw_user_prompt = prompt_text.clone();
+            let mut raw_user_prompt = prompt_text.clone();
             let item_cfg = resolve_acp_item_config(&item);
             let active_turn_id = item_cfg
                 .turn_id
@@ -12012,12 +12057,12 @@ async fn launch_acp_turn(
                 }
             }
 
-            let (supports_image, supports_embedded) = {
+            let (supports_image, supports_embedded, mid_turn_append_mode) = {
                 let g = rt.lock().await;
                 g.sessions
                     .get(&session_key)
-                    .map(|s| (s.prompt_image, s.embedded_context))
-                    .unwrap_or((false, false))
+                    .map(|s| (s.prompt_image, s.embedded_context, s.mid_turn_append))
+                    .unwrap_or((false, false, AcpMidTurnAppendMode::Unsupported))
             };
             let prompt_blocks = build_acp_prompt_blocks(
                 &workspace_dir,
@@ -12029,22 +12074,48 @@ async fn launch_acp_turn(
             )
             .await;
 
-            let prompt_client = client.clone();
-            let prompt_sid = acp_session_id.clone();
+            let (append_tx, mut append_rx) =
+                tokio::sync::mpsc::unbounded_channel::<PendingAppendTurn>();
+            let mut append_rx_open = session_mode == SessionMode::MultiTurn;
+            if append_rx_open {
+                let mut g = rt.lock().await;
+                if g.epoch == epoch
+                    && let Some(ref mut active_turn) = g.active_acp_turn
+                    && active_turn.session_key == session_key
+                {
+                    active_turn.append_tx = Some(append_tx);
+                }
+            }
+
             let prompt_timeout_cfg = config
                 .acp_prompt_timeout_override
                 .unwrap_or_else(crate::acp_driver::AcpPromptTimeoutConfig::from_env);
-            let mut prompt_handle = tokio::spawn(async move {
-                prompt_client
-                    .session_prompt_blocks_with_timeouts(
-                        &prompt_sid,
-                        prompt_blocks,
-                        prompt_timeout_cfg.idle_timeout,
-                        prompt_timeout_cfg.max_total_timeout,
-                        prompt_timeout_cfg.cancel_grace,
-                    )
-                    .await
-            });
+            let mut in_flight_prompts: tokio::task::JoinSet<(u64, TaskFlowResult<String>)> =
+                tokio::task::JoinSet::new();
+            let mut steering_tasks: tokio::task::JoinSet<SteeringTaskOutcome> =
+                tokio::task::JoinSet::new();
+            let mut next_prompt_seq: u64 = 1;
+            {
+                let pseq = next_prompt_seq;
+                next_prompt_seq += 1;
+                let prompt_client = client.clone();
+                let prompt_sid = acp_session_id.clone();
+                let idle_t = prompt_timeout_cfg.idle_timeout;
+                let max_t = prompt_timeout_cfg.max_total_timeout;
+                let grace_t = prompt_timeout_cfg.cancel_grace;
+                in_flight_prompts.spawn(async move {
+                    let res = prompt_client
+                        .session_prompt_blocks_with_timeouts(
+                            &prompt_sid,
+                            prompt_blocks,
+                            idle_t,
+                            max_t,
+                            grace_t,
+                        )
+                        .await;
+                    (pseq, res)
+                });
+            }
 
             let safepoint_period = Duration::from_secs(config.safepoint_interval_secs.max(2));
             let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
@@ -12064,7 +12135,8 @@ async fn launch_acp_turn(
             let mut cancel_requested = false;
             let mut cancel_deadline: Option<tokio::time::Instant> = None;
             let mut stop_rx_open = true;
-            let mut prompt_result: Option<TaskFlowResult<String>> = None;
+            let mut pending_append_acks: HashMap<u64, PendingConcurrentAppendAck> = HashMap::new();
+            let mut latest_prompt_result: Option<(u64, TaskFlowResult<String>)> = None;
             let mut assistant_chunks = String::new();
             let mut text_ring = AssistantTextRing::default();
             let mut msg_redact = RedactorStreamState::default();
@@ -12072,10 +12144,14 @@ async fn launch_acp_turn(
             let mut stderr_open = true;
 
             loop {
+                let next_append_ack_deadline =
+                    pending_append_acks.values().map(|a| a.ack_deadline).min();
                 tokio::select! {
                     _ = app_cancel.cancelled() => {
                         stopped_reason = Some(StopReason::Quiesce);
                         let _ = client.session_cancel(&acp_session_id);
+                        in_flight_prompts.abort_all();
+                        steering_tasks.abort_all();
                         client.terminate().await;
                         break;
                     }
@@ -12087,20 +12163,165 @@ async fn launch_acp_turn(
                         if matches!(reason, StopReason::Fenced | StopReason::PauseAndUnbind | StopReason::Quiesce) {
                             let _ = client.session_cancel(&acp_session_id);
                             stopped_reason = Some(reason);
+                            in_flight_prompts.abort_all();
+                            steering_tasks.abort_all();
                             client.terminate().await;
                             break;
                         }
                         if reason == StopReason::Cancel && !cancel_requested {
                             cancel_requested = true;
+                            append_rx_open = false;
                             let _ = client.session_cancel(&acp_session_id);
                             {
                                 let mut g = rt.lock().await;
+                                if let Some(ref mut turn) = g.active_acp_turn {
+                                    turn.append_tx.take();
+                                }
                                 g.pending_interaction = None;
                                 for (_, perm) in g.pending_acp_permissions.drain() {
                                     let _ = perm.reply_tx.send(None);
                                 }
                             }
+                            fail_pending_append_acks(
+                                &mut pending_append_acks,
+                                "ACP turn cancelled before append could be acknowledged",
+                            );
                             cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                        }
+                    }
+                    maybe_pending = append_rx.recv(), if append_rx_open => {
+                        let Some(pending) = maybe_pending else {
+                            append_rx_open = false;
+                            continue;
+                        };
+                        if cancel_requested || stopped_reason.is_some() {
+                            let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                "ACP turn is stopping or cancelled".into(),
+                            )));
+                            continue;
+                        }
+                        if mid_turn_append_mode == AcpMidTurnAppendMode::Unsupported {
+                            let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                "ACP agent does not support mid-turn append".into(),
+                            )));
+                            continue;
+                        }
+                        let is_awaiting_perm = {
+                            let g = rt.lock().await;
+                            g.pending_interaction.is_some()
+                                || !g.pending_acp_permissions.is_empty()
+                                || g.status == WorkspaceStatus::AwaitingInput
+                        };
+                        if is_awaiting_perm {
+                            let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                "ACP session is awaiting user interaction or permission approval".into(),
+                            )));
+                            continue;
+                        }
+                        let app_blocks = build_acp_prompt_blocks(
+                            &workspace_dir,
+                            &tmp_dir,
+                            &pending.prompt,
+                            &pending.attachments,
+                            supports_image,
+                            supports_embedded,
+                        )
+                        .await;
+                        match mid_turn_append_mode {
+                            AcpMidTurnAppendMode::Unsupported => {
+                                let _ = pending.reply_tx.send(Err(TaskFlowError::Conflict(
+                                    "ACP agent does not support mid-turn append".into(),
+                                )));
+                            }
+                            AcpMidTurnAppendMode::SteeringExtension => {
+                                let steer_client = client.clone();
+                                let steer_sid = acp_session_id.clone();
+                                let app_prompt = pending.prompt;
+                                let app_atts = pending.attachments;
+                                let reply_tx = pending.reply_tx;
+                                steering_tasks.spawn(async move {
+                                    let res = steer_client
+                                        .session_steer_blocks(
+                                            &steer_sid,
+                                            app_blocks,
+                                            Duration::from_secs(10),
+                                        )
+                                        .await;
+                                    SteeringTaskOutcome {
+                                        prompt: app_prompt,
+                                        attachments: app_atts,
+                                        reply_tx,
+                                        result: res,
+                                    }
+                                });
+                            }
+                            AcpMidTurnAppendMode::ConcurrentPrompt => {
+                                let pseq = next_prompt_seq;
+                                next_prompt_seq += 1;
+                                pending_append_acks.insert(
+                                    pseq,
+                                    PendingConcurrentAppendAck {
+                                        prompt: pending.prompt,
+                                        attachments: pending.attachments,
+                                        ack_deadline: tokio::time::Instant::now()
+                                            + Duration::from_millis(250),
+                                        reply_tx: pending.reply_tx,
+                                    },
+                                );
+                                let prompt_client = client.clone();
+                                let prompt_sid = acp_session_id.clone();
+                                let idle_t = prompt_timeout_cfg.idle_timeout;
+                                let max_t = prompt_timeout_cfg.max_total_timeout;
+                                let grace_t = prompt_timeout_cfg.cancel_grace;
+                                in_flight_prompts.spawn(async move {
+                                    let res = prompt_client
+                                        .session_prompt_blocks_with_timeouts(
+                                            &prompt_sid,
+                                            app_blocks,
+                                            idle_t,
+                                            max_t,
+                                            grace_t,
+                                        )
+                                        .await;
+                                    (pseq, res)
+                                });
+                            }
+                        }
+                    }
+                    _ = async {
+                        if let Some(dl) = next_append_ack_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if next_append_ack_deadline.is_some() => {
+                        let now = tokio::time::Instant::now();
+                        let mut due_keys: Vec<u64> = pending_append_acks
+                            .iter()
+                            .filter(|(_, a)| a.ack_deadline <= now)
+                            .map(|(k, _)| *k)
+                            .collect();
+                        due_keys.sort_unstable();
+                        for k in due_keys {
+                            if let Some(ack) = pending_append_acks.remove(&k) {
+                                emit_appended_user_prompt(
+                                    &rt,
+                                    &ring,
+                                    &mut jsonl_batcher,
+                                    &jsonl_path,
+                                    &ws_id,
+                                    &task.task_id,
+                                    &item.item_id,
+                                    &session_key,
+                                    turn_index,
+                                    &current_runtime_meta,
+                                    &mut raw_user_prompt,
+                                    &ack.prompt,
+                                    &ack.attachments,
+                                )
+                                .await;
+                                let _ = ack.reply_tx.send(Ok(()));
+                            }
                         }
                     }
                     _ = async {
@@ -12115,13 +12336,17 @@ async fn launch_acp_turn(
                             item_id = %item.item_id,
                             "ACP session/cancel grace window elapsed; terminating client to complete cancellation"
                         );
-                        prompt_handle.abort();
+                        in_flight_prompts.abort_all();
+                        steering_tasks.abort_all();
                         client.terminate().await;
-                        prompt_result = Some(if session_mode == SessionMode::MultiTurn {
-                            Ok("cancelled".to_string())
-                        } else {
-                            Err(TaskFlowError::Internal("ACP turn cancelled".into()))
-                        });
+                        latest_prompt_result = Some((
+                            next_prompt_seq,
+                            if session_mode == SessionMode::MultiTurn {
+                                Ok("cancelled".to_string())
+                            } else {
+                                Err(TaskFlowError::Internal("ACP turn cancelled".into()))
+                            },
+                        ));
                         break;
                     }
                     Some(mut ev) = event_rx.recv() => {
@@ -12237,14 +12462,133 @@ async fn launch_acp_turn(
                         )
                         .await;
                     }
-                    join_res = &mut prompt_handle => {
-                        prompt_result = Some(match join_res {
-                            Ok(r) => r,
-                            Err(e) => Err(TaskFlowError::Internal(format!(
-                                "ACP prompt task panicked: {e}"
-                            ))),
-                        });
-                        break;
+                    Some(steer_join_res) = steering_tasks.join_next(), if !steering_tasks.is_empty() => {
+                        match steer_join_res {
+                            Ok(SteeringTaskOutcome {
+                                prompt: app_prompt,
+                                attachments: app_atts,
+                                reply_tx,
+                                result: Ok(_),
+                            }) => {
+                                emit_appended_user_prompt(
+                                    &rt,
+                                    &ring,
+                                    &mut jsonl_batcher,
+                                    &jsonl_path,
+                                    &ws_id,
+                                    &task.task_id,
+                                    &item.item_id,
+                                    &session_key,
+                                    turn_index,
+                                    &current_runtime_meta,
+                                    &mut raw_user_prompt,
+                                    &app_prompt,
+                                    &app_atts,
+                                )
+                                .await;
+                                let _ = reply_tx.send(Ok(()));
+                            }
+                            Ok(SteeringTaskOutcome {
+                                reply_tx,
+                                result: Err(e),
+                                ..
+                            }) => {
+                                let _ = reply_tx.send(Err(e));
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    workspace_id = %ws_id,
+                                    item_id = %item.item_id,
+                                    error = %e,
+                                    "ACP steering task join error"
+                                );
+                            }
+                        }
+                        if in_flight_prompts.is_empty() && steering_tasks.is_empty() {
+                            break;
+                        }
+                    }
+                    Some(join_res) = in_flight_prompts.join_next(), if !in_flight_prompts.is_empty() => {
+                        let (finished_seq, res) = match join_res {
+                            Ok(pair) => pair,
+                            Err(e) => (
+                                next_prompt_seq,
+                                Err(TaskFlowError::Internal(format!(
+                                    "ACP prompt task panicked: {e}"
+                                ))),
+                            ),
+                        };
+                        if let Some(pending_ack) = pending_append_acks.remove(&finished_seq) {
+                            match res {
+                                Ok(stop_reason) => {
+                                    emit_appended_user_prompt(
+                                        &rt,
+                                        &ring,
+                                        &mut jsonl_batcher,
+                                        &jsonl_path,
+                                        &ws_id,
+                                        &task.task_id,
+                                        &item.item_id,
+                                        &session_key,
+                                        turn_index,
+                                        &current_runtime_meta,
+                                        &mut raw_user_prompt,
+                                        &pending_ack.prompt,
+                                        &pending_ack.attachments,
+                                    )
+                                    .await;
+                                    let _ = pending_ack.reply_tx.send(Ok(()));
+                                    if latest_prompt_result
+                                        .as_ref()
+                                        .is_none_or(|(prev_seq, _)| finished_seq >= *prev_seq)
+                                    {
+                                        latest_prompt_result = Some((finished_seq, Ok(stop_reason)));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = pending_ack.reply_tx.send(Err(e));
+                                }
+                            }
+                        } else {
+                            if res.is_ok() {
+                                let mut handoff_keys: Vec<u64> = pending_append_acks
+                                    .keys()
+                                    .copied()
+                                    .filter(|k| *k > finished_seq)
+                                    .collect();
+                                handoff_keys.sort_unstable();
+                                for k in handoff_keys {
+                                    if let Some(ack) = pending_append_acks.remove(&k) {
+                                        emit_appended_user_prompt(
+                                            &rt,
+                                            &ring,
+                                            &mut jsonl_batcher,
+                                            &jsonl_path,
+                                            &ws_id,
+                                            &task.task_id,
+                                            &item.item_id,
+                                            &session_key,
+                                            turn_index,
+                                            &current_runtime_meta,
+                                            &mut raw_user_prompt,
+                                            &ack.prompt,
+                                            &ack.attachments,
+                                        )
+                                        .await;
+                                        let _ = ack.reply_tx.send(Ok(()));
+                                    }
+                                }
+                            }
+                            if latest_prompt_result
+                                .as_ref()
+                                .is_none_or(|(prev_seq, _)| finished_seq >= *prev_seq)
+                            {
+                                latest_prompt_result = Some((finished_seq, res));
+                            }
+                        }
+                        if in_flight_prompts.is_empty() && steering_tasks.is_empty() {
+                            break;
+                        }
                     }
                     _ = timeout_tick.tick() => {
                         check_interaction_timeout(&rt, &http, &config, &ws_id).await;
@@ -12265,6 +12609,24 @@ async fn launch_acp_turn(
                     }
                 }
             }
+
+            {
+                let mut g = rt.lock().await;
+                if let Some(ref mut turn) = g.active_acp_turn {
+                    turn.append_tx.take();
+                }
+            }
+            append_rx.close();
+            while let Ok(rem) = append_rx.try_recv() {
+                let _ = rem.reply_tx.send(Err(TaskFlowError::Conflict(
+                    "ACP turn is finalizing".into(),
+                )));
+            }
+            fail_pending_append_acks(
+                &mut pending_append_acks,
+                "ACP turn finalized before append could be acknowledged",
+            );
+            let prompt_result = latest_prompt_result.map(|(_, r)| r);
 
             client.set_turn_bridge(None).await;
             while let Ok(mut ev) = event_rx.try_recv() {
@@ -13669,6 +14031,196 @@ async fn handle_acp_send_turn(
         if g.epoch == epoch {
             commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
         }
+    }
+
+    Ok(WorkspaceInputAck {
+        accepted: true,
+        deduplicated: false,
+        epoch,
+        created_item_ids: Vec::new(),
+    })
+}
+
+fn fail_pending_append_acks(pending: &mut HashMap<u64, PendingConcurrentAppendAck>, msg: &str) {
+    for (_, ack) in pending.drain() {
+        let _ = ack.reply_tx.send(Err(TaskFlowError::Conflict(msg.into())));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_appended_user_prompt(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    ring: &Arc<StdMutex<OutputRingBuffer>>,
+    jsonl_batcher: &mut SessionJsonlBatcher,
+    jsonl_path: &Path,
+    ws_id: &str,
+    task_id: &str,
+    item_id: &str,
+    session_key: &str,
+    turn_index: u32,
+    runtime_meta: &AcpSessionRuntimeMeta,
+    raw_user_prompt: &mut String,
+    app_prompt: &str,
+    app_attachments: &[TurnAttachmentRef],
+) {
+    jsonl_batcher.flush().await;
+    let mut user_payload = json!({
+        "prompt": app_prompt,
+        "appended": true,
+    });
+    if !app_attachments.is_empty()
+        && let Some(obj) = user_payload.as_object_mut()
+    {
+        obj.insert(
+            "attachments".to_string(),
+            serde_json::to_value(app_attachments).unwrap_or_else(|_| json!([])),
+        );
+    }
+    attach_runtime_meta_fields(&mut user_payload, runtime_meta);
+    let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut user_rec = SessionUpdateRecord {
+        seq: 0,
+        workspace_id: ws_id.to_string(),
+        task_id: task_id.to_string(),
+        item_id: item_id.to_string(),
+        session_key: session_key.to_string(),
+        turn_index,
+        kind: SessionUpdateKind::UserPrompt,
+        payload: user_payload,
+        timestamp: now_str.clone(),
+    };
+    let seq = {
+        let mut r = ring.lock().unwrap();
+        r.redactor().redact_json_value(&mut user_rec.payload);
+        r.push_session_update(user_rec.clone())
+    };
+    user_rec.seq = seq;
+    if let Ok(val) = serde_json::to_value(&user_rec) {
+        append_session_jsonl(jsonl_path, &val).await;
+    }
+    if !app_prompt.trim().is_empty() {
+        raw_user_prompt.push('\n');
+        raw_user_prompt.push_str(app_prompt);
+    }
+    let mut g = rt.lock().await;
+    g.last_activity_at = now_str;
+}
+
+async fn handle_acp_append_turn(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    workspace_id: &str,
+    cmd: &WorkspaceInputCommand,
+    session_key: &str,
+    expected_item_id: Option<&str>,
+    prompt: &str,
+    attachments: &[TurnAttachmentRef],
+) -> TaskFlowResult<WorkspaceInputAck> {
+    if prompt.trim().is_empty() && attachments.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "AppendTurn requires a non-empty prompt or at least one attachment".into(),
+        ));
+    }
+    let clean_sk = sanitize_session_key(session_key);
+    let (epoch, append_tx) = {
+        let g = rt.lock().await;
+        if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
+            return Ok(ack);
+        }
+        if g.status == WorkspaceStatus::Paused || g.quiescing {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is paused or quiescing"
+            )));
+        }
+        if g.pending_interaction.is_some()
+            || !g.pending_acp_permissions.is_empty()
+            || g.status == WorkspaceStatus::AwaitingInput
+        {
+            return Err(TaskFlowError::Conflict(
+                "ACP session is awaiting user interaction or permission approval".into(),
+            ));
+        }
+        if g.committing_outcome_item_id().is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} current turn is finalizing"
+            )));
+        }
+        let active_turn = g.active_acp_turn.as_ref().ok_or_else(|| {
+            TaskFlowError::Conflict(format!("workspace {workspace_id} has no active ACP turn"))
+        })?;
+        if active_turn.session_mode != SessionMode::MultiTurn {
+            return Err(TaskFlowError::Conflict(
+                "mid-turn append is only supported for MultiTurn ACP sessions".into(),
+            ));
+        }
+        if active_turn.session_key != clean_sk {
+            return Err(TaskFlowError::Conflict(format!(
+                "active ACP session '{}' does not match requested session '{clean_sk}'",
+                active_turn.session_key
+            )));
+        }
+        if let Some(exp_id) = expected_item_id
+            && g.active_item.as_ref().map(|i| i.item_id.as_str()) != Some(exp_id)
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "requested item {exp_id} is not the active ACP item"
+            )));
+        }
+        let append_mode = g
+            .sessions
+            .get(&clean_sk)
+            .map(|s| s.mid_turn_append)
+            .unwrap_or_default();
+        if append_mode == AcpMidTurnAppendMode::Unsupported {
+            return Err(TaskFlowError::Conflict(
+                "ACP agent does not support mid-turn append".into(),
+            ));
+        }
+        let tx = active_turn.append_tx.clone().ok_or_else(|| {
+            TaskFlowError::Conflict(
+                "ACP session is still initializing or finalizing; cannot append yet".into(),
+            )
+        })?;
+        (g.epoch, tx)
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if append_tx
+        .send(PendingAppendTurn {
+            prompt: prompt.to_string(),
+            attachments: attachments.to_vec(),
+            reply_tx,
+        })
+        .is_err()
+    {
+        return Err(TaskFlowError::Conflict(
+            "active ACP turn closed before receiving append".into(),
+        ));
+    }
+
+    match tokio::time::timeout(Duration::from_secs(12), reply_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => return Err(e),
+        Ok(Err(_)) => {
+            return Err(TaskFlowError::Conflict(
+                "active ACP turn ended before acknowledging mid-turn append".into(),
+            ));
+        }
+        Err(_) => {
+            return Err(TaskFlowError::Conflict(
+                "timed out waiting for ACP session to accept mid-turn append".into(),
+            ));
+        }
+    }
+
+    {
+        let mut g = rt.lock().await;
+        if g.epoch != epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} moved to epoch {}, expected {epoch}",
+                g.epoch
+            )));
+        }
+        commit_dedup_key(&mut g, &cmd.idempotency_key, "input".to_string());
     }
 
     Ok(WorkspaceInputAck {
@@ -22213,6 +22765,745 @@ for raw in sys.stdin:
                     && v["pid"].as_i64() == Some(prompt_pids[1])),
             "new ACP process should attempt session/resume from closed=false meta: {trace_lines:?}"
         );
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    fn test_python_bin() -> String {
+        ["python3", "python"]
+            .into_iter()
+            .find(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .expect("python3 or python must be available")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_append_concurrent_prompt_handoff_runs_single_guard_and_harvest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-APPEND-CONC");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let trace_file = tmp.path().join("append_conc_trace.jsonl");
+        let trace_lit = serde_json::to_string(&trace_file.to_string_lossy().to_string()).unwrap();
+        let script_path = tmp.path().join("mock_append_conc.py");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"import json, sys, threading, time
+TRACE = {trace_lit}
+out_lock = threading.Lock()
+state_lock = threading.Lock()
+p2_arrived = threading.Event()
+p1_rid = None
+
+def record(obj):
+    with out_lock:
+        with open(TRACE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_p1(rid):
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "starting p1..."}}}}
+    }})
+    p2_arrived.wait(timeout=8.0)
+
+def run_p2(rid):
+    time.sleep(0.05)
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "echo tool", "status": "completed"}}
+    }})
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "P1_AND_P2_MERGED"}}}}
+    }})
+    time.sleep(0.04)
+    send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"method": m, "id": rid, "params": params}})
+    if m == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.30"}},
+                "agentCapabilities": {{"_meta": {{"antigravity": {{"tier": True}}}}}}
+            }}
+        }})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-conc-1"}}}})
+    elif m == "session/prompt":
+        blocks = params.get("prompt") or []
+        txt = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "P1_CONCURRENT_START" in txt:
+            p1_rid = rid
+            threading.Thread(target=run_p1, args=(rid,), daemon=True).start()
+        elif "P2_FOLLOW_UP" in txt:
+            p2_arrived.set()
+            if p1_rid is not None:
+                send({{"jsonrpc": "2.0", "id": p1_rid, "result": {{"stopReason": "end_turn"}}}})
+            threading.Thread(target=run_p2, args=(rid,), daemon=True).start()
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+            ),
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-APPEND-CONC",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "P1_CONCURRENT_START DRF-20261215-AA0001".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-APPEND-CONC",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-conc".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-APPEND-CONC",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("Turn 1 must start");
+
+        // Wait until append_tx is registered AND P1 has emitted initial chunk
+        for _ in 0..100 {
+            let ready = {
+                let g = rt.lock().await;
+                let has_tx = g
+                    .active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.append_tx.is_some());
+                let has_thought = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                    matches!(
+                        ev,
+                        ConsoleStreamEvent::SessionUpdate { update }
+                            if update.kind == SessionUpdateKind::AgentThoughtChunk
+                    )
+                });
+                has_tx && has_thought
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let ack = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-APPEND-CONC",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "append-conc-1".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "P2_FOLLOW_UP DRF-20261215-BB0002".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .expect("mid-turn concurrent append must succeed without interrupting P1");
+        assert!(ack.accepted);
+        assert!(!ack.deduplicated);
+
+        let mut completed_count = 0usize;
+        let mut saw_appended_user = false;
+        let mut saw_merged_msg = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+                Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) => {
+                    if update.kind == SessionUpdateKind::UserPrompt
+                        && update
+                            .payload
+                            .get("appended")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                    {
+                        assert_eq!(update.turn_index, 1);
+                        assert!(
+                            update.payload["prompt"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("P2_FOLLOW_UP")
+                        );
+                        saw_appended_user = true;
+                    }
+                    if update.kind == SessionUpdateKind::AgentMessageChunk
+                        && update.payload["content"]["text"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("P1_AND_P2_MERGED"))
+                    {
+                        saw_merged_msg = true;
+                    }
+                    if update.kind == SessionUpdateKind::TurnCompleted {
+                        completed_count += 1;
+                        assert_eq!(update.turn_index, 1);
+                        assert_eq!(update.payload["stop_reason"], "end_turn");
+                        assert_eq!(update.payload["turn_count"], 1);
+                        break;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        while let Ok(ev) = sub.rx.try_recv() {
+            if let ConsoleStreamEvent::SessionUpdate { update } = ev
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                completed_count += 1;
+            }
+        }
+        assert!(saw_appended_user, "must emit UserPrompt with appended=true");
+        assert!(saw_merged_msg, "must receive merged output from P1+P2");
+        assert_eq!(
+            completed_count, 1,
+            "unified P1+P2 turn must emit TurnCompleted strictly once after P2 completes"
+        );
+
+        let trace_lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            !trace_lines.iter().any(|v| v["method"] == "session/cancel"),
+            "concurrent mid-turn append must NEVER send session/cancel: {trace_lines:?}"
+        );
+
+        let (_, _, jsonl_path) = super::session_files_paths(&ws_dir, "main");
+        let jsonl_raw = std::fs::read_to_string(&jsonl_path).unwrap();
+        assert!(jsonl_raw.contains("P1_CONCURRENT_START"));
+        assert!(jsonl_raw.contains("P2_FOLLOW_UP"));
+        assert!(jsonl_raw.contains("\"appended\":true"));
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_append_steering_extension_and_rejection_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-STEER");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let trace_file = tmp.path().join("steer_trace.jsonl");
+        let trace_lit = serde_json::to_string(&trace_file.to_string_lossy().to_string()).unwrap();
+        let script_path = tmp.path().join("mock_steer.py");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"import json, sys, threading, time
+TRACE = {trace_lit}
+out_lock = threading.Lock()
+steer_ok_event = threading.Event()
+reject_done_event = threading.Event()
+
+def record(obj):
+    with out_lock:
+        with open(TRACE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_p1(rid):
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "steer running..."}}}}
+    }})
+    steer_ok_event.wait(timeout=6.0)
+    reject_done_event.wait(timeout=6.0)
+    send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"method": m, "id": rid, "params": params}})
+    if m == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "Steer Server", "version": "1.0"}},
+                "agentCapabilities": {{"_meta": {{"steering": {{"supported": True}}}}}}
+            }}
+        }})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-steer-1"}}}})
+    elif m == "_session/steering":
+        blocks = params.get("prompt") or []
+        txt = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "[REJECT_STEER]" in txt:
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "busy rejecting steer"}}}})
+            reject_done_event.set()
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"accepted": True}}}})
+            steer_ok_event.set()
+    elif m == "session/prompt":
+        threading.Thread(target=run_p1, args=(rid,), daemon=True).start()
+"#
+            ),
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-STEER",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "BASE_STEER_TURN".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-STEER",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-steer".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-STEER",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("turn must start");
+
+        for _ in 0..100 {
+            if rt
+                .lock()
+                .await
+                .active_acp_turn
+                .as_ref()
+                .is_some_and(|t| t.append_tx.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 1. Steering succeeds -> accepted=true & appended emitted
+        let ack = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-STEER",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "steer-ok-1".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: None,
+                    prompt: "STEER_OK_MSG".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .expect("steering append must succeed");
+        assert!(ack.accepted);
+
+        // 2. Steering rejected (-32603) -> returns Err, keeps P1 alive, does NOT poison dedup_keys
+        let rej_err = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-STEER",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "steer-fail-1".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: None,
+                    prompt: "[REJECT_STEER]".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                rej_err,
+                TaskFlowError::Internal(_) | TaskFlowError::Conflict(_)
+            ),
+            "unexpected rejection error: {rej_err:?}"
+        );
+
+        // Wait for P1 completion and confirm dedup & ring/trace invariants
+        for _ in 0..100 {
+            let done = {
+                let g = rt.lock().await;
+                g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none()
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.status, WorkspaceStatus::Idle);
+            assert!(
+                g.dedup_keys.iter().any(|(k, _)| k == "steer-ok-1"),
+                "accepted append dedup key must be committed"
+            );
+            assert!(
+                !g.dedup_keys.iter().any(|(k, _)| k == "steer-fail-1"),
+                "rejected append must NOT poison dedup_keys"
+            );
+            let rejected_emitted = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                matches!(
+                    ev,
+                    ConsoleStreamEvent::SessionUpdate { update }
+                        if update.payload["prompt"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("[REJECT_STEER]")
+                )
+            });
+            assert!(
+                !rejected_emitted,
+                "rejected append prompt must never be emitted to ring"
+            );
+        }
+        let trace_raw = std::fs::read_to_string(&trace_file).unwrap();
+        assert!(trace_raw.contains("_session/steering"));
+        assert!(!trace_raw.contains("session/cancel"));
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_append_rejected_while_awaiting_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-PERM-APP");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let py_bin = test_python_bin();
+        let script_path = tmp.path().join("mock_perm_append.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, sys, threading
+out_lock = threading.Lock()
+perm_answered = threading.Event()
+p1_rid = None
+
+def send(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_p1(rid):
+    send({
+        "jsonrpc": "2.0",
+        "id": 9001,
+        "method": "session/request_permission",
+        "params": {
+            "toolCall": {"title": "Approve tool execution"},
+            "options": [{"optionId": "allow_once", "name": "Allow once"}]
+        }
+    })
+    perm_answered.wait(timeout=8.0)
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"_meta": {"steering": {"supported": True}}}
+            }
+        })
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-perm-1"}})
+    elif m == "session/prompt":
+        p1_rid = rid
+        threading.Thread(target=run_p1, args=(rid,), daemon=True).start()
+    elif rid == 9001:
+        perm_answered.set()
+"#,
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-PERM-APP",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                permission_mode: AcpPermissionMode::ApproveAll,
+                prompt: "NEED_PERMISSION_TURN".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-PERM-APP",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-perm".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-PERM-APP",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("turn must start");
+
+        let mut interaction_id = None;
+        for _ in 0..100 {
+            let g = rt.lock().await;
+            if g.status == WorkspaceStatus::AwaitingInput
+                && !g.pending_acp_permissions.is_empty()
+                && let Some(ref pi) = g.pending_interaction
+            {
+                interaction_id = Some(pi.interaction_id.clone());
+                break;
+            }
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let iid = interaction_id.expect("turn must enter AwaitingInput permission prompt");
+
+        // AppendTurn while AwaitingInput must fail cleanly with Conflict and keep permission intact
+        let err = super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-PERM-APP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "append-during-perm".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "SHOULD_NOT_APPEND".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::Conflict(_)),
+            "expected Conflict while awaiting permission: {err:?}"
+        );
+        assert!(
+            !rt.lock().await.pending_acp_permissions.is_empty(),
+            "rejected AppendTurn must leave pending permission intact"
+        );
+
+        // Answer permission so turn finishes cleanly
+        super::handle_workspace_input(
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-PERM-APP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "answer-perm-1".into(),
+                payload: WorkspaceInputPayload::AnswerInteraction {
+                    item_id: item1.item_id.clone(),
+                    interaction_id: iid,
+                    response: json!("Allow once"),
+                },
+            },
+        )
+        .await
+        .expect("permission reply must succeed");
+
+        for _ in 0..100 {
+            let done = {
+                let g = rt.lock().await;
+                g.status == WorkspaceStatus::Idle && g.active_acp_turn.is_none()
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(rt.lock().await.status, WorkspaceStatus::Idle);
 
         drop(git_lease);
         let _ = app

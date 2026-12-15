@@ -1772,6 +1772,16 @@ pub enum WorkspaceInputPayload {
         #[serde(default)]
         turn_id: Option<String>,
     },
+    AppendTurn {
+        session_key: String,
+        #[serde(default)]
+        item_id: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        attachments: Vec<TurnAttachmentRef>,
+        #[serde(default)]
+        turn_id: Option<String>,
+    },
     CompleteSessionTurn {
         session_key: String,
         item_id: String,

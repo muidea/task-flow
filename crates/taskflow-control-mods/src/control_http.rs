@@ -57,20 +57,21 @@ use taskflow_proto::{
     CredentialReferencesResponse, CredentialSummary, DataRepoRuntimeState, DataRepoStatusSummary,
     DataRepoSyncPolicy, DataStoreLayoutMode, DeleteSharedResourceResponse,
     DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse, DispatchWorkspaceFilesRequest,
-    EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState,
-    GitRepoScope, GitRepoSource, GitStatusSource, GovernanceProfile,
-    GovernanceProfileDetailResponse, GovernanceProfileMutationResponse, GuardEnforcementMode,
-    HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot,
-    HostingMode, ListManagedSubsessionsResponse, ListWorkspaceQueuedTurnsResponse,
-    MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES,
-    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NamedDataRepoStatusSummary,
-    NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest,
-    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PreflightCommandCheckItem,
-    PreflightToolsRequest, PreflightToolsResponse, PreviewEffectiveGovernanceRequest,
-    PreviewEffectiveGovernanceResponse, PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig,
-    PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
+    EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, ExecutionDriverMode,
+    GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource,
+    GovernanceProfile, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
+    GuardEnforcementMode, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
+    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
+    ListWorkspaceQueuedTurnsResponse, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES,
+    MAX_QUEUED_TURN_PROMPT_BYTES, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    NamedDataRepoStatusSummary, NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
+    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PreflightCommandCheckItem, PreflightToolsRequest, PreflightToolsResponse,
+    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
+    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PromoteGovernanceLessonRequest,
+    PromoteGovernanceLessonResponse, PromoteWorkspaceQueuedTurnDeliveryMode,
     PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse, PushDataRepoRequest,
     PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, PutWorkspaceResourcesRequest,
@@ -79,22 +80,23 @@ use taskflow_proto::{
     RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
     ReviewManagedSubsessionResponse, RotateCredentialRequest, RotateCredentialResponse,
     RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
-    RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
-    SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
-    SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
-    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncDeliveryStateRequest,
-    SyncDeliveryStateResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesApiRequest,
-    TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
-    ToggleGovernanceProfileRequest, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
-    TurnAttachmentRef, UpdateCheckRequest, UpdateGovernanceProfileRequest, UpdateJob, UpdateRole,
-    UpdateStatusResponse, UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest,
-    WorkTask, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceActionRequest,
-    WorkspaceContextFile, WorkspaceDetailResponse, WorkspaceFileConflictResponse,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileEntry, WorkspaceFileMutationResponse, WorkspaceFileScope,
-    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
+    RuntimeSnapshotQuery, SessionMode, SessionUpdateRecord, SharedResource,
+    SharedResourceListQuery, SharedResourceMutationResponse, SharedResourceReferencesResponse,
+    StreamTicketResponse, SubmitProposalsRequest, SubmitWorkspaceTurnRequest,
+    SubmitWorkspaceTurnResponse, SyncDataRepoConfigRequest, SyncDataRepoConfigResponse,
+    SyncDeliveryStateRequest, SyncDeliveryStateResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
+    SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem, TaskItemAction,
+    TaskItemActionRequest, TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest,
+    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
+    UpdateGovernanceProfileRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
+    Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
+    WorkspaceDetailResponse, WorkspaceFileConflictResponse, WorkspaceFileContentQuery,
+    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileEntry,
+    WorkspaceFileMutationResponse, WorkspaceFileScope, WorkspaceFileSearchQuery,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
     WorkspaceGitStatusResponse, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
     WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
@@ -7705,6 +7707,118 @@ async fn delete_workspace_queued_turn(
     }))
 }
 
+async fn try_dispatch_next_queued_turn_rpc(s: &HttpState, ws_id: &str) -> bool {
+    if let Ok(h) = s.external.request::<_, Value>(
+        CONTROL_WORKSPACES_DISPATCH_NEXT,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceDispatchNextMsg {
+            workspace_id: ws_id.to_string(),
+            preferred_item_id: None,
+        },
+        MessageOptions {
+            lane_key: Some(format!("dispatch:{ws_id}")),
+            ..Default::default()
+        },
+    ) && let Ok(reply) = h.wait(Duration::from_secs(15)).await
+        && let Ok(val) = decode_reply::<Value>(reply)
+        && val.get("dispatched").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    false
+}
+
+fn check_append_active_eligibility(
+    ws: &taskflow_proto::Workspace,
+    active_item: &TaskItem,
+    promoted: &taskflow_proto::WorkspaceQueuedTurn,
+) -> Result<(), String> {
+    match ws.status {
+        WorkspaceStatus::Active => {}
+        WorkspaceStatus::AwaitingInput => {
+            return Err(
+                "当前工作区正在等待交互或审批输入，暂无法轮中追加，已置顶待确认后优先执行"
+                    .to_string(),
+            );
+        }
+        WorkspaceStatus::Paused => {
+            return Err("工作区处于暂停状态，已置顶待恢复后优先执行".to_string());
+        }
+        WorkspaceStatus::Migrating => {
+            return Err("工作区正在迁移中，已置顶待迁移完成后优先执行".to_string());
+        }
+        WorkspaceStatus::Blocked => {
+            return Err("工作区当前受阻，已置顶待重试恢复后优先执行".to_string());
+        }
+        _ => {
+            return Err("工作区当前不处于执行中，已置顶待本轮结束后优先执行".to_string());
+        }
+    }
+    if ws.assigned_node_id.is_none() {
+        return Err("工作区尚未绑定执行节点，已置顶待节点就绪后优先执行".to_string());
+    }
+    if let Some(target_nid) = promoted.target_node_id.as_deref()
+        && ws.assigned_node_id.as_deref() != Some(target_nid)
+    {
+        return Err("目标执行节点与当前托管节点不一致，已置顶待调度切换后优先执行".to_string());
+    }
+    if active_item.driver_mode != ExecutionDriverMode::AcpAgent {
+        return Err(
+            "当前正在执行的任务非 ACP 会话，无法轮中追加，已置顶待当前任务完成后优先执行"
+                .to_string(),
+        );
+    }
+    let Some(active_cfg) = active_item.acp_driver_config() else {
+        return Err(
+            "当前 ACP 任务配置不完整，无法轮中追加，已置顶待本轮结束后优先执行".to_string(),
+        );
+    };
+    if active_cfg.session_mode != SessionMode::MultiTurn {
+        return Err(
+            "当前处于单轮非对话任务执行中，不支持轮中追加，已置顶待本轮结束后优先执行".to_string(),
+        );
+    }
+    let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
+    let queued_sk = sanitize_session_key(&promoted.session_key);
+    if active_sk != queued_sk {
+        return Err(format!(
+            "当前正在执行会话「{active_sk}」，暂不能直接追加到会话「{queued_sk}」，已置顶待本轮结束后优先执行"
+        ));
+    }
+    if !promoted.agent_profile.trim().is_empty()
+        && !active_cfg.agent_profile.trim().is_empty()
+        && !promoted
+            .agent_profile
+            .eq_ignore_ascii_case(active_cfg.agent_profile.trim())
+    {
+        return Err(
+            "排队指令绑定的智能体与当前运行会话不一致，已置顶待本轮结束后优先执行".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn map_append_turn_error_reason(err_msg: &str) -> String {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("awaiting user interaction") || lower.contains("permission approval") {
+        "当前会话正在等待审批或交互输入，无法轮中追加，已置顶待确认后优先执行".to_string()
+    } else if lower.contains("paused") || lower.contains("quiescing") {
+        "工作区处于暂停或停机整理中，无法轮中追加，已置顶待恢复后优先执行".to_string()
+    } else if lower.contains("does not support mid-turn append") {
+        "当前 ACP 智能体不支持轮中追加，已置顶待本轮结束后优先执行".to_string()
+    } else if lower.contains("initializing") || lower.contains("finalizing") {
+        "当前会话仍在启动或收尾中，暂无法追加，已置顶待就绪后优先执行".to_string()
+    } else if lower.contains("multiturn") || lower.contains("does not match requested session") {
+        "当前会话形态或活跃会话不匹配，无法轮中追加，已置顶待本轮结束后优先执行".to_string()
+    } else if lower.contains("stopping") || lower.contains("cancelled") {
+        "当前轮正在结束，已置顶待下一轮优先执行".to_string()
+    } else if lower.contains("timed out") {
+        "等待会话接收追加指令超时，已置顶待本轮结束后优先执行".to_string()
+    } else {
+        "当前无法轮中追加，已置顶待本轮结束后优先执行".to_string()
+    }
+}
+
 async fn promote_workspace_queued_turn(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -7712,48 +7826,40 @@ async fn promote_workspace_queued_turn(
     body: Option<Json<PromoteWorkspaceQueuedTurnRequest>>,
 ) -> Result<Json<PromoteWorkspaceQueuedTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let interrupt_active = body.map(|b| b.0.interrupt_active).unwrap_or(false);
+    let delivery_mode = body
+        .as_ref()
+        .map(|b| b.0.effective_delivery_mode())
+        .unwrap_or(PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly);
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let mut dispatch_guard = Some(lease.acquire_workspace_dispatch_lock(&ws_id).await);
     let ws = lease.get_workspace(&ws_id).await?;
-    let _promoted = lease
+    let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
-    let active_item_id = if ws.status != WorkspaceStatus::Paused {
+    let active_item = if ws.status != WorkspaceStatus::Paused {
         lease
             .list_workspace_items(&ws_id)
             .await?
             .into_iter()
             .find(|it| it.is_blocking_serial_dispatch())
-            .map(|it| it.item_id)
     } else {
         None
     };
 
     let mut action = "PROMOTED".to_string();
-    if active_item_id.is_none()
-        && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
+    let mut fallback_reason: Option<String> = None;
+
+    if active_item.is_none() && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
     {
-        if let Ok(h) = s.external.request::<_, Value>(
-            CONTROL_WORKSPACES_DISPATCH_NEXT,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceDispatchNextMsg {
-                workspace_id: ws_id.clone(),
-                preferred_item_id: None,
-            },
-            MessageOptions {
-                lane_key: Some(format!("dispatch:{ws_id}")),
-                ..Default::default()
-            },
-        ) && let Ok(reply) = h.wait(Duration::from_secs(15)).await
-            && let Ok(val) = decode_reply::<Value>(reply)
-            && val.get("dispatched").and_then(Value::as_bool) == Some(true)
-        {
+        let _ = dispatch_guard.take();
+        if try_dispatch_next_queued_turn_rpc(&s, &ws_id).await {
             action = "PROMOTED_AND_DISPATCHED".to_string();
         }
     } else if ws.status == WorkspaceStatus::Unbound {
+        let _ = dispatch_guard.take();
         let _ = s.external.publish(
             WORKSPACE_SCHEDULABLE,
             Destination::Broadcast,
@@ -7763,19 +7869,114 @@ async fn promote_workspace_queued_turn(
             MessageOptions::default(),
             PublishPolicy::DropNewest,
         );
-    } else if interrupt_active
-        && let Some(active_id) = active_item_id
+    } else if delivery_mode == PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive
+        && let Some(active) = active_item
+    {
+        match check_append_active_eligibility(&ws, &active, &promoted) {
+            Err(reason) => {
+                let _ = dispatch_guard.take();
+                action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                fallback_reason = Some(reason);
+            }
+            Ok(()) => {
+                let claimed = lease
+                    .claim_workspace_queued_turn_by_id(&ws_id, &queue_id)
+                    .await?;
+                let _ = dispatch_guard.take();
+                let Some(claimed) = claimed else {
+                    action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                    fallback_reason =
+                        Some("当前已有排队指令正在派发中，已置顶待随后优先执行".to_string());
+                    let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
+                    return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                        workspace_id: ws_id,
+                        queue_id,
+                        action,
+                        queued_turns,
+                        dispatched_turn: None,
+                        fallback_reason,
+                    }));
+                };
+                let cmd = WorkspaceInputCommand {
+                    expected_epoch: ws.current_epoch,
+                    idempotency_key: format!("append-{}", claimed.queue_id),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: claimed.session_key.clone(),
+                        item_id: Some(active.item_id.clone()),
+                        prompt: claimed.prompt.clone(),
+                        attachments: claimed.attachments.clone(),
+                        turn_id: None,
+                    },
+                };
+                let rpc_res = match s.external.request::<_, Value>(
+                    HOSTING_PROXY_INPUT,
+                    Destination::Component(ComponentRef::module("hosting-proxy")),
+                    ProxyInputMsg {
+                        workspace_id: ws_id.clone(),
+                        cmd,
+                    },
+                    MessageOptions::default(),
+                ) {
+                    Ok(h) => match h.wait(Duration::from_secs(15)).await {
+                        Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
+                        Err(e) => Err(map_hub_err(e)),
+                    },
+                    Err(e) => Err(map_hub_err(e)),
+                };
+                match rpc_res {
+                    Ok(ack) if ack.accepted => {
+                        let _ = lease.complete_workspace_queued_turn(&queue_id).await?;
+                        action = "PROMOTED_AND_APPENDED".to_string();
+                    }
+                    Ok(_) => {
+                        let _ = lease.release_workspace_queued_turn(&queue_id, None).await;
+                        action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                        fallback_reason =
+                            Some("当前无法轮中追加，已置顶待本轮结束后优先执行".to_string());
+                    }
+                    Err(err) => {
+                        let _ = lease.release_workspace_queued_turn(&queue_id, None).await;
+                        let reason = map_append_turn_error_reason(&err.to_string());
+                        let post_ws = lease.get_workspace(&ws_id).await?;
+                        let post_active = if post_ws.status != WorkspaceStatus::Paused {
+                            lease
+                                .list_workspace_items(&ws_id)
+                                .await?
+                                .into_iter()
+                                .any(|it| it.is_blocking_serial_dispatch())
+                        } else {
+                            false
+                        };
+                        if !post_active
+                            && matches!(
+                                post_ws.status,
+                                WorkspaceStatus::Idle | WorkspaceStatus::Active
+                            )
+                            && try_dispatch_next_queued_turn_rpc(&s, &ws_id).await
+                        {
+                            action = "PROMOTED_AND_DISPATCHED".to_string();
+                        } else {
+                            action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                            fallback_reason = Some(reason);
+                        }
+                    }
+                }
+            }
+        }
+    } else if delivery_mode == PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive
+        && let Some(active) = active_item
         && matches!(
             ws.status,
             WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
         )
         && ws.assigned_node_id.is_some()
     {
+        let _ = dispatch_guard.take();
         let cmd = WorkspaceInputCommand {
             expected_epoch: ws.current_epoch,
             idempotency_key: format!("promote-int-{}", uuid::Uuid::new_v4().simple()),
             payload: WorkspaceInputPayload::Interrupt {
-                item_id: Some(active_id),
+                item_id: Some(active.item_id),
             },
         };
         if let Ok(h) = s.external.request::<_, Value>(
@@ -7793,6 +7994,7 @@ async fn promote_workspace_queued_turn(
         }
     }
 
+    drop(dispatch_guard);
     let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
     Ok(Json(PromoteWorkspaceQueuedTurnResponse {
         workspace_id: ws_id,
@@ -7800,6 +8002,7 @@ async fn promote_workspace_queued_turn(
         action,
         queued_turns,
         dispatched_turn: None,
+        fallback_reason,
     }))
 }
 

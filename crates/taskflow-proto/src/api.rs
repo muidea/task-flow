@@ -1043,10 +1043,30 @@ pub struct DeleteWorkspaceQueuedTurnResponse {
     pub queued_turns: Vec<WorkspaceQueuedTurn>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PromoteWorkspaceQueuedTurnDeliveryMode {
+    PinOnly,
+    AppendActive,
+    InterruptActive,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PromoteWorkspaceQueuedTurnRequest {
     #[serde(default)]
     pub interrupt_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<PromoteWorkspaceQueuedTurnDeliveryMode>,
+}
+
+impl PromoteWorkspaceQueuedTurnRequest {
+    pub fn effective_delivery_mode(&self) -> PromoteWorkspaceQueuedTurnDeliveryMode {
+        self.delivery_mode.unwrap_or(if self.interrupt_active {
+            PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive
+        } else {
+            PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1058,6 +1078,8 @@ pub struct PromoteWorkspaceQueuedTurnResponse {
     pub queued_turns: Vec<WorkspaceQueuedTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched_turn: Option<SubmitWorkspaceTurnResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2833,14 +2855,44 @@ mod tests {
         );
         assert_eq!(WorkspaceQueuedTurnStatus::parse("UNKNOWN"), None);
 
-        // P1-3: PromoteWorkspaceQueuedTurnRequest defaults interrupt_active = false consistently
+        // P1-3 & AppendActive: PromoteWorkspaceQueuedTurnRequest defaults and delivery_mode resolution
         let promote_def = PromoteWorkspaceQueuedTurnRequest::default();
         assert!(!promote_def.interrupt_active);
+        assert!(promote_def.delivery_mode.is_none());
+        assert_eq!(
+            promote_def.effective_delivery_mode(),
+            PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly
+        );
         let promote_empty: PromoteWorkspaceQueuedTurnRequest = serde_json::from_str("{}").unwrap();
         assert!(!promote_empty.interrupt_active);
+        assert_eq!(
+            promote_empty.effective_delivery_mode(),
+            PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly
+        );
         let promote_explicit: PromoteWorkspaceQueuedTurnRequest =
             serde_json::from_str(r#"{"interrupt_active": true}"#).unwrap();
         assert!(promote_explicit.interrupt_active);
+        assert_eq!(
+            promote_explicit.effective_delivery_mode(),
+            PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive
+        );
+        let promote_append: PromoteWorkspaceQueuedTurnRequest =
+            serde_json::from_str(r#"{"delivery_mode": "APPEND_ACTIVE"}"#).unwrap();
+        assert_eq!(
+            promote_append.delivery_mode,
+            Some(PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive)
+        );
+        assert_eq!(
+            promote_append.effective_delivery_mode(),
+            PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive
+        );
+        let promote_override: PromoteWorkspaceQueuedTurnRequest =
+            serde_json::from_str(r#"{"interrupt_active": true, "delivery_mode": "PIN_ONLY"}"#)
+                .unwrap();
+        assert_eq!(
+            promote_override.effective_delivery_mode(),
+            PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly
+        );
 
         // P2-4: skip_serializing_if omits None queued fields
         let submit_resp = SubmitWorkspaceTurnResponse {
@@ -2863,9 +2915,22 @@ mod tests {
             action: "PROMOTED".into(),
             queued_turns: Vec::new(),
             dispatched_turn: None,
+            fallback_reason: None,
         };
         let promote_json = serde_json::to_value(&promote_resp).unwrap();
         assert!(promote_json.get("dispatched_turn").is_none());
+        assert!(promote_json.get("fallback_reason").is_none());
+
+        let promote_fallback = PromoteWorkspaceQueuedTurnResponse {
+            workspace_id: "WS-1".into(),
+            queue_id: "QTN-1".into(),
+            action: "PROMOTED_FALLBACK_QUEUED".into(),
+            queued_turns: Vec::new(),
+            dispatched_turn: None,
+            fallback_reason: Some("等待审批中".into()),
+        };
+        let promote_fallback_json = serde_json::to_value(&promote_fallback).unwrap();
+        assert_eq!(promote_fallback_json["fallback_reason"], "等待审批中");
 
         // P2-5: validate_turn_attachments bounds and traversal guards
         let valid_att = TurnAttachmentRef {
