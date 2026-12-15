@@ -279,6 +279,8 @@ const state = {
     lastEventAt: null,
     lastEventKind: '',
     statusTickTimer: null,
+    _opening: false,
+    _sseConnecting: false,
     queuedPrompts: [],
     selectedQueueIdx: 0,
     pendingAttachments: [],
@@ -4341,7 +4343,7 @@ function render() {
   if (typeof feState !== 'undefined' && feState.open) {
     syncWorkspaceFilesHeaderMeta();
   }
-  if (state.liveConsole?.open && state.liveConsole.wsId) {
+  if (state.liveConsole?.open && state.liveConsole.wsId && !state.liveConsole._opening) {
     const curWs = state.allWorkspaces.find(w => w.workspace_id === state.liveConsole.wsId);
     const hasFreshEpoch =
       curWs &&
@@ -4387,7 +4389,11 @@ function render() {
       syncLiveConsoleInteractiveState();
       if (!state.liveConsole.interactive) {
         disconnectConsoleSse();
-      } else if (!state.liveConsole.sse && !state.liveConsole.reconnectTimer) {
+      } else if (
+        !state.liveConsole.sse &&
+        !state.liveConsole._sseConnecting &&
+        !state.liveConsole.reconnectTimer
+      ) {
         connectConsoleSse();
       }
       if (
@@ -9230,6 +9236,9 @@ function ingestSessionUpdate(rec, opts = {}) {
   if (!rec || typeof rec !== 'object') return;
   const fromHistory = Boolean(opts.fromHistory);
   const lc = state.liveConsole;
+  if (opts.expectedLc && lc !== opts.expectedLc) return;
+  if (opts.expectedWsId && lc?.wsId !== opts.expectedWsId) return;
+  if (rec.workspace_id && lc?.wsId && rec.workspace_id !== lc.wsId) return;
   const skey = rec.session_key || lc.sessionKey || 'main';
   const bucket = ensureSessionBucket(skey);
   const contentKey = `${rec.turn_index ?? 0}:${rec.kind || ''}:${rec.seq ?? 0}:${rec.timestamp || ''}`;
@@ -11417,27 +11426,28 @@ async function refreshConsoleRuntimeSnapshotAsync(wsId, opts = {}) {
       api.getWorkspaceDetail(wsId),
       api.getWorkspaceRuntime(wsId, 200),
     ]);
-    if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
     const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
     const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
     applyFetchedConsoleState(wsId, detail, snap);
     if (opts.reloadHistory) {
       await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
     }
-    if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
     reconcileActiveAcpRuntimeState();
     syncLiveConsoleInteractiveState();
-    if (opts.reconnectSse && lc.interactive && !lc.sse) {
+    if (opts.reconnectSse && lc.interactive && !lc.sse && !lc._sseConnecting) {
       await connectConsoleSse();
     }
+    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
     renderConsoleOutput();
     renderConsoleInteraction();
     if (!deriveAcpExecutionStatus().isBusy) {
       drainQueuedAcpPromptIfReady();
     }
   } finally {
-    if (state.liveConsole.wsId === wsId) {
-      state.liveConsole._statusRefreshing = false;
+    if (state.liveConsole === lc && lc.wsId === wsId) {
+      lc._statusRefreshing = false;
       renderAcpStatusIndicators();
     }
   }
@@ -12816,36 +12826,34 @@ function syncLiveConsoleInteractiveState() {
 let _subSessionDetailRefreshTimer = null;
 function scheduleSubSessionDetailRefresh(wsId) {
   if (!wsId) return;
+  const lc = state.liveConsole;
   if (_subSessionDetailRefreshTimer) clearTimeout(_subSessionDetailRefreshTimer);
   _subSessionDetailRefreshTimer = setTimeout(async () => {
     _subSessionDetailRefreshTimer = null;
-    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
-    const reqSeq = (state.liveConsole._detailReqSeq = (state.liveConsole._detailReqSeq || 0) + 1);
+    if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
+    const reqSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
     try {
       const [detail, snap] = await Promise.all([
         api.getWorkspaceDetail(wsId),
         api.getWorkspaceRuntime(wsId, 50).catch(() => null),
       ]);
       if (
-        !state.liveConsole.open ||
-        state.liveConsole.wsId !== wsId ||
-        state.liveConsole._detailReqSeq !== reqSeq
+        state.liveConsole !== lc ||
+        !lc.open ||
+        lc.wsId !== wsId ||
+        lc._detailReqSeq !== reqSeq
       ) {
         return;
       }
       if (detail) {
-        state.liveConsole.detail = detail;
-        state.liveConsole._lastDetailFetchedAt = Date.now();
+        lc.detail = detail;
+        lc._lastDetailFetchedAt = Date.now();
         if (detail.workspace) {
-          state.liveConsole._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
+          lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
         }
       }
-      if (snap) state.liveConsole.snapshot = snap;
-      reconcileConsoleDetailItemsWithSnapshot(
-        state.liveConsole,
-        state.liveConsole.detail,
-        state.liveConsole.snapshot
-      );
+      if (snap) lc.snapshot = snap;
+      reconcileConsoleDetailItemsWithSnapshot(lc, lc.detail, lc.snapshot);
       renderWorkspaceConsoleControls();
       renderConsoleQueuedItemsBar();
       renderConsoleSubSessionsBar();
@@ -13471,6 +13479,7 @@ function renderConsoleInteraction() {
 function appendConsoleChunk(chunk) {
   const lc = state.liveConsole;
   if (!chunk || typeof chunk.seq !== 'number') return;
+  if (chunk.workspace_id && lc.wsId && chunk.workspace_id !== lc.wsId) return;
   if (lc.chunks.some(c => c.seq === chunk.seq)) return;
   lc.chunks.push(chunk);
   if (lc.chunks.length > 1500) {
@@ -13482,8 +13491,15 @@ function appendConsoleChunk(chunk) {
   if (lc.open) scheduleConsoleRender();
 }
 
+let _consoleSseEpoch = 0;
+const _activeConsoleEventSources = new Set();
+
 function disconnectConsoleSse() {
+  _consoleSseEpoch += 1;
   stopAcpStatusTicker();
+  if (state.liveConsole) {
+    state.liveConsole._sseConnecting = false;
+  }
   if (state.liveConsole.reconnectTimer) {
     clearTimeout(state.liveConsole.reconnectTimer);
     state.liveConsole.reconnectTimer = null;
@@ -13496,29 +13512,37 @@ function disconnectConsoleSse() {
     try {
       state.liveConsole.sse.close();
     } catch (_) {}
+    _activeConsoleEventSources.delete(state.liveConsole.sse);
     state.liveConsole.sse = null;
   }
+  for (const staleEs of _activeConsoleEventSources) {
+    try {
+      staleEs.close();
+    } catch (_) {}
+  }
+  _activeConsoleEventSources.clear();
 }
 
 function scheduleConsoleReconnect(wsId, baseReason) {
-  if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
-  const st = getConsoleWorkspace()?.status || state.liveConsole.wsStatus || '';
+  const lc = state.liveConsole;
+  if (!lc || lc.wsId !== wsId || !lc.open || lc._opening) return;
+  const st = getConsoleWorkspace()?.status || lc.wsStatus || '';
   if (['PAUSED', 'COMPLETED', 'UNBOUND', 'MIGRATING'].includes(st)) {
     disconnectConsoleSse();
     syncLiveConsoleInteractiveState();
     return;
   }
-  if (state.liveConsole.reconnectAttempts >= 5) {
+  if (lc.reconnectAttempts >= 5) {
     setSseBadge(`${baseReason} · 自动重连失败`, 'border-rose-200 bg-rose-50 text-rose-700');
     return;
   }
-  state.liveConsole.reconnectAttempts += 1;
-  const attempt = state.liveConsole.reconnectAttempts;
+  lc.reconnectAttempts += 1;
+  const attempt = lc.reconnectAttempts;
   const delayMs = 1500 * attempt;
   setSseBadge(`${baseReason}，${(delayMs / 1000).toFixed(1)}s 后重连 (${attempt}/5)...`, 'border-amber-200 bg-amber-50 text-amber-700');
-  state.liveConsole.reconnectTimer = setTimeout(() => {
-    state.liveConsole.reconnectTimer = null;
-    if (state.liveConsole.wsId === wsId && state.liveConsole.open) {
+  lc.reconnectTimer = setTimeout(() => {
+    lc.reconnectTimer = null;
+    if (state.liveConsole === lc && lc.wsId === wsId && lc.open && !lc._opening) {
       connectConsoleSse(true);
     }
   }, delayMs);
@@ -13527,46 +13551,89 @@ function scheduleConsoleReconnect(wsId, baseReason) {
 async function connectConsoleSse(isRetry = false) {
   const lc = state.liveConsole;
   const wsId = lc.wsId;
-  if (!wsId || !lc.open) return;
+  if (!wsId || !lc.open || lc._opening) return;
   if (!lc.interactive) {
     disconnectConsoleSse();
     syncLiveConsoleInteractiveState();
     return;
   }
   disconnectConsoleSse();
+  const mySseEpoch = ++_consoleSseEpoch;
+  lc._sseConnecting = true;
   if (!isRetry) lc.reconnectAttempts = 0;
   setSseBadge('签发 Ticket...', 'border-amber-200 bg-amber-50 text-amber-700', { phase: 'connecting' });
 
   try {
     const { ticket } = await api.issueStreamTicket(wsId);
-    if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+    if (mySseEpoch === _consoleSseEpoch && state.liveConsole === lc) lc._sseConnecting = false;
+    if (
+      mySseEpoch !== _consoleSseEpoch ||
+      state.liveConsole !== lc ||
+      !lc.open ||
+      lc.wsId !== wsId ||
+      !lc.interactive
+    ) {
+      return;
+    }
+    if (lc.sse) {
+      try {
+        lc.sse.close();
+      } catch (_) {}
+      _activeConsoleEventSources.delete(lc.sse);
+      lc.sse = null;
+    }
 
-    const url = api.buildStreamUrl(wsId, ticket, state.liveConsole.lastSeq);
+    const url = api.buildStreamUrl(wsId, ticket, lc.lastSeq);
     const es = new EventSource(url);
-    state.liveConsole.sse = es;
+    _activeConsoleEventSources.add(es);
+    lc.sse = es;
     setSseBadge('SSE 实时连接中', 'border-emerald-200 bg-emerald-50 text-emerald-700');
 
+    const isLiveOwner = () =>
+      mySseEpoch === _consoleSseEpoch &&
+      state.liveConsole === lc &&
+      lc.open &&
+      lc.wsId === wsId &&
+      lc.sse === es;
+
+    const guardOrCloseStale = () => {
+      if (isLiveOwner()) return true;
+      _activeConsoleEventSources.delete(es);
+      try {
+        es.close();
+      } catch (_) {}
+      return false;
+    };
+
     es.onopen = () => {
-      state.liveConsole.reconnectAttempts = 0;
+      if (!guardOrCloseStale()) return;
+      lc.reconnectAttempts = 0;
       setSseBadge('SSE 实时连接中', 'border-emerald-200 bg-emerald-50 text-emerald-700');
     };
 
     es.addEventListener('output', ev => {
+      if (!guardOrCloseStale()) return;
       try {
         const data = JSON.parse(ev.data);
-        if (data?.chunk) appendConsoleChunk(data.chunk);
+        if (data?.chunk) {
+          if (data.chunk.workspace_id && data.chunk.workspace_id !== wsId) return;
+          appendConsoleChunk(data.chunk);
+        }
       } catch (_) {}
     });
 
     es.addEventListener('session_update', ev => {
+      if (!guardOrCloseStale()) return;
       try {
         const data = JSON.parse(ev.data);
+        if (data?.workspace_id && data.workspace_id !== wsId) return;
         const upd = data?.update || data;
         if (!upd) return;
-        const wasStreaming = state.liveConsole.turnStreaming;
-        ingestSessionUpdate(upd);
-        if (upd.session_key && state.liveConsole.channel === 'idle') {
-          state.liveConsole.channel = 'acp';
+        if (upd.workspace_id && upd.workspace_id !== wsId) return;
+        const wasStreaming = lc.turnStreaming;
+        ingestSessionUpdate(upd, { expectedWsId: wsId, expectedLc: lc });
+        if (upd.session_key && lc.channel === 'idle') {
+          lc.channel = 'acp';
         }
         scheduleConsoleRender();
         if (upd.kind === 'TURN_COMPLETED') {
@@ -13574,7 +13641,7 @@ async function connectConsoleSse(isRetry = false) {
         }
         if (
           (upd.kind === 'USER_PROMPT' || upd.kind === 'TURN_COMPLETED') &&
-          (state.liveConsole.queuedPrompts || []).some(q => normalizeQueuedPromptItem(q).queueId)
+          (lc.queuedPrompts || []).some(q => normalizeQueuedPromptItem(q).queueId)
         ) {
           void refreshConsoleQueuedTurnsAsync(wsId);
         }
@@ -13585,28 +13652,30 @@ async function connectConsoleSse(isRetry = false) {
     });
 
     es.addEventListener('state_changed', ev => {
+      if (!guardOrCloseStale()) return;
       try {
         const data = JSON.parse(ev.data);
-        const prevActiveItemId = state.liveConsole.activeItemId;
-        if (typeof data.epoch === 'number') state.liveConsole.epoch = data.epoch;
-        if (data.active_item_id) state.liveConsole.activeItemId = data.active_item_id;
-        if (data.workspace_status) state.liveConsole.wsStatus = data.workspace_status;
+        if (data?.workspace_id && data.workspace_id !== wsId) return;
+        const prevActiveItemId = lc.activeItemId;
+        if (typeof data.epoch === 'number') lc.epoch = data.epoch;
+        if (data.active_item_id) lc.activeItemId = data.active_item_id;
+        if (data.workspace_status) lc.wsStatus = data.workspace_status;
         if (data.workspace_status !== 'AWAITING_INPUT') {
-          state.liveConsole.pendingInteraction = null;
+          lc.pendingInteraction = null;
           renderConsoleInteraction();
         }
         const patchedItem = patchConsoleItemStatusInMemory(
-          state.liveConsole,
+          lc,
           data.active_item_id,
           data.item_status
         );
         if (data.workspace_status === 'ACTIVE' && data.item_status === 'RUNNING') {
-          state.liveConsole._turnSubmittedAt = null;
-          state.liveConsole._localTurnEndedAt = null;
-          state.liveConsole._localTurnEndedItemId = null;
-          if (state.liveConsole._idleResyncTimer) {
-            clearTimeout(state.liveConsole._idleResyncTimer);
-            state.liveConsole._idleResyncTimer = null;
+          lc._turnSubmittedAt = null;
+          lc._localTurnEndedAt = null;
+          lc._localTurnEndedItemId = null;
+          if (lc._idleResyncTimer) {
+            clearTimeout(lc._idleResyncTimer);
+            lc._idleResyncTimer = null;
           }
         }
         const isIdleOrTerminalTransition =
@@ -13617,29 +13686,28 @@ async function connectConsoleSse(isRetry = false) {
         if (isIdleOrTerminalTransition) {
           const isFailureState =
             data.workspace_status === 'BLOCKED' || data.item_status === 'FAILED';
-          state.liveConsole.turnStreaming = false;
-          state.liveConsole._localTurnEndedAt = Date.now();
-          state.liveConsole._localTurnEndedItemId =
-            data.active_item_id || state.liveConsole.activeItemId || null;
+          lc.turnStreaming = false;
+          lc._localTurnEndedAt = Date.now();
+          lc._localTurnEndedItemId = data.active_item_id || lc.activeItemId || null;
           resetAcpTurnTimingState();
-          markAcpRuntimeIdleInMemory(state.liveConsole, {
+          markAcpRuntimeIdleInMemory(lc, {
             itemId: data.active_item_id,
             workspaceStatus: data.workspace_status,
             itemStatus: data.item_status || 'SESSION_IDLE',
           });
-          const b = ensureSessionBucket(state.liveConsole.sessionKey);
+          const b = ensureSessionBucket(lc.sessionKey);
           const lastIdx = b.turnOrder.at(-1);
           const lastTurn = lastIdx ? b.turns[lastIdx] : null;
-          if (lastTurn && !lastTurn.completed && !lastTurn.assistantText && isFailureState && !getTurnRecallInfo(state.liveConsole, state.liveConsole.sessionKey, lastIdx)) {
+          if (lastTurn && !lastTurn.completed && !lastTurn.assistantText && isFailureState && !getTurnRecallInfo(lc, lc.sessionKey, lastIdx)) {
             lastTurn.assistantText = '**当前轮执行失败或已阻断，请查看右侧工具输出或重新发送指令。**';
           }
-          closeOpenTurnsInSessionBucket(state.liveConsole, state.liveConsole.sessionKey, {
+          closeOpenTurnsInSessionBucket(lc, lc.sessionKey, {
             failed: isFailureState,
           });
           refreshConsoleDetailAsync(wsId);
           if (
-            Array.isArray(state.liveConsole.detail?.items) &&
-            state.liveConsole.detail.items.some(it => ['READY', 'PENDING'].includes(it.status))
+            Array.isArray(lc.detail?.items) &&
+            lc.detail.items.some(it => ['READY', 'PENDING'].includes(it.status))
           ) {
             scheduleConsoleDetailRefresh(wsId, 600);
           }
@@ -13653,7 +13721,7 @@ async function connectConsoleSse(isRetry = false) {
         }
         reconcileActiveAcpRuntimeState();
         syncLiveConsoleInteractiveState();
-        if (!state.liveConsole.interactive) {
+        if (!lc.interactive) {
           disconnectConsoleSse();
         }
         scheduleConsoleRender();
@@ -13662,7 +13730,7 @@ async function connectConsoleSse(isRetry = false) {
         }
         if (
           (isIdleOrTerminalTransition || data.item_status === 'RUNNING') &&
-          (state.liveConsole.queuedPrompts || []).some(q => normalizeQueuedPromptItem(q).queueId)
+          (lc.queuedPrompts || []).some(q => normalizeQueuedPromptItem(q).queueId)
         ) {
           void refreshConsoleQueuedTurnsAsync(wsId);
         }
@@ -13671,10 +13739,17 @@ async function connectConsoleSse(isRetry = false) {
     });
 
     es.addEventListener('awaiting_input', ev => {
+      if (!guardOrCloseStale()) return;
       try {
         const data = JSON.parse(ev.data);
+        if (
+          (data?.workspace_id && data.workspace_id !== wsId) ||
+          (data?.interaction?.workspace_id && data.interaction.workspace_id !== wsId)
+        ) {
+          return;
+        }
         if (data?.interaction) {
-          state.liveConsole.pendingInteraction = data.interaction;
+          lc.pendingInteraction = data.interaction;
           renderConsoleInteraction();
           renderWorkspaceConsoleControls();
         }
@@ -13682,21 +13757,30 @@ async function connectConsoleSse(isRetry = false) {
     });
 
     es.addEventListener('proposed_items', ev => {
+      if (!guardOrCloseStale()) return;
       try {
         const data = JSON.parse(ev.data);
+        if (
+          (data?.workspace_id && data.workspace_id !== wsId) ||
+          (data?.interaction?.workspace_id && data.interaction.workspace_id !== wsId)
+        ) {
+          return;
+        }
         if (data?.interaction) {
-          state.liveConsole.pendingInteraction = data.interaction;
+          lc.pendingInteraction = data.interaction;
           renderConsoleInteraction();
         }
       } catch (_) {}
     });
 
     es.addEventListener('system_event', ev => {
+      if (!guardOrCloseStale()) return;
       try {
         const data = JSON.parse(ev.data);
+        if (data?.workspace_id && data.workspace_id !== wsId) return;
         if (data?.message) {
           appendConsoleChunk({
-            seq: data.seq || (state.liveConsole.lastSeq + 1),
+            seq: data.seq || (lc.lastSeq + 1),
             workspace_id: wsId,
             task_id: '',
             item_id: '',
@@ -13709,29 +13793,35 @@ async function connectConsoleSse(isRetry = false) {
     });
 
     es.onerror = () => {
+      _activeConsoleEventSources.delete(es);
       try {
         es.close();
       } catch (_) {}
-      if (state.liveConsole.sse === es) {
-        state.liveConsole.sse = null;
-      }
+      if (!isLiveOwner()) return;
+      lc.sse = null;
       scheduleConsoleReconnect(wsId, '流连接中断');
     };
   } catch (err) {
-    scheduleConsoleReconnect(wsId, `连接失败: ${err.message}`);
+    if (mySseEpoch === _consoleSseEpoch && state.liveConsole === lc) lc._sseConnecting = false;
+    if (mySseEpoch === _consoleSseEpoch && state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      scheduleConsoleReconnect(wsId, `连接失败: ${err.message}`);
+    }
   }
 }
 
 async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
+  const lc = state.liveConsole;
   try {
     const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey);
-    if (state.liveConsole.wsId !== wsId) return null;
+    if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return null;
     if (hist?.meta?.turn_count != null) {
       const bucket = ensureSessionBucket(sessionKey);
       bucket.metaTurnCount = Number(hist.meta.turn_count) || 0;
     }
     if (Array.isArray(hist?.events)) {
-      hist.events.forEach(ev => ingestSessionUpdate(ev, { fromHistory: true }));
+      hist.events.forEach(ev =>
+        ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
+      );
     }
     return hist;
   } catch (_) {
@@ -13761,6 +13851,18 @@ async function openLiveConsole(wsId, opts = {}) {
   cancelPendingAcpSubmit({ restore: false, silent: !switchedDifferentOpenWs });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
+  if (_subSessionDetailRefreshTimer) {
+    clearTimeout(_subSessionDetailRefreshTimer);
+    _subSessionDetailRefreshTimer = null;
+  }
+  if (_consoleRenderTimerId) {
+    clearTimeout(_consoleRenderTimerId);
+    _consoleRenderTimerId = 0;
+  }
+  if (_consoleRenderRafId) {
+    cancelAnimationFrame(_consoleRenderRafId);
+    _consoleRenderRafId = 0;
+  }
   closeWsDetail();
   closeContextDrawer();
   closeHostDrawer();
@@ -13770,8 +13872,10 @@ async function openLiveConsole(wsId, opts = {}) {
   const prevOpenSameWs = state.liveConsole.wsId === wsId;
   const defaultProf = state.clusterProfiles.find(v => v?.profile?.available)?.profile?.id || 'agy';
 
-  state.liveConsole = {
+  const lc = (state.liveConsole = {
     open: true,
+    _opening: true,
+    _sseConnecting: false,
     wsId,
     wsStatus: ws?.status || '',
     interactive: false,
@@ -13823,7 +13927,7 @@ async function openLiveConsole(wsId, opts = {}) {
     lastEventAt: null,
     lastEventKind: '',
     statusTickTimer: null,
-    queuedPrompts: [],
+    queuedPrompts: getMergedQueuedPromptsForWs(wsId),
     selectedQueueIdx: 0,
     pendingAttachments: [],
     hasUnreadBelow: false,
@@ -13840,7 +13944,7 @@ async function openLiveConsole(wsId, opts = {}) {
     sse: null,
     reconnectTimer: null,
     reconnectAttempts: 0,
-  };
+  });
 
   state.activeTab = 'workspace-console';
   syncConsoleImmersiveChrome('workspace-console');
@@ -13868,9 +13972,10 @@ async function openLiveConsole(wsId, opts = {}) {
   renderConsoleOutput();
   renderConsoleInteraction();
   renderConsoleQueuedItemsBar();
+  renderConsolePromptQueueBar();
   window.scrollTo({ top: 0, behavior: 'smooth' });
   setTimeout(() => {
-    if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
       loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
       loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: true });
     }
@@ -13886,7 +13991,7 @@ async function openLiveConsole(wsId, opts = {}) {
     api.getWorkspaceSessionHistory(wsId, prefetchSessionKey),
     ...(needsNodes ? [api.getNodes()] : []),
   ]);
-  if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+  if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
 
   if (needsNodes && nodesRes?.status === 'fulfilled' && Array.isArray(nodesRes.value)) {
     state.nodes = nodesRes.value;
@@ -13901,13 +14006,13 @@ async function openLiveConsole(wsId, opts = {}) {
   if (wsGovRes.status === 'fulfilled' && wsGovRes.value) {
     state.wsGovernanceById[wsId] = wsGovRes.value;
   }
-  state.liveConsole.detail = detail;
-  state.liveConsole.snapshot = snap;
-  state.liveConsole._lastDetailFetchedAt = detail ? Date.now() : 0;
-  state.liveConsole._lastSyncedWsSig = detail?.workspace
+  lc.detail = detail;
+  lc.snapshot = snap;
+  lc._lastDetailFetchedAt = detail ? Date.now() : 0;
+  lc._lastSyncedWsSig = detail?.workspace
     ? computeConsoleWorkspaceSyncSig(detail.workspace)
     : '';
-  reconcileConsoleDetailItemsWithSnapshot(state.liveConsole, detail, snap);
+  reconcileConsoleDetailItemsWithSnapshot(lc, detail, snap);
   if (Array.isArray(detail?.queued_turns)) {
     syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns);
   } else if (typeof api.getWorkspaceQueuedTurns === 'function') {
@@ -13915,9 +14020,9 @@ async function openLiveConsole(wsId, opts = {}) {
   }
 
   if (detail?.workspace) {
-    state.liveConsole.wsStatus = detail.workspace.status;
-    state.liveConsole.epoch = detail.workspace.current_epoch;
-    state.liveConsole.activeItemId = detail.workspace.active_item_id || state.liveConsole.activeItemId;
+    lc.wsStatus = detail.workspace.status;
+    lc.epoch = detail.workspace.current_epoch;
+    lc.activeItemId = detail.workspace.active_item_id || lc.activeItemId;
   }
 
   const items = detail?.items || [];
@@ -13939,7 +14044,7 @@ async function openLiveConsole(wsId, opts = {}) {
     const activeAcp =
       acpItems.find(
         it =>
-          it.item_id === state.liveConsole.activeItemId &&
+          it.item_id === lc.activeItemId &&
           !['COMPLETED', 'FAILED', 'SKIPPED'].includes(it.status)
       ) ||
       acpItems.find(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
@@ -13948,55 +14053,59 @@ async function openLiveConsole(wsId, opts = {}) {
         : null) ||
       acpItems.at(-1);
     if (activeAcp) {
-      state.liveConsole.sessionKey = activeAcp.driver_config?.session_key || 'main';
-      state.liveConsole.agentProfile = activeAcp.driver_config?.agent_profile || state.liveConsole.agentProfile;
-      state.liveConsole.permissionMode = activeAcp.driver_config?.permission_mode || state.liveConsole.permissionMode;
+      lc.sessionKey = activeAcp.driver_config?.session_key || 'main';
+      lc.agentProfile = activeAcp.driver_config?.agent_profile || lc.agentProfile;
+      lc.permissionMode = activeAcp.driver_config?.permission_mode || lc.permissionMode;
     } else if (liveSnapMain?.session_key) {
-      state.liveConsole.sessionKey = liveSnapMain.session_key;
-      state.liveConsole.agentProfile = liveSnapMain.agent_profile || state.liveConsole.agentProfile;
+      lc.sessionKey = liveSnapMain.session_key;
+      lc.agentProfile = liveSnapMain.agent_profile || lc.agentProfile;
     }
   }
 
   if (snap) {
-    state.liveConsole.wsStatus = snap.workspace_status || state.liveConsole.wsStatus;
-    state.liveConsole.epoch = snap.epoch || state.liveConsole.epoch;
-    state.liveConsole.activeItemId = snap.active_item_id || state.liveConsole.activeItemId;
-    state.liveConsole.driverMode = snap.driver_mode || state.liveConsole.driverMode;
-    state.liveConsole.oldestBufferedSeq = snap.oldest_buffered_seq || 0;
-    state.liveConsole.chunks = Array.isArray(snap.recent_output_tail) ? [...snap.recent_output_tail] : [];
-    state.liveConsole.lastSeq = snap.latest_output_seq || (state.liveConsole.chunks.at(-1)?.seq || 0);
-    state.liveConsole.pendingInteraction = snap.pending_interaction || state.liveConsole.pendingInteraction;
-    state.liveConsole.chunks.forEach(c => {
-      state.liveConsole.rawEvents.push(`[${c.channel || 'STDOUT'} seq=${c.seq}] ${String(c.text || '').trimEnd()}`);
+    lc.wsStatus = snap.workspace_status || lc.wsStatus;
+    lc.epoch = snap.epoch || lc.epoch;
+    lc.activeItemId = snap.active_item_id || lc.activeItemId;
+    lc.driverMode = snap.driver_mode || lc.driverMode;
+    lc.oldestBufferedSeq = snap.oldest_buffered_seq || 0;
+    lc.chunks = Array.isArray(snap.recent_output_tail)
+      ? snap.recent_output_tail.filter(c => !c?.workspace_id || c.workspace_id === wsId)
+      : [];
+    lc.lastSeq = snap.latest_output_seq || (lc.chunks.at(-1)?.seq || 0);
+    lc.pendingInteraction = snap.pending_interaction || lc.pendingInteraction;
+    lc.chunks.forEach(c => {
+      lc.rawEvents.push(`[${c.channel || 'STDOUT'} seq=${c.seq}] ${String(c.text || '').trimEnd()}`);
     });
   }
 
   let hist = null;
   if (
-    state.liveConsole.sessionKey === prefetchSessionKey &&
+    lc.sessionKey === prefetchSessionKey &&
     prefetchedHistRes.status === 'fulfilled' &&
     prefetchedHistRes.value
   ) {
     hist = prefetchedHistRes.value;
     if (Array.isArray(hist?.events)) {
-      hist.events.forEach(ev => ingestSessionUpdate(ev, { fromHistory: true }));
+      hist.events.forEach(ev =>
+        ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
+      );
     }
   } else {
-    hist = await loadSessionHistoryIntoConsole(wsId, state.liveConsole.sessionKey);
+    hist = await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
   }
-  if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+  if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
 
   reconcileActiveAcpRuntimeState();
 
   if (!opts.channel) {
-    const activeItemObj = items.find(it => it.item_id === state.liveConsole.activeItemId);
+    const activeItemObj = items.find(it => it.item_id === lc.activeItemId);
     const hasHistory = Boolean(hist?.events?.length);
-    const hasQueuedTurns = Boolean(state.liveConsole.queuedPrompts?.length);
+    const hasQueuedTurns = Boolean(lc.queuedPrompts?.length);
     if (
       (snap?.driver_mode === 'PTY_CONSOLE' || snap?.driver_mode === 'STRUCTURED_IPC') &&
-      ['ACTIVE', 'AWAITING_INPUT'].includes(state.liveConsole.wsStatus)
+      ['ACTIVE', 'AWAITING_INPUT'].includes(lc.wsStatus)
     ) {
-      state.liveConsole.channel = 'pty';
+      lc.channel = 'pty';
     } else if (
       snap?.driver_mode === 'ACP_AGENT' ||
       activeItemObj?.driver_mode === 'ACP_AGENT' ||
@@ -14004,18 +14113,19 @@ async function openLiveConsole(wsId, opts = {}) {
       hasHistory ||
       hasQueuedTurns
     ) {
-      state.liveConsole.channel = 'acp';
-    } else if (state.liveConsole.wsStatus === 'ACTIVE' && snap) {
-      state.liveConsole.channel = 'pty';
+      lc.channel = 'acp';
+    } else if (lc.wsStatus === 'ACTIVE' && snap) {
+      lc.channel = 'pty';
     } else {
-      state.liveConsole.channel = 'idle';
+      lc.channel = 'idle';
     }
   }
 
+  lc._opening = false;
   syncLiveConsoleInteractiveState();
   renderConsoleOutput();
   renderConsoleInteraction();
-  if (state.liveConsole.interactive) {
+  if (lc.interactive && !lc.sse && !lc._sseConnecting) {
     await connectConsoleSse();
   }
 }
@@ -14024,6 +14134,10 @@ function closeLiveConsole() {
   cancelPendingAcpSubmit({ restore: false, silent: true });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
+  if (_subSessionDetailRefreshTimer) {
+    clearTimeout(_subSessionDetailRefreshTimer);
+    _subSessionDetailRefreshTimer = null;
+  }
   document.getElementById('wc-git-popover')?.classList.add('hidden');
   if (_consoleRenderTimerId) {
     clearTimeout(_consoleRenderTimerId);
@@ -14099,12 +14213,13 @@ function scheduleConsoleDetailRefresh(wsId, delayMs = 250) {
 
 function refreshConsoleDetailAsync(wsId) {
   if (!wsId) return;
+  const lc = state.liveConsole;
   if (_consoleDetailInFlightWsIds.has(wsId)) {
     _consoleDetailPendingWsIds.add(wsId);
     return;
   }
   _consoleDetailInFlightWsIds.add(wsId);
-  const reqSeq = (state.liveConsole._detailReqSeq = (state.liveConsole._detailReqSeq || 0) + 1);
+  const reqSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
   Promise.allSettled([
     api.getWorkspaceDetail(wsId),
     api.getWorkspaceRuntime(wsId, 200),
@@ -14112,9 +14227,10 @@ function refreshConsoleDetailAsync(wsId) {
   ])
     .then(([detailRes, snapRes, govRes]) => {
       if (
-        state.liveConsole.wsId !== wsId ||
-        !state.liveConsole.open ||
-        state.liveConsole._detailReqSeq !== reqSeq
+        state.liveConsole !== lc ||
+        lc.wsId !== wsId ||
+        !lc.open ||
+        lc._detailReqSeq !== reqSeq
       ) {
         return;
       }
@@ -14430,7 +14546,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       renderConsoleOutput();
       return;
     }
-    if (!lc.sse) {
+    if (!lc.sse && !lc._sseConnecting && !lc._opening) {
       await connectConsoleSse();
     } else {
       syncLiveConsoleInteractiveState();
@@ -14608,13 +14724,14 @@ async function stopOccupyingOtherItemForAcp(itemId, { switchChannel = false, toa
       await loadSessionHistoryIntoConsole(wsId, state.liveConsole.sessionKey);
     }
     if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    const stopLc = state.liveConsole;
     reconcileActiveAcpRuntimeState();
     syncLiveConsoleInteractiveState();
     renderConsoleOutput();
-    if (state.liveConsole.interactive && !state.liveConsole.sse) {
+    if (stopLc.interactive && !stopLc.sse && !stopLc._sseConnecting && !stopLc._opening) {
       await connectConsoleSse();
     }
-    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    if (state.liveConsole !== stopLc || !stopLc.open || stopLc.wsId !== wsId) return;
     if (state.liveConsole.channel === 'acp') {
       drainQueuedAcpPromptIfReady();
       document.getElementById('wc-composer-input')?.focus();
@@ -14671,7 +14788,7 @@ async function switchConsoleToAcpMode() {
   if (wsId && !lc.turnsBySession?.[lc.sessionKey]?.turnOrder?.length) {
     await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
   }
-  if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+  if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
   reconcileActiveAcpRuntimeState();
   renderConsoleOutput();
   if (activePty) {
