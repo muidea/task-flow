@@ -2,7 +2,7 @@ use crate::agent_transport::AgentTransport;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use taskflow_proto::{
-    GitRepoSource, GovernanceSyncWorkspaceResult, NodeAdminStatus, NodeHealthStatus,
+    ApiErrorBody, GitRepoSource, GovernanceSyncWorkspaceResult, NodeAdminStatus, NodeHealthStatus,
     ProcessDataStoreConfig, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
     TaskFlowError, TaskFlowResult, Workspace, WorkspaceStatus, parse_credential_ref_id,
 };
@@ -44,21 +44,16 @@ pub async fn sync_workspace_resources_to_node(
         .await
         .map_err(|e| TaskFlowError::Internal(format!("read agent resources/sync response: {e}")))?;
     if !status.is_success() {
-        let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| {
-                v.get("message")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
+        let parsed = serde_json::from_slice::<ApiErrorBody>(&bytes).ok();
+        let code = parsed.as_ref().map(|e| e.code.clone());
+        let msg = parsed
+            .map(|e| e.message)
             .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
-        return Err(match status.as_u16() {
-            401 => TaskFlowError::Unauthorized(msg),
-            404 => TaskFlowError::NotFound(msg),
-            409 => TaskFlowError::Conflict(msg),
-            400 => TaskFlowError::InvalidRequest(msg),
-            _ => TaskFlowError::Internal(msg),
-        });
+        return Err(TaskFlowError::from_http_status_and_body(
+            status.as_u16(),
+            code.as_deref(),
+            msg,
+        ));
     }
     let parsed: SyncWorkspaceResourcesResponse = serde_json::from_slice(&bytes).map_err(|e| {
         TaskFlowError::Internal(format!("decode agent resources/sync response: {e}"))

@@ -919,6 +919,7 @@ impl ModuleFactory for SessionSupervisorFactory {
             git_handle: None,
             tasks: None,
             workspaces: Arc::new(RwLock::new(HashMap::new())),
+            activating_workspaces: Arc::new(StdMutex::new(HashMap::new())),
             profile_registry: Arc::new(RwLock::new(AgentProfileRegistry::default())),
             http: reqwest::Client::builder()
                 .no_proxy()
@@ -930,12 +931,70 @@ impl ModuleFactory for SessionSupervisorFactory {
 }
 
 type WorkspaceMap = Arc<RwLock<HashMap<String, Arc<Mutex<HostedWorkspaceRuntime>>>>>;
+type ActivatingWorkspaceMap = Arc<StdMutex<HashMap<String, usize>>>;
+
+struct ActivatingWorkspaceGuard {
+    map: ActivatingWorkspaceMap,
+    ws_id: String,
+}
+
+impl ActivatingWorkspaceGuard {
+    fn enter(map: &ActivatingWorkspaceMap, ws_id: &str) -> Self {
+        if let Ok(mut g) = map.lock() {
+            *g.entry(ws_id.to_string()).or_insert(0) += 1;
+        }
+        Self {
+            map: map.clone(),
+            ws_id: ws_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ActivatingWorkspaceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.lock()
+            && let Some(cnt) = g.get_mut(&self.ws_id)
+        {
+            if *cnt <= 1 {
+                g.remove(&self.ws_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+fn is_workspace_activating(map: &ActivatingWorkspaceMap, ws_id: &str) -> bool {
+    map.lock()
+        .map(|g| g.get(ws_id).copied().unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+
+async fn resolve_hosted_workspace_or_activating(
+    workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
+    workspace_id: &str,
+    initializing_conflict_msg: &str,
+) -> TaskFlowResult<Arc<Mutex<HostedWorkspaceRuntime>>> {
+    if let Some(rt) = workspaces.read().await.get(workspace_id).cloned() {
+        return Ok(rt);
+    }
+    if activating_workspaces.is_some_and(|m| is_workspace_activating(m, workspace_id)) {
+        return Err(TaskFlowError::Conflict(
+            initializing_conflict_msg.to_string(),
+        ));
+    }
+    Err(TaskFlowError::NotFound(format!(
+        "workspace {workspace_id} is not hosted on node"
+    )))
+}
 
 pub struct SessionSupervisorModule {
     config: SessionSupervisorConfig,
     git_handle: Option<ServiceHandle<GitWorkspaceService>>,
     tasks: Option<TaskScheduler>,
     workspaces: WorkspaceMap,
+    activating_workspaces: ActivatingWorkspaceMap,
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
     http: reqwest::Client,
 }
@@ -1043,6 +1102,7 @@ impl Module for SessionSupervisorModule {
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
         let workspaces = self.workspaces.clone();
+        let activating_workspaces = self.activating_workspaces.clone();
         let profile_registry = self.profile_registry.clone();
         let http = self.http.clone();
         let cfg = self.config.clone();
@@ -1056,6 +1116,7 @@ impl Module for SessionSupervisorModule {
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
                     workspaces: workspaces.clone(),
+                    activating_workspaces: activating_workspaces.clone(),
                     profile_registry: profile_registry.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
@@ -1186,6 +1247,7 @@ struct SessionSupervisorHandler {
     git_handle: ServiceHandle<GitWorkspaceService>,
     tasks: TaskScheduler,
     workspaces: WorkspaceMap,
+    activating_workspaces: ActivatingWorkspaceMap,
     profile_registry: Arc<RwLock<AgentProfileRegistry>>,
     http: reqwest::Client,
     config: SessionSupervisorConfig,
@@ -1204,6 +1266,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let msg = message.payload::<WorkspaceActivateMsg>()?;
                 let res = activate_workspace_session(
                     &self.workspaces,
+                    &self.activating_workspaces,
                     &self.git_handle,
                     &git_lease,
                     &self.tasks,
@@ -1387,13 +1450,20 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_DATA_REFRESH => {
                 let msg = message.payload::<WorkspaceRefreshDataRepoMsg>()?;
-                let res = handle_refresh_data_repo(&self.workspaces, &git_lease, &msg.0).await;
+                let res = handle_refresh_data_repo(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    &git_lease,
+                    &msg.0,
+                )
+                .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_DATA_CONFIG_SYNC => {
                 let msg = message.payload::<WorkspaceSyncDataRepoConfigMsg>()?;
                 let res = handle_sync_data_repo_config(
                     &self.workspaces,
+                    Some(&self.activating_workspaces),
                     &git_lease,
                     &self.config,
                     &msg.0,
@@ -1405,6 +1475,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let msg = message.payload::<WorkspaceSyncMetadataMsg>()?;
                 let res = handle_sync_workspace_metadata(
                     &self.workspaces,
+                    Some(&self.activating_workspaces),
                     &git_lease,
                     &self.http,
                     &self.config,
@@ -1422,8 +1493,13 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
                 let msg = message.payload::<WorkspaceSyncResourcesMsg>()?;
-                let res =
-                    handle_sync_workspace_resources(&self.workspaces, &git_lease, &msg.0).await;
+                let res = handle_sync_workspace_resources(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    &git_lease,
+                    &msg.0,
+                )
+                .await;
                 reply_result(res)
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
@@ -1434,6 +1510,7 @@ impl SerialHandler for SessionSupervisorHandler {
 #[allow(clippy::too_many_arguments)]
 async fn activate_workspace_session(
     workspaces: &WorkspaceMap,
+    activating_workspaces: &ActivatingWorkspaceMap,
     git_handle: &ServiceHandle<GitWorkspaceService>,
     git_lease: &GitWorkspaceService,
     tasks: &TaskScheduler,
@@ -1480,6 +1557,8 @@ async fn activate_workspace_session(
         stop_active_run(&mut guard, StopReason::Fenced).await;
     }
 
+    let _activating_guard =
+        ActivatingWorkspaceGuard::enter(activating_workspaces, &req.workspace_id);
     let checkout = git_lease.activate_workspace(req).await?;
     let tmp_dir = git_lease.workspace_tmp_dir(&req.workspace_id);
     tokio::fs::create_dir_all(&tmp_dir)
@@ -1877,20 +1956,20 @@ async fn inject_workspace_directory_env(
 
 async fn handle_sync_workspace_resources(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     req: &SyncWorkspaceResourcesRequest,
 ) -> TaskFlowResult<SyncWorkspaceResourcesResponse> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(&req.workspace_id)
-        .cloned()
-        .ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on node",
-                req.workspace_id
-            ))
-        })?;
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        &req.workspace_id,
+        &format!(
+            "workspace {} is initializing on node; shared resources will sync automatically once ready",
+            req.workspace_id
+        ),
+    )
+    .await?;
 
     let (ws_dir, tmp_dir, orch_tok_for_redact, fs_lock) = {
         let g = rt.lock().await;
@@ -2220,20 +2299,20 @@ fn apply_repo_op_results_to_state(
 
 async fn handle_refresh_data_repo(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     req: &RefreshDataRepoRequest,
 ) -> TaskFlowResult<RefreshDataRepoResponse> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(&req.workspace_id)
-        .cloned()
-        .ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on node",
-                req.workspace_id
-            ))
-        })?;
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        &req.workspace_id,
+        &format!(
+            "workspace {} is initializing on node; please retry once activation completes",
+            req.workspace_id
+        ),
+    )
+    .await?;
     let mut effective_req = req.clone();
     {
         let g = rt.lock().await;
@@ -2270,21 +2349,21 @@ async fn handle_refresh_data_repo(
 
 async fn handle_sync_data_repo_config(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     config: &SessionSupervisorConfig,
     req: &SyncDataRepoConfigRequest,
 ) -> TaskFlowResult<SyncDataRepoConfigResponse> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(&req.workspace_id)
-        .cloned()
-        .ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on node",
-                req.workspace_id
-            ))
-        })?;
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        &req.workspace_id,
+        &format!(
+            "workspace {} is initializing on node; please retry once activation completes",
+            req.workspace_id
+        ),
+    )
+    .await?;
     let (active_data_dir, fallback_branch, pds_for_sync, work_dir_opt, ws_dir) = {
         let mut g = rt.lock().await;
         if req.epoch > 0 && g.epoch != req.epoch {
@@ -2436,22 +2515,22 @@ async fn handle_sync_data_repo_config(
 
 async fn handle_sync_workspace_metadata(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
     req: &SyncWorkspaceMetadataRequest,
 ) -> TaskFlowResult<SyncWorkspaceMetadataResponse> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(&req.workspace_id)
-        .cloned()
-        .ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on node",
-                req.workspace_id
-            ))
-        })?;
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        &req.workspace_id,
+        &format!(
+            "workspace {} is initializing on node; please retry once activation completes",
+            req.workspace_id
+        ),
+    )
+    .await?;
     let hydrate_facts = if !req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory {
         let ws_dir_opt = {
             let g = rt.lock().await;
@@ -19839,6 +19918,7 @@ while True:
         };
         let resp = handle_sync_data_repo_config(
             &workspaces,
+            None,
             &git_lease,
             &cfg,
             &SyncDataRepoConfigRequest {
@@ -21601,6 +21681,7 @@ while True:
         // Missing or wrong instance_token -> EpochFenced
         let err_tok = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -21623,6 +21704,7 @@ while True:
         // Epoch == 0 -> EpochFenced
         let err_ep = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -21646,6 +21728,7 @@ while True:
         rt.lock().await.fenced = true;
         let err_fenced = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -21669,6 +21752,7 @@ while True:
         // Same version no-op short-circuits without marking pending_goal_anchor_refresh
         let noop_resp = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -21692,6 +21776,7 @@ while True:
         // Version 2 updates goal & marks pending_goal_anchor_refresh
         let ok_resp = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -21716,6 +21801,7 @@ while True:
         // Stale version 1 must NOT revert version 2 goal
         let stale_resp = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -21756,6 +21842,7 @@ while True:
         // Negative metadata_version must return InvalidRequest
         let err_neg = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -22796,6 +22883,7 @@ while True:
 
         let sync_resp = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -22954,6 +23042,7 @@ while True:
         // Same-version force_reanchor increments reanchor_generation & hydrates from disk before pruning
         let resp1 = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -22984,6 +23073,7 @@ while True:
         // Clean rebuild_t2_memory with 0 pruned entries does NOT trigger checkpoint
         let resp_noop = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -23008,6 +23098,7 @@ while True:
         }
         let resp_stale = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -23773,6 +23864,7 @@ while True:
         // advances governance WITHOUT regressing common_goal or metadata_version.
         let resp_gov_only = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -23807,6 +23899,7 @@ while True:
         // updates metadata WITHOUT overwriting or clearing newer rev.3 governance policy.
         let resp_meta_only = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &http,
             &cfg,
@@ -26488,6 +26581,7 @@ for raw in sys.stdin:
         calibrated_manifest.last_refresh_mode = Some("AUTO".into());
         let resp = super::handle_sync_workspace_metadata(
             &workspaces,
+            None,
             &git_lease,
             &reqwest::Client::new(),
             &super::SessionSupervisorConfig::default(),
@@ -26939,5 +27033,199 @@ for raw in sys.stdin:
             "expanded anchor exceeded: {}",
             exp_anchor.chars().count()
         );
+    }
+
+    #[tokio::test]
+    async fn activating_workspace_guard_returns_conflict_for_sync_handlers_and_restores_not_found_after_drop()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_svc = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let workspaces = WorkspaceMap::default();
+        let activating = super::ActivatingWorkspaceMap::default();
+        let http = reqwest::Client::new();
+        let cfg = SessionSupervisorConfig::default();
+
+        let res_req = taskflow_proto::SyncWorkspaceResourcesRequest {
+            workspace_id: "WS-ACT-GUARD".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            payload: taskflow_proto::ResolvedWorkspaceResourcesPayload {
+                workspace_id: "WS-ACT-GUARD".into(),
+                bundle_digest: None,
+                resources_manifest: json!({}),
+                ssh_config: String::new(),
+                ssh_keys: Vec::new(),
+                env_vars: BTreeMap::new(),
+                managed_env_keys: Vec::new(),
+                redaction_secrets: Vec::new(),
+            },
+        };
+        let refresh_req = taskflow_proto::RefreshDataRepoRequest {
+            workspace_id: "WS-ACT-GUARD".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: ProcessDataStoreConfig::default(),
+            repo_id: None,
+        };
+        let config_req = taskflow_proto::SyncDataRepoConfigRequest {
+            workspace_id: "WS-ACT-GUARD".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: None,
+            force_remove_dirty: false,
+            removed_repo_mounts: Vec::new(),
+        };
+        let meta_req = taskflow_proto::SyncWorkspaceMetadataRequest {
+            workspace_id: "WS-ACT-GUARD".into(),
+            epoch: 1,
+            instance_token: String::new(),
+            name: None,
+            common_goal: None,
+            retention_policy: None,
+            context_manifest: None,
+            metadata_version: 1,
+            ..Default::default()
+        };
+
+        {
+            let _guard = super::ActivatingWorkspaceGuard::enter(&activating, "WS-ACT-GUARD");
+            assert!(super::is_workspace_activating(&activating, "WS-ACT-GUARD"));
+
+            let err_res = super::handle_sync_workspace_resources(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &res_req,
+            )
+            .await
+            .unwrap_err();
+            match err_res {
+                TaskFlowError::Conflict(msg) => {
+                    assert!(
+                        !msg.contains("ACTIVE")
+                            && !msg.contains("AWAITING_INPUT")
+                            && !msg.contains("force=true"),
+                        "activating resources conflict must NOT trigger frontend force modal: {msg}"
+                    );
+                }
+                other => panic!("expected Conflict while activating, got {other:?}"),
+            }
+
+            let err_ref = super::handle_refresh_data_repo(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &refresh_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_ref, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating refresh, got {err_ref:?}"
+            );
+
+            let err_cfg = super::handle_sync_data_repo_config(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &cfg,
+                &config_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_cfg, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating config sync, got {err_cfg:?}"
+            );
+
+            let err_meta = super::handle_sync_workspace_metadata(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &http,
+                &cfg,
+                &meta_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_meta, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating metadata sync, got {err_meta:?}"
+            );
+        }
+
+        assert!(!super::is_workspace_activating(&activating, "WS-ACT-GUARD"));
+
+        for (label, err) in [
+            (
+                "resources",
+                super::handle_sync_workspace_resources(
+                    &workspaces,
+                    Some(&activating),
+                    &git_svc,
+                    &res_req,
+                )
+                .await
+                .unwrap_err(),
+            ),
+            (
+                "refresh",
+                super::handle_refresh_data_repo(
+                    &workspaces,
+                    Some(&activating),
+                    &git_svc,
+                    &refresh_req,
+                )
+                .await
+                .unwrap_err(),
+            ),
+            (
+                "config",
+                super::handle_sync_data_repo_config(
+                    &workspaces,
+                    Some(&activating),
+                    &git_svc,
+                    &cfg,
+                    &config_req,
+                )
+                .await
+                .unwrap_err(),
+            ),
+            (
+                "metadata",
+                super::handle_sync_workspace_metadata(
+                    &workspaces,
+                    Some(&activating),
+                    &git_svc,
+                    &http,
+                    &cfg,
+                    &meta_req,
+                )
+                .await
+                .unwrap_err(),
+            ),
+        ] {
+            match &err {
+                TaskFlowError::NotFound(msg) => {
+                    assert!(
+                        msg.contains("workspace WS-ACT-GUARD is not hosted on node"),
+                        "{label}: unexpected not-found message: {msg}"
+                    );
+                }
+                other => panic!("{label}: expected NotFound after drop, got {other:?}"),
+            }
+            let rendered = err.to_string();
+            assert_eq!(
+                rendered.matches("resource not found:").count(),
+                1,
+                "{label}: duplicate prefix in {rendered}"
+            );
+        }
     }
 }

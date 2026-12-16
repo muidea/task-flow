@@ -134,16 +134,6 @@ pub fn decode_reply<T: serde::de::DeserializeOwned>(reply: Arc<Value>) -> TaskFl
             .and_then(Value::as_str)
             .unwrap_or("unknown error")
             .to_string();
-        Err(match code {
-            "ERR_UNAUTHORIZED" => TaskFlowError::Unauthorized(msg),
-            "ERR_EPOCH_FENCED" => TaskFlowError::EpochFenced(msg),
-            "ERR_DIGEST_MISMATCH" => TaskFlowError::DigestMismatch(msg),
-            "ERR_GIT_SYNC_FAILED" => TaskFlowError::GitSyncFailed(msg),
-            "ERR_NOT_FOUND" => TaskFlowError::NotFound(msg),
-            "ERR_CONFLICT" => TaskFlowError::Conflict(msg),
-            "ERR_INVALID_REQUEST" => TaskFlowError::InvalidRequest(msg),
-            "ERR_NODE_BUSY" => TaskFlowError::NodeBusy(msg),
-            _ => TaskFlowError::Internal(msg),
-        })
+        Err(TaskFlowError::from_code_and_message(code, msg))
     }
 }

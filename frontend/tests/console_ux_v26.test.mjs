@@ -288,6 +288,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
         renderAcpModelEffortPill,
         renderAcpStatusIndicators,
         renderWorkspaceConsoleControls,
+        renderWorkspaceConsolePendingBanner,
         renderConsoleQueuedItemsBar,
         renderAcpTurnCard,
         renderWsDetail,
@@ -2358,4 +2359,98 @@ test('P1/P2 hardening: on-demand explicit bool, snapshot non-ACP filter, tail wa
   await dispatchDocClick(itemActTarget);
   assert.equal(app.state.liveConsole._localTurnEndedAt, endTs);
   assert.equal(app.state.liveConsole._localTurnEndedItemId, 'ITM-ACP-1');
+});
+
+test('multi-repo init UX: pending sync banner disabled while initializing and files subtitle shows init status', () => {
+  const { app, domById } = createConsoleUxHarness();
+
+  const banner = domById.get('wc-res-pending-banner');
+  const txt = domById.get('wc-res-pending-text');
+  const syncBtn = domById.get('wc-res-sync-now-btn');
+
+  // 1a. PDS enabled + ACTIVE + assigned node + no active_data_dir -> initializing state
+  const initWs = {
+    workspace_id: 'WS-INIT-1',
+    name: 'Init Multi Repo',
+    work_dir: 'init-1',
+    current_epoch: 1,
+    status: 'ACTIVE',
+    assigned_node_id: 'node-1',
+    active_data_dir: null,
+    resource_bundle_digest: 'digest-v2',
+    node_synced_resource_digest: null,
+    process_data_store: { enabled: true },
+  };
+  app.state.allWorkspaces = [initWs];
+  app.state.liveConsole.wsId = 'WS-INIT-1';
+  app.state.wsResourcesById = {};
+  app.state._wsActionInFlight = {};
+
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(banner.classList.contains('hidden'), false);
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '初始化中...');
+  assert.ok(txt.textContent.includes('正在节点初始化中'));
+
+  // 1b. _wsActionInFlight['WS-INIT-1'] = 'START' while IDLE -> still disabled '初始化中...'
+  initWs.status = 'IDLE';
+  app.state._wsActionInFlight['WS-INIT-1'] = 'START';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '初始化中...');
+  assert.ok(txt.textContent.includes('正在节点初始化中'));
+
+  // 1c. Once active_data_dir is set and no action in flight -> button resets cleanly
+  delete app.state._wsActionInFlight['WS-INIT-1'];
+  initWs.status = 'ACTIVE';
+  initWs.active_data_dir = '/data/WS-INIT-1';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(banner.classList.contains('hidden'), false);
+  assert.equal(syncBtn.disabled, false);
+  assert.equal(syncBtn.textContent, '立即同步到节点');
+  assert.ok(txt.textContent.includes('检测到共享资产或凭据更新'));
+
+  // 1d. Without PDS (process_data_store.enabled = false) + null active_data_dir + ACTIVE -> button enabled
+  initWs.process_data_store = { enabled: false };
+  initWs.active_data_dir = null;
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(syncBtn.disabled, false);
+  assert.equal(syncBtn.textContent, '立即同步到节点');
+
+  // 2. syncWorkspaceFilesHeaderMeta() subtitle in scope='data' when active_data_dir is null
+  const subEl = domById.get('page-subtitle');
+  const fileWs = {
+    workspace_id: 'WS-FH-1',
+    name: 'Files Header',
+    work_dir: 'fh-1',
+    current_epoch: 2,
+    status: 'ACTIVE',
+    assigned_node_id: 'node-1',
+    active_data_dir: null,
+    process_data_store: { enabled: true },
+  };
+  app.state.allWorkspaces = [fileWs];
+  app.feState.open = true;
+  app.feState.wsId = 'WS-FH-1';
+  app.feState.scope = 'data';
+
+  app.feState.treeData = { root_display_path: '/workdata/WS-INIT' };
+  app.syncWorkspaceFilesHeaderMeta();
+  assert.ok(subEl.textContent.includes('/workdata/WS-INIT'));
+  assert.equal(subEl.textContent.includes('未分配'), false);
+
+  app.feState.treeData = null;
+  fileWs.status = 'ACTIVE';
+  app.syncWorkspaceFilesHeaderMeta();
+  assert.ok(subEl.textContent.includes('初始化中'));
+  assert.equal(subEl.textContent.includes('未分配'), false);
+
+  fileWs.status = 'PAUSED';
+  app.syncWorkspaceFilesHeaderMeta();
+  assert.ok(subEl.textContent.includes('待激活'));
+  assert.equal(subEl.textContent.includes('未分配'), false);
+
+  fileWs.assigned_node_id = null;
+  app.syncWorkspaceFilesHeaderMeta();
+  assert.ok(subEl.textContent.includes('未分配'));
 });

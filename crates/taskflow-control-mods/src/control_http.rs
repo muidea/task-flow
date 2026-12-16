@@ -3649,15 +3649,19 @@ pub(crate) enum AgentFetchOutcome<T> {
 }
 
 async fn decode_agent_err(status: reqwest::StatusCode, body_bytes: &[u8]) -> AppHttpError {
-    let msg = serde_json::from_slice::<ApiErrorBody>(body_bytes)
-        .map(|e| e.message)
-        .unwrap_or_else(|_| String::from_utf8_lossy(body_bytes).to_string());
+    if let Ok(parsed) = serde_json::from_slice::<ApiErrorBody>(body_bytes) {
+        return AppHttpError(TaskFlowError::from_http_status_and_body(
+            status.as_u16(),
+            Some(&parsed.code),
+            &parsed.message,
+        ));
+    }
+    let raw_msg = String::from_utf8_lossy(body_bytes).to_string();
     let err = match status.as_u16() {
-        400 => TaskFlowError::InvalidRequest(msg),
-        401 | 403 => TaskFlowError::Unauthorized(msg),
-        404 => TaskFlowError::NotFound(msg),
-        409 => TaskFlowError::Conflict(msg),
-        _ => TaskFlowError::Internal(format!("agent files rpc failed ({status}): {msg}")),
+        400 | 401 | 403 | 404 | 409 => {
+            TaskFlowError::from_http_status_and_body(status.as_u16(), None, &raw_msg)
+        }
+        _ => TaskFlowError::Internal(format!("agent files rpc failed ({status}): {raw_msg}")),
     };
     AppHttpError(err)
 }
@@ -3942,6 +3946,37 @@ async fn build_git_snapshot_download(
         .map_err(|e| TaskFlowError::Internal(format!("build git download response: {e}")).into())
 }
 
+fn resolve_workspace_multi_repo_mount(ws: &Workspace, repo_id: &str) -> Option<String> {
+    let pds = ws.process_data_store.as_ref()?;
+    if !pds.enabled || !pds.is_multi_repo() {
+        return None;
+    }
+    pds.effective_repos()
+        .into_iter()
+        .find(|r| r.repo_id.eq_ignore_ascii_case(repo_id))
+        .map(|r| r.effective_mount_path())
+}
+
+fn resolve_validated_repo_query(
+    ws: &Workspace,
+    raw_repo_id: Option<&str>,
+) -> Result<Option<(String, String)>, AppHttpError> {
+    let Some(clean_rid) = raw_repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let mount = resolve_workspace_multi_repo_mount(ws, &clean_rid).ok_or_else(|| {
+        AppHttpError(TaskFlowError::NotFound(format!(
+            "repo_id '{clean_rid}' not found in workspace '{}'",
+            ws.workspace_id
+        )))
+    })?;
+    Ok(Some((clean_rid, mount)))
+}
+
 async fn get_workspace_files_tree(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -4008,28 +4043,7 @@ async fn get_workspace_files_tree(
             data_repo_summaries: build_db_data_repo_summaries(&ws),
         };
 
-        let clean_repo_id = q
-            .repo_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(ref clean_rid) = clean_repo_id {
-            let valid_repo = ws.process_data_store.as_ref().is_some_and(|pds| {
-                pds.enabled
-                    && pds.is_multi_repo()
-                    && pds
-                        .effective_repos()
-                        .iter()
-                        .any(|r| r.repo_id.eq_ignore_ascii_case(clean_rid))
-            });
-            if !valid_repo {
-                return Err(TaskFlowError::NotFound(format!(
-                    "repo_id '{clean_rid}' not found in workspace '{ws_id}'"
-                ))
-                .into());
-            }
-        }
+        let repo_target = resolve_validated_repo_query(&ws, q.repo_id.as_deref())?;
 
         if !can_live || matches!(mode, FileProxyMode::GitOnly) {
             return Ok(Json(unavailable_resp(
@@ -4052,15 +4066,16 @@ async fn get_workspace_files_tree(
             if let Some(hi) = q.hide_ignored {
                 query.push(("hide_ignored", hi.to_string()));
             }
-            if let Some(ref clean_rid) = clean_repo_id {
+            if let Some((ref clean_rid, ref matched_mount)) = repo_target {
                 query.push(("repo_id", clean_rid.clone()));
+                query.push(("mount_path", matched_mount.clone()));
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                 &s,
                 &n.node.node_id,
                 &url_path,
                 &query,
-                clean_repo_id.is_none(),
+                clean_dir.is_empty(),
             )
             .await
             {
@@ -4085,9 +4100,14 @@ async fn get_workspace_files_tree(
                     return Ok(Json(live));
                 }
                 AgentFetchOutcome::Fallback(reason) => {
-                    return Ok(Json(unavailable_resp(format!(
-                        "中间数据目录暂不可访问（{reason}）。"
-                    ))));
+                    let notice = if let Some((ref clean_rid, _)) = repo_target {
+                        format!(
+                            "子仓 '{clean_rid}' 正在节点初始化克隆或尚未就绪（{reason}），请稍后刷新。"
+                        )
+                    } else {
+                        format!("中间数据目录暂不可访问（{reason}）。")
+                    };
+                    return Ok(Json(unavailable_resp(notice)));
                 }
                 AgentFetchOutcome::Fatal(err) => return Err(err),
             }
@@ -4369,14 +4389,14 @@ async fn get_workspace_files_search(
         if let Some(hi) = q.hide_ignored {
             query.push(("hide_ignored", hi.to_string()));
         }
-        if q.scope == WorkspaceFileScope::Data
-            && let Some(rid) = q
-                .repo_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        {
-            query.push(("repo_id", rid.to_string()));
+        let data_repo_target = if q.scope == WorkspaceFileScope::Data {
+            resolve_validated_repo_query(&ws, q.repo_id.as_deref())?
+        } else {
+            None
+        };
+        if let Some((ref rid, ref mount)) = data_repo_target {
+            query.push(("repo_id", rid.clone()));
+            query.push(("mount_path", mount.clone()));
         }
         match fetch_agent_json_with_fallback::<WorkspaceFileSearchResponse>(
             &s,
@@ -4530,14 +4550,14 @@ async fn get_workspace_file_content(
             if let Some(mb) = q.max_bytes {
                 query.push(("max_bytes", mb.to_string()));
             }
-            if q.scope == WorkspaceFileScope::Data
-                && let Some(rid) = q
-                    .repo_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-            {
-                query.push(("repo_id", rid.to_string()));
+            let data_repo_target = if q.scope == WorkspaceFileScope::Data {
+                resolve_validated_repo_query(&ws, q.repo_id.as_deref())?
+            } else {
+                None
+            };
+            if let Some((ref rid, ref mount)) = data_repo_target {
+                query.push(("repo_id", rid.clone()));
+                query.push(("mount_path", mount.clone()));
             }
             match fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
                 &s,

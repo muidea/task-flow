@@ -1843,6 +1843,211 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
     assert_eq!(extra_flipped.role, taskflow_proto::DataRepoRole::Primary);
     assert_eq!(extra_flipped.base_ref, "master");
 
+    // 11. Remove `.taskflow/data_repos.json` manifest on disk and verify:
+    //     a) Control's authoritative `mount_path` fallback succeeds across /files/{tree,search,content}
+    //     b) Client-supplied forged `mount_path` is ignored in favor of DB config
+    //     c) Missing subrepo directory on empty dir returns 200 Unavailable with init notice
+    //     d) Control-originated and Agent->Control 404 responses preserve a single "resource not found:" prefix
+    let ws_manifest_path = agent_ws_root.join("workspaces/multi-e2e/.taskflow/data_repos.json");
+    assert!(
+        ws_manifest_path.is_file(),
+        "expected manifest at {ws_manifest_path:?}"
+    );
+    std::fs::remove_file(&ws_manifest_path).unwrap();
+
+    let fallback_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("repo_id", "api"), ("source", "live")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback_tree.source,
+        taskflow_proto::WorkspaceFileSource::AgentLive
+    );
+    assert!(
+        fallback_tree.entries.iter().any(|e| e.name == "api.rs"),
+        "expected api.rs from mount_path fallback tree: {:?}",
+        fallback_tree.entries
+    );
+
+    let fallback_search: taskflow_proto::WorkspaceFileSearchResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/search",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("q", "api"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        fallback_search
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with("api.rs")),
+        "expected api.rs from mount_path fallback search: {:?}",
+        fallback_search.entries
+    );
+
+    let fallback_content: taskflow_proto::WorkspaceFileContentResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("path", "api.rs"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        fallback_content
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("pub fn"),
+        "expected api.rs content via fallback, got: {:?}",
+        fallback_content.content
+    );
+
+    // Forged client mount_path must be ignored by Control
+    let forged_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("mount_path", "../../etc"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        forged_tree.entries.iter().any(|e| e.name == "api.rs"),
+        "expected authoritative services/api tree despite forged query mount_path: {:?}",
+        forged_tree.entries
+    );
+
+    // Missing subrepo dir on disk with empty dir -> 200 Unavailable with init notice
+    let extra_dir = data_root.join("services/extra");
+    let extra_bak = data_root.join("services/extra.bak");
+    std::fs::rename(&extra_dir, &extra_bak).unwrap();
+    let missing_dir_tree_res = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("repo_id", "extra"), ("source", "live")])
+        .send()
+        .await
+        .unwrap();
+    std::fs::rename(&extra_bak, &extra_dir).unwrap();
+    assert_eq!(missing_dir_tree_res.status(), reqwest::StatusCode::OK);
+    let missing_dir_tree: WorkspaceFileTreeResponse = missing_dir_tree_res.json().await.unwrap();
+    assert_eq!(
+        missing_dir_tree.source,
+        taskflow_proto::WorkspaceFileSource::Unavailable
+    );
+    assert!(
+        missing_dir_tree
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("正在节点初始化克隆或尚未就绪"),
+        "unexpected Unavailable notice: {:?}",
+        missing_dir_tree.notice
+    );
+
+    // Single "resource not found:" prefix check on both Control and Agent->Control 404 errors
+    for (label, url, query) in [
+        (
+            "unknown repo_id",
+            format!(
+                "{control_url}/api/v1/workspaces/{}/files/tree",
+                ws.workspace_id
+            ),
+            vec![
+                ("scope", "data"),
+                ("repo_id", "nonexistent"),
+                ("source", "live"),
+            ],
+        ),
+        (
+            "missing subdir",
+            format!(
+                "{control_url}/api/v1/workspaces/{}/files/tree",
+                ws.workspace_id
+            ),
+            vec![
+                ("scope", "data"),
+                ("repo_id", "api"),
+                ("dir", "no-such-subdir"),
+                ("source", "live"),
+            ],
+        ),
+        (
+            "missing file content",
+            format!(
+                "{control_url}/api/v1/workspaces/{}/files/content",
+                ws.workspace_id
+            ),
+            vec![
+                ("scope", "data"),
+                ("repo_id", "api"),
+                ("path", "no-such-file.rs"),
+                ("source", "live"),
+            ],
+        ),
+    ] {
+        let resp = client.get(&url).query(&query).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "{label}: expected 404"
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let msg = body["message"].as_str().unwrap_or("");
+        assert_eq!(
+            msg.matches("resource not found:").count(),
+            1,
+            "{label}: expected single 'resource not found:' prefix, got: {msg:?}"
+        );
+    }
+
     let _ = agent_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

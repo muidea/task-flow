@@ -4,6 +4,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
+use futures_util::future::try_join_all;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use modorch::{prelude::*, *};
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,12 @@ use taskflow_proto::{
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
     validate_process_data_store_config, validate_workspace_id_segment,
 };
-use tokio::{process::Command, sync::Mutex};
+use tokio::{
+    process::Command,
+    sync::{Mutex, Semaphore},
+};
+
+const MULTI_REPO_CHECKOUT_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitWorkspaceConfig {
@@ -2319,6 +2325,88 @@ impl GitWorkspaceService {
         Self::write_data_repos_manifest_at(&ws_dir, data_dir, cfg, states).await
     }
 
+    async fn prepare_multi_repo_targets(
+        &self,
+        data_dir: &Path,
+        repos: &[DataRepoConfig],
+    ) -> TaskFlowResult<Vec<(String, PathBuf)>> {
+        let mut prepared = Vec::with_capacity(repos.len());
+        for (idx, repo) in repos.iter().enumerate() {
+            let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
+                data_dir,
+                &repo.effective_mount_path(),
+                &format!("process_data_store.repos[{idx}]"),
+            )?;
+            tokio::fs::create_dir_all(&sub_dir)
+                .await
+                .map_err(|e| TaskFlowError::GitSyncFailed(format!("create subrepo dir: {e}")))?;
+            prepared.push((clean_mount, sub_dir));
+        }
+        Ok(prepared)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_multi_repo_progress(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        data_dir: &Path,
+        cfg: &ProcessDataStoreConfig,
+        progress_states: &Mutex<Vec<Option<DataRepoRuntimeState>>>,
+        idx: usize,
+        state: DataRepoRuntimeState,
+    ) {
+        let mut guard = progress_states.lock().await;
+        if let Some(slot) = guard.get_mut(idx) {
+            *slot = Some(state);
+        }
+        let snapshot: Vec<DataRepoRuntimeState> = guard.iter().flatten().cloned().collect();
+        let _ = self
+            .write_data_repos_manifest(workspace_id, work_dir, data_dir, cfg, &snapshot)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_multi_repo_checkout_output(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        data_dir: PathBuf,
+        cfg: &ProcessDataStoreConfig,
+        repos: &[DataRepoConfig],
+        ordered_states: Vec<DataRepoRuntimeState>,
+    ) -> TaskFlowResult<DataRepoCheckoutOutput> {
+        let mut total_dirty: u32 = 0;
+        let mut total_disk: u64 = 0;
+        let mut primary_branch: Option<String> = None;
+        let mut primary_head: Option<String> = None;
+
+        for (repo, state) in repos.iter().zip(ordered_states.iter()) {
+            total_dirty = total_dirty.saturating_add(state.dirty_count);
+            total_disk = total_disk.saturating_add(state.disk_used_mb);
+            if repo.role == DataRepoRole::Primary || primary_branch.is_none() {
+                primary_branch = state.branch.clone();
+                primary_head = state.head_sha.clone();
+            }
+        }
+
+        self.write_data_repos_manifest(workspace_id, work_dir, &data_dir, cfg, &ordered_states)
+            .await?;
+        let container_disk_mb = self
+            .compute_dir_size_mb_bounded(&data_dir, Duration::from_secs(60), Duration::from_secs(2))
+            .await
+            .max(total_disk);
+
+        Ok(DataRepoCheckoutOutput {
+            active_data_dir: normalize_workspace_path(data_dir),
+            data_repo_branch: primary_branch.unwrap_or_else(|| "main".to_string()),
+            head_sha: primary_head,
+            dirty_count: total_dirty,
+            disk_used_mb: container_disk_mb,
+            data_repos_state: ordered_states,
+        })
+    }
+
     async fn prefetch_single_data_dir(
         &self,
         data_dir: &Path,
@@ -2438,32 +2526,47 @@ impl GitWorkspaceService {
             return Ok((Some(root_path), sha, BTreeMap::new()));
         }
 
+        let repos = cfg.effective_repos();
+        let targets = self.prepare_multi_repo_targets(&data_dir, &repos).await?;
+        let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
+        let futs = repos
+            .iter()
+            .zip(targets)
+            .map(|(repo, (_clean_mount, sub_dir))| {
+                let sem = &sem;
+                async move {
+                    let _permit = sem
+                        .acquire()
+                        .await
+                        .map_err(|_| TaskFlowError::Internal("prefetch semaphore closed".into()))?;
+                    let (br_override, sha_override) = target_data_repos
+                        .get(&repo.repo_id)
+                        .map(|(b, s)| (Some(b.as_str()), s.as_deref()))
+                        .unwrap_or((None, None));
+                    let single_cfg = repo.to_single_root_view_with_defaults(
+                        cfg.required_disk_mb,
+                        &cfg.storage_tags,
+                        cfg.clone_depth,
+                    );
+                    let sha = self
+                        .prefetch_single_data_dir(&sub_dir, &single_cfg, br_override, sha_override)
+                        .await?;
+                    Ok::<(DataRepoRole, String, Option<String>), TaskFlowError>((
+                        repo.role,
+                        repo.repo_id.clone(),
+                        sha,
+                    ))
+                }
+            });
+        let results = try_join_all(futs).await?;
+
         let mut fetched_shas = BTreeMap::new();
         let mut primary_sha = None;
-        let repos = cfg.effective_repos();
-        for (idx, repo) in repos.iter().enumerate() {
-            let (_, sub_dir) = Self::resolve_safe_subrepo_dir(
-                &data_dir,
-                &repo.effective_mount_path(),
-                &format!("process_data_store.repos[{idx}]"),
-            )?;
-            let _ = tokio::fs::create_dir_all(&sub_dir).await;
-            let (br_override, sha_override) = target_data_repos
-                .get(&repo.repo_id)
-                .map(|(b, s)| (Some(b.as_str()), s.as_deref()))
-                .unwrap_or((None, None));
-            let single_cfg = repo.to_single_root_view_with_defaults(
-                cfg.required_disk_mb,
-                &cfg.storage_tags,
-                cfg.clone_depth,
-            );
-            let sha = self
-                .prefetch_single_data_dir(&sub_dir, &single_cfg, br_override, sha_override)
-                .await?;
-            if repo.role == DataRepoRole::Primary || primary_sha.is_none() {
+        for (role, repo_id, sha) in results {
+            if role == DataRepoRole::Primary || primary_sha.is_none() {
                 primary_sha = sha.clone();
             }
-            fetched_shas.insert(repo.repo_id.clone(), sha);
+            fetched_shas.insert(repo_id, sha);
         }
         Ok((Some(root_path), primary_sha, fetched_shas))
     }
@@ -2587,72 +2690,81 @@ impl GitWorkspaceService {
         }
 
         let repos = cfg.effective_repos();
-        let mut states = Vec::with_capacity(repos.len());
-        let mut total_dirty: u32 = 0;
-        let mut total_disk: u64 = 0;
-        let mut primary_branch = None;
-        let mut primary_head = None;
-
-        for (idx, repo) in repos.iter().enumerate() {
-            let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
-                &data_dir,
-                &repo.effective_mount_path(),
-                &format!("process_data_store.repos[{idx}]"),
-            )?;
-            tokio::fs::create_dir_all(&sub_dir)
-                .await
-                .map_err(|e| TaskFlowError::GitSyncFailed(format!("create subrepo dir: {e}")))?;
-            let sealed = expected_repos
-                .iter()
-                .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id));
-            let repo_expected_branch = sealed.and_then(|s| s.branch.as_deref());
-            let repo_expected_sha = sealed.and_then(|s| s.commit_sha.as_deref());
-            let single_cfg = repo.to_single_root_view_with_defaults(
-                cfg.required_disk_mb,
-                &cfg.storage_tags,
-                cfg.clone_depth,
-            );
-            let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
-                .checkout_single_with_ro_fallback(
-                    workspace_id,
-                    &sub_dir,
-                    &single_cfg,
-                    repo_expected_branch,
-                    repo_expected_sha,
-                    &repo.repo_id,
-                )
-                .await?;
-            total_dirty = total_dirty.saturating_add(dirty_count);
-            total_disk = total_disk.saturating_add(disk_used_mb);
-            if repo.role == DataRepoRole::Primary || primary_branch.is_none() {
-                primary_branch = Some(resolved_branch.clone());
-                primary_head = head_sha.clone();
-            }
-            states.push(DataRepoRuntimeState {
-                repo_id: repo.repo_id.clone(),
-                mount_path: clean_mount,
-                branch: Some(resolved_branch),
-                head_sha,
-                dirty_count,
-                disk_used_mb,
-                archive_warning: None,
-            });
-        }
-        self.write_data_repos_manifest(workspace_id, work_dir, &data_dir, cfg, &states)
+        let targets = self.prepare_multi_repo_targets(&data_dir, &repos).await?;
+        // Write initial manifest BEFORE cloning starts so /files/* can map repo_id immediately.
+        self.write_data_repos_manifest(workspace_id, work_dir, &data_dir, cfg, &[])
             .await?;
-        let container_disk_mb = self
-            .compute_dir_size_mb_bounded(&data_dir, Duration::from_secs(60), Duration::from_secs(2))
-            .await
-            .max(total_disk);
 
-        Ok(DataRepoCheckoutOutput {
-            active_data_dir: normalize_workspace_path(data_dir),
-            data_repo_branch: primary_branch.unwrap_or_else(|| "main".to_string()),
-            head_sha: primary_head,
-            dirty_count: total_dirty,
-            disk_used_mb: container_disk_mb,
-            data_repos_state: states,
-        })
+        let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
+        let progress_states: Mutex<Vec<Option<DataRepoRuntimeState>>> =
+            Mutex::new(vec![None; repos.len()]);
+        let data_dir_ref = &data_dir;
+        let progress_ref = &progress_states;
+
+        let futs =
+            repos
+                .iter()
+                .zip(targets)
+                .enumerate()
+                .map(|(idx, (repo, (clean_mount, sub_dir)))| {
+                    let sem = &sem;
+                    async move {
+                        let _permit = sem.acquire().await.map_err(|_| {
+                            TaskFlowError::Internal("checkout semaphore closed".into())
+                        })?;
+                        let sealed = expected_repos
+                            .iter()
+                            .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id));
+                        let repo_expected_branch = sealed.and_then(|s| s.branch.as_deref());
+                        let repo_expected_sha = sealed.and_then(|s| s.commit_sha.as_deref());
+                        let single_cfg = repo.to_single_root_view_with_defaults(
+                            cfg.required_disk_mb,
+                            &cfg.storage_tags,
+                            cfg.clone_depth,
+                        );
+                        let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
+                            .checkout_single_with_ro_fallback(
+                                workspace_id,
+                                &sub_dir,
+                                &single_cfg,
+                                repo_expected_branch,
+                                repo_expected_sha,
+                                &repo.repo_id,
+                            )
+                            .await?;
+                        let state = DataRepoRuntimeState {
+                            repo_id: repo.repo_id.clone(),
+                            mount_path: clean_mount,
+                            branch: Some(resolved_branch),
+                            head_sha,
+                            dirty_count,
+                            disk_used_mb,
+                            archive_warning: None,
+                        };
+                        self.record_multi_repo_progress(
+                            workspace_id,
+                            work_dir,
+                            data_dir_ref,
+                            cfg,
+                            progress_ref,
+                            idx,
+                            state.clone(),
+                        )
+                        .await;
+                        Ok::<DataRepoRuntimeState, TaskFlowError>(state)
+                    }
+                });
+
+        let states = try_join_all(futs).await?;
+        self.finalize_multi_repo_checkout_output(
+            workspace_id,
+            work_dir,
+            data_dir,
+            cfg,
+            &repos,
+            states,
+        )
+        .await
     }
 
     async fn checkout_single_data_dir(
@@ -3201,84 +3313,94 @@ impl GitWorkspaceService {
         }
 
         let repos = cfg.effective_repos();
-        let mut states = Vec::with_capacity(repos.len());
-        let mut total_dirty = 0u32;
-        let mut total_disk = 0u64;
-        let mut primary_branch = None;
-        let mut primary_head = None;
-
-        for (idx, repo) in repos.iter().enumerate() {
-            let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
-                data_dir,
-                &repo.effective_mount_path(),
-                &format!("process_data_store.repos[{idx}]"),
-            )?;
-            let single_cfg = repo.to_single_root_view_with_defaults(
-                cfg.required_disk_mb,
-                &cfg.storage_tags,
-                cfg.clone_depth,
-            );
-            let (br, sha, dirty, disk) = if !sub_dir.join(".git").exists() {
-                tokio::fs::create_dir_all(&sub_dir)
-                    .await
-                    .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
-                self.checkout_single_data_dir(
-                    &req.workspace_id,
-                    &sub_dir,
-                    &single_cfg,
-                    None,
-                    None,
-                    true,
-                )
-                .await?
-            } else {
-                self.sync_single_repo_branch_and_cleanup(
-                    &req.workspace_id,
-                    &sub_dir,
-                    &single_cfg,
-                    true,
-                )
-                .await
-            };
-            total_dirty = total_dirty.saturating_add(dirty);
-            total_disk = total_disk.saturating_add(disk);
-            if repo.role == DataRepoRole::Primary || primary_branch.is_none() {
-                primary_branch = Some(br.clone());
-                primary_head = sha.clone();
-            }
-            states.push(DataRepoRuntimeState {
-                repo_id: repo.repo_id.clone(),
-                mount_path: clean_mount,
-                branch: Some(br),
-                head_sha: sha,
-                dirty_count: dirty,
-                disk_used_mb: disk,
-                archive_warning: None,
-            });
-        }
+        let targets = self.prepare_multi_repo_targets(data_dir, &repos).await?;
         self.write_data_repos_manifest(
             &req.workspace_id,
             req.work_dir.as_deref(),
             data_dir,
             cfg,
-            &states,
+            &[],
         )
         .await?;
-        let container_disk_mb = self
-            .compute_dir_size_mb_bounded(data_dir, Duration::from_secs(60), Duration::from_secs(2))
-            .await
-            .max(total_disk);
+
+        let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
+        let progress_states: Mutex<Vec<Option<DataRepoRuntimeState>>> =
+            Mutex::new(vec![None; repos.len()]);
+        let progress_ref = &progress_states;
+
+        let futs =
+            repos
+                .iter()
+                .zip(targets)
+                .enumerate()
+                .map(|(idx, (repo, (clean_mount, sub_dir)))| {
+                    let sem = &sem;
+                    async move {
+                        let _permit = sem.acquire().await.map_err(|_| {
+                            TaskFlowError::Internal("sync config semaphore closed".into())
+                        })?;
+                        let single_cfg = repo.to_single_root_view_with_defaults(
+                            cfg.required_disk_mb,
+                            &cfg.storage_tags,
+                            cfg.clone_depth,
+                        );
+                        let (br, sha, dirty, disk) = if !sub_dir.join(".git").exists() {
+                            self.checkout_single_data_dir(
+                                &req.workspace_id,
+                                &sub_dir,
+                                &single_cfg,
+                                None,
+                                None,
+                                true,
+                            )
+                            .await?
+                        } else {
+                            self.sync_single_repo_branch_and_cleanup(
+                                &req.workspace_id,
+                                &sub_dir,
+                                &single_cfg,
+                                true,
+                            )
+                            .await
+                        };
+                        let state = DataRepoRuntimeState {
+                            repo_id: repo.repo_id.clone(),
+                            mount_path: clean_mount,
+                            branch: Some(br),
+                            head_sha: sha,
+                            dirty_count: dirty,
+                            disk_used_mb: disk,
+                            archive_warning: None,
+                        };
+                        self.record_multi_repo_progress(
+                            &req.workspace_id,
+                            req.work_dir.as_deref(),
+                            data_dir,
+                            cfg,
+                            progress_ref,
+                            idx,
+                            state.clone(),
+                        )
+                        .await;
+                        Ok::<DataRepoRuntimeState, TaskFlowError>(state)
+                    }
+                });
+
+        let states = try_join_all(futs).await?;
+        let out = self
+            .finalize_multi_repo_checkout_output(
+                &req.workspace_id,
+                req.work_dir.as_deref(),
+                data_dir.to_path_buf(),
+                cfg,
+                &repos,
+                states,
+            )
+            .await?;
         self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
             .await;
 
-        Ok(DataRepoCheckoutOutput {
-            active_data_dir: normalize_workspace_path(data_dir.to_path_buf()),
-            data_repo_branch: primary_branch.unwrap_or_else(|| "main".to_string()),
-            head_sha: primary_head,
-            dirty_count: total_dirty,
-            disk_used_mb: container_disk_mb,
-            data_repos_state: states,
-        })
+        Ok(out)
     }
 
     pub async fn inspect_data_repo_status(
@@ -13350,5 +13472,228 @@ mod tests {
             .unwrap();
         assert_eq!(res.entries.len(), 1);
         assert_eq!(res.entries[0].path, "services/api/a/b/c/d/e/deep.txt");
+    }
+
+    #[tokio::test]
+    async fn checkout_multi_repo_writes_manifest_before_clone_and_checks_out_in_parallel_preserving_order()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let make_bare = |name: &str| -> (String, String) {
+            let bare = tmp.path().join(format!("{name}.git"));
+            let seed = tmp.path().join(format!("seed-{name}"));
+            let url = format!("file://{}", bare.to_string_lossy());
+            for (dir, args) in [
+                (&bare, vec!["init", "--bare", "-b", "master"]),
+                (&seed, vec!["clone", url.as_str(), seed.to_str().unwrap()]),
+            ] {
+                if args[0] == "init" {
+                    let st = std::process::Command::new("git")
+                        .args(&args)
+                        .arg(dir)
+                        .status()
+                        .unwrap();
+                    assert!(st.success());
+                } else {
+                    let st = std::process::Command::new("git")
+                        .args(&args)
+                        .status()
+                        .unwrap();
+                    assert!(st.success());
+                }
+            }
+            for args in [
+                vec!["config", "user.name", "Test"],
+                vec!["config", "user.email", "test@example.com"],
+                vec!["checkout", "-B", "master"],
+            ] {
+                let st = std::process::Command::new("git")
+                    .current_dir(&seed)
+                    .args(&args)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            std::fs::write(seed.join(format!("{name}.txt")), format!("hello {name}\n")).unwrap();
+            for args in [
+                vec!["add", "-A"],
+                vec!["commit", "-m", "init"],
+                vec!["push", "-u", "origin", "master"],
+            ] {
+                let st = std::process::Command::new("git")
+                    .current_dir(&seed)
+                    .args(&args)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            let sha_out = std::process::Command::new("git")
+                .current_dir(&seed)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(sha_out.status.success());
+            (
+                url,
+                String::from_utf8_lossy(&sha_out.stdout).trim().to_string(),
+            )
+        };
+
+        let (u0, s0) = make_bare("r0");
+        let (u1, s1) = make_bare("r1");
+        let (u2, s2) = make_bare("r2");
+        let (u3, s3) = make_bare("r3");
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            git_user_name: "Test".into(),
+            git_user_email: "test@example.com".into(),
+            ..Default::default()
+        });
+
+        let mut cfg_ok = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "r0".into(),
+                    mount_path: "services/r0".into(),
+                    git_repo_url: u0.clone(),
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r1".into(),
+                    mount_path: "services/r1".into(),
+                    git_repo_url: u1,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    role: DataRepoRole::Component,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r2".into(),
+                    mount_path: "services/r2".into(),
+                    git_repo_url: u2,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    role: DataRepoRole::Component,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r3".into(),
+                    mount_path: "libs/r3".into(),
+                    git_repo_url: u3,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    role: DataRepoRole::Dependency,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        cfg_ok.normalize_and_derive_roles();
+
+        let out = svc
+            .checkout_data_repo_with_sealed("WS-PAR-4", None, &cfg_ok, None, None, &[], &[])
+            .await
+            .expect("parallel 4-repo checkout must succeed");
+        let order: Vec<&str> = out
+            .data_repos_state
+            .iter()
+            .map(|r| r.repo_id.as_str())
+            .collect();
+        assert_eq!(order, vec!["r0", "r1", "r2", "r3"]);
+        assert_eq!(
+            out.data_repos_state
+                .iter()
+                .map(|r| r.head_sha.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec![s0.as_str(), s1.as_str(), s2.as_str(), s3.as_str()]
+        );
+
+        let manifest_path = svc
+            .workspace_dir("WS-PAR-4", None)
+            .join(".taskflow/data_repos.json");
+        assert!(
+            manifest_path.is_file(),
+            "manifest must exist at {manifest_path:?}"
+        );
+        let manifest_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest_val["repos"].as_array().unwrap().len(), 4);
+        for repo_entry in manifest_val["repos"].as_array().unwrap() {
+            assert!(
+                repo_entry["head_sha"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "manifest repo missing head_sha: {repo_entry}"
+            );
+        }
+
+        // Second workspace with one unreachable repo: clone fails, yet early manifest MUST exist on disk!
+        let missing_bare = tmp.path().join("definitely-missing-bare.git");
+        let mut cfg_fail = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "ok0".into(),
+                    mount_path: "services/ok0".into(),
+                    git_repo_url: u0,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "bad1".into(),
+                    mount_path: "services/bad1".into(),
+                    git_repo_url: format!("file://{}", missing_bare.to_string_lossy()),
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    role: DataRepoRole::Dependency,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        cfg_fail.normalize_and_derive_roles();
+
+        let err = svc
+            .checkout_data_repo_with_sealed(
+                "WS-EARLY-MANIFEST",
+                None,
+                &cfg_fail,
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "missing remote repo must fail checkout"
+        );
+        let early_manifest_path = svc
+            .workspace_dir("WS-EARLY-MANIFEST", None)
+            .join(".taskflow/data_repos.json");
+        assert!(
+            early_manifest_path.is_file(),
+            "initial manifest must be written BEFORE cloning fails"
+        );
+        let early_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&early_manifest_path).unwrap()).unwrap();
+        let early_repos = early_val["repos"].as_array().unwrap();
+        assert_eq!(early_repos.len(), 2);
+        assert_eq!(early_repos[0]["repo_id"], "ok0");
+        assert_eq!(early_repos[0]["mount_path"], "services/ok0");
+        assert_eq!(early_repos[1]["repo_id"], "bad1");
+        assert_eq!(early_repos[1]["mount_path"], "services/bad1");
     }
 }

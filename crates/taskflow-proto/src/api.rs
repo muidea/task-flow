@@ -1950,6 +1950,8 @@ pub struct WorkspaceFileTreeQuery {
     pub work_dir: Option<String>,
     #[serde(default)]
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mount_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2002,6 +2004,8 @@ pub struct WorkspaceFileContentQuery {
     pub work_dir: Option<String>,
     #[serde(default)]
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mount_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2055,6 +2059,8 @@ pub struct WorkspaceFileSearchQuery {
     pub work_dir: Option<String>,
     #[serde(default)]
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mount_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1727,6 +1727,7 @@ async fn resolve_multi_repo_mount_in_agent(
     ws_id: &str,
     work_dir: Option<&str>,
     raw_rid: &str,
+    fallback_mount_path: Option<&str>,
 ) -> Result<(PathBuf, String, PathBuf), RpcHttpError> {
     let data_root = {
         let git = s
@@ -1736,11 +1737,31 @@ async fn resolve_multi_repo_mount_in_agent(
         git.resolve_existing_data_dir(ws_id, work_dir)?
     };
     let manifest_path = resolve_data_manifest_path(s, ws_id, work_dir, &data_root);
-    let manifest_bytes = tokio::fs::read(&manifest_path).await.map_err(|_| {
-        TaskFlowError::NotFound(format!(
-            "multi-repo manifest unavailable for repo_id '{raw_rid}' in workspace '{ws_id}'"
-        ))
-    })?;
+    let manifest_bytes = match tokio::fs::read(&manifest_path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(clean_mount_arg) =
+                fallback_mount_path.map(str::trim).filter(|v| !v.is_empty())
+            {
+                let (clean_mount, sub_root) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                    &data_root,
+                    clean_mount_arg,
+                    "mount_path",
+                )?;
+                return Ok((data_root, clean_mount, sub_root));
+            }
+            return Err(TaskFlowError::NotFound(format!(
+                "multi-repo manifest unavailable for repo_id '{raw_rid}' in workspace '{ws_id}'"
+            ))
+            .into());
+        }
+        Err(e) => {
+            return Err(TaskFlowError::Internal(format!(
+                "read multi-repo manifest failed for repo_id '{raw_rid}' in workspace '{ws_id}': {e}"
+            ))
+            .into());
+        }
+    };
     let manifest = serde_json::from_slice::<ContainerRepoManifest>(&manifest_bytes)
         .map_err(|e| TaskFlowError::Internal(format!("parse multi-repo manifest failed: {e}")))?;
     let Some(entry) = manifest
@@ -1821,9 +1842,14 @@ async fn get_workspace_files_tree(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
     {
-        let (_, clean_mount, _) =
-            resolve_multi_repo_mount_in_agent(&s, &ws_id, safe_work_dir.as_deref(), raw_rid)
-                .await?;
+        let (_, clean_mount, _) = resolve_multi_repo_mount_in_agent(
+            &s,
+            &ws_id,
+            safe_work_dir.as_deref(),
+            raw_rid,
+            q.mount_path.as_deref(),
+        )
+        .await?;
         let req_clean_dir = normalize_and_validate_dir_path(q.dir.as_deref())
             .map_err(TaskFlowError::InvalidRequest)?;
         let scoped_dir =
@@ -2086,9 +2112,14 @@ async fn get_workspace_files_search(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
     {
-        let (_, clean_mount, _) =
-            resolve_multi_repo_mount_in_agent(&s, &ws_id, safe_work_dir.as_deref(), raw_rid)
-                .await?;
+        let (_, clean_mount, _) = resolve_multi_repo_mount_in_agent(
+            &s,
+            &ws_id,
+            safe_work_dir.as_deref(),
+            raw_rid,
+            q.mount_path.as_deref(),
+        )
+        .await?;
         Some(clean_mount)
     } else {
         None
@@ -2442,9 +2473,14 @@ async fn get_workspace_file_content(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
     {
-        let (data_root, clean_mount, sub_root) =
-            resolve_multi_repo_mount_in_agent(&s, &ws_id, safe_work_dir.as_deref(), raw_rid)
-                .await?;
+        let (data_root, clean_mount, sub_root) = resolve_multi_repo_mount_in_agent(
+            &s,
+            &ws_id,
+            safe_work_dir.as_deref(),
+            raw_rid,
+            q.mount_path.as_deref(),
+        )
+        .await?;
         let clean_req = normalize_and_validate_workspace_file_path(&q.path)
             .map_err(TaskFlowError::InvalidRequest)?;
         let mount_prefix_lower = format!("{}/", clean_mount.to_ascii_lowercase());

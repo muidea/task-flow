@@ -234,23 +234,7 @@ pub fn decode_reply<T: serde::de::DeserializeOwned>(reply: Arc<Value>) -> TaskFl
 }
 
 pub fn taskflow_error_from_code(code: &str, msg: String) -> TaskFlowError {
-    match code {
-        "ERR_UNAUTHORIZED" => TaskFlowError::Unauthorized(msg),
-        "ERR_EPOCH_FENCED" => TaskFlowError::EpochFenced(msg),
-        "ERR_MIGRATION_IN_PROGRESS" => TaskFlowError::MigrationInProgress(msg),
-        "ERR_NODE_NOT_SCHEDULABLE" => TaskFlowError::NodeNotSchedulable(msg),
-        "ERR_CROSS_OS_INCOMPATIBLE" => TaskFlowError::CrossOsIncompatible(msg),
-        "ERR_INSUFFICIENT_SLOTS" => TaskFlowError::InsufficientSlots(msg),
-        "ERR_INSUFFICIENT_DISK" => TaskFlowError::InsufficientDisk(msg),
-        "ERR_DIGEST_MISMATCH" => TaskFlowError::DigestMismatch(msg),
-        "ERR_GIT_SYNC_FAILED" => TaskFlowError::GitSyncFailed(msg),
-        "ERR_NOT_FOUND" => TaskFlowError::NotFound(msg),
-        "ERR_CONFLICT" => TaskFlowError::Conflict(msg),
-        "ERR_INVALID_REQUEST" => TaskFlowError::InvalidRequest(msg),
-        "ERR_NODE_BUSY" => TaskFlowError::NodeBusy(msg),
-        "ERR_UPDATE_FAILED" => TaskFlowError::UpdateFailed(msg),
-        _ => TaskFlowError::Internal(msg),
-    }
+    TaskFlowError::from_code_and_message(code, msg)
 }
 
 pub fn decode_agent_http_error(
@@ -261,14 +245,7 @@ pub fn decode_agent_http_error(
     if let Ok(parsed) = serde_json::from_str::<taskflow_proto::ApiErrorBody>(body) {
         return taskflow_error_from_code(&parsed.code, fallback_msg);
     }
-    match status.as_u16() {
-        400 => TaskFlowError::InvalidRequest(fallback_msg),
-        401 | 403 => TaskFlowError::Unauthorized(fallback_msg),
-        404 => TaskFlowError::NotFound(fallback_msg),
-        409 => TaskFlowError::Conflict(fallback_msg),
-        502 => TaskFlowError::GitSyncFailed(fallback_msg),
-        _ => TaskFlowError::Internal(fallback_msg),
-    }
+    TaskFlowError::from_http_status_and_body(status.as_u16(), None, fallback_msg)
 }
 
 pub fn map_hub_err(err: FrameworkError) -> TaskFlowError {

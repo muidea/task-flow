@@ -24726,8 +24726,12 @@ function syncWorkspaceFilesHeaderMeta() {
         : `工作区文件管理 · ${w.name}`;
   }
   if (subEl) {
+    const dataDirLabel =
+      w.active_data_dir ||
+      feState.treeData?.root_display_path ||
+      (w.assigned_node_id ? (w.status === 'ACTIVE' ? '初始化中' : '待激活') : '未分配');
     subEl.textContent = isDataScope
-      ? `${w.workspace_id} · 中间数据目录 ${w.active_data_dir || '未分配'} · 节点 ${w.assigned_node_id || '待调度'}`
+      ? `${w.workspace_id} · 中间数据目录 ${dataDirLabel} · 节点 ${w.assigned_node_id || '待调度'}`
       : isTmpScope
         ? `${w.workspace_id} · 独立临时目录 tmp/${w.workspace_id} (只读实时) · 节点 ${w.assigned_node_id || '待调度'}`
         : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
@@ -28703,6 +28707,7 @@ function syncWorkspaceResourceDigestsInState(wsId, view) {
 function renderWorkspaceConsolePendingBanner() {
   const banner = document.getElementById('wc-res-pending-banner');
   const txt = document.getElementById('wc-res-pending-text');
+  const syncBtn = document.getElementById('wc-res-sync-now-btn');
   if (!banner) return;
   const wsId = state.liveConsole?.wsId;
   const w = getConsoleWorkspace();
@@ -28713,9 +28718,34 @@ function renderWorkspaceConsolePendingBanner() {
         w?.assigned_node_id &&
           (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
       );
+  const inFlightAct = wsId ? state._wsActionInFlight?.[wsId] || '' : '';
+  const isStarting = inFlightAct === 'START' || inFlightAct === 'RESUME';
+  const isPdsInitializing = Boolean(
+    w?.assigned_node_id &&
+      w?.process_data_store?.enabled &&
+      !w?.active_data_dir &&
+      w?.status === 'ACTIVE'
+  );
+  const isInitializing = isStarting || isPdsInitializing;
   banner.classList.toggle('hidden', !isPending);
-  if (isPending && txt) {
-    txt.textContent = '检测到共享资产或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。';
+  if (isPending && isInitializing) {
+    if (txt) {
+      txt.textContent = '工作区正在节点初始化中，完成后将自动同步共享资产与凭据。';
+    }
+    if (syncBtn) {
+      syncBtn.disabled = true;
+      syncBtn.textContent = '初始化中...';
+      syncBtn.classList.add('opacity-60', 'cursor-not-allowed');
+    }
+  } else {
+    if (isPending && txt) {
+      txt.textContent = '检测到共享资产或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。';
+    }
+    if (syncBtn) {
+      syncBtn.disabled = false;
+      syncBtn.textContent = '立即同步到节点';
+      syncBtn.classList.remove('opacity-60', 'cursor-not-allowed');
+    }
   }
 }
 
