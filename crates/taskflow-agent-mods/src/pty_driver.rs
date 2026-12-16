@@ -194,7 +194,9 @@ impl ProcessHandle {
                         sin.write_all(bytes).await.map_err(|e| {
                             TaskFlowError::Internal(format!("stdin write failed: {e}"))
                         })?;
-                        let _ = sin.flush().await;
+                        sin.flush().await.map_err(|e| {
+                            TaskFlowError::Internal(format!("stdin flush failed: {e}"))
+                        })?;
                     }
                     if close_eof {
                         let _ = sin.shutdown().await;
