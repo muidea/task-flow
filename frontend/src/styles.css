@@ -1224,5 +1224,14 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   word-break: break-all;
 }
 
+.ws-switcher-btn.is-open .ws-switcher-chevron {
+  transform: rotate(180deg);
+}
+
+.ws-switcher-opt:focus-visible {
+  outline: 2px solid #6366f1;
+  outline-offset: -2px;
+}
+
 
 

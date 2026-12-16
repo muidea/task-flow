@@ -16,14 +16,14 @@ const WORKSPACE_STATES = [
 ];
 
 const WS_STATUS_META = {
-  UNBOUND: { label: '待调度', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
-  ACTIVE: { label: '运行中', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  AWAITING_INPUT: { label: '待响应', badge: 'bg-violet-50 text-violet-700 border-violet-200' },
-  IDLE: { label: '空闲中', badge: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
-  MIGRATING: { label: '迁移中', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  PAUSED: { label: '已暂停', badge: 'bg-slate-100 text-slate-700 border-slate-200' },
-  COMPLETED: { label: '已完成', badge: 'bg-teal-50 text-teal-700 border-teal-200' },
-  BLOCKED: { label: '已阻塞', badge: 'bg-rose-50 text-rose-700 border-rose-200' },
+  UNBOUND: { label: '待调度', badge: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500', pulse: false },
+  ACTIVE: { label: '运行中', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-500', pulse: true },
+  AWAITING_INPUT: { label: '待响应', badge: 'bg-violet-50 text-violet-700 border-violet-200', dot: 'bg-violet-500', pulse: true },
+  IDLE: { label: '空闲中', badge: 'bg-cyan-50 text-cyan-700 border-cyan-200', dot: 'bg-cyan-500', pulse: false },
+  MIGRATING: { label: '迁移中', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200', dot: 'bg-indigo-500', pulse: true },
+  PAUSED: { label: '已暂停', badge: 'bg-slate-100 text-slate-700 border-slate-200', dot: 'bg-slate-400', pulse: false },
+  COMPLETED: { label: '已完成', badge: 'bg-teal-50 text-teal-700 border-teal-200', dot: 'bg-teal-500', pulse: false },
+  BLOCKED: { label: '已阻塞', badge: 'bg-rose-50 text-rose-700 border-rose-200', dot: 'bg-rose-500', pulse: false },
 };
 
 const TASK_STATUS_META = {
@@ -3865,8 +3865,400 @@ function setConsoleMenuOpen(menuId, btnId, open, opts = {}) {
   }
 }
 
+const WS_SWITCHER_SEARCH_THRESHOLD = 8;
+
+const WS_SWITCHER_CONFIG = {
+  wc: {
+    wrapId: 'wc-ws-switcher-wrap',
+    btnId: 'wc-ws-switcher',
+    labelId: 'wc-ws-switcher-label',
+    menuId: 'wc-ws-switcher-menu',
+    summaryId: 'wc-ws-switcher-summary',
+    searchWrapId: 'wc-ws-switcher-search-wrap',
+    searchId: 'wc-ws-switcher-search',
+    listId: 'wc-ws-switcher-list',
+  },
+  fe: {
+    wrapId: 'fe-ws-switcher-wrap',
+    btnId: 'fe-ws-switcher',
+    labelId: 'fe-ws-switcher-label',
+    menuId: 'fe-ws-switcher-menu',
+    summaryId: 'fe-ws-switcher-summary',
+    searchWrapId: 'fe-ws-switcher-search-wrap',
+    searchId: 'fe-ws-switcher-search',
+    listId: 'fe-ws-switcher-list',
+  },
+};
+
+const _wsSwitcherState = {
+  wc: { open: false, query: '', lastSig: '', selectedId: '' },
+  fe: { open: false, query: '', lastSig: '', selectedId: '' },
+};
+
+function getWorkspaceStatusMeta(status) {
+  return (
+    WS_STATUS_META[status] || {
+      label: status || '--',
+      badge: 'bg-slate-100 text-slate-700 border-slate-200',
+      dot: 'bg-slate-400',
+      pulse: false,
+    }
+  );
+}
+
+function resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride) {
+  const sourceList = Array.isArray(state.allWorkspaces) && state.allWorkspaces.length
+    ? state.allWorkspaces
+    : currentWs
+      ? [currentWs]
+      : [];
+  const list = sourceList.filter(x => x && x.workspace_id);
+  if (currentWsId && !list.some(x => x.workspace_id === currentWsId)) {
+    list.unshift(
+      currentWs && currentWs.workspace_id === currentWsId
+        ? currentWs
+        : { workspace_id: currentWsId, name: currentWsId, status: statusOverride || '' }
+    );
+  }
+  return list.map(x => ({
+    workspace_id: x.workspace_id,
+    name: x.name || x.workspace_id,
+    status: x.workspace_id === currentWsId && statusOverride ? statusOverride : x.status || '',
+    assigned_node_id: x.assigned_node_id || '',
+  }));
+}
+
+function renderWorkspaceSwitcher(kind, opts = {}) {
+  const cfg = WS_SWITCHER_CONFIG[kind];
+  const st = _wsSwitcherState[kind];
+  if (!cfg || !st) return;
+  const btn = document.getElementById(cfg.btnId);
+  if (!btn) return;
+
+  const { currentWsId = '', currentWs = null, statusOverride = '' } = opts;
+  const items = resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride);
+  const curItem =
+    items.find(x => x.workspace_id === currentWsId) ||
+    (currentWsId
+      ? {
+          workspace_id: currentWsId,
+          name: currentWs?.name || currentWsId,
+          status: statusOverride || currentWs?.status || '',
+        }
+      : null);
+
+  const labelEl = document.getElementById(cfg.labelId);
+  if (labelEl) {
+    labelEl.textContent = curItem ? `${curItem.name} · ${curItem.workspace_id}` : '--';
+  }
+  if (curItem) {
+    const curSm = getWorkspaceStatusMeta(curItem.status);
+    btn.title = `${curItem.name} · ${curItem.workspace_id}（${curSm.label}）`;
+  } else {
+    btn.title = '切换工作区';
+  }
+  if (btn.dataset) {
+    btn.dataset.selectedWsId = currentWsId || '';
+  }
+  st.selectedId = currentWsId || '';
+
+  const summaryEl = document.getElementById(cfg.summaryId);
+  const searchWrap = document.getElementById(cfg.searchWrapId);
+  const searchInput = document.getElementById(cfg.searchId);
+  const listEl = document.getElementById(cfg.listId);
+  if (!listEl && !summaryEl && !searchWrap) return;
+
+  const showSearch = items.length >= WS_SWITCHER_SEARCH_THRESHOLD;
+  if (searchWrap) {
+    searchWrap.classList?.toggle?.('hidden', !showSearch);
+  }
+  if (!showSearch) {
+    if (st.query) st.query = '';
+    if (searchInput && searchInput.value) searchInput.value = '';
+  }
+
+  const query = String(st.query || '').trim().toLowerCase();
+  const filtered = query
+    ? items.filter(x => {
+        const sm = getWorkspaceStatusMeta(x.status);
+        return (
+          x.name.toLowerCase().includes(query) ||
+          x.workspace_id.toLowerCase().includes(query) ||
+          x.assigned_node_id.toLowerCase().includes(query) ||
+          String(x.status || '').toLowerCase().includes(query) ||
+          String(sm.label || '').toLowerCase().includes(query)
+        );
+      })
+    : items;
+
+  const sig = `${currentWsId}|${query}|${showSearch ? '1' : '0'}|${items
+    .map(x => `${x.workspace_id}:${x.status}:${x.name}:${x.assigned_node_id}`)
+    .join('|')}`;
+  if (st.lastSig === sig && (!listEl || listEl.innerHTML)) {
+    return;
+  }
+
+  const activeCnt = items.filter(x => x.status === 'ACTIVE').length;
+  const awaitingCnt = items.filter(x => x.status === 'AWAITING_INPUT').length;
+  const blockedCnt = items.filter(x => x.status === 'BLOCKED').length;
+  const idleCnt = items.filter(x => x.status === 'IDLE').length;
+  const countChips = [
+    `<span class="text-emerald-700 font-semibold">运行 ${activeCnt}</span>`,
+    awaitingCnt > 0 ? `<span class="text-violet-700 font-semibold">待响应 ${awaitingCnt}</span>` : '',
+    blockedCnt > 0 ? `<span class="text-rose-700 font-semibold">阻塞 ${blockedCnt}</span>` : '',
+    `<span class="text-cyan-700 font-semibold">空闲 ${idleCnt}</span>`,
+  ]
+    .filter(Boolean)
+    .join('<span class="text-slate-300">·</span>');
+  const summaryLeft = query
+    ? `<span>匹配 ${filtered.length} / ${items.length}</span>`
+    : `<span>共 ${items.length} 个工作区</span>`;
+  const summaryHtml = `${summaryLeft}<span class="inline-flex flex-wrap items-center gap-1.5">${countChips}</span>`;
+
+  const listHtml = filtered.length
+    ? filtered
+        .map(x => {
+          const sm = getWorkspaceStatusMeta(x.status);
+          const isSelected = x.workspace_id === currentWsId;
+          const dotCls = `w-2 h-2 rounded-full shrink-0 ${sm.dot}${sm.pulse ? ' acp-pulse-dot' : ''}`;
+          const nodeMeta = x.assigned_node_id ? ` · ${esc(x.assigned_node_id)}` : '';
+          const titleText = `${x.name} · ${x.workspace_id} · ${sm.label}${
+            x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
+          }`;
+          return (
+            `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" ` +
+            `data-ws-switcher-opt="${esc(kind)}" data-ws-id="${esc(x.workspace_id)}" title="${esc(titleText)}" ` +
+            `class="ws-switcher-opt w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 transition ${
+              isSelected
+                ? 'bg-indigo-50/90 text-indigo-950 ring-1 ring-inset ring-indigo-200/80'
+                : 'text-slate-800 hover:bg-slate-50'
+            }">` +
+            `<span class="flex items-center gap-2 min-w-0 flex-1">` +
+            `<span class="${dotCls}" aria-hidden="true"></span>` +
+            `<span class="min-w-0 flex-1 block">` +
+            `<span class="flex items-center gap-1.5 min-w-0">` +
+            `<span class="font-semibold truncate">${esc(x.name)}</span>` +
+            (isSelected
+              ? '<span class="text-[10px] font-semibold text-indigo-600 shrink-0">当前</span>'
+              : '') +
+            `</span>` +
+            `<span class="block text-[10px] text-slate-400 font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
+            `</span>` +
+            `</span>` +
+            `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold leading-tight whitespace-nowrap shrink-0 ${sm.badge}">${esc(
+              sm.label
+            )}</span>` +
+            `</button>`
+          );
+        })
+        .join('')
+    : '<div class="px-3 py-4 text-center text-[11px] text-slate-400">未找到匹配的工作区</div>';
+
+  const prevScrollTop = listEl ? listEl.scrollTop : 0;
+  const activeEl = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
+  const focusedWsId =
+    listEl && activeEl && listEl.contains?.(activeEl)
+      ? activeEl.getAttribute?.('data-ws-id') || activeEl.dataset?.wsId || ''
+      : '';
+
+  if (summaryEl) setInnerHtmlIfChanged(summaryEl, summaryHtml);
+  if (listEl) {
+    const mutated = setInnerHtmlIfChanged(listEl, listHtml);
+    if (mutated) {
+      listEl.scrollTop = prevScrollTop;
+      if (st.open && focusedWsId) {
+        const candidates = Array.from(listEl.querySelectorAll?.('[data-ws-id]') || []);
+        const matchEl = candidates.find(
+          el => (el.getAttribute?.('data-ws-id') || el.dataset?.wsId) === focusedWsId
+        );
+        matchEl?.focus?.();
+      }
+    }
+  }
+  st.lastSig = sig;
+}
+
+function setWorkspaceSwitcherOpen(kind, open, opts = {}) {
+  const cfg = WS_SWITCHER_CONFIG[kind];
+  const st = _wsSwitcherState[kind];
+  if (!cfg || !st) return;
+  const menu = document.getElementById(cfg.menuId);
+  const btn = document.getElementById(cfg.btnId);
+  const wantOpen = Boolean(open);
+  const wasOpen = Boolean(st.open || (menu && !menu.classList?.contains?.('hidden')));
+
+  if (wantOpen) {
+    const siblingKind = kind === 'wc' ? 'fe' : 'wc';
+    setWorkspaceSwitcherOpen(siblingKind, false);
+    if (kind === 'wc') {
+      setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+      setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+      document.getElementById('wc-git-popover')?.classList?.add?.('hidden');
+      syncWorkspaceConsoleHeaderMeta();
+    } else {
+      syncWorkspaceFilesHeaderMeta();
+    }
+  }
+
+  if (menu) menu.classList?.toggle?.('hidden', !wantOpen);
+  if (btn) {
+    btn.setAttribute?.('aria-expanded', wantOpen ? 'true' : 'false');
+    btn.classList?.toggle?.('is-open', wantOpen);
+  }
+  st.open = wantOpen;
+
+  if (wantOpen) {
+    const searchWrap = document.getElementById(cfg.searchWrapId);
+    const searchInput = document.getElementById(cfg.searchId);
+    const listEl = document.getElementById(cfg.listId);
+    const searchVisible = Boolean(searchWrap && !searchWrap.classList?.contains?.('hidden'));
+    if (opts.focusLast) {
+      focusWorkspaceSwitcherOption(kind, 'last');
+    } else if (opts.focusSelected) {
+      focusWorkspaceSwitcherOption(kind, 'selected');
+    } else if (searchVisible && !opts.skipSearchFocus && typeof searchInput?.focus === 'function') {
+      searchInput.focus();
+    }
+    const selOpt = listEl?.querySelector?.('[aria-selected="true"]');
+    selOpt?.scrollIntoView?.({ block: 'nearest' });
+  } else {
+    const searchInput = document.getElementById(cfg.searchId);
+    const hadQuery = Boolean(st.query || searchInput?.value);
+    if (hadQuery) {
+      st.query = '';
+      if (searchInput) searchInput.value = '';
+      st.lastSig = '';
+      if (kind === 'wc') syncWorkspaceConsoleHeaderMeta();
+      else syncWorkspaceFilesHeaderMeta();
+    }
+    if (wasOpen && opts.restoreFocus && typeof btn?.focus === 'function') {
+      btn.focus();
+    }
+  }
+}
+
+function closeAllWorkspaceSwitchers(opts = {}) {
+  setWorkspaceSwitcherOpen('wc', false, opts);
+  setWorkspaceSwitcherOpen('fe', false, opts);
+}
+
+function focusWorkspaceSwitcherOption(kind, target) {
+  const cfg = WS_SWITCHER_CONFIG[kind];
+  if (!cfg) return;
+  const listEl = document.getElementById(cfg.listId);
+  const opts = Array.from(listEl?.querySelectorAll?.('[role="option"]') || []);
+  if (!opts.length) return;
+  let nextEl = null;
+  if (target === 'first') {
+    nextEl = opts[0];
+  } else if (target === 'last') {
+    nextEl = opts[opts.length - 1];
+  } else if (target === 'selected') {
+    nextEl = opts.find(el => el.getAttribute?.('aria-selected') === 'true') || opts[0];
+  } else if (typeof target === 'number') {
+    const activeEl = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
+    const activeIdx = activeEl ? opts.indexOf(activeEl) : -1;
+    if (activeIdx < 0) {
+      nextEl = target >= 0 ? opts[0] : opts[opts.length - 1];
+    } else {
+      const nextIdx = (activeIdx + target + opts.length) % opts.length;
+      nextEl = opts[nextIdx];
+    }
+  }
+  if (nextEl) {
+    nextEl.focus?.();
+    nextEl.scrollIntoView?.({ block: 'nearest' });
+  }
+}
+
+function selectWorkspaceFromSwitcher(kind, targetWsId) {
+  setWorkspaceSwitcherOpen(kind, false);
+  if (!targetWsId) return;
+  if (kind === 'wc') {
+    if (targetWsId === state.liveConsole?.wsId) return;
+    openLiveConsole(targetWsId);
+    return;
+  }
+  if (kind === 'fe') {
+    if (targetWsId === feState.wsId) return;
+    if (feState.editing && feState.editDraft !== feState.editOriginal) {
+      feConfirmDiscardIfDirty(() => openWorkspaceFilesView(targetWsId, { scope: feState.scope }));
+      return;
+    }
+    openWorkspaceFilesView(targetWsId, { scope: feState.scope });
+  }
+}
+
+function bindWorkspaceSwitcherEvents(kind) {
+  const cfg = WS_SWITCHER_CONFIG[kind];
+  const st = _wsSwitcherState[kind];
+  if (!cfg || !st) return;
+  const btn = document.getElementById(cfg.btnId);
+  const searchInput = document.getElementById(cfg.searchId);
+  const menu = document.getElementById(cfg.menuId);
+
+  btn?.addEventListener?.('click', () => {
+    const m = document.getElementById(cfg.menuId);
+    const isOpen = Boolean(m && !m.classList?.contains?.('hidden'));
+    setWorkspaceSwitcherOpen(kind, !isOpen);
+  });
+
+  btn?.addEventListener?.('keydown', e => {
+    const m = document.getElementById(cfg.menuId);
+    const isOpen = Boolean(m && !m.classList?.contains?.('hidden'));
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!isOpen) {
+        setWorkspaceSwitcherOpen(kind, true, { skipSearchFocus: true, focusSelected: true });
+      } else {
+        focusWorkspaceSwitcherOption(kind, 'selected');
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!isOpen) {
+        setWorkspaceSwitcherOpen(kind, true, { skipSearchFocus: true, focusLast: true });
+      } else {
+        focusWorkspaceSwitcherOption(kind, 'last');
+      }
+    }
+  });
+
+  searchInput?.addEventListener?.('input', e => {
+    st.query = e.target?.value || '';
+    if (kind === 'wc') syncWorkspaceConsoleHeaderMeta();
+    else syncWorkspaceFilesHeaderMeta();
+  });
+
+  menu?.addEventListener?.('keydown', e => {
+    const sEl = document.getElementById(cfg.searchId);
+    const inSearch = Boolean(sEl && e.target === sEl);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      focusWorkspaceSwitcherOption(kind, inSearch ? 'first' : 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      focusWorkspaceSwitcherOption(kind, inSearch ? 'last' : -1);
+    } else if (e.key === 'Home' && !inSearch) {
+      e.preventDefault();
+      focusWorkspaceSwitcherOption(kind, 'first');
+    } else if (e.key === 'End' && !inSearch) {
+      e.preventDefault();
+      focusWorkspaceSwitcherOption(kind, 'last');
+    } else if (e.key === 'Enter' && inSearch) {
+      e.preventDefault();
+      const listEl = document.getElementById(cfg.listId);
+      const firstOpt = Array.from(listEl?.querySelectorAll?.('[role="option"]') || [])[0];
+      const targetWsId = firstOpt?.getAttribute?.('data-ws-id') || firstOpt?.dataset?.wsId;
+      if (targetWsId) {
+        selectWorkspaceFromSwitcher(kind, targetWsId);
+      }
+    }
+  });
+}
+
 function teardownWorkspaceFilesView() {
   if (typeof feState === 'undefined') return;
+  closeAllWorkspaceSwitchers();
   clearTimeout(feState.searchTimer);
   feState.searchTimer = null;
   clearTimeout(feState._editHtmlDebounceTimer);
@@ -3924,6 +4316,7 @@ function syncConsoleImmersiveChrome(tabName) {
   document.getElementById('app-global-header')?.classList.toggle('hidden', isConsole);
   document.getElementById('app-main-content')?.classList.toggle('console-immersive-main', isConsole);
   if (!isConsole) {
+    setWorkspaceSwitcherOpen('wc', false);
     setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
     setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
     document.getElementById('wc-new-session-box')?.classList.add('hidden');
@@ -3946,6 +4339,7 @@ function switchTab(tab, opts = {}) {
     });
     if (!proceeded) return;
   }
+  closeAllWorkspaceSwitchers();
   state.activeTab = normalized;
   syncConsoleImmersiveChrome(normalized);
   if (tab === 'audit') {
@@ -10142,21 +10536,14 @@ function syncWorkspaceConsoleHeaderMeta() {
   const lc = state.liveConsole;
   if (!lc.open || !lc.wsId) return;
   const w = getConsoleWorkspace();
-  const switcher = document.getElementById('wc-ws-switcher');
-  if (switcher && state.allWorkspaces.length) {
-    const sig = state.allWorkspaces.map(x => `${x.workspace_id}:${x.status}:${x.name || ''}`).join('|');
-    if (switcher.dataset.sig !== sig) {
-      switcher.dataset.sig = sig;
-      switcher.innerHTML = state.allWorkspaces
-        .map(x => `<option value="${esc(x.workspace_id)}">${esc(x.name || x.workspace_id)} · ${esc(x.workspace_id)}</option>`)
-        .join('');
-    }
-    switcher.value = lc.wsId;
-  }
-
   const wsName = w?.name || lc.wsId;
   const st = w?.status || lc.wsStatus || '';
   const sm = WS_STATUS_META[st] || { label: st || '--', badge: 'bg-slate-100 text-slate-700 border-slate-200' };
+  renderWorkspaceSwitcher('wc', {
+    currentWsId: lc.wsId,
+    currentWs: w,
+    statusOverride: st,
+  });
   const titleEl = document.getElementById('page-title');
   const subEl = document.getElementById('page-subtitle');
   if (titleEl) titleEl.textContent = `工作区控制台 · ${wsName}`;
@@ -10216,6 +10603,7 @@ function syncWorkspaceConsoleHeaderMeta() {
   const exitFsBtn = document.getElementById('wc-exit-fullscreen-btn');
   const fsTitle = document.getElementById('wc-fs-title');
   const isFs = Boolean(lc.fullscreen);
+  if (isFs) setWorkspaceSwitcherOpen('wc', false);
   if (card) card.classList.toggle('wc-fullscreen', isFs);
   if (fsBtn) fsBtn.textContent = isFs ? '退出全屏' : '全屏';
   if (exitFsBtn) exitFsBtn.classList.toggle('hidden', !isFs);
@@ -14467,6 +14855,7 @@ async function openLiveConsole(wsId, opts = {}) {
     state.liveConsole._jumpBottomFallbackTimer = null;
   }
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
+  closeAllWorkspaceSwitchers();
   teardownWorkspaceFilesView();
   const switchedDifferentOpenWs = Boolean(state.liveConsole?.open && state.liveConsole.wsId && state.liveConsole.wsId !== wsId);
   cancelPendingAcpSubmit({ restore: false, silent: !switchedDifferentOpenWs });
@@ -14771,6 +15160,7 @@ function closeLiveConsole() {
     _subSessionDetailRefreshTimer = null;
   }
   document.getElementById('wc-git-popover')?.classList.add('hidden');
+  closeAllWorkspaceSwitchers();
   if (_consoleRenderTimerId) {
     clearTimeout(_consoleRenderTimerId);
     _consoleRenderTimerId = 0;
@@ -18483,9 +18873,7 @@ document.getElementById('context-drawer-backdrop')?.addEventListener('click', e 
 
 // Workspace Console Sub-View Listeners
 document.getElementById('wc-back-btn')?.addEventListener('click', closeLiveConsole);
-document.getElementById('wc-ws-switcher')?.addEventListener('change', e => {
-  if (e.target.value) openLiveConsole(e.target.value);
-});
+bindWorkspaceSwitcherEvents('wc');
 document.getElementById('wc-act-detail')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openWsDetail(state.liveConsole.wsId);
 });
@@ -18499,6 +18887,7 @@ document.getElementById('wc-act-context')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openContextDrawer(state.liveConsole.wsId);
 });
 document.getElementById('wc-ws-manage-btn')?.addEventListener('click', () => {
+  setWorkspaceSwitcherOpen('wc', false);
   setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
   const isOpen = document.getElementById('wc-ws-manage-menu')?.classList.contains('hidden');
   setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', Boolean(isOpen));
@@ -18564,6 +18953,7 @@ document.getElementById('wc-tools-close-btn')?.addEventListener('click', () => {
   renderToolsPane();
 });
 document.getElementById('wc-more-btn')?.addEventListener('click', () => {
+  setWorkspaceSwitcherOpen('wc', false);
   setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
   const isOpen = document.getElementById('wc-more-menu')?.classList.contains('hidden');
   setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', Boolean(isOpen));
@@ -19718,6 +20108,22 @@ document.addEventListener('click', async e => {
   }
   if (!e.target.closest('#wc-ws-manage-menu') && !e.target.closest('#wc-ws-manage-btn')) {
     setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+  }
+  if (!e.target?.closest?.('#wc-ws-switcher-wrap')) {
+    setWorkspaceSwitcherOpen('wc', false);
+  }
+  if (!e.target?.closest?.('#fe-ws-switcher-wrap')) {
+    setWorkspaceSwitcherOpen('fe', false);
+  }
+  const wsSwitcherOpt = e.target?.closest?.('[data-ws-switcher-opt]');
+  if (wsSwitcherOpt) {
+    const kind =
+      wsSwitcherOpt.getAttribute?.('data-ws-switcher-opt') || wsSwitcherOpt.dataset?.wsSwitcherOpt;
+    const targetWsId = wsSwitcherOpt.getAttribute?.('data-ws-id') || wsSwitcherOpt.dataset?.wsId;
+    if (kind && targetWsId) {
+      selectWorkspaceFromSwitcher(kind, targetWsId);
+    }
+    return;
   }
   const openExecEl = e.target.closest('[data-open-exec]');
   if (openExecEl) {
@@ -21113,7 +21519,6 @@ const feState = {
   fileOpTargetPath: '',
   svgObjectUrl: null,
   imgObjectUrl: null,
-  lastSwitcherSig: '',
   flatRows: [],
 };
 
@@ -24089,21 +24494,13 @@ function syncWorkspaceFilesHeaderMeta() {
   const w = feCurrentWorkspace();
   if (!w) return;
 
-  const switcher = document.getElementById('fe-ws-switcher');
-  if (switcher) {
-    const list = state.allWorkspaces.length ? state.allWorkspaces : [w];
-    const sig = list.map(item => `${item.workspace_id}:${item.name}`).join('|');
-    if (sig !== feState.lastSwitcherSig && document.activeElement !== switcher) {
-      switcher.innerHTML = list
-        .map(
-          item =>
-            `<option value="${esc(item.workspace_id)}" ${item.workspace_id === w.workspace_id ? 'selected' : ''}>${esc(item.workspace_id)} · ${esc(item.name)}</option>`
-        )
-        .join('');
-      feState.lastSwitcherSig = sig;
-    } else if (switcher.value !== w.workspace_id && document.activeElement !== switcher) {
-      switcher.value = w.workspace_id;
-    }
+  renderWorkspaceSwitcher('fe', {
+    currentWsId: w.workspace_id,
+    currentWs: w,
+    statusOverride: w.status,
+  });
+  if (feState.fullscreen) {
+    setWorkspaceSwitcherOpen('fe', false);
   }
 
   const isDataScope = feState.scope === 'data';
@@ -24547,6 +24944,7 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
     feConfirmDiscardIfDirty(() => openWorkspaceFilesView(wsId, { ...opts, _confirmedDiscard: true }));
     return;
   }
+  closeAllWorkspaceSwitchers();
   closeWsDetail();
   closeContextDrawer();
   closeModal('md-preview-modal');
@@ -26022,16 +26420,7 @@ document.getElementById('pm-pds-normalize-branch-btn')?.addEventListener('click'
   }
 });
 
-document.getElementById('fe-ws-switcher')?.addEventListener('change', e => {
-  const nextWsId = e.target.value;
-  if (!nextWsId) return;
-  if (feState.editing && feState.editDraft !== feState.editOriginal) {
-    e.target.value = feState.wsId || '';
-    feConfirmDiscardIfDirty(() => openWorkspaceFilesView(nextWsId, { scope: feState.scope }));
-    return;
-  }
-  openWorkspaceFilesView(nextWsId, { scope: feState.scope });
-});
+bindWorkspaceSwitcherEvents('fe');
 document.getElementById('fe-back-to-list-btn')?.addEventListener('click', () => switchTab('workspaces'));
 document.getElementById('fe-act-detail')?.addEventListener('click', () => {
   if (feState.wsId) openWsDetail(feState.wsId);
@@ -26748,6 +27137,7 @@ document.addEventListener('click', async e => {
   }
   if (e.target.id === 'fe-fullscreen-btn') {
     feState.fullscreen = !feState.fullscreen;
+    if (feState.fullscreen) setWorkspaceSwitcherOpen('fe', false);
     renderWorkspaceFilesView();
     return;
   }
@@ -27419,6 +27809,24 @@ document.addEventListener('keydown', e => {
             !document.getElementById('wc-ws-manage-menu')?.classList.contains('hidden')
         ),
       fn: () => setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false, { restoreFocus: true }),
+    },
+    {
+      isOpen: () =>
+        Boolean(
+          state.liveConsole?.open &&
+            !state.liveConsole?.fullscreen &&
+            !document.getElementById('wc-ws-switcher-menu')?.classList.contains('hidden')
+        ),
+      fn: () => setWorkspaceSwitcherOpen('wc', false, { restoreFocus: true }),
+    },
+    {
+      isOpen: () =>
+        Boolean(
+          feState?.open &&
+            !feState?.fullscreen &&
+            !document.getElementById('fe-ws-switcher-menu')?.classList.contains('hidden')
+        ),
+      fn: () => setWorkspaceSwitcherOpen('fe', false, { restoreFocus: true }),
     },
   ];
   for (const layer of dismissLayers) {

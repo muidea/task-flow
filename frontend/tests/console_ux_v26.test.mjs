@@ -263,6 +263,15 @@ function createConsoleUxHarness(apiOverrides = {}) {
         closeModal,
         syncConsoleImmersiveChrome,
         syncWorkspaceConsoleHeaderMeta,
+        syncWorkspaceFilesHeaderMeta,
+        WS_STATUS_META,
+        renderWorkspaceSwitcher,
+        setWorkspaceSwitcherOpen,
+        selectWorkspaceFromSwitcher,
+        resolveWorkspaceSwitcherItems,
+        closeAllWorkspaceSwitchers,
+        _wsSwitcherState,
+        openWorkspaceFilesView,
         setSseBadge,
         renderWorkspaceConsoleHostAndSsePill,
         renderWorkspaceConsoleHarvestAuditPill,
@@ -337,6 +346,11 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.match(indexHtmlRaw, /<div class="sb-label flex items-center gap-1\.5 min-w-0 flex-1">\s*<div id="conn-badge"/);
   assert.match(indexHtmlRaw, /<button id="wc-ws-manage-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-manage-menu"/);
   assert.match(indexHtmlRaw, /<div id="wc-ws-manage-menu"[^>]*role="menu"[^>]*aria-labelledby="wc-ws-manage-btn"/);
+  assert.match(indexHtmlRaw, /<button id="wc-ws-switcher"[^>]*aria-haspopup="listbox"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-switcher-menu"/);
+  assert.match(indexHtmlRaw, /<div id="wc-ws-switcher-list"[^>]*role="listbox"[^>]*aria-labelledby="wc-ws-switcher"/);
+  assert.match(indexHtmlRaw, /<button id="fe-ws-switcher"[^>]*aria-haspopup="listbox"[^>]*aria-expanded="false"[^>]*aria-controls="fe-ws-switcher-menu"/);
+  assert.match(indexHtmlRaw, /<div id="fe-ws-switcher-list"[^>]*role="listbox"[^>]*aria-labelledby="fe-ws-switcher"/);
+  assert.doesNotMatch(indexHtmlRaw, /<select[^>]*id="(?:wc|fe)-ws-switcher"/);
   assert.match(indexHtmlRaw, /<button id="wc-more-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-more-menu"/);
   assert.match(indexHtmlRaw, /<div id="wc-more-menu"[^>]*role="region"[^>]*aria-labelledby="wc-more-btn"/);
   assert.match(indexHtmlRaw, /<label for="wc-perm-select"/);
@@ -1756,4 +1770,327 @@ test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, conf
   await staleSkipPromise;
   assert.equal(detailFetchCount, fetchesBeforeSwitch);
   assert.equal(app.state.liveConsole.wsId, 'WS-PTY-2');
+});
+
+function wireWorkspaceSwitcherDomMock(doc, domById, createEl, kind) {
+  const wrapEl = domById.get(`${kind}-ws-switcher-wrap`);
+  const btnEl = domById.get(`${kind}-ws-switcher`);
+  const menuEl = domById.get(`${kind}-ws-switcher-menu`);
+  const searchInput = domById.get(`${kind}-ws-switcher-search`);
+  const listEl = domById.get(`${kind}-ws-switcher-list`);
+  menuEl.classList.add('hidden');
+  domById.get(`${kind}-ws-switcher-search-wrap`).classList.add('hidden');
+
+  btnEl.closest = sel => (sel === `#${kind}-ws-switcher-wrap` ? wrapEl : null);
+  searchInput.closest = sel => (sel === `#${kind}-ws-switcher-wrap` ? wrapEl : null);
+  menuEl.closest = sel => (sel === `#${kind}-ws-switcher-wrap` ? wrapEl : null);
+
+  let htmlBuf = listEl.innerHTML || '';
+  const optionEls = [];
+  const decodeAttr = s =>
+    String(s || '')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+
+  const rebuildOptions = html => {
+    optionEls.length = 0;
+    const optRe = /<button\b([^>]*)data-ws-switcher-opt="([^"]*)"([^>]*)data-ws-id="([^"]*)"([^>]*)>([\s\S]*?)<\/button>/g;
+    let m;
+    while ((m = optRe.exec(String(html || ''))) !== null) {
+      const attrs = `${m[1]} ${m[3]} ${m[5]}`;
+      const selectedM = /aria-selected="([^"]*)"/.exec(attrs);
+      const optEl = createEl('button', '');
+      optEl._attrs.role = 'option';
+      optEl._attrs['aria-selected'] = selectedM ? selectedM[1] : 'false';
+      optEl._attrs['data-ws-switcher-opt'] = decodeAttr(m[2]);
+      optEl._attrs['data-ws-id'] = decodeAttr(m[4]);
+      optEl.dataset.wsSwitcherOpt = decodeAttr(m[2]);
+      optEl.dataset.wsId = decodeAttr(m[4]);
+      optEl.innerHTML = m[6];
+      optEl._scrolled = false;
+      optEl.scrollIntoView = () => {
+        optEl._scrolled = true;
+      };
+      optEl.closest = sel => {
+        if (sel === '[data-ws-switcher-opt]') return optEl;
+        if (sel === `#${kind}-ws-switcher-wrap`) return wrapEl;
+        return null;
+      };
+      optionEls.push(optEl);
+    }
+  };
+
+  Object.defineProperty(listEl, 'innerHTML', {
+    get() {
+      return htmlBuf;
+    },
+    set(v) {
+      htmlBuf = String(v ?? '');
+      rebuildOptions(htmlBuf);
+    },
+    configurable: true,
+  });
+
+  listEl.querySelectorAll = sel => {
+    if (sel === '[role="option"]' || sel === '[data-ws-id]') return optionEls.slice();
+    return [];
+  };
+  listEl.querySelector = sel => {
+    if (sel === '[aria-selected="true"]') {
+      return optionEls.find(o => o.getAttribute('aria-selected') === 'true') || null;
+    }
+    return null;
+  };
+  listEl.contains = target => optionEls.includes(target);
+  return {
+    wrapEl,
+    btnEl,
+    menuEl,
+    searchInput,
+    listEl,
+    getOptions: () => optionEls.slice(),
+  };
+}
+
+test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable order, filters >=8, isolates updates, and guards dirty fe edits', async () => {
+  const detailCalls = [];
+  const workspacesFixture = [
+    { workspace_id: 'WS-1', name: 'alpha-run', status: 'ACTIVE', assigned_node_id: 'node-a', current_epoch: 2 },
+    { workspace_id: 'WS-2', name: 'beta-wait', status: 'AWAITING_INPUT', assigned_node_id: 'node-b', current_epoch: 1 },
+    { workspace_id: 'WS-3', name: 'gamma-blk', status: 'BLOCKED', assigned_node_id: 'node-c', current_epoch: 1 },
+    { workspace_id: 'WS-4', name: 'delta-idle', status: 'IDLE', assigned_node_id: 'node-a', current_epoch: 3 },
+    { workspace_id: 'WS-5', name: 'eps-mig', status: 'MIGRATING', assigned_node_id: 'node-b', current_epoch: 1 },
+    { workspace_id: 'WS-6', name: 'zeta-pause', status: 'PAUSED', assigned_node_id: 'node-a', current_epoch: 1 },
+    { workspace_id: 'WS-7', name: 'eta-done', status: 'COMPLETED', assigned_node_id: null, current_epoch: 1 },
+    { workspace_id: 'WS-8', name: '<img src=x onerror=alert(1)>', status: 'UNBOUND', assigned_node_id: null, current_epoch: 1 },
+  ];
+
+  const { app, doc, domById, createEl, dispatchDocClick, dispatchDocEvent } = createConsoleUxHarness({
+    getWorkspaces: async () => workspacesFixture,
+    getNodes: async () => [],
+    getWorkspaceDetail: async wsId => {
+      detailCalls.push(wsId);
+      const ws = workspacesFixture.find(w => w.workspace_id === wsId) || workspacesFixture[0];
+      return { workspace: ws, tasks: [], items: [], linked_drafts: [] };
+    },
+    getWorkspaceRuntime: async wsId => ({ workspace_status: 'ACTIVE', active_item_id: null, sessions: [], items_runtime_summary: {} }),
+    getWorkspaceSessionHistory: async () => [],
+    getWorkspaceQueuedTurns: async () => ({ queued_turns: [] }),
+    getWorkspaceGitStatus: async () => null,
+    getWorkspaceHarvestAudit: async () => null,
+    getWorkspaceResources: async () => [],
+    getWorkspaceGovernance: async () => null,
+    issueStreamTicket: async () => ({ ticket: 'tkt' }),
+    getWorkspaceFileTree: async () => ({ path: '', entries: [], source: 'CONTROL_GIT_SNAPSHOT', can_live: false, total_in_dir: 0, has_more: false }),
+    readWorkspaceFile: async () => ({ content: '', sha256: 'sha' }),
+  });
+
+  const wcMock = wireWorkspaceSwitcherDomMock(doc, domById, createEl, 'wc');
+  const feMock = wireWorkspaceSwitcherDomMock(doc, domById, createEl, 'fe');
+
+  // Test 1: < 8 workspaces hides search box
+  app.state.allWorkspaces = workspacesFixture.slice(0, 3).map(w => ({ ...w }));
+  app.state.liveConsole = {
+    open: true,
+    wsId: 'WS-1',
+    wsStatus: 'ACTIVE',
+    epoch: 2,
+    turnsBySession: { main: { turns: {}, turnOrder: [], seenSeqs: new Set(), events: [] } },
+    sessionKeys: ['main'],
+    sessionKey: 'main',
+    detail: { workspace: workspacesFixture[0], tasks: [], items: [] },
+  };
+  app.syncWorkspaceConsoleHeaderMeta();
+  assert.equal(domById.get('wc-ws-switcher-search-wrap').classList.contains('hidden'), true);
+
+  // Test 2: All 8 states rendered, trigger does not duplicate status badge, XSS escaped
+  app.state.allWorkspaces = workspacesFixture.map(w => ({ ...w }));
+  app.syncWorkspaceConsoleHeaderMeta();
+  assert.equal(domById.get('wc-ws-switcher-label').textContent, 'alpha-run · WS-1');
+  assert.equal(domById.get('wc-ws-switcher-label').textContent.includes('运行中'), false);
+  assert.equal(domById.get('wc-ws-switcher-search-wrap').classList.contains('hidden'), false);
+
+  const summaryHtml = domById.get('wc-ws-switcher-summary').innerHTML;
+  assert.ok(summaryHtml.includes('共 8 个工作区'));
+  assert.ok(summaryHtml.includes('运行 1'));
+  assert.ok(summaryHtml.includes('待响应 1'));
+  assert.ok(summaryHtml.includes('阻塞 1'));
+  assert.ok(summaryHtml.includes('空闲 1'));
+
+  const opts = wcMock.getOptions();
+  assert.deepEqual(
+    opts.map(o => o.dataset.wsId),
+    ['WS-1', 'WS-2', 'WS-3', 'WS-4', 'WS-5', 'WS-6', 'WS-7', 'WS-8']
+  );
+  for (const ws of workspacesFixture) {
+    const opt = opts.find(o => o.dataset.wsId === ws.workspace_id);
+    assert.ok(opt, `missing option ${ws.workspace_id}`);
+    const meta = app.WS_STATUS_META[ws.status];
+    assert.ok(opt.innerHTML.includes(meta.label), `${ws.workspace_id} missing badge label ${meta.label}`);
+    assert.ok(opt.innerHTML.includes(meta.badge), `${ws.workspace_id} missing badge class`);
+    const shouldPulse = ['ACTIVE', 'AWAITING_INPUT', 'MIGRATING'].includes(ws.status);
+    assert.equal(opt.innerHTML.includes('acp-pulse-dot'), shouldPulse, `${ws.workspace_id} pulse mismatch`);
+  }
+  const xssOpt = opts.find(o => o.dataset.wsId === 'WS-8');
+  assert.ok(xssOpt.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.equal(xssOpt.innerHTML.includes('<img'), false);
+
+  // Test 3: Open switcher, scroll + focus WS-4, live status change keeps 3A stable order, scrollTop & focus
+  await wcMock.btnEl.dispatchEvent({ type: 'click' });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), false);
+  assert.equal(wcMock.btnEl.getAttribute('aria-expanded'), 'true');
+  assert.equal(doc.activeElement, wcMock.searchInput);
+  wcMock.listEl.scrollTop = 140;
+  opts[3].focus();
+  assert.equal(doc.activeElement, opts[3]);
+
+  app.state.allWorkspaces = app.state.allWorkspaces.map(w =>
+    w.workspace_id === 'WS-4' ? { ...w, status: 'ACTIVE' } : w
+  );
+  app.syncWorkspaceConsoleHeaderMeta();
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), false);
+  assert.equal(wcMock.listEl.scrollTop, 140);
+  const updatedOpts = wcMock.getOptions();
+  assert.deepEqual(
+    updatedOpts.map(o => o.dataset.wsId),
+    ['WS-1', 'WS-2', 'WS-3', 'WS-4', 'WS-5', 'WS-6', 'WS-7', 'WS-8']
+  );
+  assert.equal(doc.activeElement, updatedOpts[3]);
+  assert.ok(updatedOpts[3].innerHTML.includes('运行中'));
+  assert.ok(updatedOpts[3].innerHTML.includes('acp-pulse-dot'));
+  assert.ok(domById.get('wc-ws-switcher-summary').innerHTML.includes('运行 2'));
+
+  // Test 4: effectiveStatus alignment when renderWorkspaceSwitcher receives statusOverride
+  app.renderWorkspaceSwitcher('wc', {
+    currentWsId: 'WS-4',
+    currentWs: app.state.allWorkspaces[3],
+    statusOverride: 'AWAITING_INPUT',
+  });
+  const overrideWs4 = wcMock.getOptions().find(o => o.dataset.wsId === 'WS-4');
+  assert.ok(overrideWs4.innerHTML.includes('待响应'));
+  // Restore WS-1 selection cleanly
+  app.renderWorkspaceSwitcher('wc', {
+    currentWsId: 'WS-1',
+    currentWs: app.state.allWorkspaces[0],
+    statusOverride: 'ACTIVE',
+  });
+
+  // Test 5: Search filtering and Escape/outside-click/menu mutual exclusion
+  wcMock.searchInput.value = '待响应';
+  await wcMock.searchInput.dispatchEvent({ type: 'input', target: wcMock.searchInput });
+  assert.deepEqual(wcMock.getOptions().map(o => o.dataset.wsId), ['WS-2']);
+  assert.ok(domById.get('wc-ws-switcher-summary').innerHTML.includes('匹配 1 / 8'));
+
+  wcMock.searchInput.value = 'nonexistent-xyz';
+  await wcMock.searchInput.dispatchEvent({ type: 'input', target: wcMock.searchInput });
+  assert.equal(wcMock.getOptions().length, 0);
+  assert.ok(wcMock.listEl.innerHTML.includes('未找到匹配的工作区'));
+
+  // Opening wc-ws-manage-btn closes wc-ws-switcher-menu and clears query
+  await domById.get('wc-ws-manage-btn').dispatchEvent({ type: 'click' });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(wcMock.btnEl.getAttribute('aria-expanded'), 'false');
+  assert.equal(wcMock.searchInput.value, '');
+  assert.equal(wcMock.getOptions().length, 8);
+  assert.equal(domById.get('wc-ws-manage-menu').classList.contains('hidden'), false);
+
+  // Re-opening wc-ws-switcher closes wc-ws-manage-menu
+  await wcMock.btnEl.dispatchEvent({ type: 'click' });
+  assert.equal(domById.get('wc-ws-manage-menu').classList.contains('hidden'), true);
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), false);
+
+  // Escape closes wc-ws-switcher-menu and restores focus to trigger button
+  app.state.liveConsole.fullscreen = false;
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(wcMock.btnEl.getAttribute('aria-expanded'), 'false');
+  assert.equal(doc.activeElement, wcMock.btnEl);
+
+  // Keyboard ArrowDown opens closed trigger directly onto selected option; ArrowDown/Up/Home/End navigate options
+  await wcMock.btnEl.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), false);
+  assert.equal(doc.activeElement?.dataset?.wsId, 'WS-1');
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+  assert.equal(doc.activeElement?.dataset?.wsId, 'WS-2');
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'End' });
+  assert.equal(doc.activeElement?.dataset?.wsId, 'WS-8');
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
+  assert.equal(doc.activeElement?.dataset?.wsId, 'WS-7');
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'Home' });
+  assert.equal(doc.activeElement?.dataset?.wsId, 'WS-1');
+
+  // Outside click closes switcher
+  await dispatchDocClick({ closest: () => null });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+
+  // Enter inside search input selects the first matched workspace
+  await wcMock.btnEl.dispatchEvent({ type: 'click' });
+  wcMock.searchInput.value = 'gamma-blk';
+  await wcMock.searchInput.dispatchEvent({ type: 'input', target: wcMock.searchInput });
+  assert.deepEqual(wcMock.getOptions().map(o => o.dataset.wsId), ['WS-3']);
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'Enter', target: wcMock.searchInput });
+  await new Promise(r => setImmediate(r));
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(app.state.liveConsole.wsId, 'WS-3');
+  assert.equal(domById.get('wc-ws-switcher-label').textContent, 'gamma-blk · WS-3');
+
+  // Restore WS-1 cleanly for subsequent checks
+  app.renderWorkspaceSwitcher('wc', {
+    currentWsId: 'WS-1',
+    currentWs: app.state.allWorkspaces[0],
+    statusOverride: 'ACTIVE',
+  });
+  app.state.liveConsole.wsId = 'WS-1';
+  app.syncWorkspaceConsoleHeaderMeta();
+
+  // Test 6: Clicking same workspace is no-op; clicking another workspace switches liveConsole
+  await wcMock.btnEl.dispatchEvent({ type: 'click' });
+  detailCalls.length = 0;
+  await dispatchDocClick(wcMock.getOptions()[0]);
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(detailCalls.length, 0);
+
+  await wcMock.btnEl.dispatchEvent({ type: 'click' });
+  await dispatchDocClick(wcMock.getOptions()[1]);
+  await new Promise(r => setImmediate(r));
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(app.state.liveConsole.wsId, 'WS-2');
+  assert.equal(detailCalls[0], 'WS-2');
+
+  // Test 7 (4A): File explorer #fe-ws-switcher parity + dirty-editor confirmation guard
+  app.feState.open = true;
+  app.feState.wsId = 'WS-1';
+  app.feState.fullscreen = false;
+  app.state.liveConsole.open = false;
+  app.syncWorkspaceFilesHeaderMeta();
+  assert.equal(domById.get('fe-ws-switcher-label').textContent, 'alpha-run · WS-1');
+  assert.equal(feMock.getOptions().length, 8);
+  assert.ok(feMock.getOptions()[2].innerHTML.includes('已阻塞'));
+
+  // Dirty editor intercepts switch via confirm-modal without changing feState.wsId
+  app.feState.editing = true;
+  app.feState.editOriginal = 'before';
+  app.feState.editDraft = 'after';
+  await feMock.btnEl.dispatchEvent({ type: 'click' });
+  assert.equal(feMock.menuEl.classList.contains('hidden'), false);
+  await dispatchDocClick(feMock.getOptions()[3]);
+  assert.equal(feMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(app.feState.wsId, 'WS-1');
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+
+  // Confirming discard switches feState.wsId to WS-4; Escape on open fe switcher restores focus
+  await domById.get('confirm-modal-ok').dispatchEvent({ type: 'click' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(app.feState.wsId, 'WS-4');
+  assert.equal(domById.get('fe-ws-switcher-label').textContent, 'delta-idle · WS-4');
+
+  await feMock.btnEl.dispatchEvent({ type: 'click' });
+  assert.equal(feMock.menuEl.classList.contains('hidden'), false);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(feMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(feMock.btnEl.getAttribute('aria-expanded'), 'false');
+  assert.equal(doc.activeElement, feMock.btnEl);
 });
