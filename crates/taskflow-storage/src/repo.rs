@@ -6770,46 +6770,38 @@ impl TaskFlowRepo {
                 } else {
                     None
                 };
-                let sanitized_outcome: Option<serde_json::Value> = if allow_meta_enrichment {
+                let mut sanitized_outcome: Option<serde_json::Value> = if allow_meta_enrichment {
                     req.structured_outcome.clone().map(|mut val| {
-                        if !req.turn_changed_files.is_empty()
-                            && let Some(obj) = val.as_object_mut()
+                        if let Some(obj) = val.as_object_mut()
+                            && (!req.turn_changed_files.is_empty()
+                                || obj.contains_key("turn_changed_files"))
                         {
                             let mut merged: Vec<String> = Vec::new();
                             let mut seen = HashSet::new();
+                            let mut push_clean = |raw: &str| {
+                                if merged.len() >= 128 {
+                                    return;
+                                }
+                                let clean = raw.trim().replace('\\', "/");
+                                let norm = clean.trim_end_matches('/');
+                                if !norm.is_empty()
+                                    && validate_safe_rel_path_or_dir(norm, "turn_changed_files")
+                                        .is_ok()
+                                    && seen.insert(norm.to_ascii_lowercase())
+                                {
+                                    merged.push(norm.to_string());
+                                }
+                            };
+                            for raw in &req.turn_changed_files {
+                                push_clean(raw);
+                            }
                             if let Some(existing) =
                                 obj.get("turn_changed_files").and_then(|v| v.as_array())
                             {
                                 for item in existing {
-                                    if merged.len() >= 128 {
-                                        break;
-                                    }
                                     if let Some(raw) = item.as_str() {
-                                        let norm = raw.trim().replace('\\', "/");
-                                        if !norm.is_empty()
-                                            && validate_safe_rel_path_or_dir(
-                                                &norm,
-                                                "turn_changed_files",
-                                            )
-                                            .is_ok()
-                                            && seen.insert(norm.to_ascii_lowercase())
-                                        {
-                                            merged.push(norm);
-                                        }
+                                        push_clean(raw);
                                     }
-                                }
-                            }
-                            for raw in &req.turn_changed_files {
-                                if merged.len() >= 128 {
-                                    break;
-                                }
-                                let norm = raw.trim().replace('\\', "/");
-                                if !norm.is_empty()
-                                    && validate_safe_rel_path_or_dir(&norm, "turn_changed_files")
-                                        .is_ok()
-                                    && seen.insert(norm.to_ascii_lowercase())
-                                {
-                                    merged.push(norm);
                                 }
                             }
                             if !merged.is_empty() {
@@ -6819,6 +6811,8 @@ impl TaskFlowRepo {
                                         merged.into_iter().map(serde_json::Value::String).collect(),
                                     ),
                                 );
+                            } else {
+                                obj.remove("turn_changed_files");
                             }
                         }
                         val
@@ -6826,6 +6820,60 @@ impl TaskFlowRepo {
                 } else {
                     None
                 };
+                let is_synthetic_session_close = sanitized_outcome
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|obj| {
+                        obj.get("status").and_then(|v| v.as_str()).is_some_and(|s| {
+                            matches!(
+                                s,
+                                "closed_session"
+                                    | "completed_session"
+                                    | "destroyed_session"
+                                    | "reclaimed_session"
+                            )
+                        }) && !obj.contains_key("turn_harvest")
+                            && req.turn_changed_files.is_empty()
+                    });
+                if is_synthetic_session_close
+                    && let Some(obj) = sanitized_outcome.as_mut().and_then(|v| v.as_object_mut())
+                    && let Ok(Some(prev_raw)) = sqlx::query_scalar::<_, Option<String>>(
+                        "SELECT structured_outcome_json FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                    )
+                    .bind(item_id)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map(|opt| opt.flatten())
+                    && let Ok(prev_val) = serde_json::from_str::<serde_json::Value>(&prev_raw)
+                    && let Some(prev_arr) =
+                        prev_val.get("turn_changed_files").and_then(|v| v.as_array())
+                {
+                    let mut carried = Vec::new();
+                    let mut seen = HashSet::new();
+                    for item in prev_arr {
+                        if carried.len() >= 128 {
+                            break;
+                        }
+                        if let Some(raw) = item.as_str() {
+                            let clean = raw.trim().replace('\\', "/");
+                            let norm = clean.trim_end_matches('/');
+                            if !norm.is_empty()
+                                && validate_safe_rel_path_or_dir(norm, "turn_changed_files")
+                                    .is_ok()
+                                && seen.insert(norm.to_ascii_lowercase())
+                            {
+                                carried.push(serde_json::Value::String(norm.to_string()));
+                            }
+                        }
+                    }
+                    if !carried.is_empty() && !obj.contains_key("turn_changed_files") {
+                        obj.insert(
+                            "turn_changed_files".to_string(),
+                            serde_json::Value::Array(carried),
+                        );
+                    }
+                }
                 let outcome_json = sanitized_outcome
                     .as_ref()
                     .and_then(|v| serde_json::to_string(v).ok());
@@ -6891,7 +6939,7 @@ impl TaskFlowRepo {
                 .bind(&item_status_bind)
                 .bind(pct_bind)
                 .bind(&outcome_json)
-                .bind(outcome_json.is_some())
+                .bind(outcome_json.is_some() && !is_synthetic_session_close)
                 .bind(&turn_harvest_json)
                 .bind(guard_runs_json.is_some())
                 .bind(guard_runs_json.as_deref().unwrap_or("[]"))
@@ -9314,21 +9362,34 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
                 "context_manifest.pending_feature_proposals.evidence_paths exceeds {MAX_FEATURE_ITEMS} entries"
             )));
         }
+        let mut seen_ev = HashSet::new();
         for p in &proposal.evidence_paths {
             validate_safe_rel_path_or_dir(
                 p,
                 "context_manifest.pending_feature_proposals.evidence_paths",
             )?;
+            let ev_key = p
+                .trim()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !seen_ev.insert(ev_key) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "context_manifest.pending_feature_proposals.evidence_paths contains duplicate entry".into(),
+                ));
+            }
         }
-        let proposed_at = proposal.proposed_at.trim();
-        if !proposed_at.is_empty()
-            && (proposal.proposed_at.chars().count() > 64
+        if !proposal.proposed_at.is_empty() {
+            let proposed_at = proposal.proposed_at.trim();
+            if proposed_at.is_empty()
+                || proposal.proposed_at.chars().count() > 64
                 || proposal.proposed_at.chars().any(|c| c.is_control())
-                || chrono::DateTime::parse_from_rfc3339(proposed_at).is_err())
-        {
-            return Err(TaskFlowError::InvalidRequest(
-                "context_manifest.pending_feature_proposals.proposed_at must be valid RFC3339 timestamp".into(),
-            ));
+                || chrono::DateTime::parse_from_rfc3339(proposed_at).is_err()
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "context_manifest.pending_feature_proposals.proposed_at must be valid RFC3339 timestamp".into(),
+                ));
+            }
         }
     }
     Ok(())

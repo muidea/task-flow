@@ -17582,16 +17582,50 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
         Err(TaskFlowError::InvalidRequest(_))
     ));
 
-    // Invalid proposed_at rejected
+    // Invalid proposed_at rejected (including whitespace/control-only strings)
     let bad_ts = WorkspaceContextManifest {
         pending_feature_proposals: vec![PendingFeatureProposal {
             proposed_at: "not-rfc3339".into(),
-            ..valid_prop
+            ..valid_prop.clone()
         }],
         ..Default::default()
     };
     assert!(matches!(
         taskflow_storage::validate_context_manifest(&bad_ts),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+    let ctrl_only_ts = WorkspaceContextManifest {
+        pending_feature_proposals: vec![PendingFeatureProposal {
+            proposed_at: "\n\r\t ".into(),
+            ..valid_prop.clone()
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&ctrl_only_ts),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Duplicate feature_key within pending_feature_proposals rejected
+    let dup_pending = WorkspaceContextManifest {
+        pending_feature_proposals: vec![valid_prop.clone(), valid_prop.clone()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&dup_pending),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Duplicate evidence_paths rejected
+    let dup_ev = WorkspaceContextManifest {
+        pending_feature_proposals: vec![PendingFeatureProposal {
+            evidence_paths: vec!["crates/Foo/".into(), "crates/foo".into()],
+            ..valid_prop
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&dup_ev),
         Err(TaskFlowError::InvalidRequest(_))
     ));
 
@@ -17777,6 +17811,233 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
         item_some.turn_harvest.as_ref().and_then(|h| h.change_kind),
         Some(taskflow_proto::TurnChangeKind::Feature)
     );
+
+    // Case 3: pre-existing malicious/invalid turn_changed_files scrubbed when req.turn_changed_files is empty,
+    // and synthetic session closure preserves turn_harvest_json & carried turn_changed_files
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 3,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('e'),
+            context_digest_sha256: sha256_hex('f'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_harvest": {
+                    "summary": "bugfix resolved",
+                    "goal_alignment": "PASS",
+                    "change_kind": "bug-fix"
+                },
+                "turn_changed_files": ["../evil.rs", ".taskflow/runtime/secret", "src/KeepMe.rs/", "src/keepme.rs"]
+            })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 3,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let item_idle = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(
+        item_idle
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("turn_changed_files")),
+        Some(&json!(["src/KeepMe.rs"]))
+    );
+    assert_eq!(
+        item_idle.turn_harvest.as_ref().and_then(|h| h.change_kind),
+        Some(taskflow_proto::TurnChangeKind::Bugfix)
+    );
+
+    // Non-array/all-invalid existing turn_changed_files must be removed cleanly
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 4,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('1'),
+            context_digest_sha256: sha256_hex('2'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "turn_harvest": {
+                    "summary": "scrubbed outcome",
+                    "goal_alignment": "PASS",
+                    "change_kind": "FEATURE"
+                },
+                "turn_changed_files": ["../bad", ".taskflow/runtime/k"]
+            })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 4,
+            item_status_already_reported: false,
+            turn_changed_files: vec!["/abs/bad".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let item_scrubbed = repo.get_task_item(&item.item_id).await.unwrap();
+    assert!(
+        item_scrubbed
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("turn_changed_files"))
+            .is_none()
+    );
+
+    // Authoritative req.turn_changed_files takes priority up to 128 and synthetic completed_session preserves prior harvest/files
+    let mut bulk_req: Vec<String> = (0..130)
+        .map(|i| format!("crates/mod_{i}/src/lib.rs"))
+        .collect();
+    bulk_req.push(".taskflow/runtime/secret".into());
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 5,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('3'),
+            context_digest_sha256: sha256_hex('4'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "turn_harvest": {
+                    "summary": "preserve me across close",
+                    "goal_alignment": "PASS",
+                    "change_kind": "FEATURE"
+                },
+                "turn_changed_files": ["untrusted/should_be_dropped_by_cap.rs"]
+            })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 5,
+            item_status_already_reported: false,
+            turn_changed_files: bulk_req,
+        },
+    )
+    .await
+    .unwrap();
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 6,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('5'),
+            context_digest_sha256: sha256_hex('6'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "driver": "ACP_AGENT",
+                "status": "completed_session",
+                "item_id": item.item_id,
+                "session_key": "main"
+            })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 6,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let item_closed = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(
+        item_closed
+            .turn_harvest
+            .as_ref()
+            .map(|h| h.summary.as_str()),
+        Some("preserve me across close")
+    );
+    let closed_files = item_closed
+        .structured_outcome
+        .as_ref()
+        .and_then(|v| v.get("turn_changed_files"))
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(closed_files.len(), 128);
+    assert_eq!(closed_files[0], json!("crates/mod_0/src/lib.rs"));
+
+    // Non-object structured_outcome safely skips merge without error
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 7,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('7'),
+            context_digest_sha256: sha256_hex('8'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::PeriodicSafepoint,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: Some(json!("raw-string")),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 7,
+            item_status_already_reported: false,
+            turn_changed_files: vec!["src/ignored.rs".into()],
+        },
+    )
+    .await
+    .unwrap();
     drop(pool);
     drop(repo);
 }

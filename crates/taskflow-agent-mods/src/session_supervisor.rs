@@ -3750,45 +3750,49 @@ async fn spawn_item_into_runtime(
         };
         let mut pty_changed_files: Vec<String> = Vec::new();
         if ok_exit && let Ok(git_lease_pty) = git_handle_for_pty.acquire() {
-            let (ws_changed, data_changed, changed_files_err) = match git_lease_pty
-                .list_changed_files_for_guards(
+            let has_auto_run = gov_pty_snap
+                .as_ref()
+                .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
+            let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
+            let cancel_bridge_app = app_cancel.clone();
+            let guard_cancel_bridge = tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancel_bridge_app.cancelled() => {
+                        let _ = guard_cancel_tx.send(true);
+                    }
+                    res = stop_rx => {
+                        if res.is_ok() {
+                            let _ = guard_cancel_tx.send(true);
+                        }
+                    }
+                }
+            });
+            let (ws_changed, data_changed, changed_files_err) = await_changed_files_with_cancel(
+                git_lease_pty.list_changed_files_for_guards(
                     &ws_dir_pty_snap,
                     data_dir_pty_snap.as_deref(),
                     pds_pty_snap.as_ref(),
                     pre_pty_ws_sha.as_deref(),
                     pre_pty_data_head.as_deref(),
                     &pre_pty_repo_heads,
-                )
-                .await
-            {
-                Ok((ws_c, data_c)) => (ws_c, data_c, None),
-                Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
-            };
+                ),
+                has_auto_run,
+                guard_cancel_rx.clone(),
+            )
+            .await;
             if changed_files_err.is_none() {
-                let pty_paths_norm = normalize_changed_paths_for_routing(
+                pty_changed_files = collect_exact_turn_changed_files(
                     &ws_changed,
                     &data_changed,
                     pds_pty_snap.as_ref(),
+                    &ws_dir_pty_snap,
+                    data_dir_pty_snap.as_deref(),
+                    &redactor_pty_snap,
                 );
-                pty_changed_files = collect_turn_changed_files(&pty_paths_norm);
             }
             if let Some(ref gov_pol) = gov_pty_snap
-                && gov_pol.guard_rules.iter().any(|r| r.auto_run)
+                && has_auto_run
             {
-                let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
-                let cancel_bridge_app = app_cancel.clone();
-                let guard_cancel_bridge = tokio::spawn(async move {
-                    tokio::select! {
-                        _ = cancel_bridge_app.cancelled() => {
-                            let _ = guard_cancel_tx.send(true);
-                        }
-                        res = stop_rx => {
-                            if res.is_ok() {
-                                let _ = guard_cancel_tx.send(true);
-                            }
-                        }
-                    }
-                });
                 let pty_guard_runs = run_governance_guards(GuardExecutionContext {
                     policy: gov_pol,
                     workspace_dir: &ws_dir_pty_snap,
@@ -3804,7 +3808,6 @@ async fn spawn_item_into_runtime(
                     host_env: None,
                 })
                 .await;
-                guard_cancel_bridge.abort();
                 if !pty_guard_runs.is_empty() {
                     let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
                     if let Some(obj) = doc.as_object_mut() {
@@ -3813,6 +3816,7 @@ async fn spawn_item_into_runtime(
                     outcome_val = Some(doc);
                 }
             }
+            guard_cancel_bridge.abort();
         }
 
         let (ckpt_lock, end_runtime_seq, outcome_commit_guard) = {
@@ -7885,16 +7889,121 @@ impl RoutingDirtyPaths {
     }
 }
 
-fn collect_turn_changed_files(paths: &RoutingDirtyPaths) -> Vec<String> {
+fn normalize_rel_path_exact(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').trim_end_matches('/').to_string()
+}
+
+fn resolve_repo_mount_prefix_exact(
+    repo_id: &str,
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+) -> Option<String> {
+    let clean_rid = repo_id.trim();
+    if clean_rid.is_empty() {
+        return None;
+    }
+    pds.filter(|c| c.enabled && c.is_multi_repo())
+        .and_then(|c| {
+            c.effective_repos()
+                .into_iter()
+                .find(|r| r.repo_id.eq_ignore_ascii_case(clean_rid))
+                .map(|r| normalize_rel_path_exact(&r.effective_mount_path()))
+        })
+        .filter(|m| !m.is_empty() && m != ".")
+}
+
+async fn await_changed_files_with_cancel<F>(
+    list_fut: F,
+    has_auto_run: bool,
+    mut guard_cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> (Vec<String>, Vec<(Option<String>, String)>, Option<String>)
+where
+    F: std::future::Future<Output = TaskFlowResult<(Vec<String>, Vec<(Option<String>, String)>)>>,
+{
+    let cancel_wait = async {
+        while !*guard_cancel_rx.borrow() {
+            if guard_cancel_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    if has_auto_run {
+        tokio::select! {
+            res = list_fut => match res {
+                Ok((ws_c, data_c)) => (ws_c, data_c, None),
+                Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
+            },
+            _ = cancel_wait => (Vec::new(), Vec::new(), Some("cancelled".to_string())),
+        }
+    } else {
+        tokio::select! {
+            timed = tokio::time::timeout(Duration::from_secs(8), list_fut) => match timed {
+                Ok(Ok((ws_c, data_c))) => (ws_c, data_c, None),
+                Ok(Err(err)) => (Vec::new(), Vec::new(), Some(err.to_string())),
+                Err(_) => (Vec::new(), Vec::new(), Some("changed files scan timed out".to_string())),
+            },
+            _ = cancel_wait => (Vec::new(), Vec::new(), Some("cancelled".to_string())),
+        }
+    }
+}
+
+fn collect_exact_turn_changed_files(
+    ws_paths: &[String],
+    data_paths: &[(Option<String>, String)],
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+    ws_dir: &Path,
+    data_dir: Option<&Path>,
+    redactor: &SecretRedactor,
+) -> Vec<String> {
+    let is_multi = pds.is_some_and(|c| c.enabled && c.is_multi_repo());
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for raw in paths.all_paths() {
-        if out.len() >= 128 {
-            break;
+    let mut push_if_safe = |cand: String, exists_on_disk: bool| {
+        if out.len() >= 128 || !exists_on_disk || cand.is_empty() {
+            return;
         }
-        let clean = raw.trim();
-        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
-            out.push(clean.to_string());
+        let redacted = redactor.redact_str(&cand);
+        if redacted != cand || redacted.contains("[REDACTED") {
+            return;
+        }
+        if seen.insert(cand.to_ascii_lowercase()) {
+            out.push(cand);
+        }
+    };
+
+    for raw in ws_paths {
+        let norm = normalize_rel_path_exact(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let exists = ws_dir.join(&norm).exists();
+        push_if_safe(norm, exists);
+    }
+
+    for (repo_opt, rel) in data_paths {
+        let clean_rel = normalize_rel_path_exact(rel);
+        if clean_rel.is_empty() {
+            continue;
+        }
+        if is_multi && let Some(rid) = repo_opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            if let Some(mount) = resolve_repo_mount_prefix_exact(rid, pds) {
+                let candidate = format!("{mount}/{clean_rel}");
+                let exists = data_dir.is_none_or(|d| d.join(&mount).join(&clean_rel).exists());
+                push_if_safe(candidate, exists);
+            } else {
+                let candidate = format!("{rid}/{clean_rel}");
+                let exists = data_dir.is_none_or(|d| {
+                    d.join(rid).join(&clean_rel).exists() || d.join(&clean_rel).exists()
+                });
+                push_if_safe(candidate, exists);
+            }
+        } else {
+            let exists = data_dir.is_none_or(|d| d.join(&clean_rel).exists());
+            push_if_safe(clean_rel, exists);
         }
     }
     out
@@ -8693,74 +8802,11 @@ fn resolve_inherited_features<'a>(
 }
 
 fn normalize_guard_cmd_whitespace(cmd: &str) -> String {
-    cmd.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+    taskflow_proto::normalize_shell_cmd_whitespace(cmd)
 }
 
 fn split_guard_subcommands(cmd: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && !in_single {
-            cur.push(ch);
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double {
-            if ch == ';' {
-                let norm = normalize_guard_cmd_whitespace(&cur);
-                if !norm.is_empty() {
-                    parts.push(norm);
-                }
-                cur.clear();
-                i += 1;
-                continue;
-            }
-            if ch == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
-                let norm = normalize_guard_cmd_whitespace(&cur);
-                if !norm.is_empty() {
-                    parts.push(norm);
-                }
-                cur.clear();
-                i += 2;
-                continue;
-            }
-        }
-        cur.push(ch);
-        i += 1;
-    }
-    let norm = normalize_guard_cmd_whitespace(&cur);
-    if !norm.is_empty() {
-        parts.push(norm);
-    }
-    parts
+    taskflow_proto::split_shell_subcommands(cmd)
 }
 
 fn format_t1_features_and_guards(
@@ -13935,11 +13981,12 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
-            let acp_turn_succeeded = turn_res.is_ok();
-            let (acp_guard_runs, acp_changed_paths, acp_pds_snap): (
+            let acp_turn_succeeded = turn_res.is_ok() && !cancel_requested;
+            let (acp_guard_runs, acp_changed_paths, acp_pds_snap, acp_changed_files): (
                 Vec<GuardRunEvidence>,
                 RoutingDirtyPaths,
                 Option<taskflow_proto::ProcessDataStoreConfig>,
+                Vec<String>,
             ) = if acp_turn_succeeded {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
@@ -13989,45 +14036,48 @@ async fn launch_acp_turn(
                         .as_ref()
                         .filter(|d| d.exists())
                         .map(|_| pre_turn_data_head_sha_snap.as_deref().unwrap_or(""));
-                    let (ws_changed, data_changed, changed_files_err) = match git_lease_acp
-                        .list_changed_files_for_guards(
-                            &ws_snap,
-                            data_snap.as_deref(),
-                            pds_snap.as_ref(),
-                            eff_ws_pre,
-                            eff_data_pre,
-                            &pre_repo_heads_map,
-                        )
-                        .await
-                    {
-                        Ok((ws_c, data_c)) => (ws_c, data_c, None),
-                        Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
-                    };
-                    let runs = if let Some(ref gov_pol) = gov_snap
-                        && gov_pol.guard_rules.iter().any(|r| r.auto_run)
-                    {
-                        let (guard_cancel_tx, guard_cancel_rx) =
-                            tokio::sync::watch::channel(false);
-                        let cancel_bridge_app = app_cancel.clone();
-                        let guard_cancel_bridge = tokio::spawn(async move {
-                            tokio::select! {
-                                _ = cancel_bridge_app.cancelled() => {
+                    let has_auto_run = gov_snap
+                        .as_ref()
+                        .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
+                    let (guard_cancel_tx, guard_cancel_rx) =
+                        tokio::sync::watch::channel(false);
+                    let cancel_bridge_app = app_cancel.clone();
+                    let guard_cancel_bridge = tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel_bridge_app.cancelled() => {
+                                let _ = guard_cancel_tx.send(true);
+                            }
+                            maybe_reason = async {
+                                if stop_rx_open {
+                                    stop_rx.recv().await
+                                } else {
+                                    std::future::pending::<Option<StopReason>>().await
+                                }
+                            } => {
+                                if maybe_reason.is_some() {
                                     let _ = guard_cancel_tx.send(true);
                                 }
-                                maybe_reason = async {
-                                    if stop_rx_open {
-                                        stop_rx.recv().await
-                                    } else {
-                                        std::future::pending::<Option<StopReason>>().await
-                                    }
-                                } => {
-                                    if maybe_reason.is_some() {
-                                        let _ = guard_cancel_tx.send(true);
-                                    }
-                                }
                             }
-                        });
-                        let runs = run_governance_guards(GuardExecutionContext {
+                        }
+                    });
+                    let (ws_changed, data_changed, changed_files_err) =
+                        await_changed_files_with_cancel(
+                            git_lease_acp.list_changed_files_for_guards(
+                                &ws_snap,
+                                data_snap.as_deref(),
+                                pds_snap.as_ref(),
+                                eff_ws_pre,
+                                eff_data_pre,
+                                &pre_repo_heads_map,
+                            ),
+                            has_auto_run,
+                            guard_cancel_rx.clone(),
+                        )
+                        .await;
+                    let runs = if let Some(ref gov_pol) = gov_snap
+                        && has_auto_run
+                    {
+                        run_governance_guards(GuardExecutionContext {
                             policy: gov_pol,
                             workspace_dir: &ws_snap,
                             data_dir: data_snap.as_deref(),
@@ -14041,27 +14091,36 @@ async fn launch_acp_turn(
                             cancel_rx: Some(guard_cancel_rx),
                             host_env: None,
                         })
-                        .await;
-                        guard_cancel_bridge.abort();
-                        runs
+                        .await
                     } else {
                         Vec::new()
                     };
-                    let changed_norm = if changed_files_err.is_none() {
-                        normalize_changed_paths_for_routing(
-                            &ws_changed,
-                            &data_changed,
-                            pds_snap.as_ref(),
+                    guard_cancel_bridge.abort();
+                    let (changed_norm, exact_files) = if changed_files_err.is_none() {
+                        (
+                            normalize_changed_paths_for_routing(
+                                &ws_changed,
+                                &data_changed,
+                                pds_snap.as_ref(),
+                            ),
+                            collect_exact_turn_changed_files(
+                                &ws_changed,
+                                &data_changed,
+                                pds_snap.as_ref(),
+                                &ws_snap,
+                                data_snap.as_deref(),
+                                &redactor_snap,
+                            ),
                         )
                     } else {
-                        dirty_paths_snap
+                        (dirty_paths_snap, Vec::new())
                     };
-                    (runs, changed_norm, pds_snap)
+                    (runs, changed_norm, pds_snap, exact_files)
                 } else {
-                    (Vec::new(), dirty_paths_snap, pds_snap)
+                    (Vec::new(), dirty_paths_snap, pds_snap, Vec::new())
                 }
             } else {
-                (Vec::new(), dirty_paths_snap, None)
+                (Vec::new(), dirty_paths_snap, None, Vec::new())
             };
             let (
                 turn_count,
@@ -14450,11 +14509,6 @@ async fn launch_acp_turn(
                 }
             }
 
-            let acp_changed_files = if acp_turn_succeeded {
-                collect_turn_changed_files(&acp_changed_paths)
-            } else {
-                Vec::new()
-            };
             commit_acp_turn_outcome(
                 &rt,
                 &git_handle,
@@ -14873,7 +14927,11 @@ async fn commit_acp_turn_outcome(
                     dbranch,
                     dsha,
                     eff_item_status_already_reported && item_still_at_expected_seq,
-                    turn_changed_files.clone(),
+                    if item_still_at_expected_seq {
+                        turn_changed_files.clone()
+                    } else {
+                        Vec::new()
+                    },
                 )
                 .await
                 {
@@ -26342,5 +26400,101 @@ for raw in sys.stdin:
             "main",
         );
         assert_eq!(rec_fallback.change_kind, None);
+    }
+
+    #[test]
+    fn v210_collect_exact_turn_changed_files_preserves_case_mount_filters_deleted_and_redacts() {
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let data_tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_tmp.path().join("artifacts")).unwrap();
+        std::fs::write(
+            ws_tmp.path().join("artifacts/design_AuthFlow.md"),
+            "# AuthFlow",
+        )
+        .unwrap();
+        std::fs::create_dir_all(data_tmp.path().join("services/api/src")).unwrap();
+        std::fs::write(
+            data_tmp.path().join("services/api/src/Handler.rs"),
+            "fn ok() {}",
+        )
+        .unwrap();
+
+        let pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![taskflow_proto::DataRepoConfig {
+                repo_id: "backend".into(),
+                mount_path: "services/api".into(),
+                git_repo_url: "https://github.com/muidea/backend.git".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let redactor =
+            super::SecretRedactor::from_entries(&[taskflow_proto::ResolvedSecretEntry {
+                alias: "secret_mod".into(),
+                value: "SuperSecretPath".into(),
+            }]);
+        std::fs::create_dir_all(data_tmp.path().join("services/api/SuperSecretPath")).unwrap();
+        std::fs::write(
+            data_tmp.path().join("services/api/SuperSecretPath/key.rs"),
+            "k",
+        )
+        .unwrap();
+
+        let collected = super::collect_exact_turn_changed_files(
+            &[
+                "artifacts/design_AuthFlow.md".into(),
+                "artifacts/deleted_Old.md".into(),
+            ],
+            &[
+                (Some("backend".into()), "src/Handler.rs".into()),
+                (Some("backend".into()), "src/deleted.rs".into()),
+                (Some("backend".into()), "SuperSecretPath/key.rs".into()),
+            ],
+            Some(&pds),
+            ws_tmp.path(),
+            Some(data_tmp.path()),
+            &redactor,
+        );
+        assert_eq!(
+            collected,
+            vec![
+                "artifacts/design_AuthFlow.md".to_string(),
+                "services/api/src/Handler.rs".to_string(),
+            ]
+        );
+
+        let exp_manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["README.md".into()],
+            ..Default::default()
+        };
+        std::fs::write(ws_tmp.path().join("README.md"), "# Charter\nGoal").unwrap();
+        let gov_pol = taskflow_proto::EffectiveGovernancePolicy {
+            policy_revision: 1,
+            t0_compiled_anchor: "[T0 Policy] SelfCheck: 1) verify".into(),
+            ..Default::default()
+        };
+        let inp_exp = super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: "Test expanded budget multi repo",
+            manifest: &exp_manifest,
+            task_id: "TSK-EXP-1",
+            item_id: "ITM-EXP-1",
+            item_name: "Multi repo task",
+            prompt_text: "update api",
+            workspace_dir: ws_tmp.path(),
+            shared_facts: &json!({}),
+            inherited_feature_keys: &[],
+            is_multi_repo: true,
+            effective_governance_policy: Some(&gov_pol),
+        };
+        let (exp_anchor, _, _) = super::compose_budgeted_goal_anchor_with_meta(&inp_exp);
+        assert!(exp_anchor.contains("data_repo_commits{}"));
+        assert!(
+            exp_anchor.chars().count() <= taskflow_proto::GOVERNANCE_EXPANDED_ANCHOR_BUDGET,
+            "expanded anchor exceeded: {}",
+            exp_anchor.chars().count()
+        );
     }
 }

@@ -1160,6 +1160,96 @@ impl TurnChangeKind {
     }
 }
 
+/// Deserializes an optional [`TurnChangeKind`] tolerantly so alias strings,
+/// unknown/future variants, or non-string placeholders never abort decoding the
+/// enclosing [`TurnHarvestRecord`] or preview item.
+pub fn deserialize_tolerant_turn_change_kind<'de, D>(
+    deserializer: D,
+) -> Result<Option<TurnChangeKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::String(s)) => TurnChangeKind::parse_tolerant(&s),
+        _ => None,
+    })
+}
+
+/// Normalizes ASCII whitespace runs into single spaces and lowercases a shell command string.
+pub fn normalize_shell_cmd_whitespace(cmd: &str) -> String {
+    cmd.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Splits a shell command string on unquoted `;` and `&&` separators while preserving
+/// quoted segments and backslash escapes intact.
+pub fn split_shell_subcommands(cmd: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == ';' {
+                let norm = normalize_shell_cmd_whitespace(&cur);
+                if !norm.is_empty() {
+                    parts.push(norm);
+                }
+                cur.clear();
+                i += 1;
+                continue;
+            }
+            if ch == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
+                let norm = normalize_shell_cmd_whitespace(&cur);
+                if !norm.is_empty() {
+                    parts.push(norm);
+                }
+                cur.clear();
+                i += 2;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let norm = normalize_shell_cmd_whitespace(&cur);
+    if !norm.is_empty() {
+        parts.push(norm);
+    }
+    parts
+}
+
 /// Stratified T0–T3 workspace context manifest & re-anchor cadence configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceContextManifest {
@@ -1266,7 +1356,11 @@ pub struct TurnHarvestRecord {
     pub review_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity_counts: Option<crate::governance::ReviewSeverityCounts>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tolerant_turn_change_kind"
+    )]
     pub change_kind: Option<TurnChangeKind>,
 }
 
@@ -2555,5 +2649,36 @@ mod tests {
             Some(TurnChangeKind::Feature)
         );
         assert_eq!(TurnChangeKind::parse_tolerant("unknown"), None);
+
+        let rec_alias: TurnHarvestRecord =
+            serde_json::from_str(r#"{"summary":"fixed","change_kind":"bug-fix"}"#).unwrap();
+        assert_eq!(rec_alias.summary, "fixed");
+        assert_eq!(rec_alias.change_kind, Some(TurnChangeKind::Bugfix));
+
+        let rec_future: TurnHarvestRecord =
+            serde_json::from_str(r#"{"summary":"kept","change_kind":"FUTURE_VARIANT"}"#).unwrap();
+        assert_eq!(rec_future.summary, "kept");
+        assert_eq!(rec_future.change_kind, None);
+
+        let rec_num: TurnHarvestRecord =
+            serde_json::from_str(r#"{"summary":"num","change_kind":123}"#).unwrap();
+        assert_eq!(rec_num.summary, "num");
+        assert_eq!(rec_num.change_kind, None);
+
+        let rec_null: TurnHarvestRecord =
+            serde_json::from_str(r#"{"summary":"nullck","change_kind":null}"#).unwrap();
+        assert_eq!(rec_null.summary, "nullck");
+        assert_eq!(rec_null.change_kind, None);
+
+        assert_eq!(
+            split_shell_subcommands(
+                r#"cargo fmt --check && sh -c "echo 'a;b' && cargo test"; node frontend/tests/run.mjs"#
+            ),
+            vec![
+                "cargo fmt --check".to_string(),
+                r#"sh -c "echo 'a;b' && cargo test""#.to_string(),
+                "node frontend/tests/run.mjs".to_string(),
+            ]
+        );
     }
 }

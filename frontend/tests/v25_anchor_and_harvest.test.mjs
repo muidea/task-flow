@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, formatT2MemoryLine, simulateContextAnchorPreview, validateContextRefreshDraft, assignContextWizardUnassignedDoc, buildDraftFromContextRefreshPreview, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, renderContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, formatT2MemoryLine, simulateContextAnchorPreview, validateContextRefreshDraft, assignContextWizardUnassignedDoc, buildDraftFromContextRefreshPreview, buildCanonicalContextManifestPayload, isSafeManifestRelPath, isSafeManifestRelPathOrDir, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2965,6 +2965,15 @@ test('Option A: [TaskFlow T1 Focus Switch] preamble, path_prefixes/auto-cal/drif
       patchPayloads.push({ wsId, body });
       return { workspace_id: wsId, ...body };
     },
+    putWorkspaceGovernanceBindings: async () => {
+      throw new Error('simulated gov sync error');
+    },
+    getWorkspaceGovernance: async wsId => ({
+      workspace_id: wsId,
+      governance_policy_revision: 1,
+      bindings: [],
+    }),
+    listGovernanceProfiles: async () => [],
     previewWorkspaceContextRefresh: async () => previewObj,
     applyWorkspaceContextRefresh: async (wsId, body) => {
       applyPayloads.push({ wsId, body });
@@ -3521,4 +3530,369 @@ test('v2.10: auto_refresh_policy canonical omission, pending_feature_proposals a
   assert.equal(applyPayloads.length, 1);
   assert.equal(applyPayloads[0].body.context_manifest.auto_refresh_policy, 'HYBRID_LLM');
   assert.equal('pending_feature_proposals' in applyPayloads[0].body.context_manifest, false);
+});
+
+test('v2.10 review remediation: P0-3 repromote safety, P1-10..13 simulator/live-conflicts/twins/proposals, P2-6..7 drawer/busy/extras', async () => {
+  const patchPayloads = [];
+  const fullT2Docs = Array.from({ length: 32 }, (_, i) => `docs/t2_${i}.md`);
+  const fullT3Locked = Array.from({ length: 64 }, (_, i) => `docs/old_t3_${i}.md`);
+  const previewObj = {
+    workspace_id: 'WS-V210-REM',
+    metadata_version: 15,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    llm_available: false,
+    common_goal: 'Harden v2.10 remediation paths',
+    current_manifest: {
+      tier0_charter_files: ['artifacts/charter_t0.md', 'docs/t0_twin.md'],
+      tier2_index_files: [...fullT2Docs.slice(0, 31), 'docs/dup_twin_archive.md'],
+      tier3_archive_files: ['artifacts/repromote_full.md', 'artifacts/repromote_locked.md'],
+      locked_paths: ['artifacts/repromote_locked.md'],
+      feature_context_map: [
+        {
+          feature_key: 'f-primary',
+          match_keywords: ['shared_kw', 'primary_only'],
+          spec_files: ['artifacts/primary_spec.md'],
+          test_commands: [],
+          path_prefixes: ['crates/primary'],
+          weight: 92,
+          locked: false,
+        },
+        {
+          feature_key: 'f-secondary',
+          match_keywords: ['shared_kw', 'extra_drop_kw', 'sec_only'],
+          spec_files: ['docs/locked_feat_twin.md'],
+          test_commands: [],
+          path_prefixes: ['crates/secondary'],
+          weight: 72,
+          locked: true,
+        },
+        {
+          feature_key: 'existing-dup',
+          match_keywords: ['dup'],
+          spec_files: [],
+          test_commands: [],
+          weight: 80,
+          locked: false,
+        },
+      ],
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      auto_refresh_policy: 'DETERMINISTIC',
+      pending_feature_proposals: [
+        {
+          entry: {
+            feature_key: 'clean-adopted',
+            match_keywords: ['clean'],
+            spec_files: ['artifacts/design_clean_adopted.md'],
+            test_commands: [],
+            repo_ids: ['api', '../bad', 'INVALID ID'],
+            path_prefixes: ['crates/clean', '../escape'],
+            weight: 84,
+          },
+          reason: 'adopted reason',
+          evidence_paths: ['artifacts/design_clean_adopted.md', 'crates/clean/src/lib.rs'],
+          proposed_at: '2026-12-16T03:00:00Z',
+        },
+        {
+          entry: {
+            feature_key: 'existing-dup',
+            match_keywords: ['dup'],
+            spec_files: [],
+            test_commands: [],
+            weight: 75,
+          },
+          reason: 'duplicate feature proposal',
+          proposed_at: '2026-12-16T03:01:00Z',
+        },
+        {
+          entry: {
+            feature_key: 'bad\nkey',
+            match_keywords: ['bad'],
+            spec_files: [],
+            test_commands: [],
+            weight: 70,
+          },
+          reason: 'invalid key proposal',
+          proposed_at: '2026-12-16T03:02:00Z',
+        },
+        {
+          entry: {
+            feature_key: 'dismissed-one',
+            match_keywords: ['dismissed'],
+            spec_files: [],
+            test_commands: [],
+            weight: 70,
+          },
+          reason: 'dismiss me',
+          proposed_at: '2026-12-16T03:03:00Z',
+        },
+      ],
+    },
+    proposed_manifest: null,
+    tier0_signals: [],
+    feature_suggestions: [
+      {
+        entry: { feature_key: 'f-primary', weight: 92 },
+        conflicting_keywords: ['shared_kw'],
+        suggested_remove_keywords: ['shared_kw'],
+        is_new_proposal: false,
+      },
+      {
+        entry: { feature_key: 'f-secondary', weight: 72 },
+        conflicting_keywords: ['shared_kw'],
+        suggested_remove_keywords: ['extra_drop_kw'],
+        is_new_proposal: false,
+      },
+      {
+        entry: {
+          feature_key: 'dismissed-one',
+          match_keywords: ['dismissed'],
+          spec_files: [],
+          test_commands: [],
+          weight: 70,
+        },
+        is_new_proposal: true,
+      },
+    ],
+    unassigned_docs: [
+      { path: 'artifacts/design_clean_adopted.md', suggested_tier: 'T2' },
+      { path: 'docs/dup_twin_archive.md', suggested_tier: 'T2' },
+    ],
+    tier2_signals: [],
+    tier3_signals: [],
+    recent_deliveries: [],
+    suggested_locked_paths: ['docs/extra_lock.md'],
+    t3_repromote_candidates: [
+      {
+        path: 'artifacts/repromote_full.md',
+        target_tier: 'T1',
+        suggested_feature_key: 'f-secondary',
+        reason: 'target feature is locked and T2 is full (16)',
+      },
+    ],
+    duplicate_doc_twins: [
+      { primary_path: 'artifacts/t0_twin.md', duplicate_path: 'docs/t0_twin.md', reason: 'T0 protected' },
+      { primary_path: 'artifacts/locked_feat_twin.md', duplicate_path: 'docs/locked_feat_twin.md', reason: 'locked feat spec protected' },
+      { primary_path: 'artifacts/dup_twin_archive.md', duplicate_path: 'docs/dup_twin_archive.md', reason: 'safe to archive' },
+    ],
+    routing_replay: [
+      {
+        turn_id: 'TRN-REM-1',
+        summary_excerpt: 'Replay check',
+        matched_features: ['f-primary'],
+        change_kind: 'BUGFIX',
+      },
+    ],
+    scanned_at: '2026-12-16T03:10:00Z',
+  };
+  previewObj.proposed_manifest = previewObj.current_manifest;
+
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    patchWorkspace: async (wsId, body) => {
+      patchPayloads.push({ wsId, body });
+      return { workspace_id: wsId, ...body };
+    },
+    putWorkspaceGovernanceBindings: async () => {
+      throw new Error('simulated gov sync error');
+    },
+    getWorkspaceGovernance: async wsId => ({
+      workspace_id: wsId,
+      governance_policy_revision: 1,
+      bindings: [],
+    }),
+    listGovernanceProfiles: async () => [],
+    previewWorkspaceContextRefresh: async () => previewObj,
+    applyWorkspaceContextRefresh: async () => ({}),
+  });
+
+  const wsSingle = {
+    workspace_id: 'WS-V210-REM',
+    name: 'v210Rem',
+    status: 'IDLE',
+    priority: 'P1',
+    common_goal: previewObj.common_goal,
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 15,
+    context_manifest: previewObj.current_manifest,
+    process_data_store: { enabled: true, layout_mode: 'SINGLE_REPO' },
+  };
+  const wsMulti = {
+    ...wsSingle,
+    process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR' },
+  };
+
+  // P1-10: Simulator footer includes change_kind & switches data_repo_commits{} on MULTI_SUBDIR
+  const simDraft = app.buildDraftFromContextRefreshPreview(previewObj, wsSingle);
+  const simOutSingle = app.simulateContextAnchorPreview(simDraft, previewObj, wsSingle);
+  const simOutMulti = app.simulateContextAnchorPreview(simDraft, previewObj, wsMulti);
+  assert.ok(Array.from(simOutSingle).length <= 1600);
+  assert.ok(Array.from(simOutMulti).length <= 1600);
+  assert.ok(simOutSingle.includes('change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA'));
+  assert.ok(simOutSingle.includes('data_repo_commit, release_tag'));
+  assert.ok(simOutMulti.includes('data_repo_commits{}, release_tag'));
+
+  // P2-6: patch-workspace-form refreshes state.patchInitialManifestExtras after submit when modal stays open on gov sync failure
+  app.state.workspaces = [wsSingle];
+  app.state.allWorkspaces = [wsSingle];
+  app.openPatchWorkspaceModal('WS-V210-REM');
+  await new Promise(r => setTimeout(r, 10));
+  app.state.pwGovLoading = false;
+  app.state.pwGovLoadError = null;
+  app.state.pwGovInitialJson = '[{"force":"diff"}]';
+  domById.get('pm-ctx-auto-refresh-policy').value = 'HYBRID_LLM';
+  domById.get('patch-workspace-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(patchPayloads.length, 1);
+  assert.equal(patchPayloads[0].body.context_manifest.auto_refresh_policy, 'HYBRID_LLM');
+  assert.equal(app.state.patchInitialManifestExtras.auto_refresh_policy, 'HYBRID_LLM');
+  app.api.putWorkspaceGovernanceBindings = async () => ({ governance: { workspace_id: 'WS-V210-REM', bindings: [] } });
+  domById.get('patch-workspace-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(patchPayloads.length, 2);
+  assert.equal('context_manifest' in patchPayloads[1].body, false);
+  app.closeModal('patch-workspace-modal');
+
+  // P2-7: Read-only drawer shows escaped path_prefixes & evidence_paths with ZERO interactive controls or on*=
+  app.state.openCtxWsId = 'WS-V210-REM';
+  app.state.ctxData = { workspace_id: 'WS-V210-REM', commit_sha: 'deadbeef', context_revision: 15, context_json: {}, outcomes: {}, files: [] };
+  app.state.ctxStates = [];
+  app.renderContextDrawer();
+  const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
+  const ovStart = drawerHtml.indexOf('id="ctx-drawer-tiered-overview"');
+  const ovEnd = drawerHtml.indexOf('保留策略与清理概况', ovStart);
+  const ovHtml = drawerHtml.slice(ovStart, ovEnd);
+  assert.ok(ovHtml.includes('id="ctx-drawer-pending-proposals"'));
+  assert.ok(ovHtml.includes('crates/clean'));
+  assert.ok(ovHtml.includes('crates/clean/src/lib.rs'));
+  assert.equal(ovHtml.includes('<button'), false);
+  assert.equal(ovHtml.includes('<input'), false);
+  assert.equal(ovHtml.includes('<select'), false);
+  assert.equal(/\bon[a-z]+\s*=/i.test(ovHtml), false);
+
+  // Open wizard for P0-3, P1-11..13, P2-6..7 checks
+  await app.openContextRefreshWizard('WS-V210-REM');
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+
+  // P2-6: #crw-auto-refresh-policy disabled when busy & ignores change when submitting/loading
+  app.state.ctxRefreshWizard.submitting = true;
+  app.renderContextRefreshWizard();
+  const busyStep1Html = domById.get('crw-body').innerHTML;
+  assert.ok(/<select id="crw-auto-refresh-policy"[^>]*disabled/.test(busyStep1Html));
+  const polSelBusy = createEl('select', 'crw-auto-refresh-policy');
+  polSelBusy.value = 'OFF';
+  modalEl.dispatchEvent({ type: 'change', target: polSelBusy });
+  assert.equal(app.state.ctxRefreshWizard.draft.autoRefreshPolicy, 'DETERMINISTIC');
+  app.state.ctxRefreshWizard.submitting = false;
+
+  // P2-6: lock-suggested-paths cap toast when lockedPaths has 64 items
+  app.state.ctxRefreshWizard.draft.lockedPaths = [...fullT3Locked];
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('lock-suggested-paths') });
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('64')));
+  app.state.ctxRefreshWizard.draft.lockedPaths = ['artifacts/repromote_locked.md'];
+
+  // P1-11 & P1-13: Step 3 adopt/dismiss & live multi-feature conflict owner protection
+  const fPri = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'f-primary');
+  const fSec = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'f-secondary');
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  assert.equal(domById.get('crw-body').innerHTML.includes('建议移除词: extra_drop_kw'), false);
+  fSec.locked = false;
+  app.renderContextRefreshWizard();
+  const step3Before = domById.get('crw-body').innerHTML;
+  assert.ok(step3Before.includes('建议移除词: extra_drop_kw'));
+
+  // P1-13: reject invalid key without dropping from pendingFeatureProposals
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'bad\nkey' }) });
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('feature_key')));
+  assert.ok(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.some(p => p.entry.feature_key === 'bad\nkey'));
+
+  // P1-13: remove duplicate proposal if feature_key already exists
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'existing-dup' }) });
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('已移除重复待审提案')));
+  assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.some(p => p.entry.feature_key === 'existing-dup'), false);
+
+  // P1-13: adopt valid proposal sanitizes repo_ids via PDS_REPO_ID_RE and syncs unassignedDecisions
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'clean-adopted' }) });
+  const adoptedFeat = app.state.ctxRefreshWizard.draft.features.find(f => f.feature_key === 'clean-adopted');
+  assert.ok(adoptedFeat);
+  assert.deepEqual(Array.from(adoptedFeat.repo_ids), ['api']);
+  assert.deepEqual(Array.from(adoptedFeat.path_prefixes), ['crates/clean']);
+  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('artifacts/design_clean_adopted.md'), 'T1:clean-adopted');
+
+  // P1-13: dismiss suppresses re-surfacing in #crw-new-feature-proposals
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('dismiss-pending-proposal', { 'data-crw-prop-key': 'dismissed-one' }) });
+  const step3AfterDismiss = domById.get('crw-body').innerHTML;
+  assert.equal(step3AfterDismiss.includes('dismissed-one'), false);
+
+  // P1-11: batch apply tests 2-feature live owner protection & cleanup
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
+  assert.ok(fPri.match_keywords.includes('shared_kw'), 'primary owner must preserve shared_kw despite stale suggestion');
+  assert.equal(fSec.match_keywords.includes('shared_kw'), false, 'secondary feature must drop live conflict shared_kw');
+  assert.equal(fSec.match_keywords.includes('extra_drop_kw'), false, 'secondary feature must drop suggested extra_drop_kw');
+  fSec.locked = true;
+
+  // P0-3 & P1-12: Step 4 repromote refusal & T0/locked-feature twin protection
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  const step4Html = domById.get('crw-body').innerHTML;
+  assert.equal(step4Html.includes('docs/t0_twin.md'), false);
+  assert.equal(step4Html.includes('docs/locked_feat_twin.md'), false);
+  assert.ok(step4Html.includes('docs/dup_twin_archive.md'));
+
+  // P0-3: unsafe, locked, and full-tier repromote attempts must preserve tier3Files
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('repromote-t3-doc', { 'data-crw-path': '../escape.md', 'data-crw-tier': 'T2' }) });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('repromote-t3-doc', { 'data-crw-path': 'artifacts/repromote_locked.md', 'data-crw-tier': 'T2' }) });
+  app.state.ctxRefreshWizard.draft.tier2Files = [...fullT2Docs];
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('repromote-t3-doc', {
+      'data-crw-path': 'artifacts/repromote_full.md',
+      'data-crw-tier': 'T1',
+      'data-crw-feat': 'f-secondary',
+    }),
+  });
+  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('artifacts/repromote_full.md'));
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('目标层级容量已满')));
+
+  // P1-12: archive-duplicate-twins archives only safe non-T0/non-locked twin & syncs unassignedDecisions; and warns when capped at 64
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
+  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/dup_twin_archive.md'));
+  assert.equal(app.state.ctxRefreshWizard.draft.unassignedDecisions.get('docs/dup_twin_archive.md'), 'T3');
+  assert.equal(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/t0_twin.md'), false);
+  assert.equal(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/locked_feat_twin.md'), false);
+
+  app.state.ctxRefreshWizard.draft.tier3Files = [...fullT3Locked];
+  app.state.ctxRefreshWizard.preview.duplicate_doc_twins.push({
+    primary_path: 'artifacts/cap_twin.md',
+    duplicate_path: 'docs/cap_twin.md',
+    reason: 'cap test',
+  });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('64')));
+
+  // P2-7: Step 5 renders autoRefreshPolicy, pending proposals count, and #crw-routing-replay baseline disclaimer
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  const step5Html = domById.get('crw-body').innerHTML;
+  assert.ok(step5Html.includes('自动策略'));
+  assert.ok(step5Html.includes('待审提案'));
+  assert.ok(step5Html.includes('基于盘面扫描基线'));
 });

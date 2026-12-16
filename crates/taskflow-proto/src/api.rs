@@ -1678,7 +1678,11 @@ pub struct ContextRefreshRoutingReplayItem {
     pub matched_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicting_keywords: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::model::deserialize_tolerant_turn_change_kind"
+    )]
     pub change_kind: Option<TurnChangeKind>,
 }
 

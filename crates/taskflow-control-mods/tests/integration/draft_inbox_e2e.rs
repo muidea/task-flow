@@ -14190,3 +14190,412 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_preserves_harvest() {
+    let dir = TempDir::new().unwrap();
+    let ctrl_root = dir.path().join("ctrl");
+    let node_ws = dir.path().join("node-ws");
+    let node_scratch = dir.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    let adm = "adm-v210-e2e";
+    let cls = "cls-v210-e2e";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-v210-e2e",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v210-e2e").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v210-multiturn-e2e".into()),
+            name: "v210-multiturn-e2e".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify IdleSuspend TurnCompleted & closed_session harvest preservation"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v210-multiturn-e2e".into()),
+            seed_files: vec![
+                taskflow_proto::WorkspaceSeedFile {
+                    path: "README.md".into(),
+                    content: "# WS README\n".into(),
+                },
+                taskflow_proto::WorkspaceSeedFile {
+                    path: "artifacts/charter.md".into(),
+                    content: "# Charter\n".into(),
+                },
+                taskflow_proto::WorkspaceSeedFile {
+                    path: "artifacts/design_wizard.md".into(),
+                    content: "# Wizard Design\n".into(),
+                },
+            ],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: Some(taskflow_proto::WorkspaceContextManifest {
+                auto_refresh_policy: taskflow_proto::ContextAutoRefreshPolicy::Deterministic,
+                tier0_charter_files: vec!["artifacts/charter.md".into()],
+                tier2_index_files: vec!["README.md".into()],
+                feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                    feature_key: "wizard".into(),
+                    match_keywords: vec!["wizard".into()],
+                    path_prefixes: vec!["frontend/wizard".into()],
+                    spec_files: vec!["artifacts/design_wizard.md".into()],
+                    test_commands: vec![],
+                    weight: 80,
+                    locked: false,
+                    repo_ids: Vec::new(),
+                }],
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v210-e2e".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind v210 multiturn workspace".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let task: taskflow_proto::WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "MultiTurn billing feature".into(),
+            goal_description: "test v210 TurnCompleted on IdleSuspend".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item: taskflow_proto::TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            name: "MultiTurn ACP console".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "prompt": "implement billing module",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let det_bound: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Mark workspace ACTIVE and item RUNNING so state ledger accepts IdleSuspend -> SessionIdle.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&taskflow_proto::ReportWorkspaceStatusRequest {
+            epoch: det_bound.workspace.current_epoch,
+            instance_token: det_bound.workspace.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(taskflow_proto::TaskItemStatus::Running),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: det_bound.workspace.runtime_seq + 1,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. MultiTurn turn completes and yields via IdleSuspend -> SessionIdle.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&taskflow_proto::CommitWorkspaceStateRequest {
+            epoch: det_bound.workspace.current_epoch,
+            context_revision: det_bound.workspace.context_revision + 1,
+            instance_token: det_bound.workspace.instance_token.clone().unwrap(),
+            git_branch: "main".into(),
+            git_commit_sha: "1".repeat(40),
+            context_digest_sha256: "2".repeat(64),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-v210-e2e".into()),
+            commit_reason: taskflow_proto::CommitReason::IdleSuspend,
+            item_status: Some(taskflow_proto::TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "status": "session_idle",
+                "turn_id": "TRN-V210-1",
+                "summary": "implemented console-billing flow",
+                "turn_harvest": {
+                    "scope": task.task_id,
+                    "goal_alignment": "PASS",
+                    "change_kind": "FEATURE",
+                    "summary": "implemented console-billing invoice calculation",
+                    "deliverables": {
+                        "workspace_docs": ["artifacts/design_billing.md"]
+                    }
+                }
+            })),
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: det_bound.workspace.runtime_seq + 2,
+            item_status_already_reported: false,
+            turn_changed_files: vec!["crates/billing/src/lib.rs".into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut after_turn: Option<WorkspaceDetailResponse> = None;
+    while tokio::time::Instant::now() < deadline {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let has_proposal = det
+            .workspace
+            .context_manifest
+            .as_ref()
+            .is_some_and(|m| !m.pending_feature_proposals.is_empty());
+        if has_proposal {
+            after_turn = Some(det);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let after_turn = after_turn.expect(
+        "IdleSuspend + SessionIdle should enqueue pending_feature_proposals via TurnCompleted",
+    );
+    let manifest_after_turn = after_turn.workspace.context_manifest.as_ref().unwrap();
+    assert_eq!(
+        manifest_after_turn.feature_context_map.len(),
+        1,
+        "strict 2A: unmatched FEATURE turn must not auto-insert into feature_context_map"
+    );
+    assert_eq!(manifest_after_turn.pending_feature_proposals.len(), 1);
+    let proposal = &manifest_after_turn.pending_feature_proposals[0];
+    assert_eq!(proposal.source_turn_id.as_deref(), Some("TRN-V210-1"));
+    assert!(
+        proposal
+            .evidence_paths
+            .iter()
+            .any(|p| p == "artifacts/design_billing.md"),
+        "expected workspace_docs evidence in proposal: {proposal:?}"
+    );
+    assert!(
+        proposal
+            .evidence_paths
+            .iter()
+            .any(|p| p == "crates/billing/src/lib.rs"),
+        "expected turn_changed_files evidence in proposal: {proposal:?}"
+    );
+    let item_after_turn = after_turn
+        .items
+        .iter()
+        .find(|i| i.item_id == item.item_id)
+        .unwrap();
+    assert_eq!(
+        item_after_turn.structured_outcome.as_ref().unwrap()["turn_changed_files"],
+        json!(["crates/billing/src/lib.rs"])
+    );
+
+    // 2. Subsequent synthetic session close must preserve prior turn_changed_files & turn_harvest
+    // and must NOT re-fire TurnCompleted.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&taskflow_proto::CommitWorkspaceStateRequest {
+            epoch: after_turn.workspace.current_epoch,
+            context_revision: after_turn.workspace.context_revision + 1,
+            instance_token: after_turn.workspace.instance_token.clone().unwrap(),
+            git_branch: "main".into(),
+            git_commit_sha: "3".repeat(40),
+            context_digest_sha256: "4".repeat(64),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-v210-e2e".into()),
+            commit_reason: taskflow_proto::CommitReason::TaskOutcome,
+            item_status: Some(taskflow_proto::TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "status": "completed_session",
+                "summary": "ACP session closed"
+            })),
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: after_turn.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_close: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_after_close = after_close
+        .items
+        .iter()
+        .find(|i| i.item_id == item.item_id)
+        .unwrap();
+    assert_eq!(
+        item_after_close.status,
+        taskflow_proto::TaskItemStatus::Completed
+    );
+    let outcome_after_close = item_after_close.structured_outcome.as_ref().unwrap();
+    assert_eq!(
+        outcome_after_close["turn_changed_files"],
+        json!(["crates/billing/src/lib.rs"]),
+        "synthetic completed_session close must carry forward turn_changed_files"
+    );
+    assert_eq!(
+        item_after_close
+            .turn_harvest
+            .as_ref()
+            .and_then(|h| h.change_kind),
+        Some(taskflow_proto::TurnChangeKind::Feature),
+        "synthetic completed_session close must preserve prior typed turn_harvest"
+    );
+    let manifest_after_close = after_close.workspace.context_manifest.as_ref().unwrap();
+    assert_eq!(manifest_after_close.feature_context_map.len(), 1);
+    assert_eq!(manifest_after_close.pending_feature_proposals.len(), 1);
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

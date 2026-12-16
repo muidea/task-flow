@@ -1510,7 +1510,17 @@ impl SerialHandler for StateLedgerHandler {
                         } else {
                             false
                         };
-                        let should_trigger_idle_cal =
+                        let is_synthetic_session_close = crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                            req_structured_outcome.as_ref(),
+                        );
+                        let should_trigger_turn_completed = req_trigger_item_id.is_some()
+                            && !is_synthetic_session_close
+                            && ((req_commit_reason == taskflow_proto::CommitReason::TaskOutcome
+                                && item_done)
+                                || (req_commit_reason
+                                    == taskflow_proto::CommitReason::IdleSuspend
+                                    && item_session_idle));
+                        let should_trigger_idle_milestone =
                             can_flush_delivery_md && (item_done || item_session_idle);
                         if can_flush_delivery_md {
                             let _ = event_hub.command(
@@ -1547,7 +1557,7 @@ impl SerialHandler for StateLedgerHandler {
                             )
                             .await;
                         }
-                        if should_trigger_idle_cal {
+                        if should_trigger_turn_completed || should_trigger_idle_milestone {
                             let repo_handle_cal = repo_handle.clone();
                             let git_handle_cal = git_handle.clone();
                             let transport_cal = transport.clone();
@@ -1570,9 +1580,7 @@ impl SerialHandler for StateLedgerHandler {
                                     .unwrap_or_default()
                             };
                             tokio::spawn(async move {
-                                let trigger = if req_commit_reason
-                                    == taskflow_proto::CommitReason::TaskOutcome
-                                {
+                                if should_trigger_turn_completed {
                                     let turn_id = outcome_cal
                                         .as_ref()
                                         .and_then(|v| v.get("turn_id"))
@@ -1594,23 +1602,30 @@ impl SerialHandler for StateLedgerHandler {
                                     {
                                         harvest = it.turn_harvest;
                                     }
-                                    crate::context_refresh::AutoCalibrateTrigger::TurnCompleted {
-                                        item_id: item_id_cal,
-                                        turn_id,
-                                        harvest: harvest.map(Box::new),
-                                        changed_files: changed_files_cal,
-                                    }
-                                } else {
-                                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone
-                                };
-                                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
-                                    &repo_handle_cal,
-                                    git_handle_cal.as_ref(),
-                                    &transport_cal,
-                                    &ws_id_cal,
-                                    trigger,
-                                )
-                                .await;
+                                    let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+                                        &repo_handle_cal,
+                                        git_handle_cal.as_ref(),
+                                        &transport_cal,
+                                        &ws_id_cal,
+                                        crate::context_refresh::AutoCalibrateTrigger::TurnCompleted {
+                                            item_id: item_id_cal,
+                                            turn_id,
+                                            harvest: harvest.map(Box::new),
+                                            changed_files: changed_files_cal,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                if should_trigger_idle_milestone {
+                                    let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+                                        &repo_handle_cal,
+                                        git_handle_cal.as_ref(),
+                                        &transport_cal,
+                                        &ws_id_cal,
+                                        crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
+                                    )
+                                    .await;
+                                }
                             });
                         }
                         Ok(())
