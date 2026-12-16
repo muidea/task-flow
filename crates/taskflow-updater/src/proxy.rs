@@ -1478,17 +1478,11 @@ pub fn resolve_outbound_proxy(explicit_proxy: Option<&str>, target_url: &str) ->
     resolve_outbound_proxy_with_source(explicit_proxy, target_url).map(|(p, _)| p)
 }
 
-fn build_client_with_resolved_proxy(
+fn build_client_with_base(
+    mut builder: reqwest::ClientBuilder,
     resolved: Option<(String, &'static str)>,
     target_url: &str,
-    user_agent: &str,
-    timeout: Duration,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(user_agent)
-        .connect_timeout(timeout.min(Duration::from_secs(20)))
-        .timeout(timeout)
-        .no_proxy();
     if let Some((proxy_url, source)) = resolved {
         tracing::info!(
             proxy = %proxy_url,
@@ -1503,6 +1497,61 @@ fn build_client_with_resolved_proxy(
     builder
         .build()
         .map_err(|e| format!("build external HTTP client failed: {e}"))
+}
+
+fn build_client_with_resolved_proxy(
+    resolved: Option<(String, &'static str)>,
+    target_url: &str,
+    user_agent: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(timeout.min(Duration::from_secs(20)))
+        .timeout(timeout)
+        .no_proxy();
+    build_client_with_base(builder, resolved, target_url)
+}
+
+/// Builds a direct (proxy-bypassed) HTTP client configured for resilient large-binary streaming
+/// using per-read idle timeouts instead of a total transfer wall-clock cap.
+pub fn build_direct_streaming_http_client(
+    user_agent: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("build direct streaming HTTP client failed: {e}"))
+}
+
+/// Builds an outbound HTTP client with optional resolved system/explicit proxy and per-read idle
+/// timeouts suitable for slow or unstable network transfers.
+pub async fn build_streaming_http_client_async(
+    explicit_proxy: Option<String>,
+    target_url: String,
+    user_agent: &'static str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let target_for_probe = target_url.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_outbound_proxy_with_source(explicit_proxy.as_deref(), &target_for_probe)
+    })
+    .await
+    .map_err(|e| format!("resolve outbound proxy task failed: {e}"))?;
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .no_proxy();
+    build_client_with_base(builder, resolved, &target_url)
 }
 
 pub fn build_external_http_client(

@@ -347,6 +347,43 @@ export class TaskFlowApiClient {
     });
   }
 
+  getHealthz() {
+    const root = this.baseUrl.replace(/\/api\/v1$/, '');
+    return fetch(`${root}/healthz`, { method: 'GET', cache: 'no-store' }).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    });
+  }
+
+  cancelUpdateJob(jobId, payload = {}) {
+    return this._request(`/updates/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getUpdateRollouts(limit = 20) {
+    return this._request(`/updates/rollouts?limit=${encodeURIComponent(limit)}`);
+  }
+
+  getUpdateRollout(rolloutId) {
+    return this._request(`/updates/rollouts/${encodeURIComponent(rolloutId)}`);
+  }
+
+  cancelUpdateRollout(rolloutId) {
+    return this._request(`/updates/rollouts/${encodeURIComponent(rolloutId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  retryFailedRollout(rolloutId) {
+    return this._request(`/updates/rollouts/${encodeURIComponent(rolloutId)}/retry-failed`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
   getWorkspaceFileTree(
     wsId,
     {

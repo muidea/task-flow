@@ -69,6 +69,7 @@ pub async fn collect_host_info_once() -> HostInfo {
             .as_str()
             .to_string(),
         supports_idle_inplace_upgrade: true,
+        supports_upgrade_prestage: true,
         ..Default::default()
     };
 

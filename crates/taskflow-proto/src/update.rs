@@ -1,5 +1,95 @@
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+
+/// Strips surrounding whitespace and leading `v`/`V` prefix from a version string.
+pub fn normalize_version_str(raw: &str) -> &str {
+    raw.trim().trim_start_matches(['v', 'V'])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+fn parse_semver_parts(raw: &str) -> Option<ParsedSemver> {
+    let clean = normalize_version_str(raw);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn parse_numeric_ident(seg: &str) -> Option<u64> {
+    if !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_digit()) {
+        seg.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    for (pa, pb) in a_parts.iter().zip(b_parts.iter()) {
+        let ord = match (parse_numeric_ident(pa), parse_numeric_ident(pb)) {
+            (Some(na), Some(nb)) => na.cmp(&nb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => pa.cmp(pb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
+}
+
+/// Compares two version strings according to SemVer 2.0 (with `v`/`V` normalization and total order fallback).
+pub fn compare_semver_str(a: &str, b: &str) -> Ordering {
+    match (parse_semver_parts(a), parse_semver_parts(b)) {
+        (Some(pa), Some(pb)) => {
+            match (pa.major, pa.minor, pa.patch).cmp(&(pb.major, pb.minor, pb.patch)) {
+                Ordering::Equal => match (&pa.pre, &pb.pre) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => Ordering::Greater,
+                    (Some(_), None) => Ordering::Less,
+                    (Some(x), Some(y)) => compare_prerelease(x, y),
+                },
+                other => other,
+            }
+        }
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.trim().cmp(b.trim()),
+    }
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` by SemVer 2.0 comparison.
+pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    compare_semver_str(candidate, current) == Ordering::Greater
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -60,12 +150,15 @@ pub enum UpdateJobStatus {
     Pending,
     Downloading,
     Verifying,
+    Staging,
+    Staged,
     Draining,
     Applying,
     Restarting,
     Succeeded,
     RolledBack,
     Failed,
+    Cancelled,
 }
 
 impl UpdateJobStatus {
@@ -74,12 +167,15 @@ impl UpdateJobStatus {
             Self::Pending => "PENDING",
             Self::Downloading => "DOWNLOADING",
             Self::Verifying => "VERIFYING",
+            Self::Staging => "STAGING",
+            Self::Staged => "STAGED",
             Self::Draining => "DRAINING",
             Self::Applying => "APPLYING",
             Self::Restarting => "RESTARTING",
             Self::Succeeded => "SUCCEEDED",
             Self::RolledBack => "ROLLED_BACK",
             Self::Failed => "FAILED",
+            Self::Cancelled => "CANCELLED",
         }
     }
 
@@ -88,18 +184,99 @@ impl UpdateJobStatus {
             "PENDING" => Some(Self::Pending),
             "DOWNLOADING" => Some(Self::Downloading),
             "VERIFYING" => Some(Self::Verifying),
+            "STAGING" => Some(Self::Staging),
+            "STAGED" => Some(Self::Staged),
             "DRAINING" => Some(Self::Draining),
             "APPLYING" => Some(Self::Applying),
             "RESTARTING" => Some(Self::Restarting),
             "SUCCEEDED" => Some(Self::Succeeded),
             "ROLLED_BACK" => Some(Self::RolledBack),
             "FAILED" => Some(Self::Failed),
+            "CANCELLED" | "CANCELED" => Some(Self::Cancelled),
             _ => None,
         }
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Succeeded | Self::RolledBack | Self::Failed)
+        matches!(
+            self,
+            Self::Succeeded | Self::RolledBack | Self::Failed | Self::Cancelled
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RolloutStrategy {
+    #[default]
+    CanaryThenParallel,
+    Parallel,
+}
+
+impl RolloutStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CanaryThenParallel => "CANARY_THEN_PARALLEL",
+            Self::Parallel => "PARALLEL",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "CANARY_THEN_PARALLEL" | "CANARY" => Some(Self::CanaryThenParallel),
+            "PARALLEL" => Some(Self::Parallel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UpdateRolloutStatus {
+    #[default]
+    Pending,
+    Prefetching,
+    Staging,
+    Rolling,
+    Succeeded,
+    PartialFailed,
+    Failed,
+    Cancelled,
+}
+
+impl UpdateRolloutStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Prefetching => "PREFETCHING",
+            Self::Staging => "STAGING",
+            Self::Rolling => "ROLLING",
+            Self::Succeeded => "SUCCEEDED",
+            Self::PartialFailed => "PARTIAL_FAILED",
+            Self::Failed => "FAILED",
+            Self::Cancelled => "CANCELLED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "PENDING" => Some(Self::Pending),
+            "PREFETCHING" => Some(Self::Prefetching),
+            "STAGING" => Some(Self::Staging),
+            "ROLLING" => Some(Self::Rolling),
+            "SUCCEEDED" => Some(Self::Succeeded),
+            "PARTIAL_FAILED" => Some(Self::PartialFailed),
+            "FAILED" => Some(Self::Failed),
+            "CANCELLED" | "CANCELED" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::PartialFailed | Self::Failed | Self::Cancelled
+        )
     }
 }
 
@@ -158,6 +335,74 @@ pub struct UpdateJob {
     pub error_detail: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub rollout_id: Option<String>,
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl Default for UpdateJob {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            role: UpdateRole::Agent,
+            target_id: String::new(),
+            from_version: String::new(),
+            to_version: String::new(),
+            platform: String::new(),
+            hosting_mode: HostingMode::Manual,
+            status: UpdateJobStatus::Pending,
+            package_sha256: String::new(),
+            backup_path: None,
+            restore_admin_status: None,
+            error_detail: None,
+            started_at: String::new(),
+            finished_at: None,
+            rollout_id: None,
+            progress_pct: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            updated_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateRollout {
+    pub rollout_id: String,
+    pub target_version: String,
+    #[serde(default)]
+    pub strategy: RolloutStrategy,
+    #[serde(default)]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub status: UpdateRolloutStatus,
+    #[serde(default)]
+    pub total_nodes: u32,
+    #[serde(default)]
+    pub succeeded_nodes: u32,
+    #[serde(default)]
+    pub failed_nodes: u32,
+    #[serde(default)]
+    pub skipped_nodes: u32,
+    #[serde(default)]
+    pub in_progress_nodes: u32,
+    #[serde(default)]
+    pub platform_summary: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedNodeUpdate>,
+    #[serde(default)]
+    pub error_detail: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -172,12 +417,18 @@ pub struct TriggerControlUpdateRequest {
     pub target_version: Option<String>,
     #[serde(default)]
     pub allow_prerelease: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TriggerNodeUpdateRequest {
     #[serde(default)]
     pub target_version: Option<String>,
+    #[serde(default)]
+    pub allow_prerelease: Option<bool>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -186,6 +437,16 @@ pub struct BatchNodeUpdateRequest {
     pub node_ids: Vec<String>,
     #[serde(default)]
     pub target_version: Option<String>,
+    #[serde(default)]
+    pub allow_prerelease: Option<bool>,
+    #[serde(default)]
+    pub strategy: Option<RolloutStrategy>,
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub failed_from_rollout_id: Option<String>,
+    #[serde(default)]
+    pub retry_failed_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +459,15 @@ pub struct SkippedNodeUpdate {
 pub struct BatchNodeUpdateResponse {
     pub triggered: Vec<UpdateJob>,
     pub skipped: Vec<SkippedNodeUpdate>,
+    #[serde(default)]
+    pub rollout: Option<UpdateRollout>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelUpdateJobResponse {
+    pub job: UpdateJob,
+    #[serde(default)]
+    pub restored_admin_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +486,14 @@ pub struct NodeUpdateOverview {
     pub can_upgrade: bool,
     pub block_reason: Option<String>,
     pub active_job: Option<UpdateJob>,
+    #[serde(default)]
+    pub artifact_available: bool,
+    #[serde(default)]
+    pub artifact_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub supports_upgrade_prestage: bool,
+    #[serde(default)]
+    pub last_terminal_job: Option<UpdateJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +509,53 @@ pub struct UpdateStatusResponse {
     pub last_checked_at: Option<String>,
     pub nodes: Vec<NodeUpdateOverview>,
     pub recent_jobs: Vec<UpdateJob>,
+    #[serde(default)]
+    pub control_artifact_available: bool,
+    #[serde(default)]
+    pub control_block_reason: Option<String>,
+    #[serde(default)]
+    pub active_rollout: Option<UpdateRollout>,
+    #[serde(default)]
+    pub recent_rollouts: Vec<UpdateRollout>,
+    #[serde(default = "default_true")]
+    pub min_compatible_control_satisfied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AgentUpgradeStageStatus {
+    #[default]
+    Idle,
+    Downloading,
+    Staged,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUpgradeStageRequest {
+    pub job_id: String,
+    pub target_version: String,
+    pub package_url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub expected_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUpgradeStageResponse {
+    pub accepted: bool,
+    pub job_id: String,
+    pub status: AgentUpgradeStageStatus,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub already_staged: bool,
+    #[serde(default)]
+    pub already_running_target: bool,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,4 +574,97 @@ pub struct AgentUpgradeResponse {
     pub job_id: String,
     pub hosting_mode: HostingMode,
     pub message: String,
+    #[serde(default)]
+    pub already_at_target: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_helpers_handle_tags_prereleases_and_fallback() {
+        assert_eq!(normalize_version_str("  v0.2.0-rc.71 "), "0.2.0-rc.71");
+        assert!(is_newer_semver("v0.2.0-rc.9", "0.2.0-rc.10"));
+        assert!(is_newer_semver("0.2.0-rc.71", "0.2.0"));
+        assert!(!is_newer_semver("0.2.0-rc.71", "0.2.0-rc.71"));
+        assert!(!is_newer_semver("0.2.0", "0.2.0-rc.71"));
+        assert_eq!(
+            compare_semver_str("v0.2.0-rc.10", "0.2.0-rc.9"),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn update_status_and_rollout_enums_roundtrip_and_compat_defaults() {
+        for status in [
+            UpdateJobStatus::Pending,
+            UpdateJobStatus::Downloading,
+            UpdateJobStatus::Verifying,
+            UpdateJobStatus::Staging,
+            UpdateJobStatus::Staged,
+            UpdateJobStatus::Draining,
+            UpdateJobStatus::Applying,
+            UpdateJobStatus::Restarting,
+            UpdateJobStatus::Succeeded,
+            UpdateJobStatus::RolledBack,
+            UpdateJobStatus::Failed,
+            UpdateJobStatus::Cancelled,
+        ] {
+            assert_eq!(UpdateJobStatus::parse(status.as_str()), Some(status));
+        }
+        assert!(UpdateJobStatus::Cancelled.is_terminal());
+        assert!(!UpdateJobStatus::Staging.is_terminal());
+        assert!(!UpdateJobStatus::Staged.is_terminal());
+
+        for rstat in [
+            UpdateRolloutStatus::Pending,
+            UpdateRolloutStatus::Prefetching,
+            UpdateRolloutStatus::Staging,
+            UpdateRolloutStatus::Rolling,
+            UpdateRolloutStatus::Succeeded,
+            UpdateRolloutStatus::PartialFailed,
+            UpdateRolloutStatus::Failed,
+            UpdateRolloutStatus::Cancelled,
+        ] {
+            assert_eq!(UpdateRolloutStatus::parse(rstat.as_str()), Some(rstat));
+        }
+        assert!(UpdateRolloutStatus::PartialFailed.is_terminal());
+        assert!(!UpdateRolloutStatus::Staging.is_terminal());
+
+        assert_eq!(
+            RolloutStrategy::parse("canary_then_parallel"),
+            Some(RolloutStrategy::CanaryThenParallel)
+        );
+        assert_eq!(
+            RolloutStrategy::parse("PARALLEL"),
+            Some(RolloutStrategy::Parallel)
+        );
+
+        let legacy_job_json = r#"{
+            "job_id": "UPD-1",
+            "role": "AGENT",
+            "target_id": "node-1",
+            "from_version": "0.1.0",
+            "to_version": "0.2.0",
+            "platform": "linux-x86_64",
+            "hosting_mode": "manual",
+            "status": "STAGING",
+            "package_sha256": "abc",
+            "backup_path": null,
+            "restore_admin_status": "ONLINE",
+            "error_detail": null,
+            "started_at": "2026-12-16T00:00:00Z",
+            "finished_at": null
+        }"#;
+        let parsed: UpdateJob = serde_json::from_str(legacy_job_json).unwrap();
+        assert_eq!(parsed.status, UpdateJobStatus::Staging);
+        assert_eq!(parsed.rollout_id, None);
+        assert_eq!(parsed.progress_pct, None);
+
+        let legacy_resp_json =
+            r#"{"accepted":true,"job_id":"UPD-1","hosting_mode":"systemd","message":"ok"}"#;
+        let resp: AgentUpgradeResponse = serde_json::from_str(legacy_resp_json).unwrap();
+        assert!(!resp.already_at_target);
+    }
 }

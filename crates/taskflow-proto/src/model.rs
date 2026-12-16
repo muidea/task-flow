@@ -2299,6 +2299,8 @@ pub struct HostInfo {
     pub agent_profiles: Vec<AgentProfileInfo>,
     #[serde(default)]
     pub supports_idle_inplace_upgrade: bool,
+    #[serde(default)]
+    pub supports_upgrade_prestage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

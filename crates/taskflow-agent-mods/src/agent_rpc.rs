@@ -43,10 +43,11 @@ use std::{
 };
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
-    AgentUpgradeRequest, AgentUpgradeResponse, AgentUploadChatAttachmentsRequest,
-    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest,
-    ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole,
-    DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
+    AgentUpgradeRequest, AgentUpgradeResponse, AgentUpgradeStageRequest, AgentUpgradeStageResponse,
+    AgentUpgradeStageStatus, AgentUploadChatAttachmentsRequest, AgentWorkspaceActionRequest,
+    AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest, ApiErrorBody,
+    CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole, DataRepoStatusSummary,
+    DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
     ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
     HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode, NamedDataRepoStatusSummary,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PreflightToolsRequest,
@@ -62,7 +63,7 @@ use taskflow_proto::{
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
     WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
-    normalize_and_validate_workspace_file_path,
+    normalize_and_validate_workspace_file_path, normalize_version_str,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
@@ -72,7 +73,9 @@ use taskflow_proto::{
     validate_workspace_id_segment,
 };
 use taskflow_updater::{
-    RestartTrigger, build_external_http_client_async, download_and_verify, stage_and_swap_binary,
+    DownloadOptions, RestartTrigger, build_direct_streaming_http_client,
+    download_and_verify_with_progress, prune_old_entries_keep_latest, stage_and_swap_binary,
+    verify_cached_file_fast, write_sha256_sidecar,
 };
 use tokio::{io::AsyncReadExt, net::TcpSocket};
 use tokio_stream::StreamExt;
@@ -365,7 +368,7 @@ impl Module for AgentRpcModule {
             service_name: self.service_name.clone(),
             restart_trigger: self.restart_trigger.clone(),
             update_state_dir: PathBuf::from(&self.config.update_state_dir),
-            update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
+            _legacy_update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
                 .then(|| self.config.update_http_proxy.trim().to_string()),
             local_health_url: local_health_url.clone(),
             ephemeral_listen_port: self.ephemeral_listen_port,
@@ -373,90 +376,11 @@ impl Module for AgentRpcModule {
             node_id: node_id.clone(),
             cluster_token: self.config.cluster_token.trim().to_string(),
             upgrade_in_progress: Arc::new(AtomicBool::new(false)),
+            stage_state: Arc::new(tokio::sync::Mutex::new(None)),
         };
 
-        let tunnel_router = Router::new()
-            .route("/healthz", get(healthz))
-            .route("/agent/v1/workspaces/prefetch", post(post_prefetch))
-            .route("/agent/v1/workspaces/activate", post(post_activate))
-            .route("/agent/v1/workspaces/gc", post(post_gc))
-            .route("/agent/v1/workspaces/{ws_id}/quiesce", post(post_quiesce))
-            .route("/agent/v1/workspaces/{ws_id}/action", post(post_action))
-            .route(
-                "/agent/v1/workspaces/{ws_id}/items/execute",
-                post(post_execute_item),
-            )
-            .route("/agent/v1/workspaces/{ws_id}/runtime", get(get_runtime))
-            .route("/agent/v1/workspaces/{ws_id}/stream", get(get_stream))
-            .route("/agent/v1/workspaces/{ws_id}/input", post(post_input))
-            .route(
-                "/agent/v1/workspaces/{ws_id}/files/tree",
-                get(get_workspace_files_tree),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/files/search",
-                get(get_workspace_files_search),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/files/content",
-                get(get_workspace_file_content),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/files/download",
-                get(get_workspace_file_download),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/sync-files",
-                post(post_sync_workspace_files),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/resources/sync",
-                post(post_sync_workspace_resources),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/data-repo/push",
-                post(post_push_data_repo),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/data-repo/refresh",
-                post(post_refresh_data_repo),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/data-repo/config",
-                post(post_sync_data_repo_config),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/metadata/sync",
-                post(post_sync_workspace_metadata),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/guards/run",
-                post(post_run_workspace_guards),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/tmp/stats",
-                get(get_workspace_tmp_stats),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/tmp/clean",
-                post(post_clean_workspace_tmp),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/chat-attachments",
-                post(post_upload_chat_attachments).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
-            )
-            .route(
-                "/agent/v1/workspaces/{ws_id}/git-status",
-                post(post_workspace_git_status),
-            )
-            .route("/agent/v1/triage/run", post(post_triage_run))
-            .route("/agent/v1/preflight/tools", post(post_preflight_tools))
-            .route("/agent/v1/upgrade", post(post_upgrade))
-            .with_state(rpc_state.clone());
-
-        let health_router = Router::new()
-            .route("/healthz", get(healthz))
-            .with_state(rpc_state);
+        let tunnel_router = build_agent_tunnel_router(rpc_state.clone());
+        let health_router = build_agent_health_router(rpc_state);
 
         let tunnel_cfg = crate::agent_tunnel_client::AgentTunnelClientConfig {
             control_url: control_url.clone(),
@@ -542,6 +466,33 @@ impl Module for AgentRpcModule {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StageJobRuntime {
+    job_id: String,
+    sha256: String,
+    status: AgentUpgradeStageStatus,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    already_staged: bool,
+    already_running_target: bool,
+    message: String,
+}
+
+impl StageJobRuntime {
+    fn to_response(&self, accepted: bool) -> AgentUpgradeStageResponse {
+        AgentUpgradeStageResponse {
+            accepted,
+            job_id: self.job_id.clone(),
+            status: self.status,
+            downloaded_bytes: self.downloaded_bytes,
+            total_bytes: self.total_bytes,
+            already_staged: self.already_staged,
+            already_running_target: self.already_running_target,
+            message: self.message.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AgentRpcState {
     external: ExternalEventHub,
@@ -550,13 +501,104 @@ struct AgentRpcState {
     service_name: Option<String>,
     restart_trigger: Arc<RestartTrigger>,
     update_state_dir: PathBuf,
-    update_http_proxy: Option<String>,
+    /// Preserved for `agent.toml` schema compatibility; LAN downloads from Control bypass external proxy.
+    _legacy_update_http_proxy: Option<String>,
     local_health_url: String,
     ephemeral_listen_port: bool,
     control_url: String,
     node_id: String,
     cluster_token: String,
     upgrade_in_progress: Arc<AtomicBool>,
+    stage_state: Arc<tokio::sync::Mutex<Option<StageJobRuntime>>>,
+}
+
+fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/agent/v1/workspaces/prefetch", post(post_prefetch))
+        .route("/agent/v1/workspaces/activate", post(post_activate))
+        .route("/agent/v1/workspaces/gc", post(post_gc))
+        .route("/agent/v1/workspaces/{ws_id}/quiesce", post(post_quiesce))
+        .route("/agent/v1/workspaces/{ws_id}/action", post(post_action))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/items/execute",
+            post(post_execute_item),
+        )
+        .route("/agent/v1/workspaces/{ws_id}/runtime", get(get_runtime))
+        .route("/agent/v1/workspaces/{ws_id}/stream", get(get_stream))
+        .route("/agent/v1/workspaces/{ws_id}/input", post(post_input))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/tree",
+            get(get_workspace_files_tree),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/search",
+            get(get_workspace_files_search),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/content",
+            get(get_workspace_file_content),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/download",
+            get(get_workspace_file_download),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/sync-files",
+            post(post_sync_workspace_files),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/resources/sync",
+            post(post_sync_workspace_resources),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/data-repo/push",
+            post(post_push_data_repo),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/data-repo/refresh",
+            post(post_refresh_data_repo),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/data-repo/config",
+            post(post_sync_data_repo_config),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/metadata/sync",
+            post(post_sync_workspace_metadata),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/guards/run",
+            post(post_run_workspace_guards),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/tmp/stats",
+            get(get_workspace_tmp_stats),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/tmp/clean",
+            post(post_clean_workspace_tmp),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/chat-attachments",
+            post(post_upload_chat_attachments).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/git-status",
+            post(post_workspace_git_status),
+        )
+        .route("/agent/v1/triage/run", post(post_triage_run))
+        .route("/agent/v1/preflight/tools", post(post_preflight_tools))
+        .route("/agent/v1/upgrade/stage", post(post_upgrade_stage))
+        .route("/agent/v1/upgrade/stage/{job_id}", get(get_upgrade_stage))
+        .route("/agent/v1/upgrade", post(post_upgrade))
+        .with_state(rpc_state)
+}
+
+fn build_agent_health_router(rpc_state: AgentRpcState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .with_state(rpc_state)
 }
 
 struct UpgradeFlightGuard {
@@ -1073,13 +1115,282 @@ async fn post_input(
     Ok(Json(decode_reply(reply)?))
 }
 
+fn staged_binary_path(
+    state_dir: &std::path::Path,
+    target_version: &str,
+) -> Result<PathBuf, TaskFlowError> {
+    let clean = normalize_version_str(target_version);
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.chars().any(char::is_control)
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid target_version segment: {target_version}"
+        )));
+    }
+    let staged_name = if cfg!(windows) {
+        format!("taskflow-agent-{clean}.exe.staged")
+    } else {
+        format!("taskflow-agent-{clean}.staged")
+    };
+    Ok(state_dir.join("staging").join(staged_name))
+}
+
+fn build_agent_package_client() -> Result<reqwest::Client, TaskFlowError> {
+    build_direct_streaming_http_client(
+        concat!("TaskFlow-Agent/", env!("CARGO_PKG_VERSION")),
+        Duration::from_secs(15),
+        Duration::from_secs(45),
+    )
+    .map_err(TaskFlowError::UpdateFailed)
+}
+
+async fn check_staged_binary_valid(
+    staged_path: PathBuf,
+    expected_sha256: String,
+) -> Result<Option<u64>, TaskFlowError> {
+    tokio::task::spawn_blocking(move || -> Result<Option<u64>, TaskFlowError> {
+        let valid = verify_cached_file_fast(&staged_path, &expected_sha256)
+            .map_err(TaskFlowError::UpdateFailed)?;
+        if !valid {
+            return Ok(None);
+        }
+        let size = std::fs::metadata(&staged_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Ok(Some(size))
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("verify staged binary task join error: {e}")))?
+}
+
+async fn download_and_finalize_stage<F>(
+    http: &reqwest::Client,
+    package_url: &str,
+    staged_path: &std::path::Path,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+    on_progress: F,
+) -> Result<u64, TaskFlowError>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    let size = download_and_verify_with_progress(
+        http,
+        package_url,
+        staged_path,
+        expected_sha256,
+        expected_size,
+        DownloadOptions::default(),
+        on_progress,
+    )
+    .await
+    .map_err(|e| TaskFlowError::UpdateFailed(format!("download/verify agent package: {e}")))?;
+
+    let staged_clone = staged_path.to_path_buf();
+    let sha_clone = expected_sha256.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        write_sha256_sidecar(&staged_clone, size, &sha_clone);
+        if let Some(parent) = staged_clone.parent() {
+            prune_old_entries_keep_latest(parent, 2, Some("taskflow-agent-"));
+        }
+    })
+    .await;
+    Ok(size)
+}
+
+async fn post_upgrade_stage(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    Json(mut req): Json<AgentUpgradeStageRequest>,
+) -> Result<(StatusCode, Json<AgentUpgradeStageResponse>), RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let staged_path = staged_binary_path(&s.update_state_dir, &req.target_version)?;
+    if normalize_version_str(env!("CARGO_PKG_VERSION"))
+        == normalize_version_str(&req.target_version)
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(AgentUpgradeStageResponse {
+                accepted: true,
+                job_id: req.job_id,
+                status: AgentUpgradeStageStatus::Staged,
+                downloaded_bytes: 0,
+                total_bytes: req.expected_size_bytes,
+                already_staged: false,
+                already_running_target: true,
+                message: "agent already running target version".to_string(),
+            }),
+        ));
+    }
+    if req.sha256.trim().is_empty() {
+        return Err(
+            TaskFlowError::InvalidRequest("missing required sha256 checksum".into()).into(),
+        );
+    }
+    req.package_url = resolve_control_relative_url(&s.control_url, &req.package_url);
+
+    {
+        let st = s.stage_state.lock().await;
+        if let Some(cur) = st.as_ref()
+            && cur.status == AgentUpgradeStageStatus::Downloading
+        {
+            if cur.job_id == req.job_id {
+                return Ok((StatusCode::ACCEPTED, Json(cur.to_response(true))));
+            }
+            return Err(TaskFlowError::Conflict(format!(
+                "another pre-stage job {} is already downloading",
+                cur.job_id
+            ))
+            .into());
+        }
+    }
+
+    if let Some(size) = check_staged_binary_valid(staged_path.clone(), req.sha256.clone()).await? {
+        let rt = StageJobRuntime {
+            job_id: req.job_id,
+            sha256: req.sha256,
+            status: AgentUpgradeStageStatus::Staged,
+            downloaded_bytes: size,
+            total_bytes: size,
+            already_staged: true,
+            already_running_target: false,
+            message: "binary already pre-staged".to_string(),
+        };
+        let resp = rt.to_response(true);
+        *s.stage_state.lock().await = Some(rt);
+        return Ok((StatusCode::OK, Json(resp)));
+    }
+
+    let http = build_agent_package_client()?;
+    let job_id_bg = req.job_id.clone();
+    let expected_sha = req.sha256.clone();
+    let initial_rt = StageJobRuntime {
+        job_id: req.job_id.clone(),
+        sha256: expected_sha.clone(),
+        status: AgentUpgradeStageStatus::Downloading,
+        downloaded_bytes: 0,
+        total_bytes: req.expected_size_bytes,
+        already_staged: false,
+        already_running_target: false,
+        message: "pre-staging agent package in background".to_string(),
+    };
+    let initial_resp = initial_rt.to_response(true);
+    {
+        let mut st = s.stage_state.lock().await;
+        if let Some(cur) = st.as_ref()
+            && cur.status == AgentUpgradeStageStatus::Downloading
+        {
+            if cur.job_id == req.job_id {
+                return Ok((StatusCode::ACCEPTED, Json(cur.to_response(true))));
+            }
+            return Err(TaskFlowError::Conflict(format!(
+                "another pre-stage job {} is already downloading",
+                cur.job_id
+            ))
+            .into());
+        }
+        *st = Some(initial_rt);
+    }
+
+    let stage_state_bg = s.stage_state.clone();
+    let pkg_url_bg = req.package_url;
+    let expected_size = (req.expected_size_bytes > 0).then_some(req.expected_size_bytes);
+    tokio::spawn(async move {
+        let mut last_tick = std::time::Instant::now();
+        let mut last_bytes = 0u64;
+        let state_prog = stage_state_bg.clone();
+        let jid_prog = job_id_bg.clone();
+        let res = download_and_finalize_stage(
+            &http,
+            &pkg_url_bg,
+            &staged_path,
+            &expected_sha,
+            expected_size,
+            move |done, total| {
+                let elapsed = last_tick.elapsed() >= Duration::from_millis(250);
+                let delta = done.saturating_sub(last_bytes) >= 512 * 1024;
+                if elapsed || delta || (total > 0 && done >= total) {
+                    if let Ok(mut guard) = state_prog.try_lock()
+                        && let Some(cur) = guard.as_mut()
+                        && cur.job_id == jid_prog
+                        && cur.status == AgentUpgradeStageStatus::Downloading
+                    {
+                        cur.downloaded_bytes = done;
+                        cur.total_bytes = total;
+                    }
+                    last_tick = std::time::Instant::now();
+                    last_bytes = done;
+                }
+            },
+        )
+        .await;
+
+        let mut guard = stage_state_bg.lock().await;
+        if let Some(cur) = guard.as_mut()
+            && cur.job_id == job_id_bg
+        {
+            match res {
+                Ok(written) => {
+                    cur.status = AgentUpgradeStageStatus::Staged;
+                    cur.downloaded_bytes = written;
+                    cur.total_bytes = written;
+                    cur.already_staged = false;
+                    cur.message = "binary pre-staged and verified".to_string();
+                }
+                Err(err) => {
+                    cur.status = AgentUpgradeStageStatus::Failed;
+                    cur.message = err.to_string();
+                }
+            }
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(initial_resp)))
+}
+
+async fn get_upgrade_stage(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<AgentUpgradeStageResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let st = s.stage_state.lock().await;
+    if let Some(cur) = st.as_ref()
+        && cur.job_id == job_id
+    {
+        return Ok(Json(cur.to_response(true)));
+    }
+    Err(TaskFlowError::NotFound(format!("pre-stage job {job_id} not found")).into())
+}
+
 async fn post_upgrade(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
     Json(mut req): Json<AgentUpgradeRequest>,
 ) -> Result<(StatusCode, Json<AgentUpgradeResponse>), RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    if normalize_version_str(env!("CARGO_PKG_VERSION"))
+        == normalize_version_str(&req.target_version)
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(AgentUpgradeResponse {
+                accepted: true,
+                job_id: req.job_id,
+                hosting_mode: s.hosting_mode,
+                message: "agent already running target version".to_string(),
+                already_at_target: true,
+            }),
+        ));
+    }
+
     req.package_url = resolve_control_relative_url(&s.control_url, &req.package_url);
+    let staged_path = staged_binary_path(&s.update_state_dir, &req.target_version)?;
     let guard = UpgradeFlightGuard::acquire(s.upgrade_in_progress.clone())?;
 
     let snapshot_handle = s
@@ -1117,30 +1428,38 @@ async fn post_upgrade(
         .into());
     }
 
-    let http = build_external_http_client_async(
-        s.update_http_proxy.clone(),
-        req.package_url.clone(),
-        concat!("TaskFlow-Agent/", env!("CARGO_PKG_VERSION")),
-        Duration::from_secs(180),
-    )
-    .await
-    .map_err(TaskFlowError::UpdateFailed)?;
+    // If a background pre-stage for the exact same sha256 is in flight, briefly await it to avoid
+    // racing on the `.part` file and reuse its staged binary once done.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let in_flight_same = {
+            let st = s.stage_state.lock().await;
+            st.as_ref().is_some_and(|cur| {
+                cur.status == AgentUpgradeStageStatus::Downloading
+                    && cur.sha256.eq_ignore_ascii_case(req.sha256.trim())
+            })
+        };
+        if !in_flight_same || tokio::time::Instant::now() >= wait_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 
-    let staged_name = if cfg!(windows) {
-        format!("taskflow-agent-{}.exe.staged", req.target_version)
-    } else {
-        format!("taskflow-agent-{}.staged", req.target_version)
-    };
-    let staged_path = s.update_state_dir.join("staging").join(staged_name);
-    download_and_verify(
-        &http,
-        &req.package_url,
-        &staged_path,
-        &req.sha256,
-        (req.expected_size_bytes > 0).then_some(req.expected_size_bytes),
-    )
-    .await
-    .map_err(|e| TaskFlowError::UpdateFailed(format!("download/verify agent package: {e}")))?;
+    if check_staged_binary_valid(staged_path.clone(), req.sha256.clone())
+        .await?
+        .is_none()
+    {
+        let http = build_agent_package_client()?;
+        download_and_finalize_stage(
+            &http,
+            &req.package_url,
+            &staged_path,
+            &req.sha256,
+            (req.expected_size_bytes > 0).then_some(req.expected_size_bytes),
+            |_, _| {},
+        )
+        .await?;
+    }
 
     // Always run live upgrade pre-quiesce even if the pre-download snapshot was empty,
     // so any in-flight activation that raced with UpgradeFlightGuard::acquire is caught.
@@ -1181,6 +1500,12 @@ async fn post_upgrade(
     )
     .map_err(|e| TaskFlowError::UpdateFailed(format!("stage/swap agent binary: {e}")))?;
 
+    let backup_dir = s.update_state_dir.join("backup");
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_old_entries_keep_latest(&backup_dir, 3, None);
+    })
+    .await;
+
     let trigger = s.restart_trigger.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1195,6 +1520,7 @@ async fn post_upgrade(
             job_id: req.job_id,
             hosting_mode: s.hosting_mode,
             message: "upgrade staged; restarting agent".to_string(),
+            already_at_target: false,
         }),
     ))
 }
@@ -2320,6 +2646,269 @@ mod tests {
         assert_eq!(http_get_status(primary_addr2, "/healthz").await, Ok(200));
         assert!(http_get_status(compat_addr2, "/healthz").await.is_err());
         handle2
+            .shutdown_checked(ShutdownOptions::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrade_same_version_idempotent_and_prestage_routes_work_on_tunnel_only() {
+        use super::{AgentRpcState, build_agent_health_router, build_agent_tunnel_router};
+        use crate::{
+            GitWorkspaceFactory, SessionSupervisorFactory, git_workspace::GitWorkspaceService,
+        };
+        use modorch::{
+            ApplicationBuilder, ComponentConfig, ComponentDescriptor, ComponentRef,
+            DependencyResolution, ExecutionPolicy, FailurePolicy, FrameworkResult, Lifecycle,
+            Module, ModuleFactory, ServiceHandle, SetupContext, ShutdownContext, ShutdownOptions,
+            prelude::async_trait,
+        };
+        use std::sync::{Arc, OnceLock};
+        use taskflow_proto::{
+            AgentUpgradeRequest, AgentUpgradeResponse, AgentUpgradeStageRequest,
+            AgentUpgradeStageResponse, AgentUpgradeStageStatus, HostingMode,
+        };
+        use taskflow_updater::{RestartTrigger, sha256_bytes};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct GitSpyFactory(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        struct GitSpyModule(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        impl ModuleFactory for GitSpyFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("git-spy"));
+                d.requires = vec![ComponentRef::initiator("git-workspace")];
+                d.execution = ExecutionPolicy::Concurrent {
+                    max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
+                };
+                d.failure = FailurePolicy::FailFast;
+                d
+            }
+            fn validate_config(&self, _c: &ComponentConfig) -> FrameworkResult<()> {
+                Ok(())
+            }
+            fn create(&self, _c: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(GitSpyModule(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for GitSpyModule {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let svc = ctx.services.get::<GitWorkspaceService>(
+                    &ComponentRef::initiator("git-workspace"),
+                    "git-workspace",
+                )?;
+                let _ = self.0.set(svc);
+                Ok(())
+            }
+            async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for GitSpyModule {
+            fn descriptor(&self) -> ComponentDescriptor {
+                GitSpyFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let scratch_root = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("upd-state");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let git_slot = Arc::new(OnceLock::new());
+        let mut b = ApplicationBuilder::new("agent-rpc-v211-test");
+        b.register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(GitSpyFactory(git_slot.clone()))
+            .unwrap();
+        let mut sel = modorch::ComponentSelection::new();
+        sel.configure(
+            ComponentRef::initiator("git-workspace"),
+            serde_json::json!({ "workspace_root": ws_root, "scratch_root": scratch_root }),
+        );
+        sel.configure(
+            ComponentRef::module("session-supervisor"),
+            serde_json::json!({ "node_id": "n-v211", "control_url": "http://127.0.0.1:19999" }),
+        );
+        sel.configure(ComponentRef::module("git-spy"), serde_json::json!({}));
+        let handle = b
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let git_svc = git_slot.get().expect("git handle captured").clone();
+
+        // Spawn local package server supporting HEAD/GET for pre-stage download.
+        let pkg_bytes = b"simulated-agent-v211-binary-payload".repeat(16);
+        let pkg_sha = sha256_bytes(&pkg_bytes);
+        let pkg_len = pkg_bytes.len();
+        let pkg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pkg_addr = pkg_listener.local_addr().unwrap();
+        let pkg_bytes_srv = pkg_bytes.clone();
+        let pkg_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = pkg_listener.accept().await {
+                let data = pkg_bytes_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req_txt.starts_with("HEAD ");
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{}\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        "test-etag"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = sock.write_all(&data).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let trigger = std::sync::Arc::new(RestartTrigger::new());
+        let state = AgentRpcState {
+            external: handle.event_hub().external(),
+            git_handle: git_svc,
+            hosting_mode: HostingMode::Manual,
+            service_name: None,
+            restart_trigger: trigger,
+            update_state_dir: state_dir.clone(),
+            _legacy_update_http_proxy: Some("http://127.0.0.1:1".into()),
+            local_health_url: "http://127.0.0.1:19090/healthz".into(),
+            ephemeral_listen_port: false,
+            control_url: format!("http://{pkg_addr}"),
+            node_id: "n-v211".into(),
+            cluster_token: "tok-v211".into(),
+            upgrade_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stage_state: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+        };
+
+        let tunnel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tunnel_addr = tunnel_listener.local_addr().unwrap();
+        let tunnel_router = build_agent_tunnel_router(state.clone());
+        let tunnel_srv = tokio::spawn(async move {
+            let _ = axum::serve(tunnel_listener, tunnel_router).await;
+        });
+
+        let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let health_addr = health_listener.local_addr().unwrap();
+        let health_router = build_agent_health_router(state);
+        let health_srv = tokio::spawn(async move {
+            let _ = axum::serve(health_listener, health_router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 1. Same-version /agent/v1/upgrade returns 200 OK + already_at_target=true without restart.
+        let same_resp = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeRequest {
+                job_id: "UPD-SAME".into(),
+                target_version: format!("v{}", env!("CARGO_PKG_VERSION")),
+                package_url: "/internal/v1/updates/packages/x/linux-x86_64/agent".into(),
+                sha256: pkg_sha.clone(),
+                expected_size_bytes: pkg_len as u64,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same_resp.status(), reqwest::StatusCode::OK);
+        let parsed_same: AgentUpgradeResponse = same_resp.json().await.unwrap();
+        assert!(parsed_same.already_at_target);
+
+        // 2. health_router must return 404 for pre-stage routes (/healthz-only loopback invariant).
+        let health_stage_resp = client
+            .post(format!("http://{health_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-STG-1".into(),
+                target_version: "99.0.0".into(),
+                package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
+                sha256: pkg_sha.clone(),
+                expected_size_bytes: pkg_len as u64,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_stage_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 3. First POST /agent/v1/upgrade/stage downloads despite invalid _legacy_update_http_proxy and reaches Staged.
+        let stg_resp = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-STG-1".into(),
+                target_version: "99.0.0".into(),
+                package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
+                sha256: pkg_sha.clone(),
+                expected_size_bytes: pkg_len as u64,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stg_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+        let mut final_stage = None;
+        for _ in 0..40 {
+            let poll = client
+                .get(format!(
+                    "http://{tunnel_addr}/agent/v1/upgrade/stage/UPD-STG-1"
+                ))
+                .header("X-TaskFlow-Cluster-Token", "tok-v211")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(poll.status(), reqwest::StatusCode::OK);
+            let body: AgentUpgradeStageResponse = poll.json().await.unwrap();
+            assert_ne!(
+                body.status,
+                AgentUpgradeStageStatus::Failed,
+                "prestage failed unexpectedly: {}",
+                body.message
+            );
+            if body.status == AgentUpgradeStageStatus::Staged {
+                final_stage = Some(body);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let staged = final_stage.expect("prestage should reach Staged");
+        assert_eq!(staged.downloaded_bytes, pkg_len as u64);
+
+        // 4. Second POST /agent/v1/upgrade/stage reuses .staged file immediately (200 OK, already_staged=true).
+        let stg_reuse = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-STG-2".into(),
+                target_version: "99.0.0".into(),
+                package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
+                sha256: pkg_sha,
+                expected_size_bytes: pkg_len as u64,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stg_reuse.status(), reqwest::StatusCode::OK);
+        let reused: AgentUpgradeStageResponse = stg_reuse.json().await.unwrap();
+        assert!(reused.already_staged);
+
+        tunnel_srv.abort();
+        health_srv.abort();
+        pkg_srv.abort();
+        handle
             .shutdown_checked(ShutdownOptions::default())
             .await
             .unwrap();

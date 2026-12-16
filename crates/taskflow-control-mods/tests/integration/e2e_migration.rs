@@ -5153,6 +5153,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 error_detail: None,
                 started_at: "2026-12-06T00:00:00Z".into(),
                 finished_at: None,
+                ..Default::default()
             })
             .await
             .unwrap();

@@ -1,0 +1,897 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createOnlineUpdateHarness({ apiOverrides = {}, mockTimers = false } = {}) {
+  const domById = new Map();
+  const docListeners = new Map();
+  const windowListeners = new Map();
+  const toasts = [];
+  const intervalCalls = [];
+  const clearedIntervals = [];
+  let nextTimerId = 100;
+  let reloadCount = 0;
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '').split(/\s+/).filter(c => c && !rm.has(c)).join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) {
+          this.add(c);
+          return true;
+        }
+        this.remove(c);
+        return false;
+      },
+    };
+  }
+
+  function createEl(tagName = 'div', id = '') {
+    const _listeners = {};
+    const el = {
+      tagName: String(tagName).toUpperCase(),
+      id,
+      className: '',
+      attributes: {},
+      dataset: {},
+      style: {},
+      value: '',
+      checked: false,
+      disabled: false,
+      options: [],
+      children: [],
+      _listeners,
+      _innerHTML: '',
+      _textContent: '',
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+      },
+      get textContent() {
+        return this._textContent;
+      },
+      set textContent(v) {
+        this._textContent = String(v ?? '');
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      remove() {},
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      addEventListener(type, fn) {
+        if (!_listeners[type]) _listeners[type] = [];
+        _listeners[type].push(fn);
+      },
+      async trigger(type, evt = {}) {
+        const fns = _listeners[type] || [];
+        for (const fn of fns) {
+          await fn({ target: el, preventDefault() {}, stopPropagation() {}, ...evt });
+        }
+      },
+      dispatchEvent(evt) {
+        const fns = _listeners[evt?.type] || [];
+        for (const fn of fns) {
+          fn(evt);
+        }
+      },
+      closest() {
+        return null;
+      },
+      contains() {
+        return false;
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const tagWithIdRe = /<([a-zA-Z0-9-]+)([^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*)>/g;
+  let im;
+  while ((im = tagWithIdRe.exec(indexHtmlRaw)) !== null) {
+    const [, tName, attrs, idVal] = im;
+    const el = createEl(tName, idVal);
+    const clsMatch = /\bclass="([^"]*)"/.exec(attrs);
+    if (clsMatch) el.className = clsMatch[1];
+    const valMatch = /\bvalue="([^"]*)"/.exec(attrs);
+    if (valMatch) el.value = valMatch[1];
+    if (/\bdisabled\b/.test(attrs)) el.disabled = true;
+    domById.set(idVal, el);
+  }
+
+  const selectBlockRe = /<select[^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*>([\s\S]*?)<\/select>/g;
+  let sm;
+  while ((sm = selectBlockRe.exec(indexHtmlRaw)) !== null) {
+    const [, selId, body] = sm;
+    const el = domById.get(selId);
+    if (!el) continue;
+    const optSel =
+      /<option[^>]*\bvalue="([^"]*)"[^>]*\bselected\b/.exec(body) ||
+      /<option[^>]*\bselected\b[^>]*\bvalue="([^"]*)"/.exec(body) ||
+      /<option[^>]*\bvalue="([^"]*)"/.exec(body);
+    if (optSel) el.value = optSel[1];
+  }
+
+  const toastBox = domById.get('toast-box') || createEl('div', 'toast-box');
+  toastBox.appendChild = child => {
+    toasts.push(child.textContent);
+    toastBox.children.push(child);
+    return child;
+  };
+  domById.set('toast-box', toastBox);
+
+  class MockApi {
+    async getOverview() {
+      return { status_breakdown: {}, total_workspaces: 0, online_nodes: 0, total_nodes: 0 };
+    }
+    async getNodes() {
+      return [];
+    }
+    async getWorkspaces() {
+      return [];
+    }
+    async getMigrations() {
+      return [];
+    }
+    async getUpdateStatus() {
+      return null;
+    }
+    async getClusterAgentProfiles() {
+      return { profiles: [] };
+    }
+    async getResources() {
+      return [];
+    }
+    async getCredentials() {
+      return [];
+    }
+    async listGovernanceProfiles() {
+      return [];
+    }
+    async getDrafts() {
+      return [];
+    }
+    async getHealthz() {
+      return { ok: true };
+    }
+    async checkUpdates() {
+      return { version: '0.2.0-rc.72' };
+    }
+    async triggerControlUpdate() {
+      return { job_id: 'UPD-CTRL-1', to_version: '0.2.0-rc.72' };
+    }
+    async triggerNodeUpdate(nodeId) {
+      return { job_id: `UPD-${nodeId}` };
+    }
+    async triggerBatchNodeUpdate() {
+      return { triggered: [], skipped: [], rollout: null };
+    }
+    async cancelUpdateJob(jobId) {
+      return { job_id: jobId, restored_admin_status: 'ONLINE' };
+    }
+    async cancelUpdateRollout(rolloutId) {
+      return { rollout_id: rolloutId };
+    }
+    async retryFailedRollout() {
+      return { triggered: [] };
+    }
+  }
+  for (const [k, fn] of Object.entries(apiOverrides)) {
+    MockApi.prototype[k] = fn;
+  }
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    URLSearchParams,
+    Uint8Array,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    Blob: class MockBlob {
+      constructor(parts = [], opts = {}) {
+        this.parts = parts;
+        this.type = opts.type || '';
+      }
+    },
+    URL: {
+      createObjectURL: () => 'blob:mock/1',
+      revokeObjectURL: () => {},
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: {
+      _m: {},
+      getItem(k) {
+        return Object.prototype.hasOwnProperty.call(this._m, k) ? this._m[k] : null;
+      },
+      setItem(k, v) {
+        this._m[k] = String(v);
+      },
+      removeItem(k) {
+        delete this._m[k];
+      },
+    },
+    setTimeout: () => ++nextTimerId,
+    clearTimeout: () => {},
+    setInterval: mockTimers
+      ? (fn, ms) => {
+          const id = ++nextTimerId;
+          intervalCalls.push({ id, fn, ms });
+          return id;
+        }
+      : () => ++nextTimerId,
+    clearInterval: mockTimers
+      ? id => {
+          clearedIntervals.push(id);
+        }
+      : () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    confirm: () => true,
+    EventSource: class {
+      addEventListener() {}
+      close() {}
+    },
+    document: {
+      body: createEl('body', ''),
+      hidden: false,
+      activeElement: null,
+      createElement: t => createEl(t, ''),
+      getElementById: id => domById.get(id) || null,
+      querySelector: sel => (sel.startsWith('#') ? domById.get(sel.slice(1)) || null : null),
+      querySelectorAll: () => [],
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    },
+    window: null,
+    Event: class Event {
+      constructor(t) {
+        this.type = t;
+      }
+    },
+    TaskFlowApiClient: MockApi,
+  };
+  sandbox.window = sandbox;
+  sandbox.location = {
+    hash: '',
+    origin: 'http://192.168.11.186:19080',
+    reload() {
+      reloadCount += 1;
+    },
+  };
+  sandbox.history = { replaceState() {}, pushState() {} };
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.scrollTo = () => {};
+  sandbox.window.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(fn);
+  };
+
+  vm.createContext(sandbox);
+  const draftsSource = draftsCodeRaw.replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule');
+  vm.runInContext(draftsSource, sandbox, { filename: 'drafts.js' });
+
+  const strippedApp = appCodeRaw
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .concat(
+      '\n;globalThis.__v211Hooks = { api, state, render, renderOverview, renderUpdateStrip, renderTopology, renderUpdateDrawer, openUpdateDrawer, closeUpdateDrawer, openConfirm, closeModal, withUpdateFlightLock, startControlReconnectWatcher, reconcileControlUpgradeWatcher, renderControlReconnectBanner, refreshUpdateStatusFast, syncUpdateFastPolling, hasActiveUpdateWork };\n'
+    );
+  vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
+
+  async function dispatchAction(action, id = '') {
+    const btn = createEl('button', '');
+    btn.dataset.action = action;
+    if (id !== '') btn.dataset.id = id;
+    btn.closest = sel => (sel === '[data-action]' ? btn : null);
+    const evt = {
+      target: btn,
+      preventDefault() {},
+      stopPropagation() {},
+    };
+    const handlers = docListeners.get('click') || [];
+    for (const h of handlers) {
+      await h(evt);
+    }
+  }
+
+  return {
+    hooks: sandbox.__v211Hooks,
+    domById,
+    toasts,
+    intervalCalls,
+    clearedIntervals,
+    dispatchAction,
+    getReloadCount: () => reloadCount,
+  };
+}
+
+test('TaskFlowApiClient serializes v2.11 healthz, cancel job, and rollout endpoints & HTML stays CSP-safe', async () => {
+  const fetchCalls = [];
+  const sandbox = {
+    URLSearchParams,
+    JSON,
+    encodeURIComponent,
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      };
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `${apiCodeRaw.replace(/\bexport\s+class\s+/, 'class ')}\n;globalThis.TaskFlowApiClient = TaskFlowApiClient;`,
+    sandbox,
+    { filename: 'api.js' }
+  );
+  const client = new sandbox.TaskFlowApiClient('http://127.0.0.1:19080/api/v1');
+  await client.getHealthz();
+  await client.cancelUpdateJob('UPD-123', { reason: 'manual' });
+  await client.getUpdateRollouts(15);
+  await client.getUpdateRollout('RLT-77');
+  await client.cancelUpdateRollout('RLT-77');
+  await client.retryFailedRollout('RLT-77');
+
+  assert.equal(fetchCalls[0].url, 'http://127.0.0.1:19080/healthz');
+  assert.equal(fetchCalls[0].init.method, 'GET');
+  assert.equal(fetchCalls[0].init.cache, 'no-store');
+  assert.equal(fetchCalls[1].url, 'http://127.0.0.1:19080/api/v1/updates/jobs/UPD-123/cancel');
+  assert.equal(fetchCalls[1].init.method, 'POST');
+  assert.equal(fetchCalls[1].init.body, JSON.stringify({ reason: 'manual' }));
+  assert.equal(fetchCalls[2].url, 'http://127.0.0.1:19080/api/v1/updates/rollouts?limit=15');
+  assert.equal(fetchCalls[3].url, 'http://127.0.0.1:19080/api/v1/updates/rollouts/RLT-77');
+  assert.equal(fetchCalls[4].url, 'http://127.0.0.1:19080/api/v1/updates/rollouts/RLT-77/cancel');
+  assert.equal(fetchCalls[4].init.method, 'POST');
+  assert.equal(fetchCalls[5].url, 'http://127.0.0.1:19080/api/v1/updates/rollouts/RLT-77/retry-failed');
+  assert.equal(fetchCalls[5].init.method, 'POST');
+
+  assert.match(indexHtmlRaw, /id="control-reconnect-banner"/);
+  assert.match(indexHtmlRaw, /id="update-drawer-panel"[^>]*max-w-3xl/);
+  assert.match(indexHtmlRaw, /集群版本与升级中心/);
+  const inlineHandlerRe = /\son(click|change|input|submit|keydown|keyup|mouseover|mouseout|focus|blur|load|error)=/i;
+  assert.doesNotMatch(indexHtmlRaw, inlineHandlerRe);
+  assert.doesNotMatch(appCodeRaw, inlineHandlerRe);
+  assert.doesNotMatch(apiCodeRaw, inlineHandlerRe);
+});
+
+test('version badges, overview banner, strip and drawer trust authoritative control_update_available', () => {
+  const { hooks, domById } = createOnlineUpdateHarness();
+  hooks.state.overview = { status_breakdown: {} };
+  hooks.state.nodes = [];
+  hooks.state.allWorkspaces = [];
+
+  // Case 1: control_version is higher than latest_release (rc.72 > rc.71) -> authoritative false prevents false update badge
+  hooks.state.activeTab = 'overview';
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.72',
+    control_platform: 'linux-x86_64',
+    control_hosting_mode: 'SYSTEMD',
+    control_update_available: false,
+    control_active_migrations: 0,
+    latest_release: { version: '0.2.0-rc.71', tag: 'v0.2.0-rc.71' },
+    nodes: [],
+    recent_jobs: [],
+  };
+  hooks.render();
+  assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.72 ⓘ');
+  assert.equal(domById.get('header-version-badge').textContent, 'v0.2.0-rc.72');
+  assert.ok(domById.get('overview-update-banner').classList.contains('hidden'));
+  hooks.renderUpdateStrip();
+  assert.match(domById.get('cluster-update-strip').innerHTML, /<button data-action="upgrade-control" type="button" disabled[^>]*>\s*控制面已最新/);
+  hooks.renderUpdateDrawer();
+  assert.match(domById.get('update-drawer-body').innerHTML, /<button data-action="upgrade-control" type="button" disabled[^>]*>\s*控制面已最新/);
+
+  // Case 2: v-prefix differs ("v0.2.0-rc.71" vs "0.2.0-rc.71") with control_update_available: false -> still no false positive
+  hooks.state.updateStatus = {
+    ...hooks.state.updateStatus,
+    control_version: 'v0.2.0-rc.71',
+    control_update_available: false,
+  };
+  hooks.render();
+  assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.71 ⓘ');
+  assert.ok(domById.get('overview-update-banner').classList.contains('hidden'));
+
+  // Case 3: control_update_available: true -> advertises update and enables Control upgrade CTA
+  hooks.state.updateStatus = {
+    ...hooks.state.updateStatus,
+    control_version: '0.2.0-rc.70',
+    control_update_available: true,
+    latest_release: { version: '0.2.0-rc.71', tag: 'v0.2.0-rc.71' },
+  };
+  hooks.render();
+  assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.70 · 有更新 ⓘ');
+  assert.equal(domById.get('header-version-badge').textContent, 'v0.2.0-rc.70 · 有更新');
+  assert.ok(!domById.get('overview-update-banner').classList.contains('hidden'));
+  assert.match(domById.get('overview-update-banner').innerHTML, /发现新版本.*0\.2\.0-rc\.71/);
+  hooks.renderUpdateStrip();
+  assert.match(domById.get('cluster-update-strip').innerHTML, /<button data-action="upgrade-control" type="button"\s+title=[^>]*>\s*升级控制面 -> v0\.2\.0-rc\.71/);
+});
+
+test('renderUpdateDrawer fixes agent/status filters and renders per-platform SHA256 digests', () => {
+  const { hooks, domById } = createOnlineUpdateHarness();
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.70',
+    control_platform: 'linux-x86_64',
+    control_hosting_mode: 'SYSTEMD',
+    control_update_available: true,
+    control_active_migrations: 0,
+    github_repo: 'muidea/task-flow',
+    min_compatible_control_satisfied: true,
+    latest_release: {
+      version: '0.2.0-rc.72',
+      tag: 'v0.2.0-rc.72',
+      notes_summary: 'v2.11 update resilience',
+      min_compatible_control_version: '0.2.0-rc.70',
+      artifacts: {
+        'linux-x86_64': {
+          control: { filename: 'taskflow-control-linux-x86_64.tar.gz', sha256: 'aaaa1111sha', size_bytes: 2048 },
+          agent: { filename: 'taskflow-agent-linux-x86_64.tar.gz', sha256: 'bbbb2222sha', size_bytes: 1024 },
+        },
+        'windows-x86_64': {
+          control: { filename: 'taskflow-control-windows-x86_64.zip', sha256: 'cccc3333sha', size_bytes: 4096 },
+          agent: { filename: 'taskflow-agent-windows-x86_64.zip', sha256: 'dddd4444sha', size_bytes: 3072 },
+        },
+      },
+    },
+    nodes: [],
+    recent_jobs: [
+      { job_id: 'JOB-CTRL-OK', role: 'CONTROL', target_id: 'control', status: 'SUCCEEDED', from_version: '0.2.0-rc.69', to_version: '0.2.0-rc.70', platform: 'linux-x86_64', hosting_mode: 'SYSTEMD', started_at: '2026-12-16T01:00:00Z' },
+      { job_id: 'JOB-AGT-DL', role: 'AGENT', target_id: 'n-1', status: 'DOWNLOADING', progress_pct: 40, downloaded_bytes: 400, total_bytes: 1000, from_version: '0.2.0-rc.70', to_version: '0.2.0-rc.72', platform: 'linux-x86_64', hosting_mode: 'SYSTEMD', started_at: '2026-12-16T02:00:00Z' },
+      { job_id: 'JOB-AGT-STG', role: 'AGENT', target_id: 'n-2', status: 'STAGING', progress_pct: 75, from_version: '0.2.0-rc.70', to_version: '0.2.0-rc.72', platform: 'windows-x86_64', hosting_mode: 'WIN_SERVICE', started_at: '2026-12-16T02:05:00Z' },
+      { job_id: 'JOB-AGT-RB', role: 'AGENT', target_id: 'n-3', status: 'ROLLED_BACK', from_version: '0.2.0-rc.70', to_version: '0.2.0-rc.72', platform: 'linux-x86_64', hosting_mode: 'SYSTEMD', started_at: '2026-12-16T01:10:00Z', error_detail: 'healthz rollback' },
+      { job_id: 'JOB-AGT-CAN', role: 'AGENT', target_id: 'n-4', status: 'CANCELLED', from_version: '0.2.0-rc.70', to_version: '0.2.0-rc.72', platform: 'windows-x86_64', hosting_mode: 'WIN_SERVICE', started_at: '2026-12-16T01:15:00Z' },
+      { job_id: 'JOB-AGT-FAIL', role: 'AGENT', target_id: 'n-5', status: 'FAILED', from_version: '0.2.0-rc.70', to_version: '0.2.0-rc.72', platform: 'linux-x86_64', hosting_mode: 'SYSTEMD', started_at: '2026-12-16T01:20:00Z', error_detail: 'timeout' },
+    ],
+  };
+
+  hooks.renderUpdateDrawer();
+  const fullHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(fullHtml, /<option value="agent"/);
+  assert.match(fullHtml, /<option value="ROLLED_BACK"/);
+  assert.match(fullHtml, /<option value="CANCELLED"/);
+  assert.match(fullHtml, /linux-x86_64 Control.*SHA256: aaaa1111sha/);
+  assert.match(fullHtml, /linux-x86_64 Agent.*SHA256: bbbb2222sha/);
+  assert.match(fullHtml, /windows-x86_64 Control.*SHA256: cccc3333sha/);
+  assert.match(fullHtml, /windows-x86_64 Agent.*SHA256: dddd4444sha/);
+
+  // Role filter: "agent" must match role === "AGENT"
+  hooks.state.updateRoleFilter = 'agent';
+  hooks.state.updateStatusFilter = 'all';
+  hooks.renderUpdateDrawer();
+  let bodyHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(bodyHtml, /升级记录 \(5\/6\)/);
+  assert.doesNotMatch(bodyHtml, /JOB-CTRL-OK/);
+  assert.match(bodyHtml, /JOB-AGT-DL/);
+
+  // Status filter: RUNNING matches DOWNLOADING & STAGING, excludes CANCELLED / ROLLED_BACK / FAILED / SUCCEEDED
+  hooks.state.updateRoleFilter = 'all';
+  hooks.state.updateStatusFilter = 'RUNNING';
+  hooks.renderUpdateDrawer();
+  bodyHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(bodyHtml, /升级记录 \(2\/6\)/);
+  assert.match(bodyHtml, /JOB-AGT-DL/);
+  assert.match(bodyHtml, /JOB-AGT-STG/);
+  assert.doesNotMatch(bodyHtml, /JOB-AGT-CAN/);
+  assert.doesNotMatch(bodyHtml, /JOB-AGT-RB/);
+  assert.doesNotMatch(bodyHtml, /JOB-AGT-FAIL/);
+
+  // Status filter: ROLLED_BACK & CANCELLED
+  hooks.state.updateStatusFilter = 'ROLLED_BACK';
+  hooks.renderUpdateDrawer();
+  bodyHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(bodyHtml, /升级记录 \(1\/6\)/);
+  assert.match(bodyHtml, /JOB-AGT-RB/);
+
+  hooks.state.updateStatusFilter = 'CANCELLED';
+  hooks.renderUpdateDrawer();
+  bodyHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(bodyHtml, /升级记录 \(1\/6\)/);
+  assert.match(bodyHtml, /JOB-AGT-CAN/);
+});
+
+test('#confirm-modal _confirmBusy lock blocks duplicate submission, closeModal while pending, and resets on error', async () => {
+  const { hooks, domById } = createOnlineUpdateHarness();
+  const okBtn = domById.get('confirm-modal-ok');
+  const modal = domById.get('confirm-modal');
+
+  const d1 = createDeferred();
+  let callCount = 0;
+  hooks.openConfirm({
+    title: '确认升级',
+    confirmText: '开始升级',
+    onConfirm: async () => {
+      callCount += 1;
+      await d1.promise;
+    },
+  });
+  assert.ok(!modal.classList.contains('hidden'));
+
+  const firstClick = okBtn.trigger('click');
+  assert.equal(hooks.state._confirmBusy, true);
+  assert.equal(okBtn.disabled, true);
+  assert.equal(okBtn.textContent, '处理中...');
+
+  // Attempt duplicate click & attempt closing modal while busy
+  await okBtn.trigger('click');
+  hooks.closeModal('confirm-modal');
+  assert.equal(callCount, 1);
+  assert.ok(!modal.classList.contains('hidden'));
+
+  d1.resolve();
+  await firstClick;
+  assert.equal(hooks.state._confirmBusy, false);
+  assert.ok(modal.classList.contains('hidden'));
+  assert.equal(okBtn.disabled, false);
+
+  // Error recovery: rejection must still clear _confirmBusy and close modal
+  const d2 = createDeferred();
+  hooks.openConfirm({
+    title: '再次确认',
+    confirmText: '执行',
+    onConfirm: () => d2.promise,
+  });
+  const secondClick = okBtn.trigger('click');
+  assert.equal(hooks.state._confirmBusy, true);
+  d2.reject(new Error('boom'));
+  await assert.rejects(() => secondClick, /boom/);
+  assert.equal(hooks.state._confirmBusy, false);
+  assert.equal(okBtn.disabled, false);
+  assert.ok(modal.classList.contains('hidden'));
+});
+
+test('client single-flight locks prevent concurrent duplicate upgrade dispatches and release cleanly on error', async () => {
+  let nodeCalls = 0;
+  let batchCalls = 0;
+  let ctrlCalls = 0;
+  const nodeDeferred = createDeferred();
+  const batchDeferred = createDeferred();
+  const ctrlDeferred = createDeferred();
+  const { hooks, domById, dispatchAction } = createOnlineUpdateHarness({
+    apiOverrides: {
+      triggerNodeUpdate: async () => {
+        nodeCalls += 1;
+        if (nodeCalls === 1) return nodeDeferred.promise;
+        throw new Error('node dispatch failed');
+      },
+      triggerBatchNodeUpdate: async payload => {
+        batchCalls += 1;
+        return { ...(await batchDeferred.promise), _payload: payload };
+      },
+      triggerControlUpdate: async () => {
+        ctrlCalls += 1;
+        return ctrlDeferred.promise;
+      },
+    },
+  });
+
+  hooks.state.activeTab = 'topology';
+  hooks.state.updateDrawerOpen = true;
+  hooks.state.nodes = [
+    {
+      node_id: 'n-1',
+      name: 'Node 1',
+      endpoint: 'tunnel://n-1',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+      used_slots: 0,
+      max_slots: 4,
+      cpu_usage_pct: 5.0,
+      mem_usage_pct: 20.0,
+      disk_used_mb: 100,
+      disk_total_mb: 1000,
+      host_info: { supports_idle_inplace_upgrade: true },
+    },
+  ];
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.70',
+    control_platform: 'linux-x86_64',
+    control_hosting_mode: 'SYSTEMD',
+    control_update_available: true,
+    control_active_migrations: 0,
+    latest_release: { version: '0.2.0-rc.72', tag: 'v0.2.0-rc.72' },
+    nodes: [
+      {
+        node_id: 'n-1',
+        name: 'Node 1',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.70',
+        update_available: true,
+        can_upgrade: true,
+        supports_upgrade_prestage: true,
+      },
+    ],
+    recent_jobs: [],
+  };
+
+  // Single-node lock prevents duplicate click & shows in-flight disabled button
+  const p1 = dispatchAction('upgrade-node', 'n-1');
+  const p2 = dispatchAction('upgrade-node', 'n-1');
+  assert.equal(nodeCalls, 1);
+  assert.equal(hooks.state._updateActionInFlight['node:n-1'], true);
+  assert.match(domById.get('nodes-grid').innerHTML, /<button data-action="upgrade-node" data-id="n-1" type="button" disabled[^>]*>下发中\.\.\.<\/button>/);
+  assert.match(domById.get('update-drawer-body').innerHTML, /<button data-action="upgrade-node" data-id="n-1" type="button" disabled[^>]*>下发中\.\.\.<\/button>/);
+  nodeDeferred.resolve({ job_id: 'UPD-N1-1' });
+  await Promise.all([p1, p2]);
+  assert.equal(hooks.state._updateActionInFlight['node:n-1'], undefined);
+
+  // Rejection in lock still releases key so a retry is possible
+  await dispatchAction('upgrade-node', 'n-1');
+  assert.equal(nodeCalls, 2);
+  assert.equal(hooks.state._updateActionInFlight['node:n-1'], undefined);
+
+  // Batch lock prevents duplicate concurrent batch apply and reflects in strip & drawer
+  const b1 = dispatchAction('upgrade-idle-nodes');
+  const b2 = dispatchAction('upgrade-idle-nodes');
+  assert.equal(batchCalls, 1);
+  assert.equal(hooks.state._updateActionInFlight.batch, true);
+  assert.match(domById.get('update-drawer-body').innerHTML, /发布创建中\.\.\./);
+  batchDeferred.resolve({ triggered: ['UPD-N1-2'], skipped: [], rollout: { rollout_id: 'RLT-2' } });
+  await Promise.all([b1, b2]);
+  assert.equal(hooks.state._updateActionInFlight.batch, undefined);
+
+  // Control lock via withUpdateFlightLock disables upgrade-control button while pending
+  const c1 = hooks.withUpdateFlightLock('control', () => hooks.api.triggerControlUpdate());
+  const c2 = hooks.withUpdateFlightLock('control', () => hooks.api.triggerControlUpdate());
+  assert.equal(ctrlCalls, 1);
+  assert.equal(hooks.state._updateActionInFlight.control, true);
+  assert.match(domById.get('update-drawer-body').innerHTML, /<button data-action="upgrade-control" type="button" disabled[^>]*>\s*升级启动中\.\.\./);
+  ctrlDeferred.resolve({ job_id: 'UPD-CTRL-2' });
+  await Promise.all([c1, c2]);
+  assert.equal(hooks.state._updateActionInFlight.control, undefined);
+});
+
+test('renderUpdateDrawer rollout center actions, cancel job, retry-failed, reconnect watcher & polling lifecycle', async () => {
+  const calls = { batchPayload: null, cancelledJob: null, cancelledRollout: null, retriedRollout: null, healthzFail: true };
+  let returnedUpdateStatus = null;
+  const { hooks, domById, dispatchAction, intervalCalls, clearedIntervals, getReloadCount } = createOnlineUpdateHarness({
+    mockTimers: true,
+    apiOverrides: {
+      triggerBatchNodeUpdate: async p => {
+        calls.batchPayload = p;
+        return { triggered: ['UPD-1'], skipped: [], rollout: { rollout_id: 'RLT-NEW' } };
+      },
+      cancelUpdateJob: async id => {
+        calls.cancelledJob = id;
+        return { job_id: id, restored_admin_status: 'ONLINE' };
+      },
+      cancelUpdateRollout: async id => {
+        calls.cancelledRollout = id;
+        return { rollout_id: id };
+      },
+      retryFailedRollout: async id => {
+        calls.retriedRollout = id;
+        return { triggered: ['UPD-RETRY-1'] };
+      },
+      getHealthz: async () => {
+        if (calls.healthzFail) throw new Error('connection refused');
+        return { ok: true };
+      },
+      getUpdateStatus: async () => returnedUpdateStatus,
+    },
+  });
+
+  // 1. Active rollout + cancel rollout + cancel job in drawer
+  hooks.state.updateBatchStrategy = 'PARALLEL';
+  hooks.state.updateBatchConcurrency = 5;
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.70',
+    control_platform: 'linux-x86_64',
+    control_hosting_mode: 'SYSTEMD',
+    control_update_available: false,
+    control_active_migrations: 0,
+    latest_release: { version: '0.2.0-rc.72', tag: 'v0.2.0-rc.72' },
+    active_rollout: {
+      rollout_id: 'RLT-RUN-1',
+      status: 'ROLLING',
+      target_version: '0.2.0-rc.72',
+      strategy: 'CANARY_THEN_PARALLEL',
+      max_concurrency: 2,
+      total_nodes: 3,
+      succeeded_nodes: 1,
+      in_progress_nodes: 1,
+      failed_nodes: 0,
+      skipped_nodes: 0,
+    },
+    nodes: [
+      {
+        node_id: 'n-1',
+        name: 'Linux Worker',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.70',
+        update_available: true,
+        can_upgrade: false,
+        supports_upgrade_prestage: true,
+        active_job: { job_id: 'UPD-1', status: 'STAGING', progress_pct: 60, downloaded_bytes: 600, total_bytes: 1000 },
+      },
+      {
+        node_id: 'n-2',
+        name: 'Legacy Win',
+        platform: 'windows-x86_64',
+        current_version: '0.2.0-rc.68',
+        update_available: true,
+        can_upgrade: true,
+        supports_upgrade_prestage: false,
+        last_terminal_job: { job_id: 'UPD-0', status: 'FAILED', error_detail: 'checksum mismatch' },
+      },
+    ],
+    recent_jobs: [
+      { job_id: 'UPD-1', role: 'AGENT', target_id: 'n-1', status: 'STAGING', rollout_id: 'RLT-RUN-1', from_version: '0.2.0-rc.70', to_version: '0.2.0-rc.72', platform: 'linux-x86_64', hosting_mode: 'SYSTEMD', started_at: '2026-12-16T03:00:00Z' },
+    ],
+  };
+
+  hooks.openUpdateDrawer();
+  let drawerHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(drawerHtml, /RLT-RUN-1/);
+  assert.match(drawerHtml, /滚动切换中/);
+  assert.match(drawerHtml, /总计 3 · 成功 <strong[^>]*>1<\/strong> · 进行中 <strong[^>]*>1<\/strong>/);
+  assert.match(drawerHtml, /data-action="cancel-rollout" data-id="RLT-RUN-1"/);
+  assert.match(drawerHtml, /data-action="cancel-update-job" data-id="UPD-1"/);
+  assert.match(drawerHtml, /支持后台预分发/);
+  assert.match(drawerHtml, /直接切换/);
+  assert.match(drawerHtml, /重试升级/);
+  assert.ok(intervalCalls.length >= 1, 'fast polling should start while drawer/rollout is active');
+
+  await dispatchAction('cancel-update-job', 'UPD-1');
+  assert.equal(calls.cancelledJob, 'UPD-1');
+  await dispatchAction('cancel-rollout', 'RLT-RUN-1');
+  assert.equal(calls.cancelledRollout, 'RLT-RUN-1');
+
+  // 2. Terminal failed rollout renders retry-failed CTA and executes retry + custom batch strategy
+  hooks.state.updateStatus = {
+    ...hooks.state.updateStatus,
+    active_rollout: null,
+    recent_rollouts: [
+      {
+        rollout_id: 'RLT-FAIL-9',
+        status: 'PARTIAL_FAILED',
+        target_version: '0.2.0-rc.72',
+        strategy: 'PARALLEL',
+        max_concurrency: 5,
+        total_nodes: 2,
+        succeeded_nodes: 1,
+        in_progress_nodes: 0,
+        failed_nodes: 1,
+        skipped_nodes: 0,
+        error_detail: 'canary aborted',
+      },
+    ],
+  };
+  hooks.renderUpdateDrawer();
+  drawerHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(drawerHtml, /data-action="retry-rollout" data-id="RLT-FAIL-9"/);
+  assert.match(drawerHtml, /重试失败节点/);
+
+  await dispatchAction('retry-rollout', 'RLT-FAIL-9');
+  assert.equal(calls.retriedRollout, 'RLT-FAIL-9');
+  await dispatchAction('upgrade-idle-nodes');
+  assert.deepEqual({ ...calls.batchPayload }, { strategy: 'PARALLEL', max_concurrency: 5 });
+
+  // 3. Control reconnect watcher lifecycle: waiting_restart -> reconnecting -> upgraded_ready -> reload -> dismiss
+  hooks.closeUpdateDrawer();
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.70',
+    latest_release: { version: '0.2.0-rc.72' },
+    nodes: [],
+    recent_jobs: [],
+  };
+  hooks.syncUpdateFastPolling();
+  const clearedBeforeWatcher = clearedIntervals.length;
+  assert.ok(clearedBeforeWatcher >= 1, 'fast polling should stop when drawer closes and no active work remains');
+
+  const bannerEl = domById.get('control-reconnect-banner');
+  hooks.startControlReconnectWatcher('v0.2.0-rc.72', 'UPD-CTRL-72');
+  assert.equal(hooks.state.controlUpgradeWatcher.phase, 'waiting_restart');
+  assert.ok(!bannerEl.classList.contains('hidden'));
+  assert.match(bannerEl.innerHTML, /已提交控制面升级至 v0\.2\.0-rc\.72/);
+
+  // Control goes down -> phase transitions to reconnecting
+  await hooks.refreshUpdateStatusFast();
+  assert.equal(hooks.state.controlUpgradeWatcher.phase, 'reconnecting');
+  assert.match(bannerEl.innerHTML, /Control 服务连接中断，正在等待新版本 v0\.2\.0-rc\.72 重启上线/);
+
+  // Control restarts with old version and no active job -> rollback_or_failed
+  calls.healthzFail = false;
+  returnedUpdateStatus = {
+    control_version: '0.2.0-rc.70',
+    control_active_job: null,
+    latest_release: { version: '0.2.0-rc.72' },
+    nodes: [],
+    recent_jobs: [],
+  };
+  await hooks.refreshUpdateStatusFast();
+  assert.equal(hooks.state.controlUpgradeWatcher.phase, 'rollback_or_failed');
+  assert.match(bannerEl.innerHTML, /升级未生效/);
+
+  // Control restarts on target version -> upgraded_ready + reload button
+  hooks.state.controlUpgradeWatcher.phase = 'reconnecting';
+  returnedUpdateStatus = {
+    control_version: '0.2.0-rc.72',
+    control_active_job: null,
+    latest_release: { version: '0.2.0-rc.72' },
+    nodes: [],
+    recent_jobs: [],
+  };
+  await hooks.refreshUpdateStatusFast();
+  assert.equal(hooks.state.controlUpgradeWatcher.phase, 'upgraded_ready');
+  assert.match(bannerEl.innerHTML, /控制面已升级/);
+  assert.match(bannerEl.innerHTML, /data-action="reload-console-page"/);
+  assert.match(bannerEl.innerHTML, /重新加载控制台/);
+
+  await dispatchAction('reload-console-page');
+  assert.equal(getReloadCount(), 1);
+
+  await dispatchAction('dismiss-reconnect-banner');
+  assert.equal(hooks.state.controlUpgradeWatcher, null);
+  assert.ok(bannerEl.classList.contains('hidden'));
+});

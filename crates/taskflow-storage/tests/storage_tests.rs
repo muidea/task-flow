@@ -11,9 +11,10 @@ use taskflow_proto::{
     MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
     PatchNodeRequest, PatchWorkspaceRequest, PendingInteraction, PlatformArtifacts,
     ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
-    SessionMode, TaskFlowError, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus,
-    TurnAttachmentRef, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
-    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus,
+    RolloutStrategy, SessionMode, TaskFlowError, TaskItemAction, TaskItemStatus, TaskPriority,
+    TaskStatus, TurnAttachmentRef, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout,
+    UpdateRolloutStatus, WorkspaceAction, WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy,
+    WorkspaceStatus,
 };
 use taskflow_storage::{
     CreateDraftRecord, DeliveryMdClearTarget, DeliveryMdClearTargetEx, DraftDispatchRecord,
@@ -735,6 +736,7 @@ async fn update_jobs_and_host_info_roundtrip() {
             error_detail: None,
             started_at: "2026-12-05T00:00:00Z".into(),
             finished_at: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -10318,6 +10320,7 @@ async fn reconcile_restarted_control_jobs_clears_orphaned_agent_draining_and_app
             error_detail: None,
             started_at: "2026-12-11T00:00:00Z".into(),
             finished_at: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -10458,6 +10461,7 @@ async fn reconcile_restarted_agent_job_expires_stale_draining_and_applying_jobs_
             error_detail: None,
             started_at,
             finished_at: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -18040,4 +18044,441 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
     .unwrap();
     drop(pool);
     drop(repo);
+}
+
+#[tokio::test]
+async fn v211_update_jobs_rollouts_and_reconcile() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. idx_update_jobs_single_active enforces at most one active job per (role, target_id).
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-upd-1".into()),
+        name: "Upd Node 1".into(),
+        endpoint: "http://127.0.0.1:19201".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let job1 = repo
+        .create_update_job(&UpdateJob {
+            job_id: "UPD-SINGLE-1".into(),
+            role: UpdateRole::Agent,
+            target_id: "node-upd-1".into(),
+            from_version: "0.2.0-rc.70".into(),
+            to_version: "0.2.0-rc.71".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status: UpdateJobStatus::Downloading,
+            package_sha256: sha256_hex('a'),
+            restore_admin_status: Some("ONLINE".into()),
+            started_at: "2026-12-16T00:00:00Z".into(),
+            updated_at: Some("2026-12-16T00:00:00Z".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(job1.job_id, "UPD-SINGLE-1");
+
+    let dup_err = repo
+        .create_update_job(&UpdateJob {
+            job_id: "UPD-SINGLE-2".into(),
+            role: UpdateRole::Agent,
+            target_id: "node-upd-1".into(),
+            from_version: "0.2.0-rc.70".into(),
+            to_version: "0.2.0-rc.71".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status: UpdateJobStatus::Pending,
+            package_sha256: sha256_hex('a'),
+            started_at: "2026-12-16T00:00:05Z".into(),
+            updated_at: Some("2026-12-16T00:00:05Z".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, TaskFlowError::Conflict(_)));
+
+    // 2. update_job_progress and update_job_status_checked non-resurrection.
+    assert!(
+        repo.update_job_progress(
+            "UPD-SINGLE-1",
+            Some(UpdateJobStatus::Staging),
+            Some(55),
+            Some(550),
+            Some(1000),
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    let progressed = repo.get_update_job("UPD-SINGLE-1").await.unwrap();
+    assert_eq!(progressed.status, UpdateJobStatus::Staging);
+    assert_eq!(progressed.progress_pct, Some(55));
+    assert_eq!(progressed.downloaded_bytes, Some(550));
+    assert_eq!(progressed.total_bytes, Some(1000));
+
+    assert!(
+        repo.update_job_status_checked(
+            "UPD-SINGLE-1",
+            UpdateJobStatus::Failed,
+            None,
+            Some("network timeout"),
+            true,
+        )
+        .await
+        .unwrap()
+    );
+    // Terminal job must never be resurrected by late writes or progress ticks.
+    assert!(
+        !repo
+            .update_job_status_checked(
+                "UPD-SINGLE-1",
+                UpdateJobStatus::Succeeded,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .update_job_progress(
+                "UPD-SINGLE-1",
+                Some(UpdateJobStatus::Applying),
+                Some(90),
+                Some(900),
+                Some(1000),
+                None,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Once terminal, a new active job for the same target is allowed.
+    let job_after = repo
+        .create_update_job(&UpdateJob {
+            job_id: "UPD-SINGLE-3".into(),
+            role: UpdateRole::Agent,
+            target_id: "node-upd-1".into(),
+            from_version: "0.2.0-rc.70".into(),
+            to_version: "0.2.0-rc.71".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status: UpdateJobStatus::Succeeded,
+            package_sha256: sha256_hex('a'),
+            started_at: "2099-01-01T00:03:00Z".into(),
+            updated_at: Some("2099-01-01T00:03:10Z".into()),
+            finished_at: Some("2099-01-01T00:03:10Z".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(job_after.status, UpdateJobStatus::Succeeded);
+    let latest_terminal = repo.list_latest_terminal_agent_jobs().await.unwrap();
+    assert_eq!(
+        latest_terminal.get("node-upd-1").map(|j| j.job_id.as_str()),
+        Some("UPD-SINGLE-3")
+    );
+
+    // 3. get_latest_release_cache uses SemVer ordering (rc.71 > rc.10 > rc.9).
+    for (tag, ver) in [
+        ("v0.2.0-rc.71", "0.2.0-rc.71"),
+        ("v0.2.0-rc.9", "0.2.0-rc.9"),
+        ("v0.2.0-rc.10", "0.2.0-rc.10"),
+    ] {
+        repo.save_release_cache(&ReleaseManifest {
+            schema_version: "1.0".into(),
+            repo: "muidea/task-flow".into(),
+            tag: tag.into(),
+            version: ver.into(),
+            prerelease: true,
+            published_at: "2026-12-16T00:00:00Z".into(),
+            notes_url: String::new(),
+            notes_summary: String::new(),
+            min_compatible_control_version: "0.2.0-rc.70".into(),
+            artifacts: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let (latest_manifest, _) = repo.get_latest_release_cache().await.unwrap().unwrap();
+    assert_eq!(latest_manifest.version, "0.2.0-rc.71");
+
+    // 4. cancel_update_job cancels active job and restores DRAINING -> ONLINE.
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-drain".into()),
+        name: "Drain Node".into(),
+        endpoint: "http://127.0.0.1:19202".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    repo.patch_node(
+        "node-drain",
+        PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Draining),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-CANCEL-1".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-drain".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.71".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Draining,
+        package_sha256: sha256_hex('b'),
+        restore_admin_status: Some("ONLINE".into()),
+        started_at: "2026-12-16T00:05:00Z".into(),
+        updated_at: Some("2026-12-16T00:05:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (cancelled_job, restored_to) = repo
+        .cancel_update_job("UPD-CANCEL-1", "cancelled by operator")
+        .await
+        .unwrap();
+    assert_eq!(cancelled_job.status, UpdateJobStatus::Cancelled);
+    assert_eq!(restored_to.as_deref(), Some("ONLINE"));
+    assert_eq!(
+        repo.get_node("node-drain").await.unwrap().node.admin_status,
+        NodeAdminStatus::Online
+    );
+
+    // 5. sweep_stale_update_jobs sweeps expired Restarting & Staging jobs, keeps fresh active job.
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-STALE-RESTART".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-stale-r".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.71".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Restarting,
+        package_sha256: sha256_hex('c'),
+        started_at: "2020-01-01T00:00:00Z".into(),
+        updated_at: Some("2020-01-01T00:00:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-STALE-STAGE".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-stale-s".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.71".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Downloading,
+        package_sha256: sha256_hex('c'),
+        started_at: "2020-01-01T00:00:00Z".into(),
+        updated_at: Some("2020-01-01T00:00:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-FRESH-ACTIVE".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-fresh".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.71".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Staged,
+        package_sha256: sha256_hex('d'),
+        started_at: "2099-01-01T00:00:00Z".into(),
+        updated_at: Some("2099-01-01T00:00:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let swept = repo.sweep_stale_update_jobs(300, 600).await.unwrap();
+    assert_eq!(swept, 2);
+    assert_eq!(
+        repo.get_update_job("UPD-STALE-RESTART")
+            .await
+            .unwrap()
+            .status,
+        UpdateJobStatus::Failed
+    );
+    assert_eq!(
+        repo.get_update_job("UPD-STALE-STAGE").await.unwrap().status,
+        UpdateJobStatus::Failed
+    );
+    assert_eq!(
+        repo.get_update_job("UPD-FRESH-ACTIVE")
+            .await
+            .unwrap()
+            .status,
+        UpdateJobStatus::Staged
+    );
+
+    // Finish fresh job before checking rollout & reconcile.
+    repo.update_job_status_checked(
+        "UPD-FRESH-ACTIVE",
+        UpdateJobStatus::Succeeded,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // 6. update_rollouts CRUD, list_jobs_by_rollout, refresh_rollout_counters.
+    let rollout = UpdateRollout {
+        rollout_id: "RLT-1".into(),
+        target_version: "0.2.0-rc.71".into(),
+        strategy: RolloutStrategy::CanaryThenParallel,
+        max_concurrency: 3,
+        status: UpdateRolloutStatus::Rolling,
+        total_nodes: 2,
+        succeeded_nodes: 0,
+        failed_nodes: 0,
+        skipped_nodes: 0,
+        in_progress_nodes: 2,
+        platform_summary: BTreeMap::new(),
+        skipped: vec![],
+        error_detail: None,
+        created_at: "2026-12-16T00:10:00Z".into(),
+        updated_at: "2026-12-16T00:10:00Z".into(),
+        finished_at: None,
+    };
+    repo.create_update_rollout(&rollout).await.unwrap();
+    assert_eq!(
+        repo.get_active_update_rollout()
+            .await
+            .unwrap()
+            .map(|r| r.rollout_id),
+        Some("RLT-1".into())
+    );
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-RLT-1".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-r1".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.71".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Succeeded,
+        package_sha256: sha256_hex('e'),
+        started_at: "2026-12-16T00:10:01Z".into(),
+        updated_at: Some("2026-12-16T00:10:10Z".into()),
+        finished_at: Some("2026-12-16T00:10:10Z".into()),
+        rollout_id: Some("RLT-1".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-RLT-2".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-r2".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.71".into(),
+        platform: "windows-x86_64".into(),
+        hosting_mode: HostingMode::Manual,
+        status: UpdateJobStatus::Failed,
+        package_sha256: sha256_hex('f'),
+        error_detail: Some("connect err".into()),
+        started_at: "2026-12-16T00:10:01Z".into(),
+        updated_at: Some("2026-12-16T00:10:10Z".into()),
+        finished_at: Some("2026-12-16T00:10:10Z".into()),
+        rollout_id: Some("RLT-1".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(repo.list_jobs_by_rollout("RLT-1").await.unwrap().len(), 2);
+    repo.refresh_rollout_counters("RLT-1").await.unwrap();
+    let refreshed = repo.get_update_rollout("RLT-1").await.unwrap();
+    assert_eq!(refreshed.succeeded_nodes, 1);
+    assert_eq!(refreshed.failed_nodes, 1);
+    assert_eq!(refreshed.in_progress_nodes, 0);
+    assert_eq!(repo.list_update_rollouts(10).await.unwrap().len(), 1);
+
+    // 7a. reconcile_restarted_control_jobs settles Applying (lost pre-restart) job as FAILED
+    // AND settles orphaned active rollout RLT-1 -> PARTIAL_FAILED.
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-CTRL-LOST".into(),
+        role: UpdateRole::Control,
+        target_id: "control".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.72".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Applying,
+        package_sha256: sha256_hex('9'),
+        started_at: "2026-12-16T00:15:00Z".into(),
+        updated_at: Some("2026-12-16T00:15:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let cleaned = repo
+        .reconcile_restarted_control_jobs("0.2.0-rc.70", None)
+        .await
+        .unwrap();
+    assert!(cleaned >= 1);
+    assert_eq!(
+        repo.get_update_job("UPD-CTRL-LOST").await.unwrap().status,
+        UpdateJobStatus::Failed
+    );
+    assert_eq!(
+        repo.get_update_rollout("RLT-1").await.unwrap().status,
+        UpdateRolloutStatus::PartialFailed
+    );
+
+    // 7b. Restarting job returning on from_version settles as ROLLED_BACK.
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-CTRL-RB".into(),
+        role: UpdateRole::Control,
+        target_id: "control".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0-rc.72".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Restarting,
+        package_sha256: sha256_hex('9'),
+        started_at: "2026-12-16T00:16:00Z".into(),
+        updated_at: Some("2026-12-16T00:16:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let cleaned_rb = repo
+        .reconcile_restarted_control_jobs("0.2.0-rc.70", Some("0.2.0-rc.72"))
+        .await
+        .unwrap();
+    assert_eq!(cleaned_rb, 1);
+    assert_eq!(
+        repo.get_update_job("UPD-CTRL-RB").await.unwrap().status,
+        UpdateJobStatus::RolledBack
+    );
 }

@@ -29,16 +29,18 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State, ws::WebSocketUpgrade},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use futures_util::stream::try_unfold;
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::SeekFrom,
     net::SocketAddr,
     num::NonZeroUsize,
     sync::{Arc, LazyLock, Mutex},
@@ -47,33 +49,34 @@ use std::{
 use taskflow_proto::{
     AcpPermissionMode, AgentUploadChatAttachmentItem, AgentUploadChatAttachmentsRequest,
     ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
-    BatchWorkspaceFilesRequest, CleanWorkspaceTmpResponse, ClusterAgentProfileView,
-    ClusterAgentProfilesResponse, CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery,
-    ContextInspectorResponse, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
-    ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, CreateCredentialRequest,
-    CreateGovernanceProfileRequest, CreateManagedSubsessionRequest,
-    CreateManagedSubsessionResponse, CreateNodeRequest, CreateSharedResourceRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
-    CredentialReferencesResponse, CredentialSummary, DataRepoRuntimeState, DataRepoStatusSummary,
-    DataRepoSyncPolicy, DataStoreLayoutMode, DeleteSharedResourceResponse,
-    DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse, DispatchWorkspaceFilesRequest,
-    EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, ExecutionDriverMode,
-    GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource,
-    GovernanceProfile, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
-    GuardEnforcementMode, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
-    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
-    ListWorkspaceQueuedTurnsResponse, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES,
-    MAX_QUEUED_TURN_PROMPT_BYTES, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
-    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
-    NamedDataRepoStatusSummary, NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
-    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PreflightCommandCheckItem, PreflightToolsRequest, PreflightToolsResponse,
-    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
-    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PromoteGovernanceLessonRequest,
-    PromoteGovernanceLessonResponse, PromoteWorkspaceQueuedTurnDeliveryMode,
-    PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse, PushDataRepoRequest,
-    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
+    BatchWorkspaceFilesRequest, CancelUpdateJobResponse, CleanWorkspaceTmpResponse,
+    ClusterAgentProfileView, ClusterAgentProfilesResponse, CommitReason,
+    CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
+    ContextRefreshApplyRequest, ContextRefreshApplyResponse, ContextRefreshPreviewRequest,
+    ContextRefreshPreviewResponse, CreateCredentialRequest, CreateGovernanceProfileRequest,
+    CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, CreateNodeRequest,
+    CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+    CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
+    DataRepoRuntimeState, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
+    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse,
+    DispatchWorkspaceFilesRequest, EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest,
+    ExecutionDriverMode, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource,
+    GitStatusSource, GovernanceProfile, GovernanceProfileDetailResponse,
+    GovernanceProfileMutationResponse, GuardEnforcementMode, HarvestAuditCheckItem,
+    HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot, HostingMode,
+    ListManagedSubsessionsResponse, ListWorkspaceQueuedTurnsResponse,
+    MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES,
+    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NamedDataRepoStatusSummary,
+    NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest,
+    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PreflightCommandCheckItem,
+    PreflightToolsRequest, PreflightToolsResponse, PreviewEffectiveGovernanceRequest,
+    PreviewEffectiveGovernanceResponse, PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig,
+    PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
+    PromoteWorkspaceQueuedTurnDeliveryMode, PromoteWorkspaceQueuedTurnRequest,
+    PromoteWorkspaceQueuedTurnResponse, PushDataRepoRequest, PushDataRepoResponse,
+    PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
@@ -89,7 +92,7 @@ use taskflow_proto::{
     SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem, TaskItemAction,
     TaskItemActionRequest, TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest,
     TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
-    UpdateGovernanceProfileRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    UpdateGovernanceProfileRequest, UpdateJob, UpdateRole, UpdateRollout, UpdateStatusResponse,
     UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
     Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
     WorkspaceDetailResponse, WorkspaceFileConflictResponse, WorkspaceFileContentQuery,
@@ -114,7 +117,10 @@ use taskflow_proto::{
 };
 use taskflow_storage::{EnqueueWorkspaceQueuedTurnInput, TaskFlowRepo};
 use taskflow_updater::RestartTrigger;
-use tokio::net::TcpSocket;
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    net::TcpSocket,
+};
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -262,6 +268,7 @@ impl ModuleFactory for ControlHttpFactory {
             tunnel_handle: None,
             server_task: None,
             update_timer: None,
+            update_sweeper_timer: None,
             draft_cleanup_timer: None,
         }))
     }
@@ -278,6 +285,7 @@ pub struct ControlHttpModule {
     tunnel_handle: Option<ServiceHandle<AgentTunnelHub>>,
     server_task: Option<TaskHandle>,
     update_timer: Option<TimerHandle>,
+    update_sweeper_timer: Option<TimerHandle>,
     draft_cleanup_timer: Option<TimerHandle>,
 }
 
@@ -338,6 +346,10 @@ impl Lifecycle for ControlHttpModule {
             timer.cancel();
             timer.wait().await;
         }
+        if let Some(timer) = self.update_sweeper_timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
         if let Some(timer) = self.draft_cleanup_timer.take() {
             timer.cancel();
             timer.wait().await;
@@ -352,6 +364,7 @@ impl Lifecycle for ControlHttpModule {
         self.socket.take();
         self.server_task.take();
         self.update_timer.take();
+        self.update_sweeper_timer.take();
         self.draft_cleanup_timer.take();
         self.repo_handle.take();
         self.git_handle.take();
@@ -492,6 +505,24 @@ impl Module for ControlHttpModule {
                 .map_err(|e| FrameworkError::InvalidConfig(format!("axum serve error: {e}")))
         })?);
 
+        let repo_sweep = repo_handle.clone();
+        self.update_sweeper_timer = Some(ctx.tasks.interval(
+            IntervalSpec {
+                period: Duration::from_secs(30),
+                policy: TickPolicy::SkipIfRunning,
+            },
+            Arc::new(move |_| {
+                let repo_sweep = repo_sweep.clone();
+                Box::pin(async move {
+                    if let Ok(lease) = repo_sweep.acquire()
+                        && let Err(err) = lease.sweep_stale_update_jobs(300, 600).await
+                    {
+                        tracing::debug!(error = %err, "background stale update job sweep failed");
+                    }
+                    Ok(())
+                })
+            }),
+        )?);
         if self.config.update.enabled && self.config.update.check_interval_secs > 0 {
             let coord = update_coord;
             let repo_bg = repo_handle;
@@ -865,6 +896,23 @@ fn build_router(state: HttpState) -> Router {
             post(post_batch_apply_nodes),
         )
         .route("/api/v1/updates/jobs", get(get_update_jobs))
+        .route(
+            "/api/v1/updates/jobs/{job_id}/cancel",
+            post(post_cancel_update_job),
+        )
+        .route("/api/v1/updates/rollouts", get(get_update_rollouts))
+        .route(
+            "/api/v1/updates/rollouts/{rollout_id}",
+            get(get_update_rollout_detail),
+        )
+        .route(
+            "/api/v1/updates/rollouts/{rollout_id}/cancel",
+            post(post_cancel_update_rollout),
+        )
+        .route(
+            "/api/v1/updates/rollouts/{rollout_id}/retry-failed",
+            post(post_retry_failed_rollout),
+        )
         // Install / Uninstall Scripts
         .route("/install/agent.sh", get(serve_install_agent_sh))
         .route("/install/agent.ps1", get(serve_install_agent_ps1))
@@ -874,7 +922,7 @@ fn build_router(state: HttpState) -> Router {
         .route("/uninstall/control.ps1", get(serve_uninstall_control_ps1))
         .route(
             "/internal/v1/updates/packages/{version}/{platform}/{role}",
-            get(internal_download_package),
+            get(internal_download_package).head(internal_download_package),
         )
         // Internal Agent -> Control routes
         .route("/internal/v1/nodes", post(create_node_internal))
@@ -1192,15 +1240,11 @@ async fn post_batch_apply_nodes(
     req_opt: Option<Json<BatchNodeUpdateRequest>>,
 ) -> Result<Json<BatchNodeUpdateResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let base_url = resolve_control_base_url(&headers, &s.local_health_url);
     let req = req_opt.map(|j| j.0).unwrap_or_default();
     Ok(Json(
         s.update_coord
-            .batch_apply_node_updates(&lease, req, &base_url)
+            .batch_apply_node_updates(&s.repo_handle, req, &base_url)
             .await?,
     ))
 }
@@ -1222,6 +1266,92 @@ async fn get_update_jobs(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     Ok(Json(lease.list_update_jobs(limit).await?))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CancelUpdateJobBody {
+    reason: Option<String>,
+}
+
+async fn post_cancel_update_job(
+    State(s): State<HttpState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    body_opt: Option<Json<CancelUpdateJobBody>>,
+) -> Result<Json<CancelUpdateJobResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let reason = body_opt
+        .and_then(|b| b.0.reason)
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "cancelled by operator".to_string());
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        s.update_coord.cancel_job(&lease, &job_id, &reason).await?,
+    ))
+}
+
+async fn get_update_rollouts(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<UpdateJobsQuery>,
+) -> Result<Json<Vec<UpdateRollout>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    Ok(Json(lease.list_update_rollouts(limit).await?))
+}
+
+async fn get_update_rollout_detail(
+    State(s): State<HttpState>,
+    Path(rollout_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let rollout = lease.get_update_rollout(&rollout_id).await?;
+    let jobs = lease.list_jobs_by_rollout(&rollout_id).await?;
+    Ok(Json(json!({
+        "rollout": rollout,
+        "jobs": jobs,
+    })))
+}
+
+async fn post_cancel_update_rollout(
+    State(s): State<HttpState>,
+    Path(rollout_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<UpdateRollout>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        s.update_coord.cancel_rollout(&lease, &rollout_id).await?,
+    ))
+}
+
+async fn post_retry_failed_rollout(
+    State(s): State<HttpState>,
+    Path(rollout_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<BatchNodeUpdateResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let base_url = resolve_control_base_url(&headers, &s.local_health_url);
+    Ok(Json(
+        s.update_coord
+            .retry_failed_rollout(&s.repo_handle, &rollout_id, &base_url)
+            .await?,
+    ))
 }
 
 async fn serve_install_agent_sh() -> Response {
@@ -1296,40 +1426,179 @@ async fn serve_uninstall_control_ps1() -> Response {
         .into_response()
 }
 
+fn parse_http_byte_range(raw: &str, total_size: u64) -> Option<Result<(u64, u64), ()>> {
+    let trimmed = raw.trim();
+    let spec = trimmed.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.trim().split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if total_size == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        let suffix_len = match end_s.parse::<u64>() {
+            Ok(v) if v > 0 => v,
+            _ => return Some(Err(())),
+        };
+        let start = total_size.saturating_sub(suffix_len);
+        return Some(Ok((start, total_size - 1)));
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return Some(Err(()));
+    };
+    if start >= total_size {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        total_size - 1
+    } else {
+        let Ok(e) = end_s.parse::<u64>() else {
+            return Some(Err(()));
+        };
+        if e < start {
+            return Some(Err(()));
+        }
+        e.min(total_size - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+fn stream_bounded_file(file: tokio::fs::File, remaining: u64) -> Body {
+    let stream = try_unfold((file, remaining), |(mut f, rem)| async move {
+        if rem == 0 {
+            return Ok::<Option<(Bytes, (tokio::fs::File, u64))>, std::io::Error>(None);
+        }
+        let to_read = usize::try_from(rem.min(64 * 1024)).unwrap_or(64 * 1024);
+        let mut buf = vec![0u8; to_read];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+        Ok(Some((Bytes::from(buf), (f, rem.saturating_sub(n as u64)))))
+    });
+    Body::from_stream(stream)
+}
+
 async fn internal_download_package(
     State(s): State<HttpState>,
+    method: Method,
+    headers: HeaderMap,
     Path((version, platform, role_raw)): Path<(String, String, String)>,
 ) -> Result<Response, AppHttpError> {
     let role = UpdateRole::parse(&role_raw)
         .ok_or_else(|| TaskFlowError::InvalidRequest(format!("invalid role {role_raw}")))?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let pkg = s
-        .update_coord
-        .read_cached_package(&lease, &version, &platform, role)
-        .await?;
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", pkg.filename),
-            ),
-            (
-                header::HeaderName::from_static("x-taskflow-sha256"),
-                pkg.sha256,
-            ),
-            (
-                header::HeaderName::from_static("x-taskflow-version"),
-                pkg.version,
-            ),
-        ],
-        pkg.bytes,
-    )
-        .into_response())
+    let pkg = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        s.update_coord
+            .open_cached_package_file(&lease, &version, &platform, role)
+            .await?
+    };
+
+    let mut file = tokio::fs::File::open(&pkg.path)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("open cached package failed: {e}")))?;
+    let total_size = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or(pkg.size_bytes);
+    let etag = format!("\"{}\"", pkg.sha256);
+
+    let if_range_matches = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_none_or(|raw_ir| {
+            let norm_ir = raw_ir.strip_prefix("W/").unwrap_or(raw_ir).trim();
+            norm_ir == etag || norm_ir.trim_matches('"') == pkg.sha256
+        });
+
+    let requested_range = if if_range_matches {
+        headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| parse_http_byte_range(raw, total_size))
+    } else {
+        None
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", pkg.filename)) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        resp_headers.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&pkg.sha256) {
+        resp_headers.insert(header::HeaderName::from_static("x-taskflow-sha256"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&pkg.version) {
+        resp_headers.insert(header::HeaderName::from_static("x-taskflow-version"), v);
+    }
+
+    match requested_range {
+        Some(Err(())) => {
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                resp_headers.insert(header::CONTENT_RANGE, v);
+            }
+            resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+            Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                resp_headers,
+                Body::empty(),
+            )
+                .into_response())
+        }
+        Some(Ok((start, end))) => {
+            let len = end - start + 1;
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}")) {
+                resp_headers.insert(header::CONTENT_RANGE, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+                resp_headers.insert(header::CONTENT_LENGTH, v);
+            }
+            if method == Method::HEAD {
+                return Ok(
+                    (StatusCode::PARTIAL_CONTENT, resp_headers, Body::empty()).into_response()
+                );
+            }
+            file.seek(SeekFrom::Start(start))
+                .await
+                .map_err(|e| TaskFlowError::Internal(format!("seek cached package failed: {e}")))?;
+            Ok((
+                StatusCode::PARTIAL_CONTENT,
+                resp_headers,
+                stream_bounded_file(file, len),
+            )
+                .into_response())
+        }
+        None => {
+            if let Ok(v) = HeaderValue::from_str(&total_size.to_string()) {
+                resp_headers.insert(header::CONTENT_LENGTH, v);
+            }
+            if method == Method::HEAD {
+                return Ok((StatusCode::OK, resp_headers, Body::empty()).into_response());
+            }
+            Ok((
+                StatusCode::OK,
+                resp_headers,
+                stream_bounded_file(file, total_size),
+            )
+                .into_response())
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
