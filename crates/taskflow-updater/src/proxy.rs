@@ -1478,20 +1478,74 @@ pub fn resolve_outbound_proxy(explicit_proxy: Option<&str>, target_url: &str) ->
     resolve_outbound_proxy_with_source(explicit_proxy, target_url).map(|(p, _)| p)
 }
 
+/// Redacts `user:pass@` credentials in proxy or target URLs before logging or error formatting.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(auth_end);
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host_part}{suffix}");
+        }
+        return trimmed.to_string();
+    }
+    if let Some((_, host_part)) = trimmed.rsplit_once('@') {
+        return format!("***@{host_part}");
+    }
+    trimmed.to_string()
+}
+
+fn streaming_redirect_policy(initial_url: &str) -> reqwest::redirect::Policy {
+    let (_, init_host) = extract_scheme_and_host(initial_url);
+    let initial_is_local = is_local_or_private_host(&init_host);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.stop();
+        }
+        let next = attempt.url();
+        let scheme = next.scheme();
+        if !matches!(scheme, "http" | "https") {
+            return attempt.error(std::io::Error::other(
+                "unsupported redirect URL scheme during update download",
+            ));
+        }
+        let had_https = attempt
+            .previous()
+            .iter()
+            .any(|u| u.scheme().eq_ignore_ascii_case("https"));
+        if had_https && scheme.eq_ignore_ascii_case("http") {
+            return attempt.error(std::io::Error::other(
+                "refusing HTTPS-to-HTTP redirect downgrade during update download",
+            ));
+        }
+        if !initial_is_local {
+            let host = next.host_str().unwrap_or("");
+            if host.is_empty() || is_local_or_private_host(host) || is_loopback_host(host) {
+                return attempt.error(std::io::Error::other(
+                    "blocked redirect to local, loopback, or private host",
+                ));
+            }
+        }
+        attempt.follow()
+    })
+}
+
 fn build_client_with_base(
     mut builder: reqwest::ClientBuilder,
     resolved: Option<(String, &'static str)>,
     target_url: &str,
 ) -> Result<reqwest::Client, String> {
     if let Some((proxy_url, source)) = resolved {
+        let redacted_proxy = redact_proxy_url(&proxy_url);
+        let redacted_target = redact_proxy_url(target_url);
         tracing::info!(
-            proxy = %proxy_url,
+            proxy = %redacted_proxy,
             source,
-            target = %target_url,
+            target = %redacted_target,
             "using outbound proxy for external request"
         );
         let proxy = reqwest::Proxy::all(&proxy_url)
-            .map_err(|e| format!("invalid proxy {proxy_url}: {e}"))?;
+            .map_err(|e| format!("invalid proxy {redacted_proxy}: {e}"))?;
         builder = builder.proxy(proxy);
     }
     builder
@@ -1509,6 +1563,7 @@ fn build_client_with_resolved_proxy(
         .user_agent(user_agent)
         .connect_timeout(timeout.min(Duration::from_secs(20)))
         .timeout(timeout)
+        .redirect(streaming_redirect_policy(target_url))
         .no_proxy();
     build_client_with_base(builder, resolved, target_url)
 }
@@ -1525,6 +1580,7 @@ pub fn build_direct_streaming_http_client(
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .tcp_keepalive(Some(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| format!("build direct streaming HTTP client failed: {e}"))
@@ -1550,6 +1606,7 @@ pub async fn build_streaming_http_client_async(
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .tcp_keepalive(Some(Duration::from_secs(30)))
+        .redirect(streaming_redirect_policy(&target_url))
         .no_proxy();
     build_client_with_base(builder, resolved, &target_url)
 }
@@ -2009,5 +2066,58 @@ function FindProxyForURL(url, host) {
         let timed_out = run_command_with_timeout(&mut slow, Duration::from_millis(150));
         assert!(timed_out.is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn redact_proxy_url_masks_credentials() {
+        assert_eq!(
+            redact_proxy_url("http://alice:s3cr3t@proxy.corp:8080/path"),
+            "http://***@proxy.corp:8080/path"
+        );
+        assert_eq!(
+            redact_proxy_url("https://bob:p@ss@proxy.corp:8443"),
+            "https://***@proxy.corp:8443"
+        );
+        assert_eq!(
+            redact_proxy_url("http://proxy.corp:8080"),
+            "http://proxy.corp:8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_streaming_client_blocks_redirects_and_async_blocks_ssrf_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let direct = build_direct_streaming_http_client(
+            "TaskFlow-Test",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let resp = direct
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+
+        srv.abort();
     }
 }

@@ -151,6 +151,7 @@ function createOnlineUpdateHarness({ apiOverrides = {}, mockTimers = false } = {
     if (/\bdisabled\b/.test(attrs)) el.disabled = true;
     domById.set(idVal, el);
   }
+  const confirmCloseBtns = [createEl('button', ''), createEl('button', '')];
 
   const selectBlockRe = /<select[^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*>([\s\S]*?)<\/select>/g;
   let sm;
@@ -303,7 +304,7 @@ function createOnlineUpdateHarness({ apiOverrides = {}, mockTimers = false } = {
       createElement: t => createEl(t, ''),
       getElementById: id => domById.get(id) || null,
       querySelector: sel => (sel.startsWith('#') ? domById.get(sel.slice(1)) || null : null),
-      querySelectorAll: () => [],
+      querySelectorAll: sel => (sel === '#confirm-modal [data-close-modal="confirm-modal"]' ? confirmCloseBtns : []),
       addEventListener(type, fn) {
         if (!docListeners.has(type)) docListeners.set(type, []);
         docListeners.get(type).push(fn);
@@ -364,22 +365,33 @@ function createOnlineUpdateHarness({ apiOverrides = {}, mockTimers = false } = {
   return {
     hooks: sandbox.__v211Hooks,
     domById,
+    confirmCloseBtns,
     toasts,
     intervalCalls,
     clearedIntervals,
     dispatchAction,
+    docListeners,
     getReloadCount: () => reloadCount,
   };
 }
 
 test('TaskFlowApiClient serializes v2.11 healthz, cancel job, and rollout endpoints & HTML stays CSP-safe', async () => {
   const fetchCalls = [];
+  let hangNext = false;
   const sandbox = {
     URLSearchParams,
     JSON,
     encodeURIComponent,
+    AbortController,
+    setTimeout,
+    clearTimeout,
     fetch: async (url, init) => {
       fetchCalls.push({ url, init });
+      if (hangNext) {
+        return new Promise((_res, rej) => {
+          init?.signal?.addEventListener('abort', () => rej(new Error('Request aborted')));
+        });
+      }
       return {
         ok: true,
         status: 200,
@@ -404,6 +416,10 @@ test('TaskFlowApiClient serializes v2.11 healthz, cancel job, and rollout endpoi
   assert.equal(fetchCalls[0].url, 'http://127.0.0.1:19080/healthz');
   assert.equal(fetchCalls[0].init.method, 'GET');
   assert.equal(fetchCalls[0].init.cache, 'no-store');
+  assert.ok(fetchCalls[0].init.signal, 'getHealthz must attach AbortController signal');
+
+  hangNext = true;
+  await assert.rejects(() => client.getHealthz(10), /aborted/i);
   assert.equal(fetchCalls[1].url, 'http://127.0.0.1:19080/api/v1/updates/jobs/UPD-123/cancel');
   assert.equal(fetchCalls[1].init.method, 'POST');
   assert.equal(fetchCalls[1].init.body, JSON.stringify({ reason: 'manual' }));
@@ -835,7 +851,10 @@ test('renderUpdateDrawer rollout center actions, cancel job, retry-failed, recon
   await dispatchAction('retry-rollout', 'RLT-FAIL-9');
   assert.equal(calls.retriedRollout, 'RLT-FAIL-9');
   await dispatchAction('upgrade-idle-nodes');
-  assert.deepEqual({ ...calls.batchPayload }, { strategy: 'PARALLEL', max_concurrency: 5 });
+  assert.deepEqual(
+    { ...calls.batchPayload },
+    { target_version: '0.2.0-rc.72', allow_prerelease: true, strategy: 'PARALLEL', max_concurrency: 5 }
+  );
 
   // 3. Control reconnect watcher lifecycle: waiting_restart -> reconnecting -> upgraded_ready -> reload -> dismiss
   hooks.closeUpdateDrawer();
@@ -894,4 +913,154 @@ test('renderUpdateDrawer rollout center actions, cancel job, retry-failed, recon
   await dispatchAction('dismiss-reconnect-banner');
   assert.equal(hooks.state.controlUpgradeWatcher, null);
   assert.ok(bannerEl.classList.contains('hidden'));
+});
+
+test('v2.11 UI hardening: TUNNEL_OFFLINE drawer parity, shared batch lock, check recovery, prerelease sync, seq guard & confirm busy UI', async () => {
+  const retryDef = createDeferred();
+  const slowStatus = createDeferred();
+  const fastStatus = createDeferred();
+  let useDeferredStatus = false;
+  let statusCallIdx = 0;
+  let batchAttemptedWhileRetrying = 0;
+
+  const { hooks, domById, confirmCloseBtns, toasts, clearedIntervals, dispatchAction, docListeners } = createOnlineUpdateHarness({
+    mockTimers: true,
+    apiOverrides: {
+      checkUpdates: async () => {
+        throw new Error('github 403 rate limit');
+      },
+      retryFailedRollout: async () => retryDef.promise,
+      triggerBatchNodeUpdate: async () => {
+        batchAttemptedWhileRetrying += 1;
+        return { triggered: [], skipped: [], rollout: null };
+      },
+      getUpdateStatus: async () => {
+        if (!useDeferredStatus) return null;
+        statusCallIdx += 1;
+        if (statusCallIdx === 1) return slowStatus.promise;
+        if (statusCallIdx === 2) return fastStatus.promise;
+        return null;
+      },
+    },
+  });
+
+  // 1. #confirm-modal disables checkbox and close buttons while _confirmBusy is true
+  const chk = domById.get('confirm-modal-check');
+  const okBtn = domById.get('confirm-modal-ok');
+  const busyDef = createDeferred();
+  hooks.openConfirm({
+    title: '锁定测试',
+    requireCheckboxLabel: '确认风险',
+    onConfirm: () => busyDef.promise,
+  });
+  chk.checked = true;
+  await chk.onchange();
+  assert.equal(okBtn.disabled, false);
+  const busyClick = okBtn.trigger('click');
+  assert.equal(chk.disabled, true);
+  assert.ok(confirmCloseBtns.every(b => b.disabled === true));
+  busyDef.resolve();
+  await busyClick;
+  assert.equal(chk.disabled, false);
+  assert.ok(confirmCloseBtns.every(b => b.disabled === false));
+
+  // 2. TUNNEL_OFFLINE drawer parity + retry-rollout visible on skipped_nodes>0 + shared batch lock + scrollTop preservation
+  hooks.state.nodes = [
+    { node_id: 'n-off', name: 'Offline Node', endpoint: 'tunnel://n-off', tunnel_connected: false, admin_status: 'ONLINE', health_status: 'HEALTHY', host_info: {} },
+    { node_id: 'n-on', name: 'Online Node', endpoint: 'tunnel://n-on', tunnel_connected: true, admin_status: 'ONLINE', health_status: 'HEALTHY', host_info: {} },
+  ];
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.71',
+    control_platform: 'linux-x86_64',
+    control_hosting_mode: 'SYSTEMD',
+    latest_release: null,
+    last_checked_at: null,
+    active_rollout: null,
+    recent_rollouts: [
+      {
+        rollout_id: 'RLT-SKIP-1',
+        status: 'SUCCEEDED',
+        target_version: '0.2.0-rc.72',
+        strategy: 'PARALLEL',
+        max_concurrency: 2,
+        total_nodes: 2,
+        succeeded_nodes: 1,
+        in_progress_nodes: 0,
+        failed_nodes: 0,
+        skipped_nodes: 1,
+      },
+    ],
+    nodes: [
+      { node_id: 'n-off', name: 'Offline Node', platform: 'linux-x86_64', current_version: '', update_available: true, can_upgrade: true, supports_upgrade_prestage: true },
+      { node_id: 'n-on', name: 'Online Node', platform: 'linux-x86_64', current_version: '0.2.0-rc.70', update_available: true, can_upgrade: true, supports_upgrade_prestage: true },
+    ],
+    recent_jobs: [],
+  };
+
+  const drawerBody = domById.get('update-drawer-body');
+  drawerBody.scrollTop = 142;
+  hooks.state.updateDrawerOpen = true;
+  hooks.renderUpdateDrawer();
+  assert.equal(drawerBody.scrollTop, 142);
+  let html = drawerBody.innerHTML;
+  assert.match(html, /linux-x86_64: 可升 1\/2/);
+  assert.match(html, /待检查更新/);
+  assert.match(html, /待同步版本/);
+  assert.match(html, /反向隧道未连接，暂无法下发升级指令/);
+  assert.match(html, /data-action="retry-rollout" data-id="RLT-SKIP-1"/);
+
+  // retry-rollout holds shared 'batch' lock and blocks upgrade-idle-nodes until resolved
+  const retryP = dispatchAction('retry-rollout', 'RLT-SKIP-1');
+  assert.equal(hooks.state._updateActionInFlight.batch, true);
+  assert.equal(hooks.state._updateActionInFlight['rollout:RLT-SKIP-1'], true);
+  await dispatchAction('upgrade-idle-nodes');
+  assert.equal(batchAttemptedWhileRetrying, 0, 'upgrade-idle-nodes must be blocked while retry-rollout holds batch lock');
+  retryDef.resolve({ triggered: ['UPD-1'], skipped: [{ node_id: 'n-off', reason: 'offline' }] });
+  await retryP;
+  assert.ok(toasts.some(t => t.includes('跳过 1 台')));
+
+  // 3. check-updates failure resets checkingUpdates cleanly in finally and shows error toast
+  await dispatchAction('check-updates');
+  assert.equal(hooks.state.checkingUpdates, false);
+  assert.match(drawerBody.innerHTML, /检查更新/);
+  assert.ok(toasts.some(t => t.includes('github 403 rate limit')));
+
+  // 4. toggle-prerelease synchronizes checkbox siblings
+  const stripToggle = { id: 'update-prerelease-toggle', checked: true };
+  const drawerToggle = { id: 'upd-drawer-prerelease', checked: true };
+  domById.set('update-prerelease-toggle', stripToggle);
+  domById.set('upd-drawer-prerelease', drawerToggle);
+  for (const h of docListeners.get('change') || []) {
+    await h({ target: { checked: false, closest: sel => (sel === '[data-action="toggle-prerelease"]' ? { checked: false } : null) } });
+  }
+  assert.equal(hooks.state.includePrereleases, false);
+  assert.equal(stripToggle.checked, false);
+  assert.equal(drawerToggle.checked, false);
+
+  // 5. controlUpgradeWatcher reconciles recent_jobs failure and stops polling
+  hooks.closeUpdateDrawer();
+  hooks.startControlReconnectWatcher('0.2.0-rc.72', 'UPD-CTRL-FAIL');
+  assert.match(domById.get('control-reconnect-banner').innerHTML, /data-action="dismiss-reconnect-banner"/);
+  const clearedBefore = clearedIntervals.length;
+  hooks.reconcileControlUpgradeWatcher({
+    control_version: '0.2.0-rc.71',
+    control_active_job: null,
+    recent_jobs: [{ job_id: 'UPD-CTRL-FAIL', status: 'FAILED', error_detail: 'checksum error' }],
+    nodes: [],
+  });
+  assert.equal(hooks.state.controlUpgradeWatcher.phase, 'rollback_or_failed');
+  assert.ok(clearedIntervals.length > clearedBefore, 'polling must stop when watcher enters rollback_or_failed');
+
+  // 6. _updateStatusSeq drops stale update responses when a newer request resolved earlier
+  hooks.state.controlUpgradeWatcher = null;
+  useDeferredStatus = true;
+  hooks.state.updateStatus = { control_version: '0.2.0-rc.70', nodes: [], recent_jobs: [] };
+  const pSlow = hooks.refreshUpdateStatusFast();
+  hooks.state._updateFastPollInFlight = false;
+  const pFast = hooks.refreshUpdateStatusFast();
+  fastStatus.resolve({ control_version: '0.2.0-rc.72', control_platform: 'linux-x86_64', control_hosting_mode: 'SYSTEMD', nodes: [], recent_jobs: [] });
+  await pFast;
+  slowStatus.resolve({ control_version: '0.2.0-rc.69', control_platform: 'linux-x86_64', control_hosting_mode: 'SYSTEMD', nodes: [], recent_jobs: [] });
+  await pSlow;
+  assert.equal(hooks.state.updateStatus.control_version, '0.2.0-rc.72');
 });

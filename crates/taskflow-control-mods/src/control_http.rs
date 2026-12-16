@@ -23,7 +23,9 @@ use crate::{
         apply_acp_driver_config_patch, dispatch_next_runnable_item_unlocked,
         is_recoverable_send_turn_conflict,
     },
-    update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
+    update_coordinator::{
+        UpdateCoordinator, UpdateCoordinatorConfig, validate_path_segment, validate_version_segment,
+    },
 };
 use axum::{
     Json, Router,
@@ -335,6 +337,7 @@ impl Lifecycle for ControlHttpModule {
     }
 
     async fn begin_shutdown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.update_coord.begin_shutdown().await;
         if let Some(task) = &self.server_task {
             task.cancel();
         }
@@ -357,6 +360,7 @@ impl Lifecycle for ControlHttpModule {
         if let Some(task) = &self.server_task {
             let _ = task.wait_finished().await;
         }
+        self.update_coord.quiesce().await;
         Ok(())
     }
 
@@ -506,6 +510,7 @@ impl Module for ControlHttpModule {
         })?);
 
         let repo_sweep = repo_handle.clone();
+        let coord_sweep = update_coord.clone();
         self.update_sweeper_timer = Some(ctx.tasks.interval(
             IntervalSpec {
                 period: Duration::from_secs(30),
@@ -513,9 +518,13 @@ impl Module for ControlHttpModule {
             },
             Arc::new(move |_| {
                 let repo_sweep = repo_sweep.clone();
+                let coord_sweep = coord_sweep.clone();
                 Box::pin(async move {
+                    let active_rollouts = coord_sweep.active_rollout_ids();
                     if let Ok(lease) = repo_sweep.acquire()
-                        && let Err(err) = lease.sweep_stale_update_jobs(300, 600).await
+                        && let Err(err) = lease
+                            .sweep_stale_update_jobs(360, 600, &active_rollouts)
+                            .await
                     {
                         tracing::debug!(error = %err, "background stale update job sweep failed");
                     }
@@ -536,9 +545,12 @@ impl Module for ControlHttpModule {
                     let coord = coord.clone();
                     let repo_bg = repo_bg.clone();
                     Box::pin(async move {
-                        if let Ok(lease) = repo_bg.acquire() {
-                            if let Err(err) = coord.check_latest_release(&lease, None).await {
-                                tracing::debug!(error = %err, "background GitHub release check failed");
+                        tokio::select! {
+                            _ = coord.shutdown_cancelled() => {}
+                            res = coord.check_latest_release_with_handle(&repo_bg, None) => {
+                                if let Err(err) = res {
+                                    tracing::debug!(error = %err, "background GitHub release check failed");
+                                }
                             }
                         }
                         Ok(())
@@ -1171,11 +1183,11 @@ async fn get_update_status(
     headers: HeaderMap,
 ) -> Result<Json<UpdateStatusResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(s.update_coord.get_status(&lease).await?))
+    Ok(Json(
+        s.update_coord
+            .get_status_with_handle(&s.repo_handle)
+            .await?,
+    ))
 }
 
 async fn post_check_updates(
@@ -1184,14 +1196,10 @@ async fn post_check_updates(
     req_opt: Option<Json<UpdateCheckRequest>>,
 ) -> Result<Json<ReleaseManifest>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let prerelease = req_opt.and_then(|j| j.0.prerelease);
     Ok(Json(
         s.update_coord
-            .check_latest_release(&lease, prerelease)
+            .check_latest_release_with_handle(&s.repo_handle, prerelease)
             .await?,
     ))
 }
@@ -1202,14 +1210,10 @@ async fn post_apply_control_update(
     req_opt: Option<Json<TriggerControlUpdateRequest>>,
 ) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let req = req_opt.map(|j| j.0).unwrap_or_default();
     let job = s
         .update_coord
-        .apply_control_update(&lease, req, &s.local_health_url)
+        .apply_control_update_with_handle(&s.repo_handle, req, &s.local_health_url)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -1221,15 +1225,11 @@ async fn post_apply_node_update(
     req_opt: Option<Json<TriggerNodeUpdateRequest>>,
 ) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let base_url = resolve_control_base_url(&headers, &s.local_health_url);
     let req = req_opt.map(|j| j.0).unwrap_or_default();
     let job = s
         .update_coord
-        .apply_node_update(&lease, &node_id, req, &base_url)
+        .apply_node_update_with_handle(&s.repo_handle, &node_id, req, &base_url)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -1284,12 +1284,10 @@ async fn post_cancel_update_job(
         .and_then(|b| b.0.reason)
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "cancelled by operator".to_string());
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     Ok(Json(
-        s.update_coord.cancel_job(&lease, &job_id, &reason).await?,
+        s.update_coord
+            .cancel_job_with_handle(&s.repo_handle, &job_id, &reason)
+            .await?,
     ))
 }
 
@@ -1331,12 +1329,10 @@ async fn post_cancel_update_rollout(
     headers: HeaderMap,
 ) -> Result<Json<UpdateRollout>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     Ok(Json(
-        s.update_coord.cancel_rollout(&lease, &rollout_id).await?,
+        s.update_coord
+            .cancel_rollout_with_handle(&s.repo_handle, &rollout_id)
+            .await?,
     ))
 }
 
@@ -1428,25 +1424,34 @@ async fn serve_uninstall_control_ps1() -> Response {
 
 fn parse_http_byte_range(raw: &str, total_size: u64) -> Option<Result<(u64, u64), ()>> {
     let trimmed = raw.trim();
-    let spec = trimmed.strip_prefix("bytes=")?;
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = &trimmed[6..];
     if spec.contains(',') {
         return None;
     }
     let (start_s, end_s) = spec.trim().split_once('-')?;
     let start_s = start_s.trim();
     let end_s = end_s.trim();
+    let parse_u64_digits = |s: &str| -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
     if total_size == 0 {
         return Some(Err(()));
     }
     if start_s.is_empty() {
-        let suffix_len = match end_s.parse::<u64>() {
-            Ok(v) if v > 0 => v,
-            _ => return Some(Err(())),
+        let Some(suffix_len) = parse_u64_digits(end_s).filter(|&v| v > 0) else {
+            return Some(Err(()));
         };
         let start = total_size.saturating_sub(suffix_len);
         return Some(Ok((start, total_size - 1)));
     }
-    let Ok(start) = start_s.parse::<u64>() else {
+    let Some(start) = parse_u64_digits(start_s) else {
         return Some(Err(()));
     };
     if start >= total_size {
@@ -1455,7 +1460,7 @@ fn parse_http_byte_range(raw: &str, total_size: u64) -> Option<Result<(u64, u64)
     let end = if end_s.is_empty() {
         total_size - 1
     } else {
-        let Ok(e) = end_s.parse::<u64>() else {
+        let Some(e) = parse_u64_digits(end_s) else {
             return Some(Err(()));
         };
         if e < start {
@@ -1475,7 +1480,10 @@ fn stream_bounded_file(file: tokio::fs::File, remaining: u64) -> Body {
         let mut buf = vec![0u8; to_read];
         let n = f.read(&mut buf).await?;
         if n == 0 {
-            return Ok(None);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "cached package truncated while streaming",
+            ));
         }
         buf.truncate(n);
         Ok(Some((Bytes::from(buf), (f, rem.saturating_sub(n as u64)))))
@@ -1489,36 +1497,62 @@ async fn internal_download_package(
     headers: HeaderMap,
     Path((version, platform, role_raw)): Path<(String, String, String)>,
 ) -> Result<Response, AppHttpError> {
+    validate_version_segment(&version)?;
+    validate_path_segment("platform", &platform)?;
     let role = UpdateRole::parse(&role_raw)
         .ok_or_else(|| TaskFlowError::InvalidRequest(format!("invalid role {role_raw}")))?;
-    let pkg = {
-        let lease = s
-            .repo_handle
-            .acquire()
-            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    if headers.contains_key("X-TaskFlow-Cluster-Token") {
+        check_cluster_auth(&s, &headers)?;
+    }
+    let has_valid_cluster = !s.cluster_token.is_empty() && check_cluster_auth(&s, &headers).is_ok();
+    let has_valid_admin = !s.admin_api_token.is_empty() && check_admin_auth(&s, &headers).is_ok();
+    let has_explicit_auth = has_valid_cluster || has_valid_admin;
+    let is_open_dev = s.cluster_token.is_empty() && s.admin_api_token.is_empty();
+
+    let pkg = if method == Method::HEAD {
         s.update_coord
-            .open_cached_package_file(&lease, &version, &platform, role)
+            .open_cached_package_metadata_with_handle(&s.repo_handle, &version, &platform, role)
+            .await?
+    } else {
+        s.update_coord
+            .open_cached_package_file_with_handle_opts(
+                &s.repo_handle,
+                &version,
+                &platform,
+                role,
+                has_explicit_auth || is_open_dev,
+                has_explicit_auth,
+            )
             .await?
     };
 
-    let mut file = tokio::fs::File::open(&pkg.path)
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("open cached package failed: {e}")))?;
-    let total_size = file
-        .metadata()
-        .await
-        .map(|m| m.len())
-        .unwrap_or(pkg.size_bytes);
+    let (file_opt, total_size) = if method == Method::HEAD {
+        let sz = tokio::fs::metadata(&pkg.path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(pkg.size_bytes);
+        (None, sz)
+    } else {
+        let f = tokio::fs::File::open(&pkg.path)
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("open cached package failed: {e}")))?;
+        let sz = f
+            .metadata()
+            .await
+            .map(|m| m.len())
+            .unwrap_or(pkg.size_bytes);
+        (Some(f), sz)
+    };
+
     let etag = format!("\"{}\"", pkg.sha256);
 
+    // RFC 9110 §13.1.5 requires strong ETag comparison (reject weak W/ ETags and unquoted values).
     let if_range_matches = headers
         .get(header::IF_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .is_none_or(|raw_ir| {
-            let norm_ir = raw_ir.strip_prefix("W/").unwrap_or(raw_ir).trim();
-            norm_ir == etag || norm_ir.trim_matches('"') == pkg.sha256
-        });
+        .is_none_or(|raw_ir| raw_ir == etag);
 
     let requested_range = if if_range_matches {
         headers
@@ -1569,34 +1603,34 @@ async fn internal_download_package(
             if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
                 resp_headers.insert(header::CONTENT_LENGTH, v);
             }
-            if method == Method::HEAD {
-                return Ok(
-                    (StatusCode::PARTIAL_CONTENT, resp_headers, Body::empty()).into_response()
-                );
+            if let Some(mut file) = file_opt {
+                file.seek(SeekFrom::Start(start)).await.map_err(|e| {
+                    TaskFlowError::Internal(format!("seek cached package failed: {e}"))
+                })?;
+                Ok((
+                    StatusCode::PARTIAL_CONTENT,
+                    resp_headers,
+                    stream_bounded_file(file, len),
+                )
+                    .into_response())
+            } else {
+                Ok((StatusCode::PARTIAL_CONTENT, resp_headers, Body::empty()).into_response())
             }
-            file.seek(SeekFrom::Start(start))
-                .await
-                .map_err(|e| TaskFlowError::Internal(format!("seek cached package failed: {e}")))?;
-            Ok((
-                StatusCode::PARTIAL_CONTENT,
-                resp_headers,
-                stream_bounded_file(file, len),
-            )
-                .into_response())
         }
         None => {
             if let Ok(v) = HeaderValue::from_str(&total_size.to_string()) {
                 resp_headers.insert(header::CONTENT_LENGTH, v);
             }
-            if method == Method::HEAD {
-                return Ok((StatusCode::OK, resp_headers, Body::empty()).into_response());
+            if let Some(file) = file_opt {
+                Ok((
+                    StatusCode::OK,
+                    resp_headers,
+                    stream_bounded_file(file, total_size),
+                )
+                    .into_response())
+            } else {
+                Ok((StatusCode::OK, resp_headers, Body::empty()).into_response())
             }
-            Ok((
-                StatusCode::OK,
-                resp_headers,
-                stream_bounded_file(file, total_size),
-            )
-                .into_response())
         }
     }
 }

@@ -67,6 +67,23 @@ pub struct TaskItemRollbackSnapshot {
 
 pub const MAX_QUEUED_TURNS_PER_WORKSPACE: usize = 50;
 
+/// Only restore `worker_nodes.admin_status` when the upgrade job actually reached a
+/// drain/switchover phase and explicitly recorded a non-`DRAINING` pre-upgrade target state.
+fn should_restore_node_admin(
+    status: UpdateJobStatus,
+    restore_admin_status: Option<&str>,
+) -> Option<NodeAdminStatus> {
+    if !matches!(
+        status,
+        UpdateJobStatus::Draining | UpdateJobStatus::Applying | UpdateJobStatus::Restarting
+    ) {
+        return None;
+    }
+    restore_admin_status
+        .and_then(NodeAdminStatus::parse)
+        .filter(|target| *target != NodeAdminStatus::Draining)
+}
+
 #[derive(Debug, Clone)]
 pub struct EnqueueWorkspaceQueuedTurnInput {
     pub session_key: String,
@@ -8135,6 +8152,13 @@ impl TaskFlowRepo {
     pub async fn get_latest_release_cache(
         &self,
     ) -> TaskFlowResult<Option<(ReleaseManifest, String)>> {
+        self.get_latest_release_cache_filtered(true).await
+    }
+
+    pub async fn get_latest_release_cache_filtered(
+        &self,
+        include_prereleases: bool,
+    ) -> TaskFlowResult<Option<(ReleaseManifest, String)>> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT manifest_json, fetched_at FROM release_cache")
                 .fetch_all(&self.pool)
@@ -8143,6 +8167,9 @@ impl TaskFlowRepo {
         let mut parsed: Vec<(ReleaseManifest, String)> = Vec::with_capacity(rows.len());
         for (json, fetched_at) in rows {
             if let Ok(manifest) = serde_json::from_str::<ReleaseManifest>(&json) {
+                if !include_prereleases && manifest.prerelease {
+                    continue;
+                }
                 parsed.push((manifest, fetched_at));
             }
         }
@@ -8243,10 +8270,10 @@ impl TaskFlowRepo {
         status: UpdateJobStatus,
         backup_path: Option<&str>,
         error_detail: Option<&str>,
-        finished: bool,
+        _finished: bool,
     ) -> TaskFlowResult<bool> {
         let now = now_utc_str();
-        let finished_at = if finished || status.is_terminal() {
+        let finished_at = if status.is_terminal() {
             Some(now.clone())
         } else {
             None
@@ -8270,6 +8297,49 @@ impl TaskFlowRepo {
         .bind(finished_at.as_deref())
         .bind(&now)
         .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_job_package_sha256(
+        &self,
+        job_id: &str,
+        package_sha256: &str,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE update_jobs
+            SET package_sha256 = ?,
+                updated_at = ?
+            WHERE job_id = ?
+              AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
+            "#,
+        )
+        .bind(package_sha256)
+        .bind(&now)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn restore_node_admin_from_draining(
+        &self,
+        node_id: &str,
+        target: NodeAdminStatus,
+    ) -> TaskFlowResult<bool> {
+        if target == NodeAdminStatus::Draining {
+            return Ok(false);
+        }
+        let res = sqlx::query(
+            "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
+        )
+        .bind(target.as_str())
+        .bind(node_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -8393,11 +8463,20 @@ impl TaskFlowRepo {
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
                    total_bytes, updated_at
-            FROM update_jobs
-            WHERE role = 'AGENT'
-              AND status IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
-            ORDER BY COALESCE(finished_at, updated_at, started_at) DESC, job_id DESC
-            LIMIT 250
+            FROM (
+                SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                       status, package_sha256, backup_path, restore_admin_status, error_detail,
+                       started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
+                       total_bytes, updated_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY target_id
+                           ORDER BY COALESCE(finished_at, updated_at, started_at) DESC, job_id DESC
+                       ) AS rn
+                FROM update_jobs
+                WHERE role = 'AGENT'
+                  AND status IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
+            )
+            WHERE rn = 1
             "#,
         )
         .fetch_all(&self.pool)
@@ -8534,18 +8613,21 @@ impl TaskFlowRepo {
                 )
             };
 
-            sqlx::query(
-                "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ?, updated_at = ? WHERE job_id = ? AND finished_at IS NULL",
+            let res = sqlx::query(
+                "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ?, updated_at = ?, progress_pct = CASE WHEN ? = 'SUCCEEDED' THEN 100 ELSE progress_pct END WHERE job_id = ? AND finished_at IS NULL AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')",
             )
             .bind(new_status.as_str())
             .bind(detail.as_deref())
             .bind(&now)
             .bind(&now)
+            .bind(new_status.as_str())
             .bind(&job.job_id)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
-            updated += 1;
+            if res.rows_affected() > 0 {
+                updated += 1;
+            }
         }
 
         // Clean up orphaned in-flight agent jobs from the previous Control process; RESTARTING
@@ -8585,19 +8667,18 @@ impl TaskFlowRepo {
                 affected_rollouts.insert(rid);
             }
 
-            let restore = job
-                .restore_admin_status
-                .as_deref()
-                .and_then(NodeAdminStatus::parse)
-                .unwrap_or(NodeAdminStatus::Online);
-            sqlx::query(
-                "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
-            )
-            .bind(restore.as_str())
-            .bind(&job.target_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            if let Some(restore) =
+                should_restore_node_admin(job.status, job.restore_admin_status.as_deref())
+            {
+                sqlx::query(
+                    "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
+                )
+                .bind(restore.as_str())
+                .bind(&job.target_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
             updated += 1;
         }
 
@@ -8638,7 +8719,7 @@ impl TaskFlowRepo {
             return Ok(false);
         };
         let grace = match job.status {
-            UpdateJobStatus::Draining | UpdateJobStatus::Applying => 300,
+            UpdateJobStatus::Draining | UpdateJobStatus::Applying => 360,
             _ => 180,
         };
         self.reconcile_restarted_agent_job_with_grace(node_id, reported_agent_version, grace)
@@ -8709,7 +8790,7 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         let mut tx = self.begin_write().await?;
         let res = sqlx::query(
-            "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ?, updated_at = ?, progress_pct = CASE WHEN ? = 'SUCCEEDED' THEN 100 ELSE progress_pct END WHERE job_id = ? AND finished_at IS NULL",
+            "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ?, updated_at = ?, progress_pct = CASE WHEN ? = 'SUCCEEDED' THEN 100 ELSE progress_pct END WHERE job_id = ? AND finished_at IS NULL AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')",
         )
         .bind(new_status.as_str())
         .bind(detail.as_deref())
@@ -8724,19 +8805,18 @@ impl TaskFlowRepo {
             return Ok(false);
         }
 
-        let restore = job
-            .restore_admin_status
-            .as_deref()
-            .and_then(NodeAdminStatus::parse)
-            .unwrap_or(NodeAdminStatus::Online);
-        sqlx::query(
-            "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
-        )
-        .bind(restore.as_str())
-        .bind(node_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        if let Some(restore) =
+            should_restore_node_admin(job.status, job.restore_admin_status.as_deref())
+        {
+            sqlx::query(
+                "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
+            )
+            .bind(restore.as_str())
+            .bind(node_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
 
         if let Some(ref rid) = job.rollout_id {
@@ -8749,6 +8829,7 @@ impl TaskFlowRepo {
         &self,
         restart_timeout_secs: i64,
         stage_timeout_secs: i64,
+        active_rollout_ids: &HashSet<String>,
     ) -> TaskFlowResult<usize> {
         let rows: Vec<UpdateJobRow> = sqlx::query_as(
             r#"
@@ -8771,6 +8852,16 @@ impl TaskFlowRepo {
         let mut affected_rollouts = HashSet::new();
         for row in rows {
             let job = row.into_model()?;
+            if matches!(
+                job.status,
+                UpdateJobStatus::Pending | UpdateJobStatus::Staged
+            ) && job
+                .rollout_id
+                .as_ref()
+                .is_some_and(|rid| active_rollout_ids.contains(rid))
+            {
+                continue;
+            }
             let anchor_ts = job.updated_at.as_deref().unwrap_or(&job.started_at);
             let limit = match job.status {
                 UpdateJobStatus::Restarting
@@ -8791,29 +8882,30 @@ impl TaskFlowRepo {
             );
             let mut tx = self.begin_write().await?;
             let res = sqlx::query(
-                "UPDATE update_jobs SET status = 'FAILED', error_detail = COALESCE(error_detail, ?), finished_at = ?, updated_at = ? WHERE job_id = ? AND finished_at IS NULL",
+                "UPDATE update_jobs SET status = 'FAILED', error_detail = COALESCE(error_detail, ?), finished_at = ?, updated_at = ? WHERE job_id = ? AND status = ? AND COALESCE(updated_at, started_at) = ? AND finished_at IS NULL AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')",
             )
             .bind(&detail)
             .bind(&now_str)
             .bind(&now_str)
             .bind(&job.job_id)
+            .bind(job.status.as_str())
+            .bind(anchor_ts)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             if res.rows_affected() > 0 {
-                let restore = job
-                    .restore_admin_status
-                    .as_deref()
-                    .and_then(NodeAdminStatus::parse)
-                    .unwrap_or(NodeAdminStatus::Online);
-                sqlx::query(
-                    "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
-                )
-                .bind(restore.as_str())
-                .bind(&job.target_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                if let Some(restore) =
+                    should_restore_node_admin(job.status, job.restore_admin_status.as_deref())
+                {
+                    sqlx::query(
+                        "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
+                    )
+                    .bind(restore.as_str())
+                    .bind(&job.target_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
                 tx.commit().await.map_err(db_err)?;
                 expired += 1;
                 if let Some(rid) = job.rollout_id {
@@ -8821,6 +8913,20 @@ impl TaskFlowRepo {
                 }
             }
         }
+
+        // Also settle any orphaned non-terminal rollouts not tracked in-memory whose jobs all terminated.
+        let orphan_rollout_rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT rollout_id FROM update_rollouts WHERE status NOT IN ('SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        for (rid,) in orphan_rollout_rows {
+            if !active_rollout_ids.contains(&rid) {
+                affected_rollouts.insert(rid);
+            }
+        }
+
         for rid in affected_rollouts {
             let _ = self.finalize_orphaned_rollout_after_sweep(&rid).await;
         }
@@ -8832,15 +8938,35 @@ impl TaskFlowRepo {
         job_id: &str,
         reason: &str,
     ) -> TaskFlowResult<(UpdateJob, Option<String>)> {
-        let existing = self.get_update_job(job_id).await?;
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let row: Option<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
+                   total_bytes, updated_at
+            FROM update_jobs WHERE job_id = ?
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let existing = row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("update job {job_id} not found")))?
+            .into_model()?;
         if existing.status.is_terminal() {
             return Err(TaskFlowError::Conflict(format!(
                 "update job {job_id} is already in terminal status {:?}",
                 existing.status
             )));
         }
-        let now = now_utc_str();
-        let mut tx = self.begin_write().await?;
+        if existing.role == UpdateRole::Control && existing.status == UpdateJobStatus::Restarting {
+            return Err(TaskFlowError::Conflict(format!(
+                "control update job {job_id} is already restarting and cannot be cancelled"
+            )));
+        }
         let res = sqlx::query(
             "UPDATE update_jobs SET status = 'CANCELLED', error_detail = ?, finished_at = ?, updated_at = ? WHERE job_id = ? AND finished_at IS NULL AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')",
         )
@@ -8857,12 +8983,10 @@ impl TaskFlowRepo {
             )));
         }
         let mut restored = None;
-        if existing.role == UpdateRole::Agent {
-            let restore = existing
-                .restore_admin_status
-                .as_deref()
-                .and_then(NodeAdminStatus::parse)
-                .unwrap_or(NodeAdminStatus::Online);
+        if existing.role == UpdateRole::Agent
+            && let Some(restore) =
+                should_restore_node_admin(existing.status, existing.restore_admin_status.as_deref())
+        {
             let node_res = sqlx::query(
                 "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
             )
@@ -8891,7 +9015,7 @@ impl TaskFlowRepo {
             .map_err(|e| TaskFlowError::Internal(format!("serialize platform summary: {e}")))?;
         let skipped_json = serde_json::to_string(&rollout.skipped)
             .map_err(|e| TaskFlowError::Internal(format!("serialize skipped nodes: {e}")))?;
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             INSERT INTO update_rollouts (
                 rollout_id, target_version, strategy, max_concurrency, status,
@@ -8917,20 +9041,69 @@ impl TaskFlowRepo {
         .bind(&rollout.updated_at)
         .bind(&rollout.finished_at)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .await;
+
+        if let Err(err) = res {
+            if let sqlx::Error::Database(ref db_e) = err
+                && (db_e.is_unique_violation()
+                    || db_e.message().contains("UNIQUE constraint failed"))
+            {
+                return Err(TaskFlowError::Conflict(
+                    "another batch update rollout is already active".to_string(),
+                ));
+            }
+            return Err(db_err(err));
+        }
         self.get_update_rollout(&rollout.rollout_id).await
     }
 
-    pub async fn update_update_rollout(
+    pub async fn sync_rollout_plan_after_creation(
+        &self,
+        rollout_id: &str,
+        total_nodes: u32,
+        skipped: &[SkippedNodeUpdate],
+        platform_summary: &BTreeMap<String, u32>,
+    ) -> TaskFlowResult<UpdateRollout> {
+        let now = now_utc_str();
+        let skipped_json = serde_json::to_string(skipped)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize skipped nodes: {e}")))?;
+        let platform_summary_json = serde_json::to_string(platform_summary)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize platform summary: {e}")))?;
+        sqlx::query(
+            r#"
+            UPDATE update_rollouts
+            SET total_nodes = ?,
+                skipped_nodes = ?,
+                skipped_json = ?,
+                platform_summary_json = ?,
+                updated_at = ?
+            WHERE rollout_id = ?
+              AND status NOT IN ('SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED')
+            "#,
+        )
+        .bind(i64::from(total_nodes))
+        .bind(i64::try_from(skipped.len()).unwrap_or(i64::MAX))
+        .bind(&skipped_json)
+        .bind(&platform_summary_json)
+        .bind(&now)
+        .bind(rollout_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        self.refresh_rollout_counters(rollout_id).await
+    }
+
+    /// Atomically updates a non-terminal rollout; returns `Ok(None)` when the rollout has already
+    /// reached a terminal state so delayed background phases cannot resurrect cancelled rollouts.
+    pub async fn update_update_rollout_checked(
         &self,
         rollout_id: &str,
         status: UpdateRolloutStatus,
         error_detail: Option<&str>,
-    ) -> TaskFlowResult<UpdateRollout> {
+    ) -> TaskFlowResult<Option<UpdateRollout>> {
         let now = now_utc_str();
         let finished_at = status.is_terminal().then_some(now.clone());
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE update_rollouts
             SET status = ?,
@@ -8938,6 +9111,8 @@ impl TaskFlowRepo {
                 updated_at = ?,
                 finished_at = COALESCE(?, finished_at)
             WHERE rollout_id = ?
+              AND finished_at IS NULL
+              AND status NOT IN ('SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED')
             "#,
         )
         .bind(status.as_str())
@@ -8948,7 +9123,25 @@ impl TaskFlowRepo {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        self.refresh_rollout_counters(rollout_id).await
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.refresh_rollout_counters(rollout_id).await?))
+    }
+
+    pub async fn update_update_rollout(
+        &self,
+        rollout_id: &str,
+        status: UpdateRolloutStatus,
+        error_detail: Option<&str>,
+    ) -> TaskFlowResult<UpdateRollout> {
+        match self
+            .update_update_rollout_checked(rollout_id, status, error_detail)
+            .await?
+        {
+            Some(updated) => Ok(updated),
+            None => self.get_update_rollout(rollout_id).await,
+        }
     }
 
     pub async fn get_update_rollout(&self, rollout_id: &str) -> TaskFlowResult<UpdateRollout> {
@@ -9014,20 +9207,22 @@ impl TaskFlowRepo {
         &self,
         rollout_id: &str,
     ) -> TaskFlowResult<UpdateRollout> {
-        let jobs = self.list_jobs_by_rollout(rollout_id).await?;
-        let mut succeeded = 0i64;
-        let mut failed = 0i64;
-        let mut in_progress = 0i64;
-        for j in &jobs {
-            if j.status == UpdateJobStatus::Succeeded {
-                succeeded += 1;
-            } else if j.status.is_terminal() {
-                failed += 1;
-            } else {
-                in_progress += 1;
-            }
-        }
         let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let (succeeded, failed, in_progress): (i64, i64, i64) = sqlx::query_as(
+            r#"
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'SUCCEEDED' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status IN ('FAILED', 'ROLLED_BACK') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED') THEN 1 ELSE 0 END), 0)
+            FROM update_jobs
+            WHERE rollout_id = ?
+            "#,
+        )
+        .bind(rollout_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         sqlx::query(
             r#"
             UPDATE update_rollouts
@@ -9043,26 +9238,33 @@ impl TaskFlowRepo {
         .bind(in_progress)
         .bind(&now)
         .bind(rollout_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         self.get_update_rollout(rollout_id).await
     }
 
     async fn finalize_orphaned_rollout_after_sweep(&self, rollout_id: &str) -> TaskFlowResult<()> {
         let updated = self.refresh_rollout_counters(rollout_id).await?;
         if !updated.status.is_terminal() && updated.in_progress_nodes == 0 {
-            let final_status = if updated.succeeded_nodes > 0 && updated.failed_nodes > 0 {
-                UpdateRolloutStatus::PartialFailed
-            } else if updated.succeeded_nodes > 0 {
-                UpdateRolloutStatus::Succeeded
-            } else if updated.failed_nodes > 0 {
-                UpdateRolloutStatus::Failed
-            } else {
-                UpdateRolloutStatus::Cancelled
-            };
+            let jobs = self.list_jobs_by_rollout(rollout_id).await?;
+            let cancelled = jobs
+                .iter()
+                .filter(|j| j.status == UpdateJobStatus::Cancelled)
+                .count();
+            let final_status =
+                if updated.succeeded_nodes > 0 && (updated.failed_nodes > 0 || cancelled > 0) {
+                    UpdateRolloutStatus::PartialFailed
+                } else if updated.succeeded_nodes > 0 {
+                    UpdateRolloutStatus::Succeeded
+                } else if updated.failed_nodes > 0 {
+                    UpdateRolloutStatus::Failed
+                } else {
+                    UpdateRolloutStatus::Cancelled
+                };
             let _ = self
-                .update_update_rollout(
+                .update_update_rollout_checked(
                     rollout_id,
                     final_status,
                     Some("rollout settled after job sweep or control restart"),

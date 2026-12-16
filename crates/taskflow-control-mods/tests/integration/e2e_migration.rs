@@ -5464,7 +5464,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             serde_json::to_value(&AgentUpgradeRequest {
                 job_id: "UPD-BUSY-TEST".into(),
                 target_version: "99.0.0".into(),
-                package_url: "http://127.0.0.1:9/pkg".into(),
+                package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
                 sha256: "00".repeat(32),
                 expected_size_bytes: 0,
             })

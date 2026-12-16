@@ -1,5 +1,5 @@
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use taskflow_proto::{
     AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest,
     CreateCredentialRequest, CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
@@ -18319,7 +18319,10 @@ async fn v211_update_jobs_rollouts_and_reconcile() {
     .await
     .unwrap();
 
-    let swept = repo.sweep_stale_update_jobs(300, 600).await.unwrap();
+    let swept = repo
+        .sweep_stale_update_jobs(300, 600, &HashSet::new())
+        .await
+        .unwrap();
     assert_eq!(swept, 2);
     assert_eq!(
         repo.get_update_job("UPD-STALE-RESTART")
@@ -18481,4 +18484,256 @@ async fn v211_update_jobs_rollouts_and_reconcile() {
         repo.get_update_job("UPD-CTRL-RB").await.unwrap().status,
         UpdateJobStatus::RolledBack
     );
+
+    // 8. Prerelease cache isolation, pre-drain DRAINING preservation, active_rollout_ids skip,
+    // single-active rollout uniqueness, and non-resurrecting update_update_rollout_checked.
+    repo.save_release_cache(&ReleaseManifest {
+        schema_version: "1.0".into(),
+        repo: "muidea/task-flow".into(),
+        tag: "v0.2.0".into(),
+        version: "0.2.0".into(),
+        prerelease: false,
+        published_at: "2026-12-16T00:00:00Z".into(),
+        notes_url: String::new(),
+        notes_summary: String::new(),
+        min_compatible_control_version: "0.2.0-rc.70".into(),
+        artifacts: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let (stable_only, _) = repo
+        .get_latest_release_cache_filtered(false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stable_only.version, "0.2.0");
+    let (with_pre, _) = repo
+        .get_latest_release_cache_filtered(true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(with_pre.version, "0.2.0"); // 0.2.0 > 0.2.0-rc.71 in SemVer
+
+    repo.save_release_cache(&ReleaseManifest {
+        schema_version: "1.0".into(),
+        repo: "muidea/task-flow".into(),
+        tag: "v0.3.0-rc.1".into(),
+        version: "0.3.0-rc.1".into(),
+        prerelease: true,
+        published_at: "2026-12-16T01:00:00Z".into(),
+        notes_url: String::new(),
+        notes_summary: String::new(),
+        min_compatible_control_version: "0.2.0-rc.70".into(),
+        artifacts: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_latest_release_cache_filtered(false)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .version,
+        "0.2.0"
+    );
+    assert_eq!(
+        repo.get_latest_release_cache_filtered(true)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .version,
+        "0.3.0-rc.1"
+    );
+
+    // Manually DRAINING node with STAGED pre-drain job or restore_admin_status=None must remain DRAINING on cancel.
+    repo.patch_node(
+        "node-drain",
+        PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Draining),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-MANUAL-DRAIN".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-drain".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Staged,
+        package_sha256: sha256_hex('1'),
+        restore_admin_status: None,
+        started_at: "2026-12-16T00:20:00Z".into(),
+        updated_at: Some("2026-12-16T00:20:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (_, restored_manual) = repo
+        .cancel_update_job("UPD-MANUAL-DRAIN", "cancelled")
+        .await
+        .unwrap();
+    assert_eq!(restored_manual, None);
+    assert_eq!(
+        repo.get_node("node-drain").await.unwrap().node.admin_status,
+        NodeAdminStatus::Draining
+    );
+
+    // Active rollout uniqueness + active_rollout_ids skip + orphaned rollout settlement.
+    repo.create_update_rollout(&UpdateRollout {
+        rollout_id: "RLT-ACT-1".into(),
+        target_version: "0.2.0".into(),
+        strategy: RolloutStrategy::CanaryThenParallel,
+        max_concurrency: 2,
+        status: UpdateRolloutStatus::Rolling,
+        total_nodes: 1,
+        in_progress_nodes: 1,
+        created_at: "2026-12-16T00:30:00Z".into(),
+        updated_at: "2026-12-16T00:30:00Z".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let dup_rollout_err = repo
+        .create_update_rollout(&UpdateRollout {
+            rollout_id: "RLT-ACT-2".into(),
+            target_version: "0.2.0".into(),
+            strategy: RolloutStrategy::Parallel,
+            max_concurrency: 2,
+            status: UpdateRolloutStatus::Pending,
+            created_at: "2026-12-16T00:30:01Z".into(),
+            updated_at: "2026-12-16T00:30:01Z".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_rollout_err, TaskFlowError::Conflict(_)));
+
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-QUEUED-OLD".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-drain".into(),
+        from_version: "0.2.0-rc.70".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Staged,
+        package_sha256: sha256_hex('2'),
+        rollout_id: Some("RLT-ACT-1".into()),
+        started_at: "2020-01-01T00:00:00Z".into(),
+        updated_at: Some("2020-01-01T00:00:00Z".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut active_set = HashSet::new();
+    active_set.insert("RLT-ACT-1".to_string());
+    assert_eq!(
+        repo.sweep_stale_update_jobs(360, 600, &active_set)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.get_update_job("UPD-QUEUED-OLD").await.unwrap().status,
+        UpdateJobStatus::Staged
+    );
+
+    // Cancel rollout & verify update_update_rollout_checked refuses resurrection.
+    repo.cancel_update_job("UPD-QUEUED-OLD", "rollout cancel")
+        .await
+        .unwrap();
+    let cancelled_rlt = repo
+        .update_update_rollout_checked("RLT-ACT-1", UpdateRolloutStatus::Cancelled, Some("op"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled_rlt.status, UpdateRolloutStatus::Cancelled);
+    assert!(
+        repo.update_update_rollout_checked("RLT-ACT-1", UpdateRolloutStatus::Staging, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repo.get_update_rollout("RLT-ACT-1").await.unwrap().status,
+        UpdateRolloutStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn migration_0025_deduplicates_preexisting_active_update_jobs() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    let dir = std::env::temp_dir().join(format!("tf-mig0025-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("pre0025.db");
+    let db_url = format!("sqlite://{}", db_path.display());
+
+    // Apply only 0001..0024 manually, insert duplicate active update_jobs, then connect TaskFlowRepo (runs 0025).
+    let opts = SqliteConnectOptions::from_str(&db_url)
+        .unwrap()
+        .create_if_missing(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    // Apply only 0001..0024 statements manually, then run 0025 against dirty active data.
+    let mut entries: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.ends_with(".sql") && !n.starts_with("0025_")
+        })
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let sql = std::fs::read_to_string(entry.path()).unwrap();
+        sqlx::raw_sql(&sql).execute(&raw_pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO update_jobs (job_id, role, target_id, from_version, to_version, platform, hosting_mode, status, package_sha256, started_at) VALUES \
+         ('UPD-DUP-1', 'AGENT', 'n1', '0.1', '0.2', 'linux-x86_64', 'systemd', 'DOWNLOADING', 'aa', '2026-01-01T00:00:00Z'), \
+         ('UPD-DUP-2', 'AGENT', 'n1', '0.1', '0.2', 'linux-x86_64', 'systemd', 'APPLYING', 'bb', '2026-01-01T00:01:00Z')",
+    )
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    raw_pool.close().await;
+
+    // Apply 0025 directly against raw DB to verify the 0025 SQL deduplication + index creation succeeds cleanly on dirty legacy data!
+    let pool2 = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::from_str(&db_url).unwrap())
+        .await
+        .unwrap();
+    let sql_0025 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations/0025_update_jobs_and_rollouts.sql"
+    ))
+    .unwrap();
+    sqlx::raw_sql(&sql_0025).execute(&pool2).await.unwrap();
+    let statuses: Vec<(String, String)> =
+        sqlx::query_as("SELECT job_id, status FROM update_jobs ORDER BY job_id ASC")
+            .fetch_all(&pool2)
+            .await
+            .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            ("UPD-DUP-1".to_string(), "FAILED".to_string()),
+            ("UPD-DUP-2".to_string(), "APPLYING".to_string()),
+        ]
+    );
+    pool2.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

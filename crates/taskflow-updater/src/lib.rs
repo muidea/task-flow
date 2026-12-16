@@ -3,13 +3,15 @@ pub mod win_service;
 
 pub use proxy::{
     build_direct_streaming_http_client, build_external_http_client,
-    build_external_http_client_async, build_streaming_http_client_async, resolve_outbound_proxy,
+    build_external_http_client_async, build_streaming_http_client_async, redact_proxy_url,
+    resolve_outbound_proxy,
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -116,12 +118,21 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+pub const MAX_UPDATE_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Returns `true` when `raw` (trimmed) is a valid 64-character ASCII hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     pub max_attempts: u32,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
     pub allow_resume: bool,
+    pub max_total_duration: Duration,
 }
 
 impl Default for DownloadOptions {
@@ -131,6 +142,7 @@ impl Default for DownloadOptions {
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(16),
             allow_resume: true,
+            max_total_duration: Duration::from_secs(1800),
         }
     }
 }
@@ -155,12 +167,32 @@ fn file_mtime_nanos(path: &Path) -> Option<(u64, u128)> {
     Some((len, nanos))
 }
 
-/// Persists a `.sha256` metadata sidecar (`{size}:{mtime_nanos}:{sha256}`) beside a verified file.
+/// Persists a `.sha256` metadata sidecar (`{size}:{mtime_nanos}:{sha256}`) atomically beside a verified file.
 pub fn write_sha256_sidecar(path: &Path, size_bytes: u64, sha256: &str) {
     let nanos = file_mtime_nanos(path).map(|(_, n)| n).unwrap_or(0);
     let norm = sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&norm) {
+        return;
+    }
     let content = format!("{size_bytes}:{nanos}:{norm}\n");
-    let _ = std::fs::write(sha256_sidecar_path(path), content);
+    let sidecar = sha256_sidecar_path(path);
+    let tmp = sidecar.with_file_name(format!(
+        "{}.tmp.{}",
+        sidecar
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artifact.sha256"),
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, content).is_ok() {
+        #[cfg(windows)]
+        if sidecar.exists() {
+            let _ = std::fs::remove_file(&sidecar);
+        }
+        if std::fs::rename(&tmp, &sidecar).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// Checks whether `path` matches `expected_sha256`, trusting a matching `(size, mtime_nanos)`
@@ -170,7 +202,7 @@ pub fn verify_cached_file_fast(path: &Path, expected_sha256: &str) -> Result<boo
         return Ok(false);
     }
     let expected_norm = expected_sha256.trim().to_ascii_lowercase();
-    if expected_norm.is_empty() {
+    if !is_valid_sha256_hex(&expected_norm) {
         return Ok(false);
     }
     let sidecar = sha256_sidecar_path(path);
@@ -199,16 +231,33 @@ pub fn verify_cached_file_fast(path: &Path, expected_sha256: &str) -> Result<boo
     }
 }
 
-/// Best-effort cleanup pruning old backups, staged binaries, or versioned cache subdirectories.
-pub fn prune_old_entries_keep_latest(dir: &Path, keep: usize, prefix_filter: Option<&str>) {
+/// Best-effort cleanup pruning old backups, staged binaries, or versioned cache subdirectories
+/// while never deleting any path listed in `protected`.
+pub fn prune_old_entries_keep_latest_protected(
+    dir: &Path,
+    keep: usize,
+    prefix_filter: Option<&str>,
+    protected: &[&Path],
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let protected_set: HashSet<PathBuf> = protected
+        .iter()
+        .flat_map(|p| {
+            let raw = p.to_path_buf();
+            match std::fs::canonicalize(p) {
+                Ok(c) if c != raw => vec![raw, c],
+                _ => vec![raw],
+            }
+        })
+        .collect();
     let now = SystemTime::now();
-    let mut candidates: Vec<(SystemTime, bool, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(SystemTime, String, bool, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
+        let path = entry.path();
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
+        let name_str = name.to_string_lossy().into_owned();
         if name_str.contains(".part.") && !name_str.ends_with(".sha256") {
             if let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
@@ -216,11 +265,11 @@ pub fn prune_old_entries_keep_latest(dir: &Path, keep: usize, prefix_filter: Opt
                     .duration_since(modified)
                     .is_ok_and(|age| age > Duration::from_secs(3600))
             {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = std::fs::remove_file(&path);
             }
             continue;
         }
-        if name_str.ends_with(".sha256") {
+        if name_str.ends_with(".sha256") || name_str.contains(".sha256.tmp.") {
             continue;
         }
         if let Some(prefix) = prefix_filter
@@ -228,14 +277,26 @@ pub fn prune_old_entries_keep_latest(dir: &Path, keep: usize, prefix_filter: Opt
         {
             continue;
         }
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if protected_set.contains(&path) || protected_set.contains(&canon) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-        candidates.push((modified, meta.is_dir(), entry.path()));
+        let modified = if meta.is_dir() {
+            std::fs::metadata(path.join(".last_used"))
+                .and_then(|m| m.modified())
+                .ok()
+                .or_else(|| meta.modified().ok())
+                .unwrap_or(UNIX_EPOCH)
+        } else {
+            meta.modified().unwrap_or(UNIX_EPOCH)
+        };
+        candidates.push((modified, name_str, meta.is_dir(), path));
     }
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, is_dir, path) in candidates.into_iter().skip(keep) {
+    candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1.clone())));
+    for (_, _, is_dir, path) in candidates.into_iter().skip(keep) {
         if is_dir {
             let _ = std::fs::remove_dir_all(&path);
         } else {
@@ -243,6 +304,11 @@ pub fn prune_old_entries_keep_latest(dir: &Path, keep: usize, prefix_filter: Opt
             let _ = std::fs::remove_file(sha256_sidecar_path(&path));
         }
     }
+}
+
+/// Best-effort cleanup pruning old backups, staged binaries, or versioned cache subdirectories.
+pub fn prune_old_entries_keep_latest(dir: &Path, keep: usize, prefix_filter: Option<&str>) {
+    prune_old_entries_keep_latest_protected(dir, keep, prefix_filter, &[]);
 }
 
 fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
@@ -256,16 +322,35 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
         .map(|s| Duration::from_secs(s.min(15)))
 }
 
+fn parse_strict_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
 fn parse_content_range_header(val: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = val.trim().strip_prefix("bytes ")?.trim();
+    let trimmed = val.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = trimmed[6..].trim();
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.split_once('-')?;
-    let start = start_s.trim().parse::<u64>().ok()?;
-    let end = end_s.trim().parse::<u64>().ok()?;
-    let total = if total_part.trim() == "*" {
+    let start = parse_strict_ascii_u64(start_s.trim())?;
+    let end = parse_strict_ascii_u64(end_s.trim())?;
+    if end < start {
+        return None;
+    }
+    let total_t = total_part.trim();
+    let total = if total_t == "*" {
         None
     } else {
-        Some(total_part.trim().parse::<u64>().ok()?)
+        let t = parse_strict_ascii_u64(total_t)?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
     };
     Some((start, end, total))
 }
@@ -308,7 +393,12 @@ where
     if expected_norm.is_empty() {
         return Err(format!("missing expected sha256 checksum for {url}"));
     }
+    if !is_valid_sha256_hex(&expected_norm) {
+        return Err(format!("invalid expected sha256 checksum for {url}"));
+    }
     let exp_sz_opt = expected_size.filter(|&s| s > 0);
+    let max_allowed = exp_sz_opt.unwrap_or(MAX_UPDATE_BINARY_BYTES);
+    let overall_deadline = Instant::now() + opts.max_total_duration;
 
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
@@ -347,7 +437,7 @@ where
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("artifact");
-    let sha_tag = &expected_norm[..expected_norm.len().min(12)];
+    let sha_tag = &expected_norm[..12];
     let tmp_path = dest.with_file_name(format!("{file_name}.part.{sha_tag}"));
     if !opts.allow_resume && tmp_path.exists() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -355,10 +445,15 @@ where
 
     let max_attempts = opts.max_attempts.max(1);
     let mut attempt: u32 = 0;
+    let mut slice_hops: u32 = 0;
     let mut force_fresh_next = !opts.allow_resume;
     let mut last_etag: Option<String> = None;
 
     loop {
+        if Instant::now() >= overall_deadline {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("download {url} exceeded overall transfer deadline"));
+        }
         attempt += 1;
         let mut existing_len = if force_fresh_next {
             if tmp_path.exists() {
@@ -384,13 +479,19 @@ where
                     .await
                     .map_err(|e| format!("sha256 task failed: {e}"))??;
                 if actual_sha == expected_norm {
+                    #[cfg(windows)]
                     if dest.exists() {
                         let _ = tokio::fs::remove_file(dest).await;
                     }
                     tokio::fs::rename(&tmp_path, dest)
                         .await
                         .map_err(|e| format!("rename staged binary failed: {e}"))?;
-                    write_sha256_sidecar(dest, exp_sz, &expected_norm);
+                    let dest_sc = dest.to_path_buf();
+                    let sha_sc = expected_norm.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        write_sha256_sidecar(&dest_sc, exp_sz, &sha_sc);
+                    })
+                    .await;
                     on_progress(exp_sz, exp_sz);
                     return Ok(exp_sz);
                 }
@@ -462,6 +563,18 @@ where
         if !status.is_success() {
             return Err(format!("download {url} returned HTTP {status}"));
         }
+        let is_expected_status = (sending_range && status == reqwest::StatusCode::PARTIAL_CONTENT)
+            || status == reqwest::StatusCode::OK;
+        if !is_expected_status {
+            if attempt < max_attempts {
+                let delay = compute_retry_delay(&opts, attempt, None);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(format!(
+                "download {url} returned unexpected HTTP status {status}"
+            ));
+        }
 
         if let Some(etag) = resp
             .headers()
@@ -473,45 +586,54 @@ where
             last_etag = Some(etag.to_string());
         }
 
-        let (mut file, mut written, total_hint, did_resume) = if status
-            == reqwest::StatusCode::PARTIAL_CONTENT
-            && sending_range
-        {
-            let cr = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_header);
-            match cr {
-                Some((start, _end, total_from_hdr)) if start == existing_len => {
-                    let f = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .append(true)
-                        .open(&tmp_path)
-                        .await
-                        .map_err(|e| format!("open resume temp file failed: {e}"))?;
-                    let hint = exp_sz_opt.or(total_from_hdr).unwrap_or(0);
-                    (f, existing_len, hint, true)
-                }
-                _ => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    last_etag = None;
-                    force_fresh_next = true;
-                    if attempt < max_attempts {
-                        continue;
+        let (mut file, mut written, total_hint, did_resume, expected_slice_end, known_total) =
+            if status == reqwest::StatusCode::PARTIAL_CONTENT && sending_range {
+                let cr = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_header);
+                match cr {
+                    Some((start, end, total_from_hdr))
+                        if start == existing_len
+                            && total_from_hdr
+                                .is_none_or(|t| exp_sz_opt.is_none_or(|exp| exp == t)) =>
+                    {
+                        let f = tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .append(true)
+                            .open(&tmp_path)
+                            .await
+                            .map_err(|e| format!("open resume temp file failed: {e}"))?;
+                        let hint = exp_sz_opt.or(total_from_hdr).unwrap_or(0);
+                        (
+                            f,
+                            existing_len,
+                            hint,
+                            true,
+                            Some(end),
+                            exp_sz_opt.or(total_from_hdr),
+                        )
                     }
-                    return Err(format!(
-                        "download {url} returned invalid 206 Content-Range for offset {existing_len}"
-                    ));
+                    _ => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        last_etag = None;
+                        force_fresh_next = true;
+                        if attempt < max_attempts {
+                            continue;
+                        }
+                        return Err(format!(
+                            "download {url} returned invalid 206 Content-Range for offset {existing_len}"
+                        ));
+                    }
                 }
-            }
-        } else {
-            let f = tokio::fs::File::create(&tmp_path)
-                .await
-                .map_err(|e| format!("create temp file failed: {e}"))?;
-            let hint = exp_sz_opt.or_else(|| resp.content_length()).unwrap_or(0);
-            (f, 0u64, hint, false)
-        };
+            } else {
+                let f = tokio::fs::File::create(&tmp_path)
+                    .await
+                    .map_err(|e| format!("create temp file failed: {e}"))?;
+                let hint = exp_sz_opt.or_else(|| resp.content_length()).unwrap_or(0);
+                (f, 0u64, hint, false, None, exp_sz_opt)
+            };
 
         on_progress(written, total_hint);
         let mut last_reported_bytes = written;
@@ -520,12 +642,27 @@ where
         let mut stream_err: Option<String> = None;
 
         loop {
+            if Instant::now() >= overall_deadline {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("download {url} exceeded overall transfer deadline"));
+            }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
+                    let next_written = written.saturating_add(chunk.len() as u64);
+                    if next_written > max_allowed {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Err(format!(
+                            "download {url} exceeded maximum allowed size ({max_allowed} bytes)"
+                        ));
+                    }
                     if let Err(e) = file.write_all(&chunk).await {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
                         return Err(format!("write temp file failed: {e}"));
                     }
-                    written = written.saturating_add(chunk.len() as u64);
+                    written = next_written;
                     if written.saturating_sub(last_reported_bytes) >= 256 * 1024
                         || last_reported_at.elapsed() >= Duration::from_millis(500)
                     {
@@ -543,9 +680,13 @@ where
         }
 
         if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(format!("flush temp file failed: {e}"));
         }
         if let Err(e) = file.sync_all().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(format!("sync temp file failed: {e}"));
         }
         drop(file);
@@ -566,6 +707,17 @@ where
                 continue;
             }
             return Err(err_msg);
+        }
+
+        if did_resume
+            && let (Some(slice_end), Some(target_total)) = (expected_slice_end, known_total)
+            && written == slice_end.saturating_add(1)
+            && written < target_total
+            && slice_hops < 64
+        {
+            slice_hops += 1;
+            attempt = attempt.saturating_sub(1);
+            continue;
         }
 
         if let Some(exp_sz) = exp_sz_opt
@@ -603,13 +755,19 @@ where
             ));
         }
 
+        #[cfg(windows)]
         if dest.exists() {
             let _ = tokio::fs::remove_file(dest).await;
         }
         tokio::fs::rename(&tmp_path, dest)
             .await
             .map_err(|e| format!("rename staged binary failed: {e}"))?;
-        write_sha256_sidecar(dest, written, &expected_norm);
+        let dest_sc = dest.to_path_buf();
+        let sha_sc = expected_norm.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            write_sha256_sidecar(&dest_sc, written, &sha_sc);
+        })
+        .await;
         on_progress(written, total_hint.max(written));
         return Ok(written);
     }
@@ -925,10 +1083,7 @@ pub fn stage_and_swap_binary(
         if let Ok(f) = std::fs::File::open(&swap_tmp) {
             let _ = f.sync_all();
         }
-        std::fs::rename(&swap_tmp, &current_exe)
-            .map_err(|e| format!("atomic rename swap failed: {e}"))?;
-
-        if let Err(err) = write_pending_verify(
+        write_pending_verify(
             state_dir,
             &PendingVerifyState {
                 job_id: job_id.to_string(),
@@ -940,15 +1095,11 @@ pub fn stage_and_swap_binary(
                 hosting_mode,
                 attempts: 0,
             },
-        ) {
-            if std::fs::copy(&backup_path, &swap_tmp).is_ok() {
-                if let Ok(mut bp) = std::fs::metadata(&swap_tmp).map(|m| m.permissions()) {
-                    bp.set_mode(0o755);
-                    let _ = std::fs::set_permissions(&swap_tmp, bp);
-                }
-                let _ = std::fs::rename(&swap_tmp, &current_exe);
-            }
-            return Err(err);
+        )?;
+        if let Err(err) = std::fs::rename(&swap_tmp, &current_exe) {
+            let _ = std::fs::remove_file(pending_verify_file(state_dir));
+            let _ = std::fs::remove_file(&swap_tmp);
+            return Err(format!("atomic rename swap failed: {err}"));
         }
 
         let plan = match hosting_mode {
@@ -993,8 +1144,12 @@ pub fn stage_and_swap_binary(
 
         let pid = std::process::id();
         let helper_exe = std::env::temp_dir().join(format!("taskflow-updater-{pid}.exe"));
-        std::fs::copy(&old_exe, &helper_exe)
-            .map_err(|e| format!("copy helper watchdog exe failed: {e}"))?;
+        if let Err(err) = std::fs::copy(&old_exe, &helper_exe) {
+            let _ = std::fs::remove_file(&helper_exe);
+            let _ = std::fs::remove_file(&current_exe);
+            let _ = std::fs::rename(&old_exe, &current_exe);
+            return Err(format!("copy helper watchdog exe failed: {err}"));
+        }
 
         let raw_args: Vec<String> = std::env::args()
             .skip(1)
@@ -1006,7 +1161,7 @@ pub fn stage_and_swap_binary(
             .to_string_lossy()
             .to_string();
 
-        write_pending_verify(
+        if let Err(err) = write_pending_verify(
             state_dir,
             &PendingVerifyState {
                 job_id: job_id.to_string(),
@@ -1018,7 +1173,12 @@ pub fn stage_and_swap_binary(
                 hosting_mode,
                 attempts: 0,
             },
-        )?;
+        ) {
+            let _ = std::fs::remove_file(&helper_exe);
+            let _ = std::fs::remove_file(&current_exe);
+            let _ = std::fs::rename(&old_exe, &current_exe);
+            return Err(err);
+        }
 
         let mut cmd = std::process::Command::new(&helper_exe);
         cmd.arg("--complete-update")
@@ -1769,6 +1929,7 @@ mod tests {
             base_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(50),
             allow_resume: true,
+            ..Default::default()
         };
         let mut progress_updates = 0usize;
         let written = download_and_verify_with_progress(
@@ -1886,6 +2047,7 @@ mod tests {
             base_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(50),
             allow_resume: true,
+            ..Default::default()
         };
         let written = download_and_verify_with_progress(
             &client,
@@ -1905,6 +2067,116 @@ mod tests {
         assert_eq!(req_count.load(Ordering::SeqCst), 3);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_non_hex_sha_panics_and_aborts_oversized_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("tf-updater-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let client = build_direct_streaming_http_client(
+            "TaskFlow-Test",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let dest = dir.join("out.bin");
+
+        // Multi-byte UTF-8 and path-separator sha256 must fail cleanly without panicking or creating .part.
+        for bad_sha in [
+            "0123456789a中bcdef",
+            "../../etc/passwd",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:x",
+        ] {
+            let err = download_and_verify_with_progress(
+                &client,
+                "http://127.0.0.1:1/pkg",
+                &dest,
+                bad_sha,
+                Some(10),
+                DownloadOptions::default(),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("invalid expected sha256"));
+            assert!(!verify_cached_file_fast(&dest, bad_sha).unwrap());
+        }
+
+        // Server streams more bytes than expected_size -> stream aborts mid-transfer and deletes .part file.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![b'X'; 4096];
+        let payload_srv = payload.clone();
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(&payload_srv).await;
+        });
+
+        let expected_sha = sha256_bytes(&payload[..100]);
+        let err = download_and_verify_with_progress(
+            &client,
+            &format!("http://{addr}/oversized"),
+            &dest,
+            &expected_sha,
+            Some(100),
+            DownloadOptions::default(),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exceeded maximum allowed size"));
+        assert!(
+            !dest
+                .with_file_name(format!("out.bin.part.{}", &expected_sha[..12]))
+                .exists()
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_protected_honors_last_used_and_excludes_protected_paths() {
+        let dir = std::env::temp_dir().join(format!("tf-updater-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let protected_bak = dir.join("backup-protected.bak");
+        let old1 = dir.join("backup-1.bak");
+        let old2 = dir.join("backup-2.bak");
+        std::fs::write(&protected_bak, b"keep-me").unwrap();
+        std::fs::write(&old1, b"1").unwrap();
+        std::fs::write(&old2, b"2").unwrap();
+
+        prune_old_entries_keep_latest_protected(&dir, 1, None, &[protected_bak.as_path()]);
+        assert!(protected_bak.exists());
+
+        // Version dir pruning honors .last_used mtime even without explicit protection
+        let v1 = dir.join("0.1.0");
+        let v2 = dir.join("0.2.0");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::create_dir_all(&v2).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(v1.join(".last_used"), b"t1").unwrap();
+        prune_old_entries_keep_latest_protected(&dir, 1, Some("0."), &[]);
+        assert!(v1.exists());
+        assert!(!v2.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

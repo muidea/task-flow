@@ -351,6 +351,10 @@ const state = {
   updateBatchStrategy: 'CANARY_THEN_PARALLEL',
   updateBatchConcurrency: 3,
   _updateActionInFlight: {},
+  _updateFastPollInFlight: false,
+  _updateStatusSeq: 0,
+  _confirmRunSeq: 0,
+  _lastUpdateDrawerSignature: '',
   controlUpgradeWatcher: null,
   _updateFastPollTimer: null,
   overview: null,
@@ -479,6 +483,18 @@ function openModal(id) {
   el.classList.add('flex');
 }
 
+function setConfirmModalBusyUi(busy) {
+  const checkEl = document.getElementById('confirm-modal-check');
+  if (checkEl) checkEl.disabled = Boolean(busy);
+  const closeBtns =
+    typeof document.querySelectorAll === 'function'
+      ? document.querySelectorAll('#confirm-modal [data-close-modal="confirm-modal"]')
+      : [];
+  for (const b of closeBtns || []) {
+    b.disabled = Boolean(busy);
+  }
+}
+
 function closeModal(id) {
   if (id === 'confirm-modal' && state._confirmBusy) return;
   const el = document.getElementById(id);
@@ -489,12 +505,14 @@ function closeModal(id) {
     const cancelCb = state.confirmCancelCallback;
     state.confirmCallback = null;
     state.confirmCancelCallback = null;
+    setConfirmModalBusyUi(false);
     const checkWrap = document.getElementById('confirm-modal-check-wrap');
     const checkEl = document.getElementById('confirm-modal-check');
     const checkLabel = document.getElementById('confirm-modal-check-label');
     if (checkWrap) checkWrap.classList.add('hidden');
     if (checkEl) {
       checkEl.checked = false;
+      checkEl.disabled = false;
       checkEl.onchange = null;
     }
     if (checkLabel) checkLabel.textContent = '';
@@ -615,12 +633,14 @@ function openConfirm({
   if (checkLabel) checkLabel.textContent = needCheck ? String(requireCheckboxLabel).trim() : '';
   if (checkEl) {
     checkEl.checked = false;
+    checkEl.disabled = false;
     checkEl.onchange = needCheck
       ? () => {
-          if (okBtn) okBtn.disabled = !checkEl.checked;
+          if (okBtn && !state._confirmBusy) okBtn.disabled = !checkEl.checked;
         }
       : null;
   }
+  setConfirmModalBusyUi(false);
   if (okBtn) {
     okBtn.textContent = confirmText;
     okBtn.disabled = needCheck;
@@ -4344,6 +4364,14 @@ async function refreshData(opts = {}) {
           _lastSlowMetaRefreshAt === 0 ||
           nowMs - _lastSlowMetaRefreshAt >= SLOW_META_REFRESH_INTERVAL_MS;
 
+        const shouldFetchUpdates =
+          slowDue ||
+          state.activeTab === 'topology' ||
+          state.updateDrawerOpen ||
+          hasActiveUpdateWork(state.updateStatus) ||
+          Boolean(state.controlUpgradeWatcher);
+        const reqUpdateSeq = shouldFetchUpdates ? ++state._updateStatusSeq : state._updateStatusSeq;
+
         const [
           overview,
           nodes,
@@ -4365,9 +4393,9 @@ async function refreshData(opts = {}) {
           slowDue || state.activeTab === 'topology'
             ? api.getMigrations()
             : Promise.resolve(state.migrations),
-          slowDue || state.activeTab === 'topology' || state.updateDrawerOpen || hasActiveUpdateWork(state.updateStatus) || Boolean(state.controlUpgradeWatcher)
+          shouldFetchUpdates
             ? api.getUpdateStatus().catch(() => null)
-            : Promise.resolve(state.updateStatus),
+            : Promise.resolve(null),
           slowDue || !state.clusterProfiles.length
             ? api.getClusterAgentProfiles().catch(() => null)
             : Promise.resolve(null),
@@ -4397,7 +4425,8 @@ async function refreshData(opts = {}) {
         if (Array.isArray(govProfiles)) {
           state.governanceProfiles = govProfiles;
         }
-        if (updateStatus) {
+        if (shouldFetchUpdates && updateStatus && reqUpdateSeq >= state._updateStatusSeq) {
+          state._updateStatusSeq = reqUpdateSeq;
           state.updateStatus = updateStatus;
           reconcileControlUpgradeWatcher(updateStatus);
         }
@@ -4450,6 +4479,70 @@ async function refreshData(opts = {}) {
   }
 }
 
+function renderControlVersionBadges() {
+  const curVer = state.updateStatus?.control_version || '';
+  const hasUpdate = Boolean(state.updateStatus?.control_update_available);
+  const verText = curVer ? `v${curVer.replace(/^v/i, '')}${hasUpdate ? ' · 有更新' : ''}` : 'v--';
+  const verBadge = document.getElementById('header-version-badge');
+  if (verBadge) {
+    verBadge.textContent = verText;
+    verBadge.className = hasUpdate
+      ? 'lg:hidden px-2 py-0.5 text-[11px] font-mono font-semibold rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'
+      : 'lg:hidden px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 cursor-pointer';
+  }
+  const sbVer = document.getElementById('sidebar-console-version');
+  if (sbVer) {
+    sbVer.textContent = curVer ? `${verText} ⓘ` : '控制台';
+    sbVer.className = hasUpdate
+      ? 'mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/35 hover:bg-indigo-500/50 border border-indigo-300/60 text-[10px] font-mono font-semibold text-white leading-tight transition'
+      : 'mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-[10px] font-mono font-semibold text-indigo-200 leading-tight transition';
+  }
+}
+
+function renderOverviewUpdateBanner() {
+  const bannerEl = document.getElementById('overview-update-banner');
+  if (!bannerEl) return;
+  const us = state.updateStatus;
+  const latest = us?.latest_release?.version || '';
+  const curVer = us?.control_version || '';
+  const hasCtrlUpdate = Boolean(us?.control_update_available);
+  const outdatedNodes = (us?.nodes || []).filter(n => n.update_available);
+  if (!state.updateBannerDismissed && (hasCtrlUpdate || outdatedNodes.length > 0)) {
+    bannerEl.classList.remove('hidden');
+    bannerEl.innerHTML = `
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 text-indigo-900">
+          <span class="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold">版本更新</span>
+          <span>
+            发现新版本 <strong class="font-mono">${esc(latest || '--')}</strong>
+            ${hasCtrlUpdate ? `· 控制面当前 ${esc(curVer)}` : ''}
+            ${outdatedNodes.length ? `· ${outdatedNodes.length} 个节点可升级` : ''}
+          </span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" id="overview-update-open-btn" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">查看版本与升级</button>
+          <button type="button" id="overview-update-dismiss-btn" class="px-2 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50">忽略</button>
+        </div>
+      </div>
+    `;
+  } else {
+    bannerEl.classList.add('hidden');
+  }
+}
+
+function renderUpdateStatusViews() {
+  renderControlVersionBadges();
+  renderOverviewUpdateBanner();
+  if (state.activeTab === 'topology') {
+    renderUpdateStrip();
+    renderTopology();
+  }
+  if (state.updateDrawerOpen) {
+    renderUpdateDrawer();
+  }
+  syncUpdateFastPolling();
+}
+
 function render() {
   const wsCount = document.getElementById('nav-workspaces-count');
   const nodesCount = document.getElementById('nav-nodes-count');
@@ -4495,23 +4588,7 @@ function render() {
     nodeWarn.classList.toggle('hidden', nodeWarnCount === 0);
   }
 
-  const curVer = state.updateStatus?.control_version || '';
-  const hasUpdate = Boolean(state.updateStatus?.control_update_available);
-  const verText = curVer ? `v${curVer.replace(/^v/i, '')}${hasUpdate ? ' · 有更新' : ''}` : 'v--';
-  const verBadge = document.getElementById('header-version-badge');
-  if (verBadge) {
-    verBadge.textContent = verText;
-    verBadge.className = hasUpdate
-      ? 'lg:hidden px-2 py-0.5 text-[11px] font-mono font-semibold rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'
-      : 'lg:hidden px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 cursor-pointer';
-  }
-  const sbVer = document.getElementById('sidebar-console-version');
-  if (sbVer) {
-    sbVer.textContent = curVer ? `${verText} ⓘ` : '控制台';
-    sbVer.className = hasUpdate
-      ? 'mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/35 hover:bg-indigo-500/50 border border-indigo-300/60 text-[10px] font-mono font-semibold text-white leading-tight transition'
-      : 'mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-[10px] font-mono font-semibold text-indigo-200 leading-tight transition';
-  }
+  renderControlVersionBadges();
 
   const tab = state.activeTab || 'overview';
   if (tab === 'overview') {
@@ -4644,35 +4721,7 @@ function renderOverview() {
   setText('kpi-slots', `${usedSlots} / ${totalSlots}`);
   setText('kpi-slots-sub', `当前负载 ${slotPct}%`);
 
-  const bannerEl = document.getElementById('overview-update-banner');
-  if (bannerEl) {
-    const us = state.updateStatus;
-    const latest = us?.latest_release?.version || '';
-    const curVer = us?.control_version || '';
-    const hasCtrlUpdate = Boolean(us?.control_update_available);
-    const outdatedNodes = (us?.nodes || []).filter(n => n.update_available);
-    if (!state.updateBannerDismissed && (hasCtrlUpdate || outdatedNodes.length > 0)) {
-      bannerEl.classList.remove('hidden');
-      bannerEl.innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2 text-indigo-900">
-            <span class="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold">版本更新</span>
-            <span>
-              发现新版本 <strong class="font-mono">${esc(latest || '--')}</strong>
-              ${hasCtrlUpdate ? `· 控制面当前 ${esc(curVer)}` : ''}
-              ${outdatedNodes.length ? `· ${outdatedNodes.length} 个节点可升级` : ''}
-            </span>
-          </div>
-          <div class="flex items-center gap-2">
-            <button type="button" id="overview-update-open-btn" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">查看版本与升级</button>
-            <button type="button" id="overview-update-dismiss-btn" class="px-2 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50">忽略</button>
-          </div>
-        </div>
-      `;
-    } else {
-      bannerEl.classList.add('hidden');
-    }
-  }
+  renderOverviewUpdateBanner();
 
   const alertsEl = document.getElementById('overview-alerts');
   const drainingList = ov.draining_node_workspaces || [];
@@ -15820,7 +15869,7 @@ function renderUpdateStrip() {
   const latest = us.latest_release;
   const latestLabel = latest
     ? `<span class="badge-mono font-semibold text-indigo-700">v${esc(latest.version)}</span>${latest.prerelease ? ' <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">预发布</span>' : ''}`
-    : '<span class="text-slate-400">暂未获取最新版本</span>';
+    : '<span class="text-slate-400">待检查更新</span>';
   const liveNodeMap = new Map((state.nodes || []).map(x => [x.node_id, x]));
   const idleUpgradeable = (us.nodes || []).filter(n => {
     if (!n.update_available || !n.can_upgrade || n.active_job) return false;
@@ -15869,8 +15918,8 @@ function renderUpdateStrip() {
           控制面 v${esc(us.control_version)} (${esc(us.control_platform)})
         </span>
         ${hostingBadgeHtml(us.control_hosting_mode)}
-        ${ctrlJobMeta ? `<span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${ctrlJobMeta.cls}">控制面：${esc(ctrlJobMeta.label)}${typeof ctrlActive.progress_pct === 'number' ? ` ${ctrlActive.progress_pct}%` : ''}</span>` : ''}
-        ${activeRolloutMeta ? `<button data-action="open-update-drawer" type="button" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${activeRolloutMeta.cls}">滚动发布 ${esc(activeRolloutMeta.label)} (${activeRollout.succeeded_nodes}/${activeRollout.total_nodes})</button>` : ''}
+        ${ctrlJobMeta ? `<span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${ctrlJobMeta.cls}">控制面：${esc(ctrlJobMeta.label)}${Number.isFinite(Number(ctrlActive.progress_pct)) ? ` ${Number(ctrlActive.progress_pct)}%` : ''}</span>` : ''}
+        ${activeRolloutMeta ? `<button data-action="open-update-drawer" type="button" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${activeRolloutMeta.cls}">滚动发布 ${esc(activeRolloutMeta.label)} (${Number.isFinite(Number(activeRollout.succeeded_nodes)) ? Number(activeRollout.succeeded_nodes) : 0}/${Number.isFinite(Number(activeRollout.total_nodes)) ? Number(activeRollout.total_nodes) : 0})</button>` : ''}
         <span class="text-slate-300">|</span>
         <span class="text-slate-600">最新版本：${latestLabel}</span>
         ${clusterNodeSummaryBadge}
@@ -15955,10 +16004,12 @@ function renderTopology() {
     const isTunnelOffline = isNodeTunnelOffline(n);
     let upgradeControlHtml = '';
     if (updJobMeta) {
-      const pctText = typeof updJob.progress_pct === 'number' ? ` ${updJob.progress_pct}%` : '';
+      const pctNum = updJob.progress_pct != null && Number.isFinite(Number(updJob.progress_pct)) ? Number(updJob.progress_pct) : null;
+      const pctText = pctNum !== null ? ` ${pctNum}%` : '';
+      const cancelBusy = Boolean(state._updateActionInFlight?.[`cancel:${updJob.job_id}`]);
       upgradeControlHtml = `
         <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${updJobMeta.cls}">${esc(updJobMeta.label)}${pctText} (${esc(updJob.job_id)})</span>
-        <button data-action="cancel-update-job" data-id="${esc(updJob.job_id)}" type="button" class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[10px] font-medium">取消</button>
+        <button data-action="cancel-update-job" data-id="${esc(updJob.job_id)}" type="button" ${cancelBusy ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 disabled:opacity-50 text-[10px] font-medium">${cancelBusy ? '取消中...' : '取消'}</button>
       `;
     } else if (upd?.update_available && latestVersion) {
       const failBadge = lastTerm && ['FAILED', 'ROLLED_BACK', 'CANCELLED'].includes(lastTerm.status)
@@ -16000,7 +16051,7 @@ function renderTopology() {
     } else if (latestVersion && currentVer) {
       upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">已是最新</span>';
     } else if (!currentVer) {
-      upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">未上报版本</span>';
+      upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">待同步版本</span>';
     }
 
     return `
@@ -16434,6 +16485,18 @@ function reconcileControlUpgradeWatcher(us) {
     }
     return;
   }
+  if (w.jobId && Array.isArray(us.recent_jobs)) {
+    const matched = us.recent_jobs.find(j => j.job_id === w.jobId);
+    if (matched && ['FAILED', 'ROLLED_BACK', 'CANCELLED'].includes(matched.status)) {
+      if (w.phase !== 'rollback_or_failed') {
+        w.phase = 'rollback_or_failed';
+        w.errorDetail = matched.error_detail || matched.status;
+        renderControlReconnectBanner();
+        syncUpdateFastPolling();
+      }
+      return;
+    }
+  }
   if (w.phase === 'reconnecting' && !us.control_active_job) {
     w.phase = 'rollback_or_failed';
     renderControlReconnectBanner();
@@ -16473,7 +16536,7 @@ function renderControlReconnectBanner() {
       <div class="flex flex-wrap items-center justify-between gap-2 text-rose-900">
         <div class="flex items-center gap-2">
           <span class="px-2 py-0.5 rounded-full bg-rose-600 text-white font-semibold">升级未生效</span>
-          <span>Control 已恢复连接但版本未达到 <strong class="badge-mono">v${esc(w.expectedVersion)}</strong>，请打开升级中心查看失败或回滚详情。</span>
+          <span>Control 已恢复连接但版本未达到 <strong class="badge-mono">v${esc(w.expectedVersion)}</strong>${w.errorDetail ? ` (${esc(w.errorDetail)})` : ''}，请打开升级中心查看失败或回滚详情。</span>
         </div>
         <div class="flex items-center gap-2">
           <button type="button" data-action="open-update-drawer" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700">查看详情</button>
@@ -16493,15 +16556,24 @@ function renderControlReconnectBanner() {
         <span class="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold">控制面升级中</span>
         <span>${esc(msg)}</span>
       </div>
-      <button type="button" data-action="open-update-drawer" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white text-indigo-800 hover:bg-indigo-100">查看进度</button>
+      <div class="flex items-center gap-2">
+        <button type="button" data-action="open-update-drawer" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white text-indigo-800 hover:bg-indigo-100">查看进度</button>
+        <button type="button" data-action="dismiss-reconnect-banner" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50">关闭</button>
+      </div>
     </div>
   `;
 }
 
 async function refreshUpdateStatusFast() {
   if (!api || typeof api.getUpdateStatus !== 'function') return;
+  if (state._updateFastPollInFlight) return;
+  state._updateFastPollInFlight = true;
   try {
-    if (state.controlUpgradeWatcher && state.controlUpgradeWatcher.phase !== 'upgraded_ready' && typeof api.getHealthz === 'function') {
+    if (
+      state.controlUpgradeWatcher &&
+      !['upgraded_ready', 'rollback_or_failed'].includes(state.controlUpgradeWatcher.phase) &&
+      typeof api.getHealthz === 'function'
+    ) {
       try {
         await api.getHealthz();
       } catch (_) {
@@ -16510,25 +16582,33 @@ async function refreshUpdateStatusFast() {
         return;
       }
     }
+    const reqSeq = ++state._updateStatusSeq;
     const us = await api.getUpdateStatus();
-    if (us) {
+    if (us && reqSeq >= state._updateStatusSeq) {
+      state._updateStatusSeq = reqSeq;
       state.updateStatus = us;
       reconcileControlUpgradeWatcher(us);
-      render();
+      renderUpdateStatusViews();
     }
   } catch (_) {
     if (state.controlUpgradeWatcher && state.controlUpgradeWatcher.phase === 'waiting_restart') {
       state.controlUpgradeWatcher.phase = 'reconnecting';
       renderControlReconnectBanner();
     }
+  } finally {
+    state._updateFastPollInFlight = false;
   }
 }
 
 function syncUpdateFastPolling() {
+  const watcherActive = Boolean(
+    state.controlUpgradeWatcher &&
+      !['upgraded_ready', 'rollback_or_failed'].includes(state.controlUpgradeWatcher.phase)
+  );
   const shouldPoll = Boolean(
     hasActiveUpdateWork(state.updateStatus) ||
       state.updateDrawerOpen ||
-      (state.controlUpgradeWatcher && state.controlUpgradeWatcher.phase !== 'upgraded_ready')
+      watcherActive
   );
   if (shouldPoll && !state._updateFastPollTimer && typeof setInterval === 'function') {
     state._updateFastPollTimer = setInterval(() => {
@@ -16539,6 +16619,19 @@ function syncUpdateFastPolling() {
     clearInterval(state._updateFastPollTimer);
     state._updateFastPollTimer = null;
   }
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    const watcherActive = Boolean(
+      state.controlUpgradeWatcher &&
+        !['upgraded_ready', 'rollback_or_failed'].includes(state.controlUpgradeWatcher.phase)
+    );
+    if (state.updateDrawerOpen || hasActiveUpdateWork(state.updateStatus) || watcherActive) {
+      refreshUpdateStatusFast();
+    }
+  });
 }
 
 async function withUpdateFlightLock(key, fn) {
@@ -16559,6 +16652,7 @@ async function withUpdateFlightLock(key, fn) {
 
 function openUpdateDrawer() {
   state.updateDrawerOpen = true;
+  state._lastUpdateDrawerSignature = '';
   renderUpdateDrawer();
   const el = document.getElementById('update-jobs-drawer-backdrop');
   if (el) {
@@ -16566,10 +16660,12 @@ function openUpdateDrawer() {
     el.classList.add('flex');
   }
   syncUpdateFastPolling();
+  refreshUpdateStatusFast();
 }
 
 function closeUpdateDrawer() {
   state.updateDrawerOpen = false;
+  state._lastUpdateDrawerSignature = '';
   const el = document.getElementById('update-jobs-drawer-backdrop');
   if (el) {
     el.classList.add('hidden');
@@ -16613,11 +16709,15 @@ function renderReleaseArtifactsShaHtml(latest) {
 
 function renderJobProgressBarHtml(j) {
   if (!j || isUpdateJobTerminal(j.status)) return '';
-  const pct = typeof j.progress_pct === 'number' ? Math.max(0, Math.min(100, j.progress_pct)) : null;
-  const bytesHint = j.downloaded_bytes && j.total_bytes
-    ? `${formatBytesShort(j.downloaded_bytes)} / ${formatBytesShort(j.total_bytes)}`
-    : j.downloaded_bytes
-      ? formatBytesShort(j.downloaded_bytes)
+  const pct = j.progress_pct != null && Number.isFinite(Number(j.progress_pct))
+    ? Math.max(0, Math.min(100, Number(j.progress_pct)))
+    : null;
+  const dlBytes = j.downloaded_bytes != null && Number.isFinite(Number(j.downloaded_bytes)) ? Number(j.downloaded_bytes) : 0;
+  const totBytes = j.total_bytes != null && Number.isFinite(Number(j.total_bytes)) ? Number(j.total_bytes) : 0;
+  const bytesHint = dlBytes && totBytes
+    ? `${formatBytesShort(dlBytes)} / ${formatBytesShort(totBytes)}`
+    : dlBytes
+      ? formatBytesShort(dlBytes)
       : '';
   if (pct === null && !bytesHint) return '';
   return `
@@ -16636,10 +16736,36 @@ function renderUpdateDrawer() {
   if (!body) return;
   const us = state.updateStatus;
   if (!us) {
+    state._lastUpdateDrawerSignature = '';
     body.innerHTML = '<div class="text-slate-400 text-center py-8">暂无版本状态数据</div>';
     return;
   }
+  if (
+    typeof document !== 'undefined' &&
+    document.activeElement &&
+    document.activeElement.tagName === 'SELECT' &&
+    typeof body.contains === 'function' &&
+    body.contains(document.activeElement)
+  ) {
+    return;
+  }
   const includePre = resolveIncludePrereleases();
+  const drawerSig = JSON.stringify([
+    us,
+    (state.nodes || []).map(x => [x.node_id, isNodeTunnelOffline(x), x.admin_status, x.health_status]),
+    Boolean(state.checkingUpdates),
+    includePre,
+    state.updateRoleFilter,
+    state.updateStatusFilter,
+    state.updateBatchStrategy,
+    state.updateBatchConcurrency,
+    state._updateActionInFlight,
+  ]);
+  if (body.innerHTML && drawerSig === state._lastUpdateDrawerSignature) {
+    return;
+  }
+  const prevScrollTop = Number.isFinite(Number(body.scrollTop)) ? Number(body.scrollTop) : 0;
+
   const latest = us.latest_release;
   const safeNotesUrl = latest?.notes_url && /^https?:\/\//i.test(latest.notes_url) ? latest.notes_url : '';
   const notesBody = latest?.notes_summary
@@ -16653,6 +16779,7 @@ function renderUpdateDrawer() {
   const ctrlJobMeta = ctrlActive
     ? (UPDATE_JOB_META[ctrlActive.status] || { label: ctrlActive.status, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' })
     : null;
+  const ctrlCancelBusy = Boolean(ctrlActive && state._updateActionInFlight?.[`cancel:${ctrlActive.job_id}`]);
   const canUpgradeCtrl = Boolean(
     us.control_update_available &&
       us.control_active_migrations === 0 &&
@@ -16677,10 +16804,12 @@ function renderUpdateDrawer() {
 
   const platformCounts = new Map();
   for (const n of us.nodes || []) {
+    const live = liveNodeMap.get(n.node_id);
+    const tunnelOff = Boolean(live && isNodeTunnelOffline(live));
     const plat = n.platform || 'unknown';
     const cur = platformCounts.get(plat) || { total: 0, ready: 0 };
     cur.total += 1;
-    if (n.update_available && n.can_upgrade && !n.active_job) cur.ready += 1;
+    if (n.update_available && n.can_upgrade && !n.active_job && !tunnelOff) cur.ready += 1;
     platformCounts.set(plat, cur);
   }
 
@@ -16699,7 +16828,7 @@ function renderUpdateDrawer() {
         </div>
       </div>
     `
-    : '<div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-500">暂未获取到版本信息，请点击「检查更新」。</div>';
+    : '<div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-500">待检查更新，请点击「检查更新」。</div>';
 
   const controlCard = `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2">
@@ -16711,7 +16840,7 @@ function renderUpdateDrawer() {
           ${ctrlJobMeta ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${ctrlJobMeta.cls}">${esc(ctrlJobMeta.label)} (${esc(ctrlActive.job_id)})</span>` : ''}
         </div>
         <div class="flex items-center gap-2">
-          ${ctrlActive && !isUpdateJobTerminal(ctrlActive.status) ? `<button data-action="cancel-update-job" data-id="${esc(ctrlActive.job_id)}" type="button" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px] font-medium">取消任务</button>` : ''}
+          ${ctrlActive && !isUpdateJobTerminal(ctrlActive.status) ? `<button data-action="cancel-update-job" data-id="${esc(ctrlActive.job_id)}" type="button" ${ctrlCancelBusy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 disabled:opacity-50 text-[11px] font-medium">${ctrlCancelBusy ? '取消中...' : '取消任务'}</button>` : ''}
           <button data-action="upgrade-control" type="button" ${canUpgradeCtrl ? '' : 'disabled'} class="px-3 py-1 rounded-lg font-medium ${canUpgradeCtrl ? 'bg-indigo-600 text-white hover:bg-indigo-700' : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'}">
             ${state._updateActionInFlight?.control ? '升级启动中...' : us.control_update_available && latest ? `升级控制面 -> v${esc(latest.version)}` : '控制面已最新'}
           </button>
@@ -16721,6 +16850,20 @@ function renderUpdateDrawer() {
       ${ctrlActive ? renderJobProgressBarHtml(ctrlActive) : ''}
     </div>
   `;
+
+  const rltTotal = displayRollout && Number.isFinite(Number(displayRollout.total_nodes)) ? Number(displayRollout.total_nodes) : 0;
+  const rltSucc = displayRollout && Number.isFinite(Number(displayRollout.succeeded_nodes)) ? Number(displayRollout.succeeded_nodes) : 0;
+  const rltInProg = displayRollout && Number.isFinite(Number(displayRollout.in_progress_nodes)) ? Number(displayRollout.in_progress_nodes) : 0;
+  const rltFailed = displayRollout && Number.isFinite(Number(displayRollout.failed_nodes)) ? Number(displayRollout.failed_nodes) : 0;
+  const rltSkipped = displayRollout && Number.isFinite(Number(displayRollout.skipped_nodes)) ? Number(displayRollout.skipped_nodes) : 0;
+  const rltMaxConc = displayRollout && Number.isFinite(Number(displayRollout.max_concurrency)) ? Number(displayRollout.max_concurrency) : 3;
+  const rltCancelBusy = Boolean(displayRollout && state._updateActionInFlight?.[`rollout:${displayRollout.rollout_id}`]);
+  const rltRetryBusy = Boolean(displayRollout && (state._updateActionInFlight?.batch || state._updateActionInFlight?.[`rollout:${displayRollout.rollout_id}`]));
+  const canRetryRollout = Boolean(
+    displayRollout &&
+      isUpdateRolloutTerminal(displayRollout.status) &&
+      (rltFailed > 0 || rltSkipped > 0 || (displayRollout.status === 'CANCELLED' && rltSucc < rltTotal))
+  );
 
   const rolloutCard = `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
@@ -16750,15 +16893,15 @@ function renderUpdateDrawer() {
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="badge-mono font-bold text-slate-800">${esc(displayRollout.rollout_id)}</span>
               <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${rolloutMeta.cls}">${esc(rolloutMeta.label)}</span>
-              <span class="badge-mono text-[11px] text-slate-600">v${esc(displayRollout.target_version)} · ${esc(displayRollout.strategy)} (并发 ${displayRollout.max_concurrency})</span>
+              <span class="badge-mono text-[11px] text-slate-600">v${esc(displayRollout.target_version)} · ${esc(displayRollout.strategy)} (并发 ${rltMaxConc})</span>
             </div>
             <div class="flex items-center gap-1.5">
-              ${!isUpdateRolloutTerminal(displayRollout.status) ? `<button data-action="cancel-rollout" data-id="${esc(displayRollout.rollout_id)}" type="button" class="px-2.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px] font-medium">取消发布</button>` : ''}
-              ${isUpdateRolloutTerminal(displayRollout.status) && displayRollout.failed_nodes > 0 ? `<button data-action="retry-rollout" data-id="${esc(displayRollout.rollout_id)}" type="button" class="px-2.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">重试失败节点</button>` : ''}
+              ${!isUpdateRolloutTerminal(displayRollout.status) ? `<button data-action="cancel-rollout" data-id="${esc(displayRollout.rollout_id)}" type="button" ${rltCancelBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 disabled:opacity-50 text-[11px] font-medium">${rltCancelBusy ? '取消中...' : '取消发布'}</button>` : ''}
+              ${canRetryRollout ? `<button data-action="retry-rollout" data-id="${esc(displayRollout.rollout_id)}" type="button" ${rltRetryBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 text-[11px] font-medium">${rltRetryBusy ? '发布创建中...' : '重试失败节点'}</button>` : ''}
             </div>
           </div>
           <div class="text-[11px] text-slate-600">
-            总计 ${displayRollout.total_nodes} · 成功 <strong class="text-emerald-700">${displayRollout.succeeded_nodes}</strong> · 进行中 <strong class="text-indigo-700">${displayRollout.in_progress_nodes}</strong> · 失败 <strong class="text-rose-700">${displayRollout.failed_nodes}</strong> · 跳过 ${displayRollout.skipped_nodes}
+            总计 ${rltTotal} · 成功 <strong class="text-emerald-700">${rltSucc}</strong> · 进行中 <strong class="text-indigo-700">${rltInProg}</strong> · 失败 <strong class="text-rose-700">${rltFailed}</strong> · 跳过 ${rltSkipped}
           </div>
           ${displayRollout.error_detail ? `<div class="text-[11px] text-rose-700">${esc(displayRollout.error_detail)}</div>` : ''}
         </div>
@@ -16767,8 +16910,17 @@ function renderUpdateDrawer() {
   `;
 
   const nodesHtml = (us.nodes || []).map(n => {
+    const live = liveNodeMap.get(n.node_id);
+    const tunnelOff = Boolean(live && isNodeTunnelOffline(live));
+    const effectiveCanUpgrade = Boolean(n.can_upgrade && !tunnelOff);
+    const effectiveBlockReason = tunnelOff
+      ? (n.block_reason && n.block_reason.includes('隧道')
+          ? n.block_reason
+          : '反向隧道未连接，暂无法下发升级指令')
+      : n.block_reason;
     const nj = n.active_job;
     const njMeta = nj ? (UPDATE_JOB_META[nj.status] || { label: nj.status, cls: 'bg-slate-100 text-slate-700 border-slate-200' }) : null;
+    const njCancelBusy = Boolean(nj && state._updateActionInFlight?.[`cancel:${nj.job_id}`]);
     const lt = !nj ? n.last_terminal_job : null;
     const nodeBusy = Boolean(state._updateActionInFlight?.[`node:${n.node_id}`]);
     return `
@@ -16779,10 +16931,10 @@ function renderUpdateDrawer() {
             <span class="badge-mono text-[11px] text-slate-500">(${esc(n.node_id)})</span>
             <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] badge-mono">${esc(n.platform || 'unknown')}</span>
             <span class="px-1.5 py-0.5 rounded border text-[10px] ${n.supports_upgrade_prestage ? 'bg-cyan-50 text-cyan-700 border-cyan-200' : 'bg-slate-50 text-slate-500 border-slate-200'}">${n.supports_upgrade_prestage ? '支持后台预分发' : '直接切换'}</span>
-            ${n.current_version ? `<span class="badge-mono text-[11px] text-slate-600">v${esc(n.current_version)}${n.update_available && latest ? ` -> v${esc(latest.version)}` : ''}</span>` : ''}
+            ${n.current_version ? `<span class="badge-mono text-[11px] text-slate-600">v${esc(n.current_version)}${n.update_available && latest ? ` -> v${esc(latest.version)}` : ''}</span>` : '<span class="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">待同步版本</span>'}
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            ${njMeta ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${njMeta.cls}">${esc(njMeta.label)}</span><button data-action="cancel-update-job" data-id="${esc(nj.job_id)}" type="button" class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px]">取消</button>` : n.update_available && n.can_upgrade ? `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" ${nodeBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 text-[11px] font-medium">${nodeBusy ? '下发中...' : lt && ['FAILED', 'ROLLED_BACK'].includes(lt.status) ? '重试升级' : '单节点升级'}</button>` : `<span class="text-[11px] text-slate-500">${esc(n.block_reason || (n.update_available ? '不可升级' : '已是最新'))}</span>`}
+            ${njMeta ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${njMeta.cls}">${esc(njMeta.label)}</span><button data-action="cancel-update-job" data-id="${esc(nj.job_id)}" type="button" ${njCancelBusy ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 disabled:opacity-50 text-[10px]">${njCancelBusy ? '取消中...' : '取消'}</button>` : n.update_available && effectiveCanUpgrade ? `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" ${nodeBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 text-[11px] font-medium">${nodeBusy ? '下发中...' : lt && ['FAILED', 'ROLLED_BACK'].includes(lt.status) ? '重试升级' : '单节点升级'}</button>` : `<span class="text-[11px] text-slate-500">${esc(effectiveBlockReason || (tunnelOff ? '隧道未连接' : n.update_available ? '不可升级' : '已是最新'))}</span>`}
           </div>
         </div>
         ${nj ? renderJobProgressBarHtml(nj) : ''}
@@ -16809,6 +16961,7 @@ function renderUpdateDrawer() {
     const jm = UPDATE_JOB_META[j.status] || { label: j.status, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
     const roleLabel = String(j.role || '').toLowerCase() === 'control' ? '控制面' : '节点';
     const active = !isUpdateJobTerminal(j.status);
+    const jobCancelBusy = Boolean(state._updateActionInFlight?.[`cancel:${j.job_id}`]);
     return `
       <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -16821,7 +16974,7 @@ function renderUpdateDrawer() {
           </div>
           <div class="flex items-center gap-1.5">
             <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${jm.cls}">${esc(jm.label)}</span>
-            ${active ? `<button data-action="cancel-update-job" data-id="${esc(j.job_id)}" type="button" class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[10px]">取消</button>` : ''}
+            ${active ? `<button data-action="cancel-update-job" data-id="${esc(j.job_id)}" type="button" ${jobCancelBusy ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 disabled:opacity-50 text-[10px]">${jobCancelBusy ? '取消中...' : '取消'}</button>` : ''}
           </div>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
@@ -16883,6 +17036,8 @@ function renderUpdateDrawer() {
       ${jobsHtml}
     </div>
   `;
+  state._lastUpdateDrawerSignature = drawerSig;
+  body.scrollTop = prevScrollTop;
 
   body.querySelector('#upd-role-filter')?.addEventListener('change', e => {
     state.updateRoleFilter = e.target.value || 'all';
@@ -17509,6 +17664,7 @@ document.getElementById('wc-open-mobile-sidebar')?.addEventListener('click', () 
 
 document.getElementById('confirm-modal-ok')?.addEventListener('click', async () => {
   if (state._confirmBusy) return;
+  const runSeq = ++state._confirmRunSeq;
   const cb = state.confirmCallback;
   state.confirmCallback = null;
   state.confirmCancelCallback = null;
@@ -17519,17 +17675,24 @@ document.getElementById('confirm-modal-ok')?.addEventListener('click', async () 
     okBtn.disabled = true;
     okBtn.textContent = '处理中...';
   }
+  setConfirmModalBusyUi(true);
   try {
     if (typeof cb === 'function') {
       await cb();
     }
+  } catch (err) {
+    toast(err?.message || '操作失败', true);
+    throw err;
   } finally {
-    state._confirmBusy = false;
-    if (okBtn) {
-      okBtn.disabled = false;
-      okBtn.textContent = prevText;
+    if (runSeq === state._confirmRunSeq) {
+      state._confirmBusy = false;
+      setConfirmModalBusyUi(false);
+      if (okBtn) {
+        okBtn.disabled = false;
+        okBtn.textContent = prevText;
+      }
+      closeModal('confirm-modal');
     }
-    closeModal('confirm-modal');
   }
 });
 
@@ -20108,11 +20271,14 @@ document.addEventListener('click', async e => {
         toast(`已检查最新版本：v${rel.version}`);
       } finally {
         state.checkingUpdates = false;
+        renderUpdateStrip();
+        if (state.updateDrawerOpen) renderUpdateDrawer();
       }
       await refreshData();
     } else if (action === 'upgrade-control') {
       if (state._updateActionInFlight?.control) return;
       const targetVer = state.updateStatus?.latest_release?.version || '';
+      const allowPre = resolveIncludePrereleases();
       openConfirm({
         title: '确认升级控制面',
         sub: '升级前会自动备份数据库并短暂停顿重启服务',
@@ -20120,11 +20286,13 @@ document.addEventListener('click', async e => {
         target: targetVer ? `v${targetVer}` : '',
         confirmText: '开始升级',
         danger: false,
-        onConfirm: async () => {
-          await withUpdateFlightLock('control', async () => {
+        onConfirm: () => {
+          withUpdateFlightLock('control', async () => {
             try {
-              const job = await api.triggerControlUpdate({ allow_prerelease: resolveIncludePrereleases() });
-              startControlReconnectWatcher(targetVer || job.to_version, job.job_id);
+              const payload = { allow_prerelease: allowPre };
+              if (targetVer) payload.target_version = targetVer;
+              const job = await api.triggerControlUpdate(payload);
+              startControlReconnectWatcher(job.to_version || targetVer, job.job_id);
               toast(`控制面升级已启动 (${job.job_id})`);
               await refreshData();
             } catch (err) {
@@ -20136,17 +20304,24 @@ document.addEventListener('click', async e => {
     } else if (action === 'upgrade-node') {
       const nodeId = btn.dataset.id;
       if (!nodeId) return;
+      const targetVer = state.updateStatus?.latest_release?.version || '';
+      const payload = { allow_prerelease: resolveIncludePrereleases() };
+      if (targetVer) payload.target_version = targetVer;
       await withUpdateFlightLock(`node:${nodeId}`, async () => {
-        const job = await api.triggerNodeUpdate(nodeId, {});
+        const job = await api.triggerNodeUpdate(nodeId, payload);
         toast(`节点 ${nodeId} 升级已触发 (${job.job_id})`);
         await refreshData();
       });
     } else if (action === 'upgrade-idle-nodes') {
+      const targetVer = state.updateStatus?.latest_release?.version || '';
+      const payload = {
+        allow_prerelease: resolveIncludePrereleases(),
+        strategy: state.updateBatchStrategy || 'CANARY_THEN_PARALLEL',
+        max_concurrency: Number(state.updateBatchConcurrency) || 3,
+      };
+      if (targetVer) payload.target_version = targetVer;
       await withUpdateFlightLock('batch', async () => {
-        const res = await api.triggerBatchNodeUpdate({
-          strategy: state.updateBatchStrategy || 'CANARY_THEN_PARALLEL',
-          max_concurrency: Number(state.updateBatchConcurrency) || 3,
-        });
+        const res = await api.triggerBatchNodeUpdate(payload);
         const rltMsg = res.rollout?.rollout_id ? ` [${res.rollout.rollout_id}]` : '';
         toast(`已触发 ${res.triggered.length} 台可升级节点升级${rltMsg}，跳过 ${res.skipped.length} 台`);
         await refreshData();
@@ -20171,10 +20346,18 @@ document.addEventListener('click', async e => {
     } else if (action === 'retry-rollout') {
       const rolloutId = btn.dataset.id;
       if (!rolloutId) return;
-      await withUpdateFlightLock(`rollout:${rolloutId}`, async () => {
-        const res = await api.retryFailedRollout(rolloutId);
-        toast(`已对 ${res.triggered.length} 台失败/未升级节点重新发起滚动发布`);
-        await refreshData();
+      await withUpdateFlightLock('batch', async () => {
+        state._updateActionInFlight[`rollout:${rolloutId}`] = true;
+        renderUpdateDrawer();
+        try {
+          const res = await api.retryFailedRollout(rolloutId);
+          const skipCnt = Array.isArray(res.skipped) ? res.skipped.length : 0;
+          const skipHint = skipCnt > 0 ? `，跳过 ${skipCnt} 台` : '';
+          toast(`已对 ${(res.triggered || []).length} 台失败/未升级节点重新发起滚动发布${skipHint}`);
+          await refreshData();
+        } finally {
+          delete state._updateActionInFlight[`rollout:${rolloutId}`];
+        }
       });
     } else if (action === 'reload-console-page') {
       window.location?.reload?.();
@@ -20203,7 +20386,17 @@ document.addEventListener('click', async e => {
 document.addEventListener('change', async e => {
   const preToggle = e.target.closest('[data-action="toggle-prerelease"]');
   if (preToggle) {
-    state.includePrereleases = Boolean(preToggle.checked);
+    const nextVal = Boolean(preToggle.checked);
+    state.includePrereleases = nextVal;
+    for (const id of ['update-prerelease-toggle', 'upd-drawer-prerelease']) {
+      const el = document.getElementById(id);
+      if (el) el.checked = nextVal;
+    }
+    if (typeof document.querySelectorAll === 'function') {
+      for (const el of document.querySelectorAll('[data-action="toggle-prerelease"]')) {
+        el.checked = nextVal;
+      }
+    }
     return;
   }
   const purgeToggle = e.target.closest('[data-action="toggle-host-uninstall-purge"]');

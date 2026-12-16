@@ -347,12 +347,24 @@ export class TaskFlowApiClient {
     });
   }
 
-  getHealthz() {
+  async getHealthz(timeoutMs = 5000) {
     const root = this.baseUrl.replace(/\/api\/v1$/, '');
-    return fetch(`${root}/healthz`, { method: 'GET', cache: 'no-store' }).then(r => {
+    const hasAbort = typeof AbortController === 'function' && typeof setTimeout === 'function';
+    const ctrl = hasAbort ? new AbortController() : null;
+    const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const r = await fetch(`${root}/healthz`, {
+        method: 'GET',
+        cache: 'no-store',
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    });
+      return await r.json();
+    } finally {
+      if (timer !== null && typeof clearTimeout === 'function') {
+        clearTimeout(timer);
+      }
+    }
   }
 
   cancelUpdateJob(jobId, payload = {}) {

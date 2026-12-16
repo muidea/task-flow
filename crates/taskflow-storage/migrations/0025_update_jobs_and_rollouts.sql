@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS update_rollouts (
     strategy TEXT NOT NULL DEFAULT 'CANARY_THEN_PARALLEL',
     max_concurrency INTEGER NOT NULL DEFAULT 3,
     status TEXT NOT NULL DEFAULT 'PENDING',
+    active_slot INTEGER NOT NULL DEFAULT 1,
     total_nodes INTEGER NOT NULL DEFAULT 0,
     succeeded_nodes INTEGER NOT NULL DEFAULT 0,
     failed_nodes INTEGER NOT NULL DEFAULT 0,
@@ -46,6 +47,10 @@ CREATE TABLE IF NOT EXISTS update_rollouts (
     updated_at TEXT NOT NULL,
     finished_at TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_update_rollouts_single_active
+    ON update_rollouts (active_slot)
+    WHERE status NOT IN ('SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED');
 
 CREATE INDEX IF NOT EXISTS idx_update_rollouts_created
     ON update_rollouts (created_at DESC, rollout_id DESC);

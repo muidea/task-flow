@@ -74,11 +74,12 @@ use taskflow_proto::{
 };
 use taskflow_updater::{
     DownloadOptions, RestartTrigger, build_direct_streaming_http_client,
-    download_and_verify_with_progress, prune_old_entries_keep_latest, stage_and_swap_binary,
-    verify_cached_file_fast, write_sha256_sidecar,
+    download_and_verify_with_progress, is_valid_sha256_hex,
+    prune_old_entries_keep_latest_protected, stage_and_swap_binary, verify_cached_file_fast,
 };
 use tokio::{io::AsyncReadExt, net::TcpSocket};
 use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentRpcConfig {
@@ -118,6 +119,49 @@ impl Default for AgentRpcConfig {
             legacy_health_addr: None,
         }
     }
+}
+
+fn validate_agent_package_url(control_url: &str, raw: &str) -> Result<String, TaskFlowError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "invalid update package_url".into(),
+        ));
+    }
+    if !trimmed.starts_with("//") && trimmed.starts_with("/internal/v1/updates/packages/") {
+        let resolved = resolve_control_relative_url(control_url, trimmed);
+        if resolved.starts_with("http://") || resolved.starts_with("https://") {
+            return Ok(resolved);
+        }
+        return Err(TaskFlowError::InvalidRequest(
+            "cannot resolve relative package_url without valid control_url".into(),
+        ));
+    }
+    if let (Ok(ctrl), Ok(target)) = (
+        reqwest::Url::parse(control_url.trim()),
+        reqwest::Url::parse(trimmed),
+    ) && matches!(target.scheme(), "http" | "https")
+        && target.scheme().eq_ignore_ascii_case(ctrl.scheme())
+        && target.host_str() == ctrl.host_str()
+        && target.port_or_known_default() == ctrl.port_or_known_default()
+        && target.username().is_empty()
+        && target.password().is_none()
+        && target.path().starts_with("/internal/v1/updates/packages/")
+        && target.query().is_none()
+        && target.fragment().is_none()
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err(TaskFlowError::InvalidRequest(
+        "package_url must belong to control_url /internal/v1/updates/packages/".into(),
+    ))
 }
 
 fn resolve_control_relative_url(control_url: &str, raw: &str) -> String {
@@ -214,6 +258,7 @@ impl ModuleFactory for AgentRpcFactory {
             server_task: None,
             legacy_health_task: None,
             tunnel_task: None,
+            shutdown_cancel: CancellationToken::new(),
         }))
     }
 }
@@ -231,6 +276,7 @@ pub struct AgentRpcModule {
     server_task: Option<TaskHandle>,
     legacy_health_task: Option<TaskHandle>,
     tunnel_task: Option<TaskHandle>,
+    shutdown_cancel: CancellationToken,
 }
 
 fn io_err(e: std::io::Error) -> FrameworkError {
@@ -292,6 +338,7 @@ impl Lifecycle for AgentRpcModule {
     }
 
     async fn begin_shutdown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.shutdown_cancel.cancel();
         if let Some(task) = &self.tunnel_task {
             task.cancel();
         }
@@ -376,7 +423,9 @@ impl Module for AgentRpcModule {
             node_id: node_id.clone(),
             cluster_token: self.config.cluster_token.trim().to_string(),
             upgrade_in_progress: Arc::new(AtomicBool::new(false)),
-            stage_state: Arc::new(tokio::sync::Mutex::new(None)),
+            stage_state: Arc::new(Mutex::new(None)),
+            stage_io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_cancel: self.shutdown_cancel.clone(),
         };
 
         let tunnel_router = build_agent_tunnel_router(rpc_state.clone());
@@ -476,6 +525,7 @@ struct StageJobRuntime {
     already_staged: bool,
     already_running_target: bool,
     message: String,
+    cancel_token: CancellationToken,
 }
 
 impl StageJobRuntime {
@@ -489,6 +539,28 @@ impl StageJobRuntime {
             already_staged: self.already_staged,
             already_running_target: self.already_running_target,
             message: self.message.clone(),
+        }
+    }
+}
+
+struct StagePanicGuard {
+    stage_state: Arc<Mutex<Option<StageJobRuntime>>>,
+    job_id: String,
+    armed: bool,
+}
+
+impl Drop for StagePanicGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.stage_state.lock()
+            && let Some(cur) = guard.as_mut()
+            && cur.job_id == self.job_id
+            && cur.status == AgentUpgradeStageStatus::Downloading
+        {
+            cur.status = AgentUpgradeStageStatus::Failed;
+            cur.message = "background pre-stage task terminated unexpectedly".to_string();
         }
     }
 }
@@ -509,7 +581,9 @@ struct AgentRpcState {
     node_id: String,
     cluster_token: String,
     upgrade_in_progress: Arc<AtomicBool>,
-    stage_state: Arc<tokio::sync::Mutex<Option<StageJobRuntime>>>,
+    stage_state: Arc<Mutex<Option<StageJobRuntime>>>,
+    stage_io_lock: Arc<tokio::sync::Mutex<()>>,
+    shutdown_cancel: CancellationToken,
 }
 
 fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
@@ -1121,12 +1195,13 @@ fn staged_binary_path(
 ) -> Result<PathBuf, TaskFlowError> {
     let clean = normalize_version_str(target_version);
     if clean.is_empty()
+        || clean.len() > 64
         || clean == "."
         || clean == ".."
-        || clean.contains('/')
-        || clean.contains('\\')
         || clean.contains("..")
-        || clean.chars().any(char::is_control)
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
     {
         return Err(TaskFlowError::InvalidRequest(format!(
             "invalid target_version segment: {target_version}"
@@ -1192,11 +1267,14 @@ where
     .map_err(|e| TaskFlowError::UpdateFailed(format!("download/verify agent package: {e}")))?;
 
     let staged_clone = staged_path.to_path_buf();
-    let sha_clone = expected_sha256.to_string();
     let _ = tokio::task::spawn_blocking(move || {
-        write_sha256_sidecar(&staged_clone, size, &sha_clone);
         if let Some(parent) = staged_clone.parent() {
-            prune_old_entries_keep_latest(parent, 2, Some("taskflow-agent-"));
+            prune_old_entries_keep_latest_protected(
+                parent,
+                2,
+                Some("taskflow-agent-"),
+                &[staged_clone.as_path()],
+            );
         }
     })
     .await;
@@ -1209,6 +1287,7 @@ async fn post_upgrade_stage(
     Json(mut req): Json<AgentUpgradeStageRequest>,
 ) -> Result<(StatusCode, Json<AgentUpgradeStageResponse>), RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
     let staged_path = staged_binary_path(&s.update_state_dir, &req.target_version)?;
     if normalize_version_str(env!("CARGO_PKG_VERSION"))
         == normalize_version_str(&req.target_version)
@@ -1232,25 +1311,39 @@ async fn post_upgrade_stage(
             TaskFlowError::InvalidRequest("missing required sha256 checksum".into()).into(),
         );
     }
-    req.package_url = resolve_control_relative_url(&s.control_url, &req.package_url);
+    if !is_valid_sha256_hex(&req.sha256) {
+        return Err(TaskFlowError::InvalidRequest(
+            "invalid required sha256 checksum format".into(),
+        )
+        .into());
+    }
+    req.package_url = validate_agent_package_url(&s.control_url, &req.package_url)?;
 
     {
-        let st = s.stage_state.lock().await;
+        let st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = st.as_ref()
             && cur.status == AgentUpgradeStageStatus::Downloading
         {
             if cur.job_id == req.job_id {
                 return Ok((StatusCode::ACCEPTED, Json(cur.to_response(true))));
             }
+            cur.cancel_token.cancel();
+        }
+    }
+
+    if let Some(size) = check_staged_binary_valid(staged_path.clone(), req.sha256.clone()).await? {
+        let mut st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = st.as_ref()
+            && cur.status == AgentUpgradeStageStatus::Downloading
+            && !cur.cancel_token.is_cancelled()
+            && cur.job_id != req.job_id
+        {
             return Err(TaskFlowError::Conflict(format!(
                 "another pre-stage job {} is already downloading",
                 cur.job_id
             ))
             .into());
         }
-    }
-
-    if let Some(size) = check_staged_binary_valid(staged_path.clone(), req.sha256.clone()).await? {
         let rt = StageJobRuntime {
             job_id: req.job_id,
             sha256: req.sha256,
@@ -1260,15 +1353,17 @@ async fn post_upgrade_stage(
             already_staged: true,
             already_running_target: false,
             message: "binary already pre-staged".to_string(),
+            cancel_token: CancellationToken::new(),
         };
         let resp = rt.to_response(true);
-        *s.stage_state.lock().await = Some(rt);
+        *st = Some(rt);
         return Ok((StatusCode::OK, Json(resp)));
     }
 
     let http = build_agent_package_client()?;
     let job_id_bg = req.job_id.clone();
     let expected_sha = req.sha256.clone();
+    let job_cancel = s.shutdown_cancel.child_token();
     let initial_rt = StageJobRuntime {
         job_id: req.job_id.clone(),
         sha256: expected_sha.clone(),
@@ -1278,59 +1373,83 @@ async fn post_upgrade_stage(
         already_staged: false,
         already_running_target: false,
         message: "pre-staging agent package in background".to_string(),
+        cancel_token: job_cancel.clone(),
     };
     let initial_resp = initial_rt.to_response(true);
     {
-        let mut st = s.stage_state.lock().await;
+        let mut st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = st.as_ref()
             && cur.status == AgentUpgradeStageStatus::Downloading
         {
             if cur.job_id == req.job_id {
                 return Ok((StatusCode::ACCEPTED, Json(cur.to_response(true))));
             }
-            return Err(TaskFlowError::Conflict(format!(
-                "another pre-stage job {} is already downloading",
-                cur.job_id
-            ))
-            .into());
+            cur.cancel_token.cancel();
         }
         *st = Some(initial_rt);
     }
 
     let stage_state_bg = s.stage_state.clone();
+    let stage_io_lock = s.stage_io_lock.clone();
     let pkg_url_bg = req.package_url;
     let expected_size = (req.expected_size_bytes > 0).then_some(req.expected_size_bytes);
     tokio::spawn(async move {
+        let mut panic_guard = StagePanicGuard {
+            stage_state: stage_state_bg.clone(),
+            job_id: job_id_bg.clone(),
+            armed: true,
+        };
+        let io_guard = tokio::select! {
+            biased;
+            _ = job_cancel.cancelled() => {
+                if let Ok(mut g) = stage_state_bg.lock()
+                    && let Some(cur) = g.as_mut()
+                    && cur.job_id == job_id_bg
+                    && cur.status == AgentUpgradeStageStatus::Downloading
+                {
+                    cur.status = AgentUpgradeStageStatus::Failed;
+                    cur.message = "pre-stage cancelled".to_string();
+                }
+                panic_guard.armed = false;
+                return;
+            }
+            g = stage_io_lock.lock() => g,
+        };
+
         let mut last_tick = std::time::Instant::now();
         let mut last_bytes = 0u64;
         let state_prog = stage_state_bg.clone();
         let jid_prog = job_id_bg.clone();
-        let res = download_and_finalize_stage(
-            &http,
-            &pkg_url_bg,
-            &staged_path,
-            &expected_sha,
-            expected_size,
-            move |done, total| {
-                let elapsed = last_tick.elapsed() >= Duration::from_millis(250);
-                let delta = done.saturating_sub(last_bytes) >= 512 * 1024;
-                if elapsed || delta || (total > 0 && done >= total) {
-                    if let Ok(mut guard) = state_prog.try_lock()
-                        && let Some(cur) = guard.as_mut()
-                        && cur.job_id == jid_prog
-                        && cur.status == AgentUpgradeStageStatus::Downloading
-                    {
-                        cur.downloaded_bytes = done;
-                        cur.total_bytes = total;
+        let res = tokio::select! {
+            biased;
+            _ = job_cancel.cancelled() => Err(TaskFlowError::Conflict("pre-stage cancelled".into())),
+            dl = download_and_finalize_stage(
+                &http,
+                &pkg_url_bg,
+                &staged_path,
+                &expected_sha,
+                expected_size,
+                move |done, total| {
+                    let elapsed = last_tick.elapsed() >= Duration::from_millis(250);
+                    let delta = done.saturating_sub(last_bytes) >= 512 * 1024;
+                    if elapsed || delta || (total > 0 && done >= total) {
+                        if let Ok(mut guard) = state_prog.try_lock()
+                            && let Some(cur) = guard.as_mut()
+                            && cur.job_id == jid_prog
+                            && cur.status == AgentUpgradeStageStatus::Downloading
+                        {
+                            cur.downloaded_bytes = done;
+                            cur.total_bytes = total;
+                        }
+                        last_tick = std::time::Instant::now();
+                        last_bytes = done;
                     }
-                    last_tick = std::time::Instant::now();
-                    last_bytes = done;
-                }
-            },
-        )
-        .await;
+                },
+            ) => dl,
+        };
+        drop(io_guard);
 
-        let mut guard = stage_state_bg.lock().await;
+        let mut guard = stage_state_bg.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = guard.as_mut()
             && cur.job_id == job_id_bg
         {
@@ -1348,6 +1467,7 @@ async fn post_upgrade_stage(
                 }
             }
         }
+        panic_guard.armed = false;
     });
 
     Ok((StatusCode::ACCEPTED, Json(initial_resp)))
@@ -1359,7 +1479,7 @@ async fn get_upgrade_stage(
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<Json<AgentUpgradeStageResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
-    let st = s.stage_state.lock().await;
+    let st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cur) = st.as_ref()
         && cur.job_id == job_id
     {
@@ -1389,7 +1509,12 @@ async fn post_upgrade(
         ));
     }
 
-    req.package_url = resolve_control_relative_url(&s.control_url, &req.package_url);
+    if !is_valid_sha256_hex(&req.sha256) {
+        return Err(
+            TaskFlowError::InvalidRequest("invalid or missing sha256 checksum".into()).into(),
+        );
+    }
+    req.package_url = validate_agent_package_url(&s.control_url, &req.package_url)?;
     let staged_path = staged_binary_path(&s.update_state_dir, &req.target_version)?;
     let guard = UpgradeFlightGuard::acquire(s.upgrade_in_progress.clone())?;
 
@@ -1428,23 +1553,41 @@ async fn post_upgrade(
         .into());
     }
 
-    // If a background pre-stage for the exact same sha256 is in flight, briefly await it to avoid
-    // racing on the `.part` file and reuse its staged binary once done.
+    // If a background pre-stage for the exact same sha256 is in flight, briefly await it (up to 30s).
+    // Any still-running background pre-stage (same or different sha) is cancelled before acquiring `stage_io_lock`
+    // so `.part.<sha12>` and `.staged` are never accessed concurrently.
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let in_flight_same = {
-            let st = s.stage_state.lock().await;
-            st.as_ref().is_some_and(|cur| {
-                cur.status == AgentUpgradeStageStatus::Downloading
-                    && cur.sha256.eq_ignore_ascii_case(req.sha256.trim())
-            })
+            let st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = st.as_ref()
+                && cur.status == AgentUpgradeStageStatus::Downloading
+            {
+                if cur.sha256.eq_ignore_ascii_case(req.sha256.trim()) {
+                    true
+                } else {
+                    cur.cancel_token.cancel();
+                    false
+                }
+            } else {
+                false
+            }
         };
         if !in_flight_same || tokio::time::Instant::now() >= wait_deadline {
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    {
+        let st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = st.as_ref()
+            && cur.status == AgentUpgradeStageStatus::Downloading
+        {
+            cur.cancel_token.cancel();
+        }
+    }
 
+    let _stage_io_guard = s.stage_io_lock.lock().await;
     if check_staged_binary_valid(staged_path.clone(), req.sha256.clone())
         .await?
         .is_none()
@@ -1482,27 +1625,43 @@ async fn post_upgrade(
     let _: Value = decode_reply(q_reply)?;
 
     let health_url_arg = if s.ephemeral_listen_port {
-        ""
+        String::new()
     } else {
-        &s.local_health_url
+        s.local_health_url.clone()
     };
-    let (_backup_path, plan) = stage_and_swap_binary(
-        &staged_path,
-        &s.update_state_dir.join("backup"),
-        &s.update_state_dir,
-        &req.job_id,
-        UpdateRole::Agent,
-        env!("CARGO_PKG_VERSION"),
-        &req.target_version,
-        s.hosting_mode,
-        health_url_arg,
-        s.service_name.as_deref(),
-    )
+    let staged_for_swap = staged_path.clone();
+    let backup_dir = s.update_state_dir.join("backup");
+    let state_dir_for_swap = s.update_state_dir.clone();
+    let job_id_for_swap = req.job_id.clone();
+    let target_ver_for_swap = req.target_version.clone();
+    let hosting_mode_for_swap = s.hosting_mode;
+    let service_name_for_swap = s.service_name.clone();
+    let (backup_path, plan) = tokio::task::spawn_blocking(move || {
+        stage_and_swap_binary(
+            &staged_for_swap,
+            &backup_dir,
+            &state_dir_for_swap,
+            &job_id_for_swap,
+            UpdateRole::Agent,
+            env!("CARGO_PKG_VERSION"),
+            &target_ver_for_swap,
+            hosting_mode_for_swap,
+            &health_url_arg,
+            service_name_for_swap.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("stage/swap join error: {e}")))?
     .map_err(|e| TaskFlowError::UpdateFailed(format!("stage/swap agent binary: {e}")))?;
 
-    let backup_dir = s.update_state_dir.join("backup");
+    let backup_dir_prune = s.update_state_dir.join("backup");
     let _ = tokio::task::spawn_blocking(move || {
-        prune_old_entries_keep_latest(&backup_dir, 3, None);
+        prune_old_entries_keep_latest_protected(
+            &backup_dir_prune,
+            3,
+            None,
+            &[backup_path.as_path()],
+        );
     })
     .await;
 
@@ -2792,7 +2951,9 @@ mod tests {
             node_id: "n-v211".into(),
             cluster_token: "tok-v211".into(),
             upgrade_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            stage_state: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            stage_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            stage_io_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_cancel: tokio_util::sync::CancellationToken::new(),
         };
 
         let tunnel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2804,7 +2965,7 @@ mod tests {
 
         let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let health_addr = health_listener.local_addr().unwrap();
-        let health_router = build_agent_health_router(state);
+        let health_router = build_agent_health_router(state.clone());
         let health_srv = tokio::spawn(async move {
             let _ = axum::serve(health_listener, health_router).await;
         });
@@ -2895,7 +3056,7 @@ mod tests {
                 job_id: "UPD-STG-2".into(),
                 target_version: "99.0.0".into(),
                 package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
-                sha256: pkg_sha,
+                sha256: pkg_sha.clone(),
                 expected_size_bytes: pkg_len as u64,
             })
             .send()
@@ -2904,6 +3065,88 @@ mod tests {
         assert_eq!(stg_reuse.status(), reqwest::StatusCode::OK);
         let reused: AgentUpgradeStageResponse = stg_reuse.json().await.unwrap();
         assert!(reused.already_staged);
+
+        // 5. Reject non-hex/UTF-8 sha256, SSRF package_url, and stage during upgrade_in_progress -> 409.
+        let bad_sha_resp = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-BAD-SHA".into(),
+                target_version: "99.0.1".into(),
+                package_url: "/internal/v1/updates/packages/99.0.1/linux-x86_64/agent".into(),
+                sha256: "0123456789a中".into(),
+                expected_size_bytes: 100,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sha_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let ssrf_resp = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-SSRF".into(),
+                target_version: "99.0.1".into(),
+                package_url: "http://169.254.169.254/latest/meta-data/".into(),
+                sha256: pkg_sha.clone(),
+                expected_size_bytes: 100,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        state
+            .upgrade_in_progress
+            .store(true, std::sync::atomic::Ordering::Release);
+        let busy_stage_resp = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-BUSY".into(),
+                target_version: "99.0.1".into(),
+                package_url: "/internal/v1/updates/packages/99.0.1/linux-x86_64/agent".into(),
+                sha256: pkg_sha.clone(),
+                expected_size_bytes: 100,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(busy_stage_resp.status(), reqwest::StatusCode::CONFLICT);
+        state
+            .upgrade_in_progress
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // 6. Retry with a new job_id while previous pre-stage is Downloading cancels prior without 409.
+        {
+            let mut st = state.stage_state.lock().unwrap();
+            *st = Some(super::StageJobRuntime {
+                job_id: "UPD-OLD-DL".into(),
+                sha256: pkg_sha.clone(),
+                status: AgentUpgradeStageStatus::Downloading,
+                downloaded_bytes: 10,
+                total_bytes: pkg_len as u64,
+                already_staged: false,
+                already_running_target: false,
+                message: "downloading".into(),
+                cancel_token: tokio_util::sync::CancellationToken::new(),
+            });
+        }
+        let retry_stage_resp = client
+            .post(format!("http://{tunnel_addr}/agent/v1/upgrade/stage"))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .json(&AgentUpgradeStageRequest {
+                job_id: "UPD-RETRY-DL".into(),
+                target_version: "99.0.0".into(),
+                package_url: "/internal/v1/updates/packages/99.0.0/linux-x86_64/agent".into(),
+                sha256: pkg_sha.clone(),
+                expected_size_bytes: pkg_len as u64,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_stage_resp.status(), reqwest::StatusCode::OK);
 
         tunnel_srv.abort();
         health_srv.abort();

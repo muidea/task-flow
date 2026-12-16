@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-/// Strips surrounding whitespace and leading `v`/`V` prefix from a version string.
+/// Strips surrounding whitespace and at most one leading `v`/`V` prefix from a version string.
 pub fn normalize_version_str(raw: &str) -> &str {
-    raw.trim().trim_start_matches(['v', 'V'])
+    let trimmed = raw.trim();
+    trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,17 +16,32 @@ struct ParsedSemver {
     pre: Option<String>,
 }
 
+fn parse_core_ident(seg: &str) -> Option<u64> {
+    if seg.is_empty()
+        || !seg.bytes().all(|c| c.is_ascii_digit())
+        || (seg.len() > 1 && seg.starts_with('0'))
+    {
+        return None;
+    }
+    seg.parse::<u64>().ok()
+}
+
 fn parse_semver_parts(raw: &str) -> Option<ParsedSemver> {
     let clean = normalize_version_str(raw);
     let without_build = clean.split('+').next().unwrap_or(clean);
     let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
+        Some((c, p)) => {
+            if p.is_empty() || p.split('.').any(|seg| seg.is_empty()) {
+                return None;
+            }
+            (c, Some(p.to_string()))
+        }
         None => (without_build, None),
     };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let major = parse_core_ident(parts.next()?)?;
+    let minor = parse_core_ident(parts.next()?)?;
+    let patch = parse_core_ident(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -585,6 +601,13 @@ mod tests {
     #[test]
     fn semver_helpers_handle_tags_prereleases_and_fallback() {
         assert_eq!(normalize_version_str("  v0.2.0-rc.71 "), "0.2.0-rc.71");
+        assert_eq!(normalize_version_str("vv1.0.0"), "v1.0.0");
+        assert!(parse_semver_parts("vv1.0.0").is_none());
+        assert!(parse_semver_parts("1.0.0-").is_none());
+        assert!(parse_semver_parts("1.0.0-alpha.").is_none());
+        assert!(parse_semver_parts("+1.0.0").is_none());
+        assert!(parse_semver_parts("01.2.3").is_none());
+        assert!(parse_semver_parts("v0.2.0-rc.71").is_some());
         assert!(is_newer_semver("v0.2.0-rc.9", "0.2.0-rc.10"));
         assert!(is_newer_semver("0.2.0-rc.71", "0.2.0"));
         assert!(!is_newer_semver("0.2.0-rc.71", "0.2.0-rc.71"));

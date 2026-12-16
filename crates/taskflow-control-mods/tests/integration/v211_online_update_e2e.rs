@@ -716,6 +716,31 @@ async fn internal_package_endpoint_supports_head_range_if_range_and_416() {
         Some(gh.linux_agent_sha.as_str())
     );
     assert!(head.bytes().await.unwrap().is_empty());
+    assert_eq!(
+        gh.linux_hits.load(Ordering::SeqCst),
+        0,
+        "HEAD must serve metadata without downloading binary"
+    );
+
+    // Invalid version segment rejected with 400 Bad Request
+    let bad_ver = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/updates/packages/bad+ver../linux-x86_64/agent"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+
+    // Uncached remote version without GitHub auth lookup must return 404 without remote fetch
+    let uncached_remote = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/updates/packages/98.0.0/linux-x86_64/agent"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uncached_remote.status(), StatusCode::NOT_FOUND);
 
     // Range first 100 bytes -> 206 Partial Content
     let r1 = client
@@ -758,6 +783,17 @@ async fn internal_package_endpoint_supports_head_range_if_range_and_416() {
         .unwrap();
     assert_eq!(r_stale.status(), StatusCode::OK);
     assert_eq!(r_stale.bytes().await.unwrap(), gh.linux_agent_bytes);
+
+    // Weak ETag in If-Range must fail RFC 9110 strong comparison -> 200 OK full body
+    let r_weak = client
+        .get(&pkg_url)
+        .header("Range", "bytes=0-49")
+        .header("If-Range", format!("W/{etag}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_weak.status(), StatusCode::OK);
+    assert_eq!(r_weak.bytes().await.unwrap(), gh.linux_agent_bytes);
 
     // Out-of-bounds Range -> 416 Range Not Satisfiable
     let r_416 = client
@@ -1046,7 +1082,8 @@ async fn heterogeneous_batch_rollout_prestage_legacy_degrade_canary_isolation_an
     let (r1, jobs1) = final_detail.expect("rollout did not finish in time");
     assert_eq!(r1.status, UpdateRolloutStatus::PartialFailed);
     assert_eq!(r1.succeeded_nodes, 2);
-    assert_eq!(r1.failed_nodes, 2);
+    assert_eq!(r1.failed_nodes, 1);
+    assert_eq!(r1.in_progress_nodes, 0);
 
     // Per-platform singleflight download: each platform binary downloaded at most once.
     assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 1);
@@ -1120,6 +1157,131 @@ async fn heterogeneous_batch_rollout_prestage_legacy_degrade_canary_isolation_an
         c.cancel();
     }
     let _ = join_all([t1, t2, t3, t4]).await;
+    gh_task.abort();
+    ctrl.shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn canary_prestage_failure_circuit_breaks_peers_and_unified_failed_from_rollout_retries() {
+    let tmp = TempDir::new().unwrap();
+    let (gh, gh_task) = spawn_mock_github().await;
+    let (ctrl, ctrl_url) = start_v211_control(tmp.path(), &gh.base_url).await;
+    let client = no_proxy_client();
+
+    let (m_lin_canary, c1, t1) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "lin-canary",
+        "linux",
+        "x86_64",
+        "0.2.0-rc.20",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    let (m_lin_peer, c2, t2) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "lin-peer",
+        "linux",
+        "x86_64",
+        "0.2.0-rc.20",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    m_lin_canary.prestage_fail.store(true, Ordering::Release);
+
+    let batch_resp = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/batch-apply"))
+        .json(&json!({
+            "node_ids": ["lin-canary", "lin-peer"],
+            "strategy": "CANARY_THEN_PARALLEL",
+            "max_concurrency": 2,
+            "allow_prerelease": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    let batch: BatchNodeUpdateResponse = batch_resp.json().await.unwrap();
+    let rollout1 = batch.rollout.expect("rollout1 must exist");
+
+    let mut settled1: Option<(UpdateRollout, Vec<UpdateJob>)> = None;
+    for _ in 0..120 {
+        let resp = client
+            .get(format!(
+                "{ctrl_url}/api/v1/updates/rollouts/{}",
+                rollout1.rollout_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        let r: UpdateRollout = serde_json::from_value(v["rollout"].clone()).unwrap();
+        let jobs: Vec<UpdateJob> = serde_json::from_value(v["jobs"].clone()).unwrap();
+        if r.status.is_terminal() {
+            settled1 = Some((r, jobs));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let (r1, jobs1) = settled1.expect("rollout1 did not finish in time");
+    assert_eq!(r1.status, UpdateRolloutStatus::Failed);
+    let by_node: HashMap<&str, &UpdateJob> =
+        jobs1.iter().map(|j| (j.target_id.as_str(), j)).collect();
+    assert_eq!(by_node["lin-canary"].status, UpdateJobStatus::Failed);
+    assert_eq!(by_node["lin-peer"].status, UpdateJobStatus::Cancelled);
+    assert_eq!(
+        m_lin_peer.upgrade_called.load(Ordering::SeqCst),
+        0,
+        "peer must be circuit-broken without entering switchover when canary fails pre-stage"
+    );
+
+    // Clear pre-stage failure and retry via unified batch-apply failed_from_rollout_id.
+    m_lin_canary.prestage_fail.store(false, Ordering::Release);
+    let retry_resp = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/batch-apply"))
+        .json(&json!({
+            "node_ids": [],
+            "failed_from_rollout_id": rollout1.rollout_id,
+            "allow_prerelease": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_batch: BatchNodeUpdateResponse = retry_resp.json().await.unwrap();
+    let rollout2 = retry_batch.rollout.expect("rollout2 must exist");
+    assert_eq!(retry_batch.triggered.len(), 2);
+
+    let mut settled2: Option<(UpdateRollout, Vec<UpdateJob>)> = None;
+    for _ in 0..120 {
+        let resp = client
+            .get(format!(
+                "{ctrl_url}/api/v1/updates/rollouts/{}",
+                rollout2.rollout_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        let r: UpdateRollout = serde_json::from_value(v["rollout"].clone()).unwrap();
+        let jobs: Vec<UpdateJob> = serde_json::from_value(v["jobs"].clone()).unwrap();
+        if r.status.is_terminal() {
+            settled2 = Some((r, jobs));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let (r2, jobs2) = settled2.expect("rollout2 did not finish in time");
+    assert_eq!(r2.status, UpdateRolloutStatus::Succeeded);
+    assert!(jobs2.iter().all(|j| j.status == UpdateJobStatus::Succeeded));
+
+    for c in [c1, c2] {
+        c.cancel();
+    }
+    let _ = join_all([t1, t2]).await;
     gh_task.abort();
     ctrl.shutdown_checked(ShutdownOptions::default())
         .await
