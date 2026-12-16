@@ -940,9 +940,8 @@ struct ActivatingWorkspaceGuard {
 
 impl ActivatingWorkspaceGuard {
     fn enter(map: &ActivatingWorkspaceMap, ws_id: &str) -> Self {
-        if let Ok(mut g) = map.lock() {
-            *g.entry(ws_id.to_string()).or_insert(0) += 1;
-        }
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(ws_id.to_string()).or_insert(0) += 1;
         Self {
             map: map.clone(),
             ws_id: ws_id.to_string(),
@@ -952,9 +951,8 @@ impl ActivatingWorkspaceGuard {
 
 impl Drop for ActivatingWorkspaceGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.map.lock()
-            && let Some(cnt) = g.get_mut(&self.ws_id)
-        {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = g.get_mut(&self.ws_id) {
             if *cnt <= 1 {
                 g.remove(&self.ws_id);
             } else {
@@ -966,8 +964,11 @@ impl Drop for ActivatingWorkspaceGuard {
 
 fn is_workspace_activating(map: &ActivatingWorkspaceMap, ws_id: &str) -> bool {
     map.lock()
-        .map(|g| g.get(ws_id).copied().unwrap_or(0) > 0)
-        .unwrap_or(false)
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ws_id)
+        .copied()
+        .unwrap_or(0)
+        > 0
 }
 
 async fn resolve_hosted_workspace_or_activating(
@@ -976,13 +977,14 @@ async fn resolve_hosted_workspace_or_activating(
     workspace_id: &str,
     initializing_conflict_msg: &str,
 ) -> TaskFlowResult<Arc<Mutex<HostedWorkspaceRuntime>>> {
-    if let Some(rt) = workspaces.read().await.get(workspace_id).cloned() {
-        return Ok(rt);
-    }
+    let map = workspaces.read().await;
     if activating_workspaces.is_some_and(|m| is_workspace_activating(m, workspace_id)) {
         return Err(TaskFlowError::Conflict(
             initializing_conflict_msg.to_string(),
         ));
+    }
+    if let Some(rt) = map.get(workspace_id).cloned() {
+        return Ok(rt);
     }
     Err(TaskFlowError::NotFound(format!(
         "workspace {workspace_id} is not hosted on node"
@@ -1371,6 +1373,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let msg = message.payload::<WorkspaceInputMsg>()?;
                 let res = handle_workspace_input(
                     &self.workspaces,
+                    Some(&self.activating_workspaces),
                     &self.git_handle,
                     &self.tasks,
                     &self.http,
@@ -1435,6 +1438,7 @@ impl SerialHandler for SessionSupervisorHandler {
                 let msg = message.payload::<WorkspaceSyncFilesMsg>()?;
                 let res = handle_sync_workspace_files(
                     &self.workspaces,
+                    Some(&self.activating_workspaces),
                     &git_lease,
                     &self.http,
                     &self.config,
@@ -1445,7 +1449,13 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_DATA_PUSH => {
                 let msg = message.payload::<WorkspacePushDataRepoMsg>()?;
-                let res = handle_push_data_repo(&self.workspaces, &git_lease, &msg.0).await;
+                let res = handle_push_data_repo(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    &git_lease,
+                    &msg.0,
+                )
+                .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_DATA_REFRESH => {
@@ -1486,9 +1496,14 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_RUN_GUARDS => {
                 let msg = message.payload::<WorkspaceRunGuardsMsg>()?;
-                let res =
-                    handle_run_workspace_guards(&self.workspaces, &git_lease, &self.config, &msg.0)
-                        .await;
+                let res = handle_run_workspace_guards(
+                    &self.workspaces,
+                    Some(&self.activating_workspaces),
+                    &git_lease,
+                    &self.config,
+                    &msg.0,
+                )
+                .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
@@ -1557,8 +1572,10 @@ async fn activate_workspace_session(
         stop_active_run(&mut guard, StopReason::Fenced).await;
     }
 
-    let _activating_guard =
-        ActivatingWorkspaceGuard::enter(activating_workspaces, &req.workspace_id);
+    let mut activating_guard = Some(ActivatingWorkspaceGuard::enter(
+        activating_workspaces,
+        &req.workspace_id,
+    ));
     let checkout = git_lease.activate_workspace(req).await?;
     let tmp_dir = git_lease.workspace_tmp_dir(&req.workspace_id);
     tokio::fs::create_dir_all(&tmp_dir)
@@ -1755,6 +1772,7 @@ async fn activate_workspace_session(
         let mut map = workspaces.write().await;
         map.insert(req.workspace_id.clone(), rt.clone());
         git_lease.set_workspace_redactor(&req.workspace_id, req.new_epoch, initial_redactor);
+        drop(activating_guard.take());
     }
 
     let mut pid = None;
@@ -2054,12 +2072,22 @@ async fn handle_sync_workspace_resources(
 
 async fn handle_sync_workspace_files(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
     req: &SyncWorkspaceFilesRequest,
 ) -> TaskFlowResult<SyncWorkspaceFilesResponse> {
-    let rt_opt = workspaces.read().await.get(&req.workspace_id).cloned();
+    let rt_opt = {
+        let map = workspaces.read().await;
+        if activating_workspaces.is_some_and(|m| is_workspace_activating(m, &req.workspace_id)) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {} is initializing on node; please retry once activation completes",
+                req.workspace_id
+            )));
+        }
+        map.get(&req.workspace_id).cloned()
+    };
     let Some(rt) = rt_opt else {
         if git_lease
             .resolve_existing_workspace_dir(&req.workspace_id, req.work_dir.as_deref())
@@ -2163,10 +2191,20 @@ async fn handle_sync_workspace_files(
 
 async fn handle_push_data_repo(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     req: &PushDataRepoRequest,
 ) -> TaskFlowResult<PushDataRepoResponse> {
-    let rt_opt = workspaces.read().await.get(&req.workspace_id).cloned();
+    let rt_opt = {
+        let map = workspaces.read().await;
+        if activating_workspaces.is_some_and(|m| is_workspace_activating(m, &req.workspace_id)) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {} is initializing on node; please retry once activation completes",
+                req.workspace_id
+            )));
+        }
+        map.get(&req.workspace_id).cloned()
+    };
     let mut effective_req = req.clone();
     if let Some(ref rt) = rt_opt {
         let g = rt.lock().await;
@@ -2786,19 +2824,21 @@ async fn handle_sync_workspace_metadata(
 
 async fn handle_run_workspace_guards(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_lease: &GitWorkspaceService,
     config: &SessionSupervisorConfig,
     req: &RunWorkspaceGuardsRequest,
 ) -> TaskFlowResult<RunWorkspaceGuardsResponse> {
-    let rt = {
-        let map = workspaces.read().await;
-        map.get(&req.workspace_id).cloned().ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on this node",
-                req.workspace_id
-            ))
-        })?
-    };
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        &req.workspace_id,
+        &format!(
+            "workspace {} is initializing on node; please retry once activation completes",
+            req.workspace_id
+        ),
+    )
+    .await?;
 
     let (ws_dir, data_dir, pds, policy_opt, policy_rev, redactor) = {
         let g = rt.lock().await;
@@ -6143,6 +6183,7 @@ async fn get_workspace_snapshot(
 #[allow(clippy::too_many_arguments)]
 async fn handle_workspace_input(
     workspaces: &WorkspaceMap,
+    activating_workspaces: Option<&ActivatingWorkspaceMap>,
     git_handle: &ServiceHandle<GitWorkspaceService>,
     tasks: &TaskScheduler,
     http: &reqwest::Client,
@@ -6152,12 +6193,15 @@ async fn handle_workspace_input(
     workspace_id: &str,
     cmd: WorkspaceInputCommand,
 ) -> TaskFlowResult<WorkspaceInputAck> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(workspace_id)
-        .cloned()
-        .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
+    let rt = resolve_hosted_workspace_or_activating(
+        workspaces,
+        activating_workspaces,
+        workspace_id,
+        &format!(
+            "workspace {workspace_id} is initializing on node; please retry once activation completes"
+        ),
+    )
+    .await?;
 
     match &cmd.payload {
         WorkspaceInputPayload::SendTurn {
@@ -23928,6 +23972,7 @@ while True:
         // P1-12: handle_run_workspace_guards rejects wrong epoch, wrong workspace_id, and Paused state.
         let err_ep = super::handle_run_workspace_guards(
             &workspaces,
+            None,
             &git_lease,
             &cfg,
             &taskflow_proto::RunWorkspaceGuardsRequest {
@@ -23943,6 +23988,7 @@ while True:
 
         let err_ws_mismatch = super::handle_run_workspace_guards(
             &workspaces,
+            None,
             &git_lease,
             &cfg,
             &taskflow_proto::RunWorkspaceGuardsRequest {
@@ -23963,6 +24009,7 @@ while True:
         rt.lock().await.status = WorkspaceStatus::Paused;
         let err_paused = super::handle_run_workspace_guards(
             &workspaces,
+            None,
             &git_lease,
             &cfg,
             &taskflow_proto::RunWorkspaceGuardsRequest {
@@ -25114,6 +25161,7 @@ for raw in sys.stdin:
 
         let ack = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -25446,6 +25494,7 @@ for raw in sys.stdin:
         // 1. Steering succeeds -> accepted=true & appended emitted
         let ack = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -25472,6 +25521,7 @@ for raw in sys.stdin:
         // 2. Steering returns {accepted: false} -> Conflict("server busy"), NOT silent success or dedup poison
         let rej_err = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -25501,6 +25551,7 @@ for raw in sys.stdin:
         // 3. Steering returns JSON-RPC -32601 -> downgrades mid_turn_append to Unsupported
         let mnf_err = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -25720,6 +25771,7 @@ for raw in sys.stdin:
         // AppendTurn while AwaitingInput must fail cleanly with Conflict and keep permission intact
         let err = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -25753,6 +25805,7 @@ for raw in sys.stdin:
         // Answer permission so turn finishes cleanly
         super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -25935,6 +25988,7 @@ for raw in sys.stdin:
 
         let ack = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -26144,6 +26198,7 @@ for raw in sys.stdin:
         let append_fut = tokio::spawn(async move {
             super::handle_workspace_input(
                 &ws_map_clone,
+                None,
                 &git_clone,
                 &tasks_clone,
                 &http_clone,
@@ -26170,6 +26225,7 @@ for raw in sys.stdin:
         let started_cancel = tokio::time::Instant::now();
         super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -26271,6 +26327,7 @@ for raw in sys.stdin:
         let oversize = "a".repeat(taskflow_proto::MAX_QUEUED_TURN_PROMPT_BYTES + 1);
         let err_size = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -26297,6 +26354,7 @@ for raw in sys.stdin:
         // 2. Traversal attachment -> InvalidRequest
         let err_att = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -26344,6 +26402,7 @@ for raw in sys.stdin:
         }
         let err_trv = super::handle_workspace_input(
             &workspaces,
+            None,
             &deps.git_handle,
             &deps.tasks,
             &http,
@@ -27107,10 +27166,11 @@ for raw in sys.stdin:
             .unwrap_err();
             match err_res {
                 TaskFlowError::Conflict(msg) => {
+                    let lower = msg.to_ascii_lowercase();
                     assert!(
-                        !msg.contains("ACTIVE")
-                            && !msg.contains("AWAITING_INPUT")
-                            && !msg.contains("force=true"),
+                        !lower.contains("active")
+                            && !lower.contains("awaiting_input")
+                            && !lower.contains("force=true"),
                         "activating resources conflict must NOT trigger frontend force modal: {msg}"
                     );
                 }
@@ -27158,9 +27218,156 @@ for raw in sys.stdin:
                 matches!(err_meta, TaskFlowError::Conflict(_)),
                 "expected Conflict while activating metadata sync, got {err_meta:?}"
             );
+
+            let push_req = taskflow_proto::PushDataRepoRequest {
+                workspace_id: "WS-ACT-GUARD".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: ProcessDataStoreConfig::default(),
+                message: None,
+                repo_id: None,
+                enforce_sync_policy: false,
+            };
+            let err_push =
+                super::handle_push_data_repo(&workspaces, Some(&activating), &git_svc, &push_req)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(err_push, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating push, got {err_push:?}"
+            );
+
+            let sync_files_req = taskflow_proto::SyncWorkspaceFilesRequest {
+                workspace_id: "WS-ACT-GUARD".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                git_repo_url: String::new(),
+                scoped_git_token: None,
+                target_commit_sha: String::new(),
+                target_context_revision: 0,
+                changed_paths: Vec::new(),
+                force_overwrite: false,
+            };
+            let err_sync_files = super::handle_sync_workspace_files(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &http,
+                &cfg,
+                &sync_files_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_sync_files, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating files sync, got {err_sync_files:?}"
+            );
+
+            let guards_req = taskflow_proto::RunWorkspaceGuardsRequest {
+                workspace_id: "WS-ACT-GUARD".into(),
+                epoch: 1,
+                instance_token: String::new(),
+                ..Default::default()
+            };
+            let err_guards = super::handle_run_workspace_guards(
+                &workspaces,
+                Some(&activating),
+                &git_svc,
+                &cfg,
+                &guards_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_guards, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating guards, got {err_guards:?}"
+            );
+
+            // Re-activation race check: when an older HostedWorkspaceRuntime is ALREADY present in
+            // `workspaces`, activating guard must STILL take precedence and return Conflict (NOT EpochFenced).
+            let old_ws_dir = tmp.path().join("workspaces/WS-REACTIVE");
+            std::fs::create_dir_all(&old_ws_dir).unwrap();
+            let (_rt_old, re_workspaces) = make_test_runtime(
+                "WS-REACTIVE",
+                &old_ws_dir,
+                None,
+                None,
+                WorkspaceStatus::Idle,
+            );
+            let _nested_outer = super::ActivatingWorkspaceGuard::enter(&activating, "WS-REACTIVE");
+            {
+                let _nested_inner =
+                    super::ActivatingWorkspaceGuard::enter(&activating, "WS-REACTIVE");
+                assert!(super::is_workspace_activating(&activating, "WS-REACTIVE"));
+            }
+            assert!(
+                super::is_workspace_activating(&activating, "WS-REACTIVE"),
+                "nested activating guard refcount must remain active after inner drops"
+            );
+            let mut re_meta_req = meta_req.clone();
+            re_meta_req.workspace_id = "WS-REACTIVE".into();
+            re_meta_req.epoch = 2; // different from runtime's epoch=1
+            let err_reactive = super::handle_sync_workspace_metadata(
+                &re_workspaces,
+                Some(&activating),
+                &git_svc,
+                &http,
+                &cfg,
+                &re_meta_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_reactive, TaskFlowError::Conflict(_)),
+                "re-activation with stale runtime in map must return Conflict instead of EpochFenced, got {err_reactive:?}"
+            );
+            let mut re_push_req = push_req.clone();
+            re_push_req.workspace_id = "WS-REACTIVE".into();
+            re_push_req.epoch = 2;
+            let err_reactive_push = super::handle_push_data_repo(
+                &re_workspaces,
+                Some(&activating),
+                &git_svc,
+                &re_push_req,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_reactive_push, TaskFlowError::Conflict(_)),
+                "re-activation push with stale runtime must return Conflict, got {err_reactive_push:?}"
+            );
+
+            let (app, deps) = start_test_harness(tmp.path()).await;
+            let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+            let err_input = super::handle_workspace_input(
+                &re_workspaces,
+                Some(&activating),
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-REACTIVE",
+                WorkspaceInputCommand {
+                    expected_epoch: 2,
+                    idempotency_key: "act-guard-input".into(),
+                    payload: WorkspaceInputPayload::Interrupt { item_id: None },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_input, TaskFlowError::Conflict(_)),
+                "expected Conflict while activating input, got {err_input:?}"
+            );
+            let _ = app.shutdown_checked(ShutdownOptions::default()).await;
         }
 
         assert!(!super::is_workspace_activating(&activating, "WS-ACT-GUARD"));
+        assert!(!super::is_workspace_activating(&activating, "WS-REACTIVE"));
 
         for (label, err) in [
             (

@@ -243,7 +243,12 @@ pub fn decode_agent_http_error(
     fallback_msg: String,
 ) -> TaskFlowError {
     if let Ok(parsed) = serde_json::from_str::<taskflow_proto::ApiErrorBody>(body) {
-        return taskflow_error_from_code(&parsed.code, fallback_msg);
+        let msg = if parsed.message.trim().is_empty() {
+            fallback_msg
+        } else {
+            parsed.message
+        };
+        return TaskFlowError::from_http_status_and_body(status.as_u16(), Some(&parsed.code), msg);
     }
     TaskFlowError::from_http_status_and_body(status.as_u16(), None, fallback_msg)
 }
@@ -270,7 +275,7 @@ pub fn extract_payload<T: Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::map_hub_err;
+    use super::{decode_agent_http_error, map_hub_err};
     use modorch::FrameworkError;
     use taskflow_proto::TaskFlowError;
 
@@ -284,5 +289,42 @@ mod tests {
         let indet = map_hub_err(FrameworkError::Indeterminate(862));
         assert!(matches!(indet, TaskFlowError::Internal(_)));
         assert_eq!(indet.http_status(), 500);
+    }
+
+    #[test]
+    fn decode_agent_http_error_extracts_clean_message_and_deduplicates_prefixes() {
+        let body = serde_json::json!({
+            "code": "ERR_CONFLICT",
+            "message": "conflict: workspace WS-1 is initializing on node; shared resources will sync automatically once ready"
+        })
+        .to_string();
+        let err = decode_agent_http_error(
+            reqwest::StatusCode::CONFLICT,
+            &body,
+            format!("node n1 /agent/v1/workspaces/WS-1/action returned 409 Conflict: {body}"),
+        );
+        assert!(matches!(err, TaskFlowError::Conflict(_)));
+        let rendered = err.to_string();
+        assert_eq!(
+            rendered,
+            "conflict: workspace WS-1 is initializing on node; shared resources will sync automatically once ready"
+        );
+        assert!(
+            !rendered.contains("{\"code\""),
+            "decoded error must not leak raw JSON: {rendered}"
+        );
+
+        let unknown_body = serde_json::json!({
+            "code": "ERR_FUTURE_UNKNOWN",
+            "message": "resource not found: future detail"
+        })
+        .to_string();
+        let err_unknown = decode_agent_http_error(
+            reqwest::StatusCode::NOT_FOUND,
+            &unknown_body,
+            "fallback".into(),
+        );
+        assert!(matches!(err_unknown, TaskFlowError::NotFound(_)));
+        assert_eq!(err_unknown.to_string(), "resource not found: future detail");
     }
 }

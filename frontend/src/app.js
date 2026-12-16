@@ -4359,6 +4359,7 @@ function teardownWorkspaceFilesView() {
   feState.fileOpTargetPath = '';
   feState.htmlAllowScripts = false;
   feState.contentData = null;
+  feState.treeData = null;
   if (typeof feRevokeSvgUrl === 'function') {
     feRevokeSvgUrl();
   }
@@ -7121,22 +7122,21 @@ function renderWsDetail(opts = {}) {
       : `分支 ${w.data_repo_branch || pdsCfg.work_branch || pdsCfg.base_ref || 'main'}${w.active_data_dir ? ` · ${w.active_data_dir}` : ' · 调度后选盘恢复'}`
     : '未启用';
   const wsResView = state.wsResourcesById[w.workspace_id] || null;
-  const wsResPending = wsResView
-    ? Boolean(wsResView.pending_sync)
-    : Boolean(
-        w.assigned_node_id &&
-          (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
-      );
+  const wsResPending = resolveWorkspaceResourcePendingSync(w, wsResView);
+  const wsSyncUi = resolveWorkspaceResourceSyncUiState(w);
   const wsResSectionHtml = renderWsDetailResourcesSection(w, wsResView, wsResPending);
+  const wsDetailSyncBtnCls = wsSyncUi.blocked
+    ? 'px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold opacity-60 cursor-not-allowed'
+    : 'px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold';
 
   body.innerHTML = `
     ${
       wsResPending
         ? `<div class="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs">
-             <div><strong>共享资产待同步</strong>：共享资产或凭据已更新，将在下一个执行项前自动同步至节点；如需立刻更新可执行同步。</div>
+             <div><strong>共享资产待同步</strong>：${esc(wsSyncUi.bannerText)}</div>
              <div class="flex items-center gap-1.5">
                <button type="button" data-action="ws-res-bind" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 font-semibold">挂载配置</button>
-               <button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold">立即同步到节点</button>
+               <button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="${wsDetailSyncBtnCls}" ${wsSyncUi.blocked ? 'disabled' : ''}>${esc(wsSyncUi.btnLabel)}</button>
              </div>
            </div>`
         : ''
@@ -10708,7 +10708,7 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
     fsTitle.classList.toggle('hidden', !isFs);
     fsTitle.textContent = isFs ? `${wsName} · ${sm.label}` : '';
   }
-  renderWorkspaceConsolePendingBanner();
+  renderWorkspaceConsolePendingBanner({ effectiveStatus: st });
   renderWorkspaceConsoleGitPill();
   renderWorkspaceConsoleHarvestAuditPill();
   syncFullscreenBodyLock();
@@ -15168,6 +15168,7 @@ async function openLiveConsole(wsId, opts = {}) {
     const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
     if (wsResRes.status === 'fulfilled' && wsResRes.value) {
       state.wsResourcesById[wsId] = wsResRes.value;
+      syncWorkspaceResourceDigestsInState(wsId, wsResRes.value);
     }
     if (wsGovRes.status === 'fulfilled' && wsGovRes.value) {
       state.wsGovernanceById[wsId] = wsGovRes.value;
@@ -24726,10 +24727,18 @@ function syncWorkspaceFilesHeaderMeta() {
         : `工作区文件管理 · ${w.name}`;
   }
   if (subEl) {
-    const dataDirLabel =
-      w.active_data_dir ||
-      feState.treeData?.root_display_path ||
-      (w.assigned_node_id ? (w.status === 'ACTIVE' ? '初始化中' : '待激活') : '未分配');
+    const pdsEnabled = Boolean(w.process_data_store?.enabled);
+    const dataDirLabel = !pdsEnabled
+      ? '未启用'
+      : w.active_data_dir ||
+        feState.treeData?.root_display_path ||
+        (w.assigned_node_id
+          ? w.status === 'MIGRATING'
+            ? '迁移中'
+            : ['ACTIVE', 'AWAITING_INPUT', 'IDLE'].includes(w.status)
+              ? '初始化中'
+              : '待激活'
+          : '未分配');
     subEl.textContent = isDataScope
       ? `${w.workspace_id} · 中间数据目录 ${dataDirLabel} · 节点 ${w.assigned_node_id || '待调度'}`
       : isTmpScope
@@ -25820,6 +25829,9 @@ function renderWorkspaceFilesView() {
   const treeResp = feState.treeData;
   const isLive = treeResp?.source === 'AGENT_LIVE';
   const isUnavailable = treeResp?.source === 'UNAVAILABLE';
+  const isInitCloning = Boolean(
+    isDataScope && isUnavailable && /初始化克隆|尚未就绪/.test(treeResp?.notice || '')
+  );
   const canLive = Boolean(treeResp?.can_live);
 
   const sbEl = document.getElementById('fe-source-badge');
@@ -25829,7 +25841,11 @@ function renderWorkspaceFilesView() {
       sbEl.textContent = '加载数据源...';
     } else if (isUnavailable) {
       sbEl.className = 'px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-semibold';
-      sbEl.textContent = isTmpScope ? '节点离线 (仅本机在线可用)' : '节点离线 (仅远端 Git)';
+      sbEl.textContent = isTmpScope
+        ? '节点离线 (仅本机在线可用)'
+        : isInitCloning
+          ? '初始化中 (稍后刷新)'
+          : '节点离线 (仅远端 Git)';
     } else if (isLive) {
       sbEl.className = 'px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold';
       sbEl.textContent = '节点实时磁盘';
@@ -25927,8 +25943,8 @@ function renderWorkspaceFilesView() {
   }
 
   if (isUnavailable) {
-    treeScroll.innerHTML = '<div class="py-8 px-3 text-center text-slate-400">节点不在线，目录树暂不可用</div>';
-    treeFooter.innerHTML = `<span>${isTmpScope ? '临时目录离线视图' : '只读离线视图'}</span><span>--</span>`;
+    treeScroll.innerHTML = `<div class="py-8 px-3 text-center text-slate-400">${isInitCloning ? '子仓初始化克隆中，目录树暂未就绪' : '节点不在线，目录树暂不可用'}</div>`;
+    treeFooter.innerHTML = `<span>${isTmpScope ? '临时目录离线视图' : isInitCloning ? '初始化等待视图' : '只读离线视图'}</span><span>--</span>`;
     if (isTmpScope) {
       contentEl.innerHTML =
         '<div class="p-8 rounded-2xl border border-amber-200 bg-amber-50/70 space-y-3">' +
@@ -27427,6 +27443,7 @@ document.addEventListener('click', async e => {
     if (feState.open && feState.wsId) {
       feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
       if (changed && feState.scope === 'data') {
+        feState.treeData = null;
         feState.expanded = new Set(['']);
         await loadWorkspaceFilesTree({ preservePath: false });
         if (String(feState.search || '').trim()) {
@@ -28704,7 +28721,77 @@ function syncWorkspaceResourceDigestsInState(wsId, view) {
   (state.allWorkspaces || []).forEach(patchWs);
 }
 
-function renderWorkspaceConsolePendingBanner() {
+function resolveWorkspaceResourcePendingSync(w, cached) {
+  const hasWsDigests = Boolean(
+    w &&
+      (Object.prototype.hasOwnProperty.call(w, 'resource_bundle_digest') ||
+        Object.prototype.hasOwnProperty.call(w, 'node_synced_resource_digest'))
+  );
+  if (hasWsDigests) {
+    return Boolean(
+      w.assigned_node_id &&
+        (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
+    );
+  }
+  if (cached) return Boolean(cached.pending_sync);
+  return Boolean(
+    w?.assigned_node_id &&
+      (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
+  );
+}
+
+function resolveWorkspaceResourceSyncUiState(w, effectiveStatus = '') {
+  const wsId = w?.workspace_id || '';
+  const effStatus = effectiveStatus || w?.status || '';
+  const inFlightAct = wsId ? state._wsActionInFlight?.[wsId] || '' : '';
+  const isStarting = inFlightAct === 'START' || inFlightAct === 'RESUME';
+  const isPdsInitializing = Boolean(
+    w?.assigned_node_id &&
+      w?.process_data_store?.enabled &&
+      !w?.active_data_dir &&
+      ['ACTIVE', 'AWAITING_INPUT', 'IDLE', 'MIGRATING'].includes(effStatus)
+  );
+  if (isStarting || isPdsInitializing) {
+    return {
+      blocked: true,
+      btnLabel: '初始化中...',
+      detailBtnLabel: '初始化中...',
+      bannerText: '工作区正在节点初始化中，完成后将自动同步共享资产与凭据。',
+    };
+  }
+  if (effStatus === 'MIGRATING') {
+    return {
+      blocked: true,
+      btnLabel: '迁移中...',
+      detailBtnLabel: '迁移中...',
+      bannerText: '工作区正在跨节点迁移中，完成后将自动同步共享资产与凭据。',
+    };
+  }
+  if (effStatus === 'PAUSED') {
+    return {
+      blocked: true,
+      btnLabel: '已暂停（恢复后同步）',
+      detailBtnLabel: '已暂停',
+      bannerText: '工作区已暂停，恢复运行后将自动同步共享资产与凭据。',
+    };
+  }
+  if (effStatus === 'COMPLETED') {
+    return {
+      blocked: true,
+      btnLabel: '已完成',
+      detailBtnLabel: '已完成',
+      bannerText: '工作区已完成，无需再向节点同步共享资产。',
+    };
+  }
+  return {
+    blocked: false,
+    btnLabel: '立即同步到节点',
+    detailBtnLabel: '同步到节点',
+    bannerText: '检测到共享资产或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。',
+  };
+}
+
+function renderWorkspaceConsolePendingBanner(opts = {}) {
   const banner = document.getElementById('wc-res-pending-banner');
   const txt = document.getElementById('wc-res-pending-text');
   const syncBtn = document.getElementById('wc-res-sync-now-btn');
@@ -28712,40 +28799,22 @@ function renderWorkspaceConsolePendingBanner() {
   const wsId = state.liveConsole?.wsId;
   const w = getConsoleWorkspace();
   const cached = wsId ? state.wsResourcesById[wsId] : null;
-  const isPending = cached
-    ? Boolean(cached.pending_sync)
-    : Boolean(
-        w?.assigned_node_id &&
-          (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
-      );
-  const inFlightAct = wsId ? state._wsActionInFlight?.[wsId] || '' : '';
-  const isStarting = inFlightAct === 'START' || inFlightAct === 'RESUME';
-  const isPdsInitializing = Boolean(
-    w?.assigned_node_id &&
-      w?.process_data_store?.enabled &&
-      !w?.active_data_dir &&
-      w?.status === 'ACTIVE'
+  const isPending = resolveWorkspaceResourcePendingSync(w, cached);
+  const effStatus = resolveConsoleEffectiveWorkspaceStatus(
+    state.liveConsole,
+    w,
+    opts?.effectiveStatus || ''
   );
-  const isInitializing = isStarting || isPdsInitializing;
+  const syncUi = resolveWorkspaceResourceSyncUiState(w, effStatus);
   banner.classList.toggle('hidden', !isPending);
-  if (isPending && isInitializing) {
-    if (txt) {
-      txt.textContent = '工作区正在节点初始化中，完成后将自动同步共享资产与凭据。';
-    }
-    if (syncBtn) {
-      syncBtn.disabled = true;
-      syncBtn.textContent = '初始化中...';
-      syncBtn.classList.add('opacity-60', 'cursor-not-allowed');
-    }
-  } else {
-    if (isPending && txt) {
-      txt.textContent = '检测到共享资产或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。';
-    }
-    if (syncBtn) {
-      syncBtn.disabled = false;
-      syncBtn.textContent = '立即同步到节点';
-      syncBtn.classList.remove('opacity-60', 'cursor-not-allowed');
-    }
+  if (isPending && txt) {
+    txt.textContent = syncUi.bannerText;
+  }
+  if (syncBtn) {
+    syncBtn.disabled = Boolean(isPending && syncUi.blocked);
+    syncBtn.textContent = isPending ? syncUi.btnLabel : '立即同步到节点';
+    syncBtn.classList.toggle('opacity-60', Boolean(isPending && syncUi.blocked));
+    syncBtn.classList.toggle('cursor-not-allowed', Boolean(isPending && syncUi.blocked));
   }
 }
 
@@ -28901,6 +28970,11 @@ function renderWsDetailResourcesSection(w, view, pending) {
           </div>
         `;
 
+  const syncUi = resolveWorkspaceResourceSyncUiState(w);
+  const resSectionSyncCls = syncUi.blocked
+    ? 'px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-100 font-medium text-slate-400 opacity-60 cursor-not-allowed'
+    : 'px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-slate-700';
+
   return `
     <div class="rounded-xl border border-slate-200 overflow-hidden">
       <div class="px-3.5 py-2 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
@@ -28909,7 +28983,7 @@ function renderWsDetailResourcesSection(w, view, pending) {
           ${pending ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold">待同步</span>' : ''}
         </button>
         <div class="flex items-center gap-1.5 text-[11px]">
-          ${w.assigned_node_id ? `<button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-slate-700">同步到节点</button>` : ''}
+          ${w.assigned_node_id ? `<button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="${resSectionSyncCls}" ${syncUi.blocked ? 'disabled' : ''}>${esc(syncUi.detailBtnLabel)}</button>` : ''}
           <button type="button" data-action="ws-res-bind" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-semibold">配置挂载</button>
         </div>
       </div>

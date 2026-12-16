@@ -1842,7 +1842,7 @@ async fn get_workspace_files_tree(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
     {
-        let (_, clean_mount, _) = resolve_multi_repo_mount_in_agent(
+        let (_, clean_mount, sub_root) = resolve_multi_repo_mount_in_agent(
             &s,
             &ws_id,
             safe_work_dir.as_deref(),
@@ -1852,6 +1852,12 @@ async fn get_workspace_files_tree(
         .await?;
         let req_clean_dir = normalize_and_validate_dir_path(q.dir.as_deref())
             .map_err(TaskFlowError::InvalidRequest)?;
+        if req_clean_dir.is_empty() && !sub_root.join(".git").exists() {
+            return Err(TaskFlowError::NotFound(format!(
+                "sub-repository '{raw_rid}' is not cloned yet in workspace '{ws_id}'"
+            ))
+            .into());
+        }
         let scoped_dir =
             if req_clean_dir.is_empty() || req_clean_dir.eq_ignore_ascii_case(&clean_mount) {
                 clean_mount.clone()
@@ -2454,6 +2460,48 @@ async fn post_upload_chat_attachments(
     Ok(Json(resp))
 }
 
+async fn resolve_scoped_multi_repo_file_path(
+    s: &AgentRpcState,
+    ws_id: &str,
+    safe_work_dir: Option<&str>,
+    scope: WorkspaceFileScope,
+    repo_id: Option<&str>,
+    mount_path: Option<&str>,
+    raw_path: &str,
+) -> Result<String, RpcHttpError> {
+    if scope == WorkspaceFileScope::Data
+        && let Some(raw_rid) = repo_id
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"))
+    {
+        let (data_root, clean_mount, sub_root) =
+            resolve_multi_repo_mount_in_agent(s, ws_id, safe_work_dir, raw_rid, mount_path).await?;
+        let clean_req = normalize_and_validate_workspace_file_path(raw_path)
+            .map_err(TaskFlowError::InvalidRequest)?;
+        let mount_prefix_lower = format!("{}/", clean_mount.to_ascii_lowercase());
+        if clean_req
+            .to_ascii_lowercase()
+            .starts_with(&mount_prefix_lower)
+        {
+            Ok(format!(
+                "{clean_mount}/{}",
+                &clean_req[clean_mount.len() + 1..]
+            ))
+        } else if sub_root.join(&clean_req).is_file() {
+            Ok(format!("{clean_mount}/{clean_req}"))
+        } else if data_root.join(&clean_req).exists() {
+            Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean_req}' is outside repository '{raw_rid}' ('{clean_mount}')"
+            ))
+            .into())
+        } else {
+            Ok(format!("{clean_mount}/{clean_req}"))
+        }
+    } else {
+        Ok(raw_path.to_string())
+    }
+}
+
 async fn get_workspace_file_content(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
@@ -2466,42 +2514,16 @@ async fn get_workspace_file_content(
         .work_dir
         .as_deref()
         .and_then(|raw| normalize_and_validate_work_dir(raw).ok());
-    let effective_path = if q.scope == WorkspaceFileScope::Data
-        && let Some(raw_rid) = q
-            .repo_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-    {
-        let (data_root, clean_mount, sub_root) = resolve_multi_repo_mount_in_agent(
-            &s,
-            &ws_id,
-            safe_work_dir.as_deref(),
-            raw_rid,
-            q.mount_path.as_deref(),
-        )
-        .await?;
-        let clean_req = normalize_and_validate_workspace_file_path(&q.path)
-            .map_err(TaskFlowError::InvalidRequest)?;
-        let mount_prefix_lower = format!("{}/", clean_mount.to_ascii_lowercase());
-        if clean_req
-            .to_ascii_lowercase()
-            .starts_with(&mount_prefix_lower)
-        {
-            format!("{clean_mount}/{}", &clean_req[clean_mount.len() + 1..])
-        } else if sub_root.join(&clean_req).is_file() {
-            format!("{clean_mount}/{clean_req}")
-        } else if data_root.join(&clean_req).exists() {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "path '{clean_req}' is outside repository '{raw_rid}' ('{clean_mount}')"
-            ))
-            .into());
-        } else {
-            format!("{clean_mount}/{clean_req}")
-        }
-    } else {
-        q.path.clone()
-    };
+    let effective_path = resolve_scoped_multi_repo_file_path(
+        &s,
+        &ws_id,
+        safe_work_dir.as_deref(),
+        q.scope,
+        q.repo_id.as_deref(),
+        q.mount_path.as_deref(),
+        &q.path,
+    )
+    .await?;
     let git_handle = s.git_handle.clone();
     let resp = tokio::task::spawn_blocking(move || {
         let git = git_handle
@@ -2581,8 +2603,23 @@ async fn get_workspace_file_download(
 ) -> Result<Response, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let safe_work_dir = q
+        .work_dir
+        .as_deref()
+        .and_then(|raw| normalize_and_validate_work_dir(raw).ok());
+    let effective_path = resolve_scoped_multi_repo_file_path(
+        &s,
+        &ws_id,
+        safe_work_dir.as_deref(),
+        q.scope,
+        q.repo_id.as_deref(),
+        q.mount_path.as_deref(),
+        &q.path,
+    )
+    .await?;
     let git_handle = s.git_handle.clone();
     let tail_bytes = q.tail_bytes;
+    let work_dir = q.work_dir.clone();
     let (std_file, content_disposition, mime_type, tail_truncated) =
         tokio::task::spawn_blocking(move || {
             let git = git_handle
@@ -2591,9 +2628,9 @@ async fn get_workspace_file_download(
             let (mut std_file, content_disposition, mime_type) = git
                 .open_scoped_file_for_download_live(
                     &ws_id,
-                    q.work_dir.as_deref(),
+                    work_dir.as_deref(),
                     q.scope,
-                    &q.path,
+                    &effective_path,
                 )?;
             let mut truncated = false;
             if let Some(tail) = tail_bytes.filter(|&n| n > 0)

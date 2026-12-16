@@ -3658,10 +3658,10 @@ async fn decode_agent_err(status: reqwest::StatusCode, body_bytes: &[u8]) -> App
     }
     let raw_msg = String::from_utf8_lossy(body_bytes).to_string();
     let err = match status.as_u16() {
-        400 | 401 | 403 | 404 | 409 => {
+        400 | 401 | 403 | 404 | 409 | 422 => {
             TaskFlowError::from_http_status_and_body(status.as_u16(), None, &raw_msg)
         }
-        _ => TaskFlowError::Internal(format!("agent files rpc failed ({status}): {raw_msg}")),
+        _ => TaskFlowError::Internal(format!("agent rpc failed ({status}): {raw_msg}")),
     };
     AppHttpError(err)
 }
@@ -3702,7 +3702,18 @@ pub(crate) async fn fetch_agent_json_with_fallback<T: serde::de::DeserializeOwne
     } else if allow_fallback
         && (status == reqwest::StatusCode::NOT_FOUND || status.is_server_error())
     {
-        AgentFetchOutcome::Fallback(format!("agent returned HTTP {status}"))
+        let detail = serde_json::from_slice::<ApiErrorBody>(&body_bytes)
+            .ok()
+            .map(|e| e.message)
+            .unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).to_string());
+        let trimmed = detail.trim();
+        let reason = if trimmed.is_empty() {
+            format!("agent HTTP {status}")
+        } else {
+            let short: String = trimmed.chars().take(200).collect();
+            format!("agent HTTP {status}: {short}")
+        };
+        AgentFetchOutcome::Fallback(reason)
     } else {
         AgentFetchOutcome::Fatal(decode_agent_err(status, &body_bytes).await)
     }
@@ -4101,9 +4112,15 @@ async fn get_workspace_files_tree(
                 }
                 AgentFetchOutcome::Fallback(reason) => {
                     let notice = if let Some((ref clean_rid, _)) = repo_target {
-                        format!(
-                            "子仓 '{clean_rid}' 正在节点初始化克隆或尚未就绪（{reason}），请稍后刷新。"
-                        )
+                        if reason.starts_with("agent HTTP 5") {
+                            format!(
+                                "子仓 '{clean_rid}' 实时读取暂不可用（{reason}），请稍后刷新或检查节点状态。"
+                            )
+                        } else {
+                            format!(
+                                "子仓 '{clean_rid}' 正在节点初始化克隆或尚未就绪（{reason}），请稍后刷新。"
+                            )
+                        }
                     } else {
                         format!("中间数据目录暂不可访问（{reason}）。")
                     };
@@ -4626,14 +4643,25 @@ async fn get_workspace_file_download(
         } else if let Some(ref n) = node {
             let url_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
             let scope_str = scope_query_str(q.scope);
-            let query = [
-                ("path", clean_rel.as_str()),
-                ("scope", scope_str),
-                ("work_dir", ws.work_dir.as_str()),
+            let data_repo_target = if q.scope == WorkspaceFileScope::Data {
+                resolve_validated_repo_query(&ws, q.repo_id.as_deref())?
+            } else {
+                None
+            };
+            let mut query: Vec<(&str, String)> = vec![
+                ("path", clean_rel.clone()),
+                ("scope", scope_str.to_string()),
+                ("work_dir", ws.work_dir.clone()),
             ];
+            if let Some((ref rid, ref mount)) = data_repo_target {
+                query.push(("repo_id", rid.clone()));
+                query.push(("mount_path", mount.clone()));
+            }
+            let query_refs: Vec<(&str, &str)> =
+                query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             match s
                 .transport
-                .get_stream(&n.node.node_id, &url_path, &query, &[])
+                .get_stream(&n.node.node_id, &url_path, &query_refs, &[])
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
@@ -11894,6 +11922,17 @@ async fn post_sync_workspace_resources(
         ))
         .into());
     }
+    if matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle)
+        && ws.assigned_node_id.is_some()
+        && ws.process_data_store.as_ref().is_some_and(|p| p.enabled)
+        && ws.active_data_dir.is_none()
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is initializing on node; shared resources will sync automatically once ready",
+            ws.workspace_id
+        ))
+        .into());
+    }
     if matches!(
         ws.status,
         WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
@@ -12386,22 +12425,7 @@ async fn post_run_workspace_guards(
         .await
         .map_err(|e| TaskFlowError::Internal(format!("read agent guards/run response: {e}")))?;
     if !status.is_success() {
-        let msg = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| {
-                v.get("message")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
-        return Err(match status.as_u16() {
-            400 => TaskFlowError::InvalidRequest(msg),
-            401 => TaskFlowError::Unauthorized(msg),
-            404 => TaskFlowError::NotFound(msg),
-            409 => TaskFlowError::Conflict(msg),
-            _ => TaskFlowError::Internal(msg),
-        }
-        .into());
+        return Err(decode_agent_err(status, &bytes).await);
     }
     let parsed: RunWorkspaceGuardsResponse = serde_json::from_slice(&bytes)
         .map_err(|e| TaskFlowError::Internal(format!("decode guards/run response: {e}")))?;

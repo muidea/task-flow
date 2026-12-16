@@ -1817,6 +1817,13 @@ async fn agent_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwne
     let status = res.status();
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();
+        if serde_json::from_str::<taskflow_proto::ApiErrorBody>(&text).is_ok() {
+            return Err(crate::messages::decode_agent_http_error(
+                status,
+                &text,
+                format!("agent {path} returned {status}: {text}"),
+            ));
+        }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(TaskFlowError::NotFound(format!(
                 "agent {path} returned {status}: {text}"

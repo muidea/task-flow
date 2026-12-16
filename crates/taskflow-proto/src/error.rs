@@ -75,37 +75,53 @@ impl TaskFlowError {
         }
     }
 
+    fn known_variant_from_code(code: &str, clean: String) -> Option<Self> {
+        match code {
+            "ERR_UNAUTHORIZED" => Some(Self::Unauthorized(clean)),
+            "ERR_EPOCH_FENCED" => Some(Self::EpochFenced(clean)),
+            "ERR_MIGRATION_IN_PROGRESS" => Some(Self::MigrationInProgress(clean)),
+            "ERR_NODE_NOT_SCHEDULABLE" => Some(Self::NodeNotSchedulable(clean)),
+            "ERR_CROSS_OS_INCOMPATIBLE" => Some(Self::CrossOsIncompatible(clean)),
+            "ERR_INSUFFICIENT_SLOTS" => Some(Self::InsufficientSlots(clean)),
+            "ERR_INSUFFICIENT_DISK" => Some(Self::InsufficientDisk(clean)),
+            "ERR_DIGEST_MISMATCH" => Some(Self::DigestMismatch(clean)),
+            "ERR_GIT_SYNC_FAILED" => Some(Self::GitSyncFailed(clean)),
+            "ERR_NOT_FOUND" => Some(Self::NotFound(clean)),
+            "ERR_CONFLICT" => Some(Self::Conflict(clean)),
+            "ERR_INVALID_REQUEST" => Some(Self::InvalidRequest(clean)),
+            "ERR_NODE_BUSY" => Some(Self::NodeBusy(clean)),
+            "ERR_UPDATE_FAILED" => Some(Self::UpdateFailed(clean)),
+            "ERR_INTERNAL" => Some(Self::Internal(clean)),
+            _ => None,
+        }
+    }
+
     pub fn strip_code_prefix(code: &str, msg: &str) -> String {
-        let prefix = Self::display_prefix_for_code(code);
+        let prefix = Self::display_prefix_for_code(code.trim());
+        let bare = prefix.trim_end();
         let mut cur = msg.trim();
-        while cur.len() >= prefix.len()
-            && cur.is_char_boundary(prefix.len())
-            && cur[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
-            cur = cur[prefix.len()..].trim_start();
+        loop {
+            if cur.len() >= prefix.len()
+                && cur.is_char_boundary(prefix.len())
+                && cur[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                cur = cur[prefix.len()..].trim_start();
+                continue;
+            }
+            if cur.eq_ignore_ascii_case(bare) {
+                cur = "";
+            }
+            break;
         }
         cur.to_string()
     }
 
     pub fn from_code_and_message(code: &str, msg: impl AsRef<str>) -> Self {
-        let clean = Self::strip_code_prefix(code, msg.as_ref());
-        match code {
-            "ERR_UNAUTHORIZED" => Self::Unauthorized(clean),
-            "ERR_EPOCH_FENCED" => Self::EpochFenced(clean),
-            "ERR_MIGRATION_IN_PROGRESS" => Self::MigrationInProgress(clean),
-            "ERR_NODE_NOT_SCHEDULABLE" => Self::NodeNotSchedulable(clean),
-            "ERR_CROSS_OS_INCOMPATIBLE" => Self::CrossOsIncompatible(clean),
-            "ERR_INSUFFICIENT_SLOTS" => Self::InsufficientSlots(clean),
-            "ERR_INSUFFICIENT_DISK" => Self::InsufficientDisk(clean),
-            "ERR_DIGEST_MISMATCH" => Self::DigestMismatch(clean),
-            "ERR_GIT_SYNC_FAILED" => Self::GitSyncFailed(clean),
-            "ERR_NOT_FOUND" => Self::NotFound(clean),
-            "ERR_CONFLICT" => Self::Conflict(clean),
-            "ERR_INVALID_REQUEST" => Self::InvalidRequest(clean),
-            "ERR_NODE_BUSY" => Self::NodeBusy(clean),
-            "ERR_UPDATE_FAILED" => Self::UpdateFailed(clean),
-            _ => Self::Internal(clean),
-        }
+        let trimmed = code.trim();
+        let clean = Self::strip_code_prefix(trimmed, msg.as_ref());
+        Self::known_variant_from_code(trimmed, clean).unwrap_or_else(|| {
+            Self::Internal(Self::strip_code_prefix("ERR_INTERNAL", msg.as_ref()))
+        })
     }
 
     pub fn from_http_status_and_body(
@@ -113,18 +129,21 @@ impl TaskFlowError {
         code: Option<&str>,
         msg: impl AsRef<str>,
     ) -> Self {
+        let msg_ref = msg.as_ref();
         if let Some(c) = code.map(str::trim).filter(|c| !c.is_empty()) {
-            return Self::from_code_and_message(c, msg);
+            let clean = Self::strip_code_prefix(c, msg_ref);
+            if let Some(err) = Self::known_variant_from_code(c, clean) {
+                return err;
+            }
         }
         let fallback_code = match status {
-            400 => "ERR_INVALID_REQUEST",
+            400 | 422 => "ERR_INVALID_REQUEST",
             401 | 403 => "ERR_UNAUTHORIZED",
             404 => "ERR_NOT_FOUND",
             409 => "ERR_CONFLICT",
-            502 => "ERR_GIT_SYNC_FAILED",
             _ => "ERR_INTERNAL",
         };
-        Self::from_code_and_message(fallback_code, msg)
+        Self::from_code_and_message(fallback_code, msg_ref)
     }
 
     pub fn http_status(&self) -> u16 {
@@ -155,39 +174,97 @@ mod tests {
 
     #[test]
     fn from_code_and_message_deduplicates_nested_error_prefixes() {
-        let e1 = TaskFlowError::NotFound("workspace WS-1 is not hosted on node".into());
-        let s1 = e1.to_string();
+        let all_variants = [
+            TaskFlowError::Unauthorized("bad token".into()),
+            TaskFlowError::EpochFenced("stale epoch 2".into()),
+            TaskFlowError::MigrationInProgress("migrating".into()),
+            TaskFlowError::NodeNotSchedulable("offline".into()),
+            TaskFlowError::CrossOsIncompatible("win vs linux".into()),
+            TaskFlowError::InsufficientSlots("no slots".into()),
+            TaskFlowError::InsufficientDisk("low disk".into()),
+            TaskFlowError::DigestMismatch("bad digest".into()),
+            TaskFlowError::GitSyncFailed("clone error".into()),
+            TaskFlowError::NotFound("workspace WS-1 is not hosted on node".into()),
+            TaskFlowError::Conflict("already updating".into()),
+            TaskFlowError::InvalidRequest("bad param".into()),
+            TaskFlowError::NodeBusy("busy".into()),
+            TaskFlowError::UpdateFailed("sha mismatch".into()),
+            TaskFlowError::Internal("boom".into()),
+        ];
+
+        for orig in all_variants {
+            let rendered = orig.to_string();
+            let prefix = TaskFlowError::display_prefix_for_code(orig.code());
+            assert!(
+                rendered.starts_with(prefix),
+                "code {} rendered {rendered:?} must start with {prefix:?}",
+                orig.code()
+            );
+            let once = TaskFlowError::from_code_and_message(orig.code(), &rendered);
+            assert_eq!(once.to_string(), rendered);
+            assert_eq!(once.code(), orig.code());
+
+            let nested = format!("{prefix}{prefix}{rendered}");
+            let deduped = TaskFlowError::from_code_and_message(orig.code(), &nested);
+            assert_eq!(deduped.to_string(), rendered);
+        }
+
+        // Untrimmed code & empty inner message round-trip without double prefix
+        let empty_not_found = TaskFlowError::NotFound(String::new());
+        let empty_rendered = empty_not_found.to_string();
+        let redecoded_empty =
+            TaskFlowError::from_code_and_message(" ERR_NOT_FOUND ", &empty_rendered);
+        assert_eq!(redecoded_empty.code(), "ERR_NOT_FOUND");
         assert_eq!(
-            s1,
-            "resource not found: workspace WS-1 is not hosted on node"
+            redecoded_empty
+                .to_string()
+                .matches("resource not found:")
+                .count(),
+            1
+        );
+        let double_bare = TaskFlowError::from_code_and_message(
+            "ERR_NOT_FOUND",
+            "resource not found: resource not found:",
+        );
+        assert_eq!(double_bare.to_string(), "resource not found: ");
+
+        // Multi-byte UTF-8 boundary crossing prefix.len()
+        let utf8_msg = "中文错误信息前缀不会在非字符边界处切片崩溃";
+        let utf8_err = TaskFlowError::from_code_and_message("ERR_NOT_FOUND", utf8_msg);
+        assert_eq!(
+            utf8_err.to_string(),
+            format!("resource not found: {utf8_msg}")
         );
 
-        let e2 = TaskFlowError::from_code_and_message(e1.code(), &s1);
-        let s2 = e2.to_string();
-        assert_eq!(s2, s1);
-
-        let e3 = TaskFlowError::from_http_status_and_body(404, Some(e2.code()), &s2);
-        assert_eq!(e3.to_string(), s1);
-
-        let triple = TaskFlowError::from_http_status_and_body(
+        // Unknown JSON code falls back to HTTP status instead of 500 Internal
+        let unknown_404 = TaskFlowError::from_http_status_and_body(
             404,
-            None,
-            "Resource Not Found: resource not found: resource not found: missing item",
+            Some("ERR_FUTURE_V99"),
+            "resource not found: future missing",
         );
-        assert_eq!(triple.to_string(), "resource not found: missing item");
+        assert_eq!(unknown_404.code(), "ERR_NOT_FOUND");
+        assert_eq!(unknown_404.http_status(), 404);
+        assert_eq!(
+            unknown_404.to_string(),
+            "resource not found: future missing"
+        );
 
-        let fenced = TaskFlowError::from_code_and_message(
-            "ERR_EPOCH_FENCED",
-            "epoch fenced: Epoch Fenced: stale epoch 2",
+        // Explicitly returned ERR_INTERNAL still maps to Internal even if status != 500
+        let explicit_internal = TaskFlowError::from_http_status_and_body(
+            404,
+            Some("ERR_INTERNAL"),
+            "internal error: unexpected",
         );
-        assert_eq!(fenced.to_string(), "epoch fenced: stale epoch 2");
-        assert_eq!(fenced.http_status(), 409);
+        assert_eq!(explicit_internal.code(), "ERR_INTERNAL");
+        assert_eq!(explicit_internal.http_status(), 500);
 
-        let conflict = TaskFlowError::from_http_status_and_body(
-            409,
-            None,
-            "conflict: conflict: already updating",
-        );
-        assert_eq!(conflict.to_string(), "conflict: already updating");
+        // 422 -> InvalidRequest, plain 502 -> Internal (does not fabricate git sync failed)
+        let unprocessable = TaskFlowError::from_http_status_and_body(422, None, "bad json body");
+        assert_eq!(unprocessable.code(), "ERR_INVALID_REQUEST");
+        assert_eq!(unprocessable.http_status(), 400);
+
+        let plain_502 = TaskFlowError::from_http_status_and_body(502, None, "bad gateway");
+        assert_eq!(plain_502.code(), "ERR_INTERNAL");
+        assert_eq!(plain_502.to_string(), "internal error: bad gateway");
     }
 }

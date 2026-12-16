@@ -1936,16 +1936,43 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         fallback_content.content
     );
 
-    // Forged client mount_path must be ignored by Control
-    let forged_tree: WorkspaceFileTreeResponse = client
+    // Forged client mount_path (both traversal and valid sibling mount) must be ignored by Control across tree/search/content
+    for forged_mount in ["../../etc", "services/extra"] {
+        let forged_tree: WorkspaceFileTreeResponse = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}/files/tree",
+                ws.workspace_id
+            ))
+            .query(&[
+                ("scope", "data"),
+                ("repo_id", "api"),
+                ("mount_path", forged_mount),
+                ("source", "live"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            forged_tree.entries.iter().any(|e| e.name == "api.rs"),
+            "expected authoritative services/api tree despite forged query mount_path={forged_mount}: {:?}",
+            forged_tree.entries
+        );
+    }
+    let forged_search: taskflow_proto::WorkspaceFileSearchResponse = client
         .get(format!(
-            "{control_url}/api/v1/workspaces/{}/files/tree",
+            "{control_url}/api/v1/workspaces/{}/files/search",
             ws.workspace_id
         ))
         .query(&[
             ("scope", "data"),
             ("repo_id", "api"),
-            ("mount_path", "../../etc"),
+            ("mount_path", "services/extra"),
+            ("q", "api"),
             ("source", "live"),
         ])
         .send()
@@ -1957,12 +1984,112 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .await
         .unwrap();
     assert!(
-        forged_tree.entries.iter().any(|e| e.name == "api.rs"),
-        "expected authoritative services/api tree despite forged query mount_path: {:?}",
-        forged_tree.entries
+        forged_search
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with("api.rs")),
+        "search must ignore forged sibling mount_path: {:?}",
+        forged_search.entries
+    );
+    let forged_content: taskflow_proto::WorkspaceFileContentResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("mount_path", "services/extra"),
+            ("path", "api.rs"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        forged_content
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("pub fn")
     );
 
-    // Missing subrepo dir on disk with empty dir -> 200 Unavailable with init notice
+    // /files/download multi-repo scoping (with missing manifest fallback, unknown repo 404, and cross-repo 400)
+    let dl_ok = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/download",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("path", "api.rs"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        dl_ok.contains("pub fn"),
+        "download api.rs via fallback: {dl_ok:?}"
+    );
+
+    let dl_unknown = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/download",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "nonexistent"),
+            ("path", "services/api/api.rs"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    let dl_unknown_json: serde_json::Value = dl_unknown.json().await.unwrap();
+    assert_eq!(
+        dl_unknown_json["message"]
+            .as_str()
+            .unwrap_or("")
+            .matches("resource not found:")
+            .count(),
+        1
+    );
+
+    let dl_cross = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/download",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "api"),
+            ("path", "services/extra/extra.txt"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dl_cross.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "download across subrepo boundary must fail with 400"
+    );
+
+    // Missing subrepo dir on disk (and empty non-git dir on disk) with empty dir -> 200 Unavailable with init notice & metadata
     let extra_dir = data_root.join("services/extra");
     let extra_bak = data_root.join("services/extra.bak");
     std::fs::rename(&extra_dir, &extra_bak).unwrap();
@@ -1975,13 +2102,17 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .send()
         .await
         .unwrap();
-    std::fs::rename(&extra_bak, &extra_dir).unwrap();
     assert_eq!(missing_dir_tree_res.status(), reqwest::StatusCode::OK);
     let missing_dir_tree: WorkspaceFileTreeResponse = missing_dir_tree_res.json().await.unwrap();
     assert_eq!(
         missing_dir_tree.source,
         taskflow_proto::WorkspaceFileSource::Unavailable
     );
+    assert_eq!(
+        missing_dir_tree.data_layout_mode,
+        taskflow_proto::DataStoreLayoutMode::MultiSubdir
+    );
+    assert!(!missing_dir_tree.data_repo_summaries.is_empty());
     assert!(
         missing_dir_tree
             .notice
@@ -1990,6 +2121,124 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
             .contains("正在节点初始化克隆或尚未就绪"),
         "unexpected Unavailable notice: {:?}",
         missing_dir_tree.notice
+    );
+
+    // Also create empty non-.git services/extra -> must still trigger 200 Unavailable (not empty live repo)
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let uncloned_empty_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("repo_id", "extra"), ("source", "live")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        uncloned_empty_tree.source,
+        taskflow_proto::WorkspaceFileSource::Unavailable
+    );
+    assert!(
+        uncloned_empty_tree
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("正在节点初始化克隆或尚未就绪"),
+        "empty non-git dir must produce Unavailable init notice, got: {:?}",
+        uncloned_empty_tree.notice
+    );
+    std::fs::remove_dir_all(&extra_dir).unwrap();
+    std::fs::rename(&extra_bak, &extra_dir).unwrap();
+
+    // Manifest present MUST NOT bypass via mount_path even when directory exists on disk
+    std::fs::create_dir_all(ws_manifest_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &ws_manifest_path,
+        serde_json::to_vec(&json!({
+            "schema_version": "2.6",
+            "layout_mode": "MULTI_SUBDIR",
+            "repos": [{ "repo_id": "api", "mount_path": "services/api" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_manifest_content = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("repo_id", "extra"),
+            ("path", "extra.txt"),
+            ("source", "live"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_manifest_content.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "manifest present without repo_id=extra must return 404 without falling back to mount_path"
+    );
+    let stale_body: serde_json::Value = stale_manifest_content.json().await.unwrap();
+    let stale_msg = stale_body["message"].as_str().unwrap_or("");
+    assert_eq!(stale_msg.matches("resource not found:").count(), 1);
+    assert!(
+        stale_msg.contains("repo_id 'extra' not found"),
+        "expected manifest missing repo_id error, got: {stale_msg}"
+    );
+    let stale_manifest_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/files/tree",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("repo_id", "extra"), ("source", "live")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        stale_manifest_tree
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent HTTP 404")
+            && stale_manifest_tree
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("repo_id 'extra' not found"),
+        "Unavailable fallback must preserve underlying Agent error detail: {:?}",
+        stale_manifest_tree.notice
+    );
+
+    // 409 Conflict single prefix check on /resources/sync while PAUSED
+    let conflict_sync = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/resources/sync",
+            ws.workspace_id
+        ))
+        .json(&json!({ "force": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_sync.status(), reqwest::StatusCode::CONFLICT);
+    let conflict_json: serde_json::Value = conflict_sync.json().await.unwrap();
+    let conflict_msg = conflict_json["message"].as_str().unwrap_or("");
+    assert_eq!(
+        conflict_msg.matches("conflict:").count(),
+        1,
+        "expected single 'conflict:' prefix, got: {conflict_msg:?}"
     );
 
     // Single "resource not found:" prefix check on both Control and Agent->Control 404 errors

@@ -4,7 +4,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use modorch::{prelude::*, *};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,10 @@ use std::{
     io::{Read, Seek, SeekFrom},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use taskflow_proto::{
@@ -2325,6 +2328,131 @@ impl GitWorkspaceService {
         Self::write_data_repos_manifest_at(&ws_dir, data_dir, cfg, states).await
     }
 
+    async fn read_existing_manifest_states(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> Vec<DataRepoRuntimeState> {
+        let ws_dir = self
+            .resolve_existing_workspace_dir(workspace_id, work_dir)
+            .unwrap_or_else(|_| self.workspace_dir(workspace_id, work_dir));
+        let path = ws_dir.join(".taskflow/data_repos.json");
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            return Vec::new();
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return Vec::new();
+        };
+        val.get("repos")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let repo_id = item.get("repo_id")?.as_str()?.to_string();
+                        let mount_path = item
+                            .get("mount_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let branch = item
+                            .get("branch")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let head_sha = item
+                            .get("head_sha")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let dirty_count = item
+                            .get("dirty_count")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0);
+                        Some(DataRepoRuntimeState {
+                            repo_id,
+                            mount_path,
+                            branch,
+                            head_sha,
+                            dirty_count,
+                            disk_used_mb: 0,
+                            archive_warning: None,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn is_healthy_git_repo(&self, dir: &Path) -> bool {
+        dir.join(".git").exists()
+            && !dir.join(".git/index.lock").exists()
+            && self
+                .run_git(dir, &[], &["rev-parse", "--git-dir"])
+                .await
+                .is_ok()
+    }
+
+    async fn clone_into_staging_and_promote(
+        &self,
+        target_dir: &Path,
+        auth: &[(&'static str, String)],
+        clone_args_prefix: &[&str],
+        repo_url: &str,
+    ) -> TaskFlowResult<()> {
+        static CLONE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let parent = target_dir.parent().unwrap_or(target_dir);
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("create clone parent dir: {e}")))?;
+        let seq = CLONE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let leaf = target_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        let stage_dir = parent.join(format!(
+            ".taskflow-clone-{leaf}-{}-{seq}",
+            std::process::id()
+        ));
+        if stage_dir.exists() {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        }
+        let stage_str = stage_dir.to_string_lossy().to_string();
+        let mut clone_args: Vec<&str> = Vec::with_capacity(clone_args_prefix.len() + 3);
+        clone_args.extend_from_slice(clone_args_prefix);
+        clone_args.push("--");
+        clone_args.push(repo_url);
+        clone_args.push(&stage_str);
+        if let Err(err) = self.run_git(parent, auth, &clone_args).await {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err(err);
+        }
+        if target_dir.exists() {
+            if let Err(err) = tokio::fs::remove_dir_all(target_dir).await {
+                let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "clear empty target dir before promote: {err}"
+                )));
+            }
+        }
+        const BACKOFFS_MS: [u64; 4] = [15, 30, 60, 120];
+        let mut attempt = 0usize;
+        loop {
+            match tokio::fs::rename(&stage_dir, target_dir).await {
+                Ok(()) => return Ok(()),
+                Err(err) if is_transient_fs_sharing_error(&err) && attempt < BACKOFFS_MS.len() => {
+                    tokio::time::sleep(Duration::from_millis(BACKOFFS_MS[attempt])).await;
+                    attempt += 1;
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "promote cloned repo dir: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
     async fn prepare_multi_repo_targets(
         &self,
         data_dir: &Path,
@@ -2337,9 +2465,11 @@ impl GitWorkspaceService {
                 &repo.effective_mount_path(),
                 &format!("process_data_store.repos[{idx}]"),
             )?;
-            tokio::fs::create_dir_all(&sub_dir)
-                .await
-                .map_err(|e| TaskFlowError::GitSyncFailed(format!("create subrepo dir: {e}")))?;
+            if let Some(parent) = sub_dir.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("create subrepo parent dir: {e}"))
+                })?;
+            }
             prepared.push((clean_mount, sub_dir));
         }
         Ok(prepared)
@@ -2416,12 +2546,21 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<Option<String>> {
         let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
         let branch = Self::effective_data_branch(cfg, target_branch);
-        if !data_dir.join(".git").exists() {
+        if !self.is_healthy_git_repo(data_dir).await {
+            if data_dir.join(".git").exists() {
+                let _ = tokio::fs::remove_dir_all(data_dir).await;
+            }
             let parent = data_dir.parent().unwrap_or(data_dir);
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("create prefetch parent: {e}"))
+            })?;
             let is_empty_remote = self
                 .is_remote_repo_empty(parent, &auth, &cfg.git_repo_url)
                 .await?;
             if is_empty_remote {
+                tokio::fs::create_dir_all(data_dir).await.map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("create empty repo dir: {e}"))
+                })?;
                 self.run_git(data_dir, &[], &["init"]).await?;
                 self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
                 self.run_git(
@@ -2431,7 +2570,6 @@ impl GitWorkspaceService {
                 )
                 .await?;
             } else {
-                let dir_str = data_dir.to_string_lossy().to_string();
                 let mut clone_args = vec!["clone", "-c", "core.autocrlf=false"];
                 let depth_str;
                 if target_sha.is_none()
@@ -2442,10 +2580,13 @@ impl GitWorkspaceService {
                     clone_args.push(&depth_str);
                     clone_args.push("--no-single-branch");
                 }
-                clone_args.push("--");
-                clone_args.push(&cfg.git_repo_url);
-                clone_args.push(&dir_str);
-                self.run_git(parent, &auth, &clone_args).await?;
+                self.clone_into_staging_and_promote(
+                    data_dir,
+                    &auth,
+                    &clone_args,
+                    &cfg.git_repo_url,
+                )
+                .await?;
             }
         }
         if data_dir.join(".git").exists() {
@@ -2529,16 +2670,23 @@ impl GitWorkspaceService {
         let repos = cfg.effective_repos();
         let targets = self.prepare_multi_repo_targets(&data_dir, &repos).await?;
         let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
+        let aborted = AtomicBool::new(false);
+        let aborted_ref = &aborted;
         let futs = repos
             .iter()
             .zip(targets)
             .map(|(repo, (_clean_mount, sub_dir))| {
                 let sem = &sem;
                 async move {
-                    let _permit = sem
-                        .acquire()
-                        .await
-                        .map_err(|_| TaskFlowError::Internal("prefetch semaphore closed".into()))?;
+                    if aborted_ref.load(Ordering::Acquire) {
+                        return Err(None);
+                    }
+                    let _permit = sem.acquire().await.map_err(|_| {
+                        Some(TaskFlowError::Internal("prefetch semaphore closed".into()))
+                    })?;
+                    if aborted_ref.load(Ordering::Acquire) {
+                        return Err(None);
+                    }
                     let (br_override, sha_override) = target_data_repos
                         .get(&repo.repo_id)
                         .map(|(b, s)| (Some(b.as_str()), s.as_deref()))
@@ -2548,17 +2696,41 @@ impl GitWorkspaceService {
                         &cfg.storage_tags,
                         cfg.clone_depth,
                     );
-                    let sha = self
+                    match self
                         .prefetch_single_data_dir(&sub_dir, &single_cfg, br_override, sha_override)
-                        .await?;
-                    Ok::<(DataRepoRole, String, Option<String>), TaskFlowError>((
-                        repo.role,
-                        repo.repo_id.clone(),
-                        sha,
-                    ))
+                        .await
+                    {
+                        Ok(sha) => Ok((repo.role, repo.repo_id.clone(), sha)),
+                        Err(err) => {
+                            aborted_ref.store(true, Ordering::Release);
+                            Err(Some(err))
+                        }
+                    }
                 }
             });
-        let results = try_join_all(futs).await?;
+        let raw_results = join_all(futs).await;
+        let mut results = Vec::with_capacity(raw_results.len());
+        let mut first_err = None;
+        let mut had_abort = false;
+        for item in raw_results {
+            match item {
+                Ok(val) => results.push(val),
+                Err(Some(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(None) => had_abort = true,
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if had_abort {
+            return Err(TaskFlowError::GitSyncFailed(
+                "multi-repo prefetch aborted".into(),
+            ));
+        }
 
         let mut fetched_shas = BTreeMap::new();
         let mut primary_sha = None;
@@ -2691,13 +2863,35 @@ impl GitWorkspaceService {
 
         let repos = cfg.effective_repos();
         let targets = self.prepare_multi_repo_targets(&data_dir, &repos).await?;
-        // Write initial manifest BEFORE cloning starts so /files/* can map repo_id immediately.
-        self.write_data_repos_manifest(workspace_id, work_dir, &data_dir, cfg, &[])
-            .await?;
+        let existing_states = self
+            .read_existing_manifest_states(workspace_id, work_dir)
+            .await;
+        let initial_slots: Vec<Option<DataRepoRuntimeState>> = repos
+            .iter()
+            .map(|repo| {
+                existing_states
+                    .iter()
+                    .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id))
+                    .cloned()
+            })
+            .collect();
+        let initial_manifest_states: Vec<DataRepoRuntimeState> =
+            initial_slots.iter().flatten().cloned().collect();
+        // Write initial manifest BEFORE cloning starts so /files/* can map repo_id immediately,
+        // while preserving any prior checked-out repo metadata.
+        self.write_data_repos_manifest(
+            workspace_id,
+            work_dir,
+            &data_dir,
+            cfg,
+            &initial_manifest_states,
+        )
+        .await?;
 
         let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
-        let progress_states: Mutex<Vec<Option<DataRepoRuntimeState>>> =
-            Mutex::new(vec![None; repos.len()]);
+        let aborted = AtomicBool::new(false);
+        let aborted_ref = &aborted;
+        let progress_states: Mutex<Vec<Option<DataRepoRuntimeState>>> = Mutex::new(initial_slots);
         let data_dir_ref = &data_dir;
         let progress_ref = &progress_states;
 
@@ -2709,9 +2903,15 @@ impl GitWorkspaceService {
                 .map(|(idx, (repo, (clean_mount, sub_dir)))| {
                     let sem = &sem;
                     async move {
+                        if aborted_ref.load(Ordering::Acquire) {
+                            return Err(None);
+                        }
                         let _permit = sem.acquire().await.map_err(|_| {
-                            TaskFlowError::Internal("checkout semaphore closed".into())
+                            Some(TaskFlowError::Internal("checkout semaphore closed".into()))
                         })?;
+                        if aborted_ref.load(Ordering::Acquire) {
+                            return Err(None);
+                        }
                         let sealed = expected_repos
                             .iter()
                             .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id));
@@ -2722,7 +2922,7 @@ impl GitWorkspaceService {
                             &cfg.storage_tags,
                             cfg.clone_depth,
                         );
-                        let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
+                        let res = self
                             .checkout_single_with_ro_fallback(
                                 workspace_id,
                                 &sub_dir,
@@ -2731,31 +2931,61 @@ impl GitWorkspaceService {
                                 repo_expected_sha,
                                 &repo.repo_id,
                             )
-                            .await?;
-                        let state = DataRepoRuntimeState {
-                            repo_id: repo.repo_id.clone(),
-                            mount_path: clean_mount,
-                            branch: Some(resolved_branch),
-                            head_sha,
-                            dirty_count,
-                            disk_used_mb,
-                            archive_warning: None,
-                        };
-                        self.record_multi_repo_progress(
-                            workspace_id,
-                            work_dir,
-                            data_dir_ref,
-                            cfg,
-                            progress_ref,
-                            idx,
-                            state.clone(),
-                        )
-                        .await;
-                        Ok::<DataRepoRuntimeState, TaskFlowError>(state)
+                            .await;
+                        match res {
+                            Ok((resolved_branch, head_sha, dirty_count, disk_used_mb)) => {
+                                let state = DataRepoRuntimeState {
+                                    repo_id: repo.repo_id.clone(),
+                                    mount_path: clean_mount,
+                                    branch: Some(resolved_branch),
+                                    head_sha,
+                                    dirty_count,
+                                    disk_used_mb,
+                                    archive_warning: None,
+                                };
+                                self.record_multi_repo_progress(
+                                    workspace_id,
+                                    work_dir,
+                                    data_dir_ref,
+                                    cfg,
+                                    progress_ref,
+                                    idx,
+                                    state.clone(),
+                                )
+                                .await;
+                                Ok(state)
+                            }
+                            Err(err) => {
+                                aborted_ref.store(true, Ordering::Release);
+                                Err(Some(err))
+                            }
+                        }
                     }
                 });
 
-        let states = try_join_all(futs).await?;
+        let raw_results = join_all(futs).await;
+        let mut states = Vec::with_capacity(raw_results.len());
+        let mut first_err = None;
+        let mut had_abort = false;
+        for item in raw_results {
+            match item {
+                Ok(state) => states.push(state),
+                Err(Some(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(None) => had_abort = true,
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if had_abort {
+            return Err(TaskFlowError::GitSyncFailed(
+                "multi-repo checkout aborted".into(),
+            ));
+        }
         self.finalize_multi_repo_checkout_output(
             workspace_id,
             work_dir,
@@ -2780,17 +3010,23 @@ impl GitWorkspaceService {
         let branch = Self::effective_data_branch(cfg, expected_branch);
 
         let parent = data_dir.parent().unwrap_or(data_dir);
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("create data parent dir: {e}")))?;
         let is_empty_remote = self
             .is_remote_repo_empty(parent, &auth, &cfg.git_repo_url)
             .await?;
 
         let mut freshly_cloned_full = false;
-        if !data_dir.join(".git").exists() {
-            let dir_non_empty = fs::read_dir(data_dir)
-                .map(|mut r| r.next().is_some())
-                .unwrap_or(false);
+        if !self.is_healthy_git_repo(data_dir).await {
+            if data_dir.join(".git").exists() {
+                let _ = tokio::fs::remove_dir_all(data_dir).await;
+            }
+            let dir_non_empty = data_dir.exists()
+                && fs::read_dir(data_dir)
+                    .map(|mut r| r.next().is_some())
+                    .unwrap_or(false);
             if !dir_non_empty && !is_empty_remote {
-                let dir_str = data_dir.to_string_lossy().to_string();
                 let mut clone_args = vec!["clone", "-c", "core.autocrlf=false"];
                 let depth_str;
                 let has_depth =
@@ -2802,12 +3038,18 @@ impl GitWorkspaceService {
                     clone_args.push("--depth");
                     clone_args.push(&depth_str);
                 }
-                clone_args.push("--");
-                clone_args.push(&cfg.git_repo_url);
-                clone_args.push(&dir_str);
-                self.run_git(parent, &auth, &clone_args).await?;
+                self.clone_into_staging_and_promote(
+                    data_dir,
+                    &auth,
+                    &clone_args,
+                    &cfg.git_repo_url,
+                )
+                .await?;
                 freshly_cloned_full = !has_depth;
             } else {
+                tokio::fs::create_dir_all(data_dir).await.map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("create data repo dir: {e}"))
+                })?;
                 self.run_git(data_dir, &[], &["init"]).await?;
             }
         }
@@ -3314,56 +3556,54 @@ impl GitWorkspaceService {
 
         let repos = cfg.effective_repos();
         let targets = self.prepare_multi_repo_targets(data_dir, &repos).await?;
-        self.write_data_repos_manifest(
-            &req.workspace_id,
-            req.work_dir.as_deref(),
-            data_dir,
-            cfg,
-            &[],
-        )
-        .await?;
-
         let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
-        let progress_states: Mutex<Vec<Option<DataRepoRuntimeState>>> =
-            Mutex::new(vec![None; repos.len()]);
-        let progress_ref = &progress_states;
+        let aborted = AtomicBool::new(false);
+        let aborted_ref = &aborted;
 
-        let futs =
-            repos
-                .iter()
-                .zip(targets)
-                .enumerate()
-                .map(|(idx, (repo, (clean_mount, sub_dir)))| {
-                    let sem = &sem;
-                    async move {
-                        let _permit = sem.acquire().await.map_err(|_| {
-                            TaskFlowError::Internal("sync config semaphore closed".into())
-                        })?;
-                        let single_cfg = repo.to_single_root_view_with_defaults(
-                            cfg.required_disk_mb,
-                            &cfg.storage_tags,
-                            cfg.clone_depth,
-                        );
-                        let (br, sha, dirty, disk) = if !sub_dir.join(".git").exists() {
-                            self.checkout_single_data_dir(
+        let futs = repos
+            .iter()
+            .zip(targets)
+            .map(|(repo, (clean_mount, sub_dir))| {
+                let sem = &sem;
+                async move {
+                    if aborted_ref.load(Ordering::Acquire) {
+                        return Err(None);
+                    }
+                    let _permit = sem.acquire().await.map_err(|_| {
+                        Some(TaskFlowError::Internal(
+                            "sync config semaphore closed".into(),
+                        ))
+                    })?;
+                    if aborted_ref.load(Ordering::Acquire) {
+                        return Err(None);
+                    }
+                    let single_cfg = repo.to_single_root_view_with_defaults(
+                        cfg.required_disk_mb,
+                        &cfg.storage_tags,
+                        cfg.clone_depth,
+                    );
+                    let res = if !self.is_healthy_git_repo(&sub_dir).await {
+                        self.checkout_single_data_dir(
+                            &req.workspace_id,
+                            &sub_dir,
+                            &single_cfg,
+                            None,
+                            None,
+                            true,
+                        )
+                        .await
+                    } else {
+                        Ok(self
+                            .sync_single_repo_branch_and_cleanup(
                                 &req.workspace_id,
                                 &sub_dir,
                                 &single_cfg,
-                                None,
-                                None,
                                 true,
                             )
-                            .await?
-                        } else {
-                            self.sync_single_repo_branch_and_cleanup(
-                                &req.workspace_id,
-                                &sub_dir,
-                                &single_cfg,
-                                true,
-                            )
-                            .await
-                        };
-                        let state = DataRepoRuntimeState {
+                            .await)
+                    };
+                    match res {
+                        Ok((br, sha, dirty, disk)) => Ok(DataRepoRuntimeState {
                             repo_id: repo.repo_id.clone(),
                             mount_path: clean_mount,
                             branch: Some(br),
@@ -3371,22 +3611,38 @@ impl GitWorkspaceService {
                             dirty_count: dirty,
                             disk_used_mb: disk,
                             archive_warning: None,
-                        };
-                        self.record_multi_repo_progress(
-                            &req.workspace_id,
-                            req.work_dir.as_deref(),
-                            data_dir,
-                            cfg,
-                            progress_ref,
-                            idx,
-                            state.clone(),
-                        )
-                        .await;
-                        Ok::<DataRepoRuntimeState, TaskFlowError>(state)
+                        }),
+                        Err(err) => {
+                            aborted_ref.store(true, Ordering::Release);
+                            Err(Some(err))
+                        }
                     }
-                });
+                }
+            });
 
-        let states = try_join_all(futs).await?;
+        let raw_results = join_all(futs).await;
+        let mut states = Vec::with_capacity(raw_results.len());
+        let mut first_err = None;
+        let mut had_abort = false;
+        for item in raw_results {
+            match item {
+                Ok(state) => states.push(state),
+                Err(Some(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(None) => had_abort = true,
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if had_abort {
+            return Err(TaskFlowError::GitSyncFailed(
+                "multi-repo config sync aborted".into(),
+            ));
+        }
         let out = self
             .finalize_multi_repo_checkout_output(
                 &req.workspace_id,
@@ -13569,7 +13825,7 @@ mod tests {
                 DataRepoConfig {
                     repo_id: "r1".into(),
                     mount_path: "services/r1".into(),
-                    git_repo_url: u1,
+                    git_repo_url: u1.clone(),
                     base_ref: "master".into(),
                     sync_policy: DataRepoSyncPolicy::ManualPushOnly,
                     role: DataRepoRole::Component,
@@ -13578,7 +13834,7 @@ mod tests {
                 DataRepoConfig {
                     repo_id: "r2".into(),
                     mount_path: "services/r2".into(),
-                    git_repo_url: u2,
+                    git_repo_url: u2.clone(),
                     base_ref: "master".into(),
                     sync_policy: DataRepoSyncPolicy::ManualPushOnly,
                     role: DataRepoRole::Component,
@@ -13587,7 +13843,7 @@ mod tests {
                 DataRepoConfig {
                     repo_id: "r3".into(),
                     mount_path: "libs/r3".into(),
-                    git_repo_url: u3,
+                    git_repo_url: u3.clone(),
                     base_ref: "master".into(),
                     sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
                     role: DataRepoRole::Dependency,
@@ -13695,5 +13951,203 @@ mod tests {
         assert_eq!(early_repos[0]["mount_path"], "services/ok0");
         assert_eq!(early_repos[1]["repo_id"], "bad1");
         assert_eq!(early_repos[1]["mount_path"], "services/bad1");
+
+        // Verify partial failure did NOT leave a ghost empty directory for bad1 and retry succeeds cleanly.
+        let fail_data_dir = svc
+            .resolve_existing_data_dir("WS-EARLY-MANIFEST", None)
+            .unwrap();
+        assert!(
+            !fail_data_dir.join("services/bad1").exists(),
+            "failed sub-repo must not leave empty ghost directory on disk"
+        );
+        assert!(fail_data_dir.join("services/ok0/.git").is_dir());
+
+        // Fix bad1 URL and retry checkout -> must preserve order & populate manifest cleanly.
+        let mut cfg_retry = cfg_fail.clone();
+        cfg_retry.repos[1].git_repo_url = u1.clone();
+        cfg_retry.normalize_and_derive_roles();
+        let retry_out = svc
+            .checkout_data_repo_with_sealed(
+                "WS-EARLY-MANIFEST",
+                None,
+                &cfg_retry,
+                None,
+                None,
+                &[],
+                &[],
+            )
+            .await
+            .expect("retry after fixing failed repo must succeed cleanly");
+        assert_eq!(retry_out.data_repos_state.len(), 2);
+        assert_eq!(
+            retry_out.data_repos_state[0].head_sha.as_deref(),
+            Some(s0.as_str())
+        );
+        assert_eq!(
+            retry_out.data_repos_state[1].head_sha.as_deref(),
+            Some(s1.as_str())
+        );
+
+        // Re-activation preserves prior head_sha in early manifest while syncing.
+        let (u4, s4) = make_bare("r4");
+        let (u5, s5) = make_bare("r5");
+        let existing_states = svc
+            .read_existing_manifest_states("WS-EARLY-MANIFEST", None)
+            .await;
+        assert_eq!(existing_states.len(), 2);
+        assert_eq!(existing_states[0].head_sha.as_deref(), Some(s0.as_str()));
+
+        // sync_data_repos_config failure on invalid added repo MUST NOT overwrite existing manifest!
+        let mut cfg_bad_sync = cfg_retry.clone();
+        cfg_bad_sync.repos.push(DataRepoConfig {
+            repo_id: "broken-add".into(),
+            mount_path: "services/broken-add".into(),
+            git_repo_url: format!(
+                "file://{}",
+                tmp.path().join("nope-sync.git").to_string_lossy()
+            ),
+            base_ref: "master".into(),
+            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+            role: DataRepoRole::Dependency,
+            ..Default::default()
+        });
+        cfg_bad_sync.normalize_and_derive_roles();
+        let sync_req_bad = SyncDataRepoConfigRequest {
+            workspace_id: "WS-EARLY-MANIFEST".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: Some(cfg_bad_sync.clone()),
+            force_remove_dirty: false,
+            removed_repo_mounts: Vec::new(),
+        };
+        assert!(
+            svc.sync_data_repos_config(&sync_req_bad, &fail_data_dir, &cfg_bad_sync)
+                .await
+                .is_err()
+        );
+        assert!(!fail_data_dir.join("services/broken-add").exists());
+        let after_bad_sync: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&early_manifest_path).unwrap()).unwrap();
+        let preserved_repos = after_bad_sync["repos"].as_array().unwrap();
+        assert_eq!(
+            preserved_repos.len(),
+            2,
+            "failed sync must preserve prior manifest repos"
+        );
+        assert_eq!(preserved_repos[0]["head_sha"].as_str(), Some(s0.as_str()));
+        assert_eq!(preserved_repos[1]["head_sha"].as_str(), Some(s1.as_str()));
+
+        // > 4 repos (6 repos) semaphore queueing + corrupt .git auto-recovery
+        let mut cfg_six = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "r0".into(),
+                    mount_path: "services/r0".into(),
+                    git_repo_url: cfg_retry.repos[0].git_repo_url.clone(),
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r1".into(),
+                    mount_path: "services/r1".into(),
+                    git_repo_url: u1.clone(),
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    role: DataRepoRole::Component,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r2".into(),
+                    mount_path: "services/r2".into(),
+                    git_repo_url: u2.clone(),
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    role: DataRepoRole::Component,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r3".into(),
+                    mount_path: "libs/r3".into(),
+                    git_repo_url: u3.clone(),
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    role: DataRepoRole::Dependency,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r4".into(),
+                    mount_path: "services/r4".into(),
+                    git_repo_url: u4,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    role: DataRepoRole::Component,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "r5".into(),
+                    mount_path: "libs/r5".into(),
+                    git_repo_url: u5,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    role: DataRepoRole::Dependency,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        cfg_six.normalize_and_derive_roles();
+        let out_six = svc
+            .checkout_data_repo_with_sealed("WS-PAR-6", None, &cfg_six, None, None, &[], &[])
+            .await
+            .expect("6-repo queued checkout must succeed");
+        let order_six: Vec<&str> = out_six
+            .data_repos_state
+            .iter()
+            .map(|r| r.repo_id.as_str())
+            .collect();
+        assert_eq!(order_six, vec!["r0", "r1", "r2", "r3", "r4", "r5"]);
+        assert_eq!(
+            out_six.data_repos_state[4].head_sha.as_deref(),
+            Some(s4.as_str())
+        );
+        assert_eq!(
+            out_six.data_repos_state[5].head_sha.as_deref(),
+            Some(s5.as_str())
+        );
+
+        // Corrupt r5's .git/index.lock -> sync_data_repos_config detects unhealthy repo and recovers via staging clone
+        std::fs::write(
+            out_six.active_data_dir.join("libs/r5/.git/index.lock"),
+            "stale lock",
+        )
+        .unwrap();
+        let sync_six_req = SyncDataRepoConfigRequest {
+            workspace_id: "WS-PAR-6".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: Some(cfg_six.clone()),
+            force_remove_dirty: false,
+            removed_repo_mounts: Vec::new(),
+        };
+        let healed = svc
+            .sync_data_repos_config(&sync_six_req, &out_six.active_data_dir, &cfg_six)
+            .await
+            .expect("sync_data_repos_config must heal corrupt .git repo");
+        assert_eq!(
+            healed.data_repos_state[5].head_sha.as_deref(),
+            Some(s5.as_str())
+        );
+        assert!(
+            !out_six
+                .active_data_dir
+                .join("libs/r5/.git/index.lock")
+                .exists()
+        );
     }
 }

@@ -2039,6 +2039,10 @@ pub struct WorkspaceFileDownloadQuery {
     pub work_dir: Option<String>,
     #[serde(default)]
     pub tail_bytes: Option<u64>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mount_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -289,6 +289,9 @@ function createConsoleUxHarness(apiOverrides = {}) {
         renderAcpStatusIndicators,
         renderWorkspaceConsoleControls,
         renderWorkspaceConsolePendingBanner,
+        triggerWorkspaceResourcesSync,
+        renderWsDetailResourcesSection,
+        renderWorkspaceFilesView,
         renderConsoleQueuedItemsBar,
         renderAcpTurnCard,
         renderWsDetail,
@@ -2390,9 +2393,48 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   assert.equal(banner.classList.contains('hidden'), false);
   assert.equal(syncBtn.disabled, true);
   assert.equal(syncBtn.textContent, '初始化中...');
+  assert.equal(syncBtn.classList.contains('opacity-60'), true);
+  assert.equal(syncBtn.classList.contains('cursor-not-allowed'), true);
   assert.ok(txt.textContent.includes('正在节点初始化中'));
 
-  // 1b. _wsActionInFlight['WS-INIT-1'] = 'START' while IDLE -> still disabled '初始化中...'
+  // 1a-ii. Stale wsResourcesById cache (pending_sync: true) MUST yield to matched live digests -> banner hides!
+  app.state.wsResourcesById['WS-INIT-1'] = { pending_sync: true };
+  initWs.active_data_dir = '/data/WS-INIT-1';
+  initWs.node_synced_resource_digest = 'digest-v2';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(banner.classList.contains('hidden'), true);
+  assert.equal(syncBtn.disabled, false);
+  assert.equal(syncBtn.textContent, '立即同步到节点');
+  assert.equal(syncBtn.classList.contains('opacity-60'), false);
+  assert.equal(syncBtn.classList.contains('cursor-not-allowed'), false);
+
+  // Restore pending digest with null active_data_dir across IDLE / MIGRATING / PAUSED / COMPLETED states
+  app.state.wsResourcesById = {};
+  initWs.active_data_dir = null;
+  initWs.node_synced_resource_digest = null;
+
+  initWs.status = 'IDLE';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '初始化中...');
+
+  initWs.status = 'MIGRATING';
+  initWs.active_data_dir = '/data/WS-INIT-1';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '迁移中...');
+
+  initWs.status = 'PAUSED';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '已暂停（恢复后同步）');
+
+  initWs.status = 'COMPLETED';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(syncBtn.disabled, true);
+  assert.equal(syncBtn.textContent, '已完成');
+
+  // 1b. _wsActionInFlight['WS-INIT-1'] = 'START' while IDLE -> disabled '初始化中...'
   initWs.status = 'IDLE';
   app.state._wsActionInFlight['WS-INIT-1'] = 'START';
   app.renderWorkspaceConsolePendingBanner();
@@ -2400,7 +2442,27 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   assert.equal(syncBtn.textContent, '初始化中...');
   assert.ok(txt.textContent.includes('正在节点初始化中'));
 
-  // 1c. Once active_data_dir is set and no action in flight -> button resets cleanly
+  // 1c. Workspace switch WS-INIT-1 (initializing) -> WS-NORMAL-2 -> back resets cleanly once active_data_dir set
+  const normalWs = {
+    workspace_id: 'WS-NORMAL-2',
+    name: 'Normal',
+    work_dir: 'n-2',
+    current_epoch: 1,
+    status: 'IDLE',
+    assigned_node_id: 'node-1',
+    active_data_dir: '/data/WS-NORMAL-2',
+    resource_bundle_digest: 'd-new',
+    node_synced_resource_digest: 'd-old',
+    process_data_store: { enabled: true },
+  };
+  app.state.allWorkspaces = [initWs, normalWs];
+  app.state.liveConsole.wsId = 'WS-NORMAL-2';
+  app.renderWorkspaceConsolePendingBanner();
+  assert.equal(banner.classList.contains('hidden'), false);
+  assert.equal(syncBtn.disabled, false);
+  assert.equal(syncBtn.textContent, '立即同步到节点');
+
+  app.state.liveConsole.wsId = 'WS-INIT-1';
   delete app.state._wsActionInFlight['WS-INIT-1'];
   initWs.status = 'ACTIVE';
   initWs.active_data_dir = '/data/WS-INIT-1';
@@ -2410,6 +2472,13 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   assert.equal(syncBtn.textContent, '立即同步到节点');
   assert.ok(txt.textContent.includes('检测到共享资产或凭据更新'));
 
+  // Detail drawer section sync button disabled while initializing
+  initWs.active_data_dir = null;
+  const detailHtmlInit = app.renderWsDetailResourcesSection(initWs, null, true);
+  assert.ok(detailHtmlInit.includes('disabled'));
+  assert.ok(detailHtmlInit.includes('初始化中...'));
+  initWs.active_data_dir = '/data/WS-INIT-1';
+
   // 1d. Without PDS (process_data_store.enabled = false) + null active_data_dir + ACTIVE -> button enabled
   initWs.process_data_store = { enabled: false };
   initWs.active_data_dir = null;
@@ -2417,7 +2486,7 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   assert.equal(syncBtn.disabled, false);
   assert.equal(syncBtn.textContent, '立即同步到节点');
 
-  // 2. syncWorkspaceFilesHeaderMeta() subtitle in scope='data' when active_data_dir is null
+  // 2. syncWorkspaceFilesHeaderMeta() subtitle & File Explorer UNAVAILABLE init labels
   const subEl = domById.get('page-subtitle');
   const fileWs = {
     workspace_id: 'WS-FH-1',
@@ -2427,23 +2496,36 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
     status: 'ACTIVE',
     assigned_node_id: 'node-1',
     active_data_dir: null,
-    process_data_store: { enabled: true },
+    process_data_store: { enabled: false },
   };
   app.state.allWorkspaces = [fileWs];
   app.feState.open = true;
   app.feState.wsId = 'WS-FH-1';
   app.feState.scope = 'data';
 
+  // PDS disabled must say '未启用', NOT '初始化中'/'待激活'
+  app.feState.treeData = null;
+  app.syncWorkspaceFilesHeaderMeta();
+  assert.ok(subEl.textContent.includes('中间数据目录 未启用'));
+  assert.equal(subEl.textContent.includes('初始化中'), false);
+  assert.equal(subEl.textContent.includes('待激活'), false);
+
+  fileWs.process_data_store = { enabled: true };
   app.feState.treeData = { root_display_path: '/workdata/WS-INIT' };
   app.syncWorkspaceFilesHeaderMeta();
   assert.ok(subEl.textContent.includes('/workdata/WS-INIT'));
   assert.equal(subEl.textContent.includes('未分配'), false);
 
   app.feState.treeData = null;
-  fileWs.status = 'ACTIVE';
+  for (const st of ['ACTIVE', 'AWAITING_INPUT', 'IDLE']) {
+    fileWs.status = st;
+    app.syncWorkspaceFilesHeaderMeta();
+    assert.ok(subEl.textContent.includes('初始化中'), `status=${st} should show 初始化中`);
+  }
+
+  fileWs.status = 'MIGRATING';
   app.syncWorkspaceFilesHeaderMeta();
-  assert.ok(subEl.textContent.includes('初始化中'));
-  assert.equal(subEl.textContent.includes('未分配'), false);
+  assert.ok(subEl.textContent.includes('迁移中'));
 
   fileWs.status = 'PAUSED';
   app.syncWorkspaceFilesHeaderMeta();
@@ -2453,4 +2535,46 @@ test('multi-repo init UX: pending sync banner disabled while initializing and fi
   fileWs.assigned_node_id = null;
   app.syncWorkspaceFilesHeaderMeta();
   assert.ok(subEl.textContent.includes('未分配'));
+
+  // File Explorer UNAVAILABLE while sub-repo cloning renders init badges instead of offline wording
+  fileWs.assigned_node_id = 'node-1';
+  fileWs.status = 'ACTIVE';
+  app.feState.treeData = {
+    source: 'UNAVAILABLE',
+    can_live: false,
+    data_layout_mode: 'MULTI_SUBDIR',
+    notice: "子仓 'api' 正在节点初始化克隆或尚未就绪（agent HTTP 404），请稍后刷新。",
+    data_repo_summaries: [],
+  };
+  app.renderWorkspaceFilesView();
+  assert.equal(domById.get('fe-source-badge').textContent, '初始化中 (稍后刷新)');
+  assert.ok(domById.get('fe-tree-scroll').innerHTML.includes('子仓初始化克隆中，目录树暂未就绪'));
+  assert.ok(domById.get('fe-tree-footer').innerHTML.includes('初始化等待视图'));
+});
+
+test('triggerWorkspaceResourcesSync distinguishes Agent init 409 toast from Control ACTIVE force-confirm modal', async () => {
+  let nextErr = null;
+  const { app, domById, toasts } = createConsoleUxHarness({
+    syncWorkspaceResources: async () => {
+      throw nextErr;
+    },
+  });
+
+  // Agent 409 init conflict -> toast only, NO #confirm-modal
+  nextErr = Object.assign(
+    new Error('conflict: workspace WS-T1 is initializing on node; shared resources will sync automatically once ready'),
+    { status: 409 }
+  );
+  await app.triggerWorkspaceResourcesSync('WS-T1');
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), true);
+  assert.ok(toasts.some(t => t.includes('initializing on node')));
+
+  // Control 409 ACTIVE/force=true -> opens #confirm-modal
+  nextErr = Object.assign(
+    new Error('conflict: workspace is currently ACTIVE or AWAITING_INPUT; wait for next item/idle or confirm force=true'),
+    { status: 409 }
+  );
+  await app.triggerWorkspaceResourcesSync('WS-T1');
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+  assert.equal(domById.get('confirm-modal').classList.contains('flex'), true);
 });
