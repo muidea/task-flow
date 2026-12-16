@@ -5017,6 +5017,7 @@ mod tests {
                 source_kind: "STRUCTURED_BLOCK".into(),
                 review_verdict: None,
                 severity_counts: None,
+                change_kind: None,
             }),
             last_error: None,
             started_at: None,
@@ -5340,6 +5341,7 @@ mod tests {
             source_kind: "STRUCTURED_BLOCK".into(),
             review_verdict: None,
             severity_counts: None,
+            change_kind: None,
         };
         let item = TaskItem {
             item_id: "ITM-FB".into(),
@@ -5470,6 +5472,7 @@ mod tests {
             source_kind: "STRUCTURED_BLOCK".into(),
             review_verdict: None,
             severity_counts: None,
+            change_kind: None,
         };
         let item = TaskItem {
             item_id: "ITM-CJK".into(),
@@ -5532,6 +5535,7 @@ mod tests {
             source_kind: "STRUCTURED_BLOCK".into(),
             review_verdict: None,
             severity_counts: None,
+            change_kind: None,
         };
 
         // 1. passed=true with optimistic filler in missing_points must drop LLM filler
@@ -5656,6 +5660,7 @@ mod tests {
             source_kind: "STRUCTURED_BLOCK".into(),
             review_verdict: None,
             severity_counts: None,
+            change_kind: None,
         };
         let mut item = TaskItem {
             item_id: "ITM-C".into(),

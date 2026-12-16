@@ -7298,17 +7298,46 @@ async fn get_workspace_harvest_audit(
             && m.last_refreshed_at.is_none()
     });
     let readiness_check = if let Some(m) = manifest_ref
-        && !m.drift_hints.is_empty()
+        && (!m.drift_hints.is_empty() || !m.pending_feature_proposals.is_empty())
     {
+        let mut details = m.drift_hints.clone();
+        for prop in &m.pending_feature_proposals {
+            let reason = prop.reason.trim();
+            if reason.is_empty() {
+                details.push(format!(
+                    "待审核新特性建议 `{}`（尚未自动写入 T1 路由）",
+                    prop.entry.feature_key
+                ));
+            } else {
+                details.push(format!(
+                    "待审核新特性建议 `{}`：{}",
+                    prop.entry.feature_key, reason
+                ));
+            }
+        }
+        let summary = if !m.drift_hints.is_empty() && !m.pending_feature_proposals.is_empty() {
+            format!(
+                "检测到 {} 项上下文结构漂移与 {} 项待审核新特性建议，可通过「管理 ▾ → 强制刷新上下文」审核采纳",
+                m.drift_hints.len(),
+                m.pending_feature_proposals.len()
+            )
+        } else if !m.pending_feature_proposals.is_empty() {
+            format!(
+                "发现 {} 项待审核新特性建议（默认不自动写入特性表），可在「管理 ▾ → 强制刷新上下文」采纳或忽略",
+                m.pending_feature_proposals.len()
+            )
+        } else {
+            format!(
+                "检测到 {} 项上下文结构漂移，建议通过「管理 ▾ → 强制刷新上下文」审核采纳",
+                m.drift_hints.len()
+            )
+        };
         HarvestAuditCheckItem {
             key: "context_manifest_readiness".into(),
             title: "上下文分层与动态漂移".into(),
             status: "INFO".into(),
-            summary: format!(
-                "检测到 {} 项上下文结构漂移，建议通过「管理 ▾ → 强制刷新上下文」审核采纳",
-                m.drift_hints.len()
-            ),
-            details: m.drift_hints.clone(),
+            summary,
+            details,
         }
     } else if manifest_uninitialized {
         HarvestAuditCheckItem {

@@ -1265,6 +1265,8 @@ pub struct CommitWorkspaceStateRequest {
     pub runtime_seq: u64,
     #[serde(default)]
     pub item_status_already_reported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_changed_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1632,6 +1634,52 @@ pub struct ContextRefreshFeatureSuggestion {
     pub noisy_keywords: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub duplicate_tier_specs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_path_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_remove_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_test_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redundant_test_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_specs_warning: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshT3RepromoteCandidate {
+    pub path: String,
+    /// `"T1"` | `"T2"`
+    #[serde(default)]
+    pub target_tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_feature_key: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshDuplicateDocTwin {
+    pub primary_path: String,
+    pub duplicate_path: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshRoutingReplayItem {
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub summary_excerpt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kind: Option<TurnChangeKind>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1695,6 +1743,14 @@ pub struct ContextRefreshPreviewResponse {
     pub workspace_file_candidates: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub t3_repromote_candidates: Vec<ContextRefreshT3RepromoteCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_locked_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_doc_twins: Vec<ContextRefreshDuplicateDocTwin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_replay: Vec<ContextRefreshRoutingReplayItem>,
     pub scanned_at: String,
 }
 

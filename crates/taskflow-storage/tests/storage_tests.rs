@@ -356,6 +356,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 data_repos_snapshot: vec![],
                 runtime_seq: 0,
                 item_status_already_reported: false,
+                turn_changed_files: vec![],
             },
         )
         .await
@@ -2097,6 +2098,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -2965,6 +2967,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -3167,6 +3170,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -4375,6 +4379,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -4525,6 +4530,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -4761,6 +4767,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -6398,6 +6405,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             data_repos_snapshot: vec![],
             runtime_seq: 1,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -7174,6 +7182,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -7574,6 +7583,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -8815,6 +8825,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             data_repos_snapshot: vec![],
             runtime_seq: 1,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -9107,6 +9118,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             data_repos_snapshot: vec![],
             runtime_seq: 6,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -9153,6 +9165,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 data_repos_snapshot: vec![],
                 runtime_seq: stale_seq,
                 item_status_already_reported: false,
+                turn_changed_files: vec![],
             },
         )
         .await
@@ -9838,6 +9851,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repos_snapshot: vec![],
             runtime_seq: 2,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -9939,6 +9953,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repos_snapshot: vec![],
             runtime_seq: 4,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -9974,6 +9989,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repos_snapshot: vec![],
             runtime_seq: 4,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -10704,6 +10720,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -10742,6 +10759,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -12411,6 +12429,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -14911,6 +14930,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             data_repos_snapshot: vec![],
             runtime_seq: 6,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -14946,6 +14966,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             data_repos_snapshot: vec![],
             runtime_seq: 5,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -15037,6 +15058,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             data_repos_snapshot: vec![],
             runtime_seq: 99,
             item_status_already_reported: true,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -15428,6 +15450,7 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
             }],
             runtime_seq: 1,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -15803,6 +15826,7 @@ async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_versi
             data_repos_snapshot: vec![],
             runtime_seq: 0,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -17243,6 +17267,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             data_repos_snapshot: Vec::new(),
             runtime_seq: 1,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -17329,6 +17354,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             data_repos_snapshot: Vec::new(),
             runtime_seq: 2,
             item_status_already_reported: false,
+            turn_changed_files: vec![],
         },
     )
     .await
@@ -17463,6 +17489,294 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
         Err(TaskFlowError::Conflict(_))
     ));
 
+    drop(pool);
+    drop(repo);
+}
+
+#[tokio::test]
+async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
+    use taskflow_proto::{
+        ContextAutoRefreshPolicy, FeatureContextEntry, PendingFeatureProposal,
+        WorkspaceContextManifest,
+    };
+
+    let base_entry = FeatureContextEntry {
+        feature_key: "existing-feat".into(),
+        match_keywords: vec!["existing".into()],
+        spec_files: vec!["docs/existing.md".into()],
+        test_commands: vec![],
+        weight: 85,
+        locked: false,
+        repo_ids: vec![],
+        path_prefixes: vec!["src/existing/".into()],
+    };
+    let valid_prop = PendingFeatureProposal {
+        entry: FeatureContextEntry {
+            feature_key: "new-telemetry".into(),
+            match_keywords: vec!["telemetry".into()],
+            spec_files: vec!["artifacts/design_telemetry.md".into()],
+            test_commands: vec!["cargo test telemetry".into()],
+            weight: 78,
+            locked: false,
+            repo_ids: vec![],
+            path_prefixes: vec!["crates/telemetry/".into()],
+        },
+        reason: "matched 0 existing features".into(),
+        source_turn_id: Some("TRN-1".into()),
+        evidence_paths: vec!["crates\\telemetry\\src\\lib.rs".into()],
+        proposed_at: "2026-12-16T00:00:00Z".into(),
+    };
+    let ok_manifest = WorkspaceContextManifest {
+        feature_context_map: vec![base_entry.clone()],
+        auto_refresh_policy: ContextAutoRefreshPolicy::HybridLlm,
+        pending_feature_proposals: vec![valid_prop.clone()],
+        ..Default::default()
+    };
+    taskflow_storage::validate_context_manifest(&ok_manifest).unwrap();
+
+    // >6 pending proposals rejected
+    let too_many = WorkspaceContextManifest {
+        pending_feature_proposals: (0..7)
+            .map(|i| PendingFeatureProposal {
+                entry: FeatureContextEntry {
+                    feature_key: format!("prop-{i}"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&too_many),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Colliding feature_key between active and pending proposal rejected
+    let colliding = WorkspaceContextManifest {
+        feature_context_map: vec![base_entry],
+        pending_feature_proposals: vec![PendingFeatureProposal {
+            entry: FeatureContextEntry {
+                feature_key: "Existing-Feat".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&colliding),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Unsafe evidence_path rejected
+    let bad_ev = WorkspaceContextManifest {
+        pending_feature_proposals: vec![PendingFeatureProposal {
+            evidence_paths: vec!["../secret.txt".into()],
+            ..valid_prop.clone()
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&bad_ev),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // Invalid proposed_at rejected
+    let bad_ts = WorkspaceContextManifest {
+        pending_feature_proposals: vec![PendingFeatureProposal {
+            proposed_at: "not-rfc3339".into(),
+            ..valid_prop
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        taskflow_storage::validate_context_manifest(&bad_ts),
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    // commit_authoritative_state: NEVER fabricate structured_outcome when None, and sanitize merged turn_changed_files
+    let tmp_dir = TempDirGuard::new("taskflow_v210_turn_changed_files");
+    let db_path = tmp_dir.path().join("v210.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-1".into()),
+        name: "Node 1".into(),
+        endpoint: "tunnel://node-1".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into(), "acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+    let ws = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "v210 TurnFiles".into(),
+                owner_group: "qa".into(),
+                common_goal: "test outcome turn_changed_files".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: Some("node-1".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query(
+        "UPDATE workspaces SET current_epoch = 1, instance_token = 'tok-1', assigned_node_id = 'node-1', status = 'ACTIVE' WHERE workspace_id = ?",
+    )
+    .bind(&ws.workspace_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Outcome Test".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                depends_on: Vec::new(),
+                name: "Item 1".into(),
+                exec_type: "ACP_SESSION".into(),
+                exec_command: "do work".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({})),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Case 1: structured_outcome is None -> must NOT fabricate Some even when turn_changed_files non-empty
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 1,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec!["src/lib.rs".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let item_none = repo.get_task_item(&item.item_id).await.unwrap();
+    assert!(item_none.structured_outcome.is_none());
+
+    // Case 2: structured_outcome is Some(Object) -> merges & sanitizes turn_changed_files
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 2,
+            instance_token: "tok-1".into(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "turn_harvest": {
+                    "summary": "done",
+                    "goal_alignment": "PASS",
+                    "change_kind": "FEATURE"
+                }
+            })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 2,
+            item_status_already_reported: false,
+            turn_changed_files: vec![
+                "crates\\foo\\src\\lib.rs".into(),
+                "../escape.rs".into(),
+                ".git/config".into(),
+                "src/a.rs".into(),
+                "src/a.rs".into(),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let item_some = repo.get_task_item(&item.item_id).await.unwrap();
+    let out_val = item_some.structured_outcome.unwrap();
+    assert_eq!(
+        out_val.get("turn_changed_files").unwrap(),
+        &json!(["crates/foo/src/lib.rs", "src/a.rs"])
+    );
+    assert_eq!(
+        item_some.turn_harvest.as_ref().and_then(|h| h.change_kind),
+        Some(taskflow_proto::TurnChangeKind::Feature)
+    );
     drop(pool);
     drop(repo);
 }

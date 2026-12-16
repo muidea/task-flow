@@ -3239,3 +3239,286 @@ test('Option A: [TaskFlow T1 Focus Switch] preamble, path_prefixes/auto-cal/drif
   );
   assert.equal(tightT2.includes('Recent: none'), false);
 });
+
+test('v2.10: auto_refresh_policy canonical omission, pending_feature_proposals adopt/dismiss, Q1 wizard signals, routing replay, and read-only drawer', async () => {
+  const applyPayloads = [];
+  const previewObj = {
+    workspace_id: 'WS-V210-UI',
+    metadata_version: 14,
+    workspace_status: 'IDLE',
+    scan_source: 'LIVE_NODE',
+    effective_mode: 'RULE',
+    llm_available: true,
+    common_goal: 'Deliver v2.10 context intelligence cleanly',
+    current_manifest: {
+      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+      tier2_index_files: ['README.md', 'docs/dup_twin.md'],
+      tier3_archive_files: ['artifacts/report_old_reused.md'],
+      locked_paths: [],
+      feature_context_map: [
+        {
+          feature_key: 'core-router',
+          match_keywords: ['router', 'shared_conflict_kw'],
+          spec_files: [],
+          test_commands: ['node frontend/tests/run.mjs'],
+          path_prefixes: ['crates/core'],
+          weight: 84,
+          locked: false,
+        },
+      ],
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      auto_refresh_policy: 'DETERMINISTIC',
+      pending_feature_proposals: [
+        {
+          entry: {
+            feature_key: 'telemetry-mod',
+            match_keywords: ['telemetry'],
+            spec_files: ['artifacts/design_v2.10_telemetry.md'],
+            test_commands: [],
+            path_prefixes: ['crates/telemetry'],
+            weight: 80,
+          },
+          reason: 'FEATURE turn matched 0 features',
+          source_turn_id: 'TRN-1',
+          evidence_paths: ['artifacts/design_v2.10_telemetry.md', 'crates/telemetry/src/lib.rs'],
+          proposed_at: '2026-12-16T00:00:00Z',
+        },
+        {
+          entry: {
+            feature_key: 'discard-me',
+            match_keywords: ['discard'],
+            spec_files: [],
+            test_commands: [],
+            weight: 72,
+          },
+          reason: 'noise proposal to dismiss',
+          proposed_at: '2026-12-16T00:01:00Z',
+        },
+      ],
+    },
+    proposed_manifest: null,
+    tier0_signals: [],
+    feature_suggestions: [
+      {
+        entry: {
+          feature_key: 'core-router',
+          weight: 86,
+        },
+        trend: '↑ 代码×2 + 文本×1 活跃命中（84 → 86）',
+        conflicting_keywords: ['shared_conflict_kw'],
+        suggested_remove_keywords: ['shared_conflict_kw'],
+        suggested_path_prefixes: ['crates/control'],
+        suggested_test_commands: ['cargo test -p taskflow-core --locked'],
+        redundant_test_commands: ['node frontend/tests/run.mjs'],
+        empty_specs_warning: true,
+        is_new_proposal: false,
+      },
+    ],
+    unassigned_docs: [],
+    tier2_signals: [],
+    tier3_signals: [],
+    recent_deliveries: [],
+    suggested_locked_paths: ['artifacts/product_spec_and_ui_invariants.md', 'artifacts/design_v2.10_telemetry.md'],
+    t3_repromote_candidates: [
+      {
+        path: 'artifacts/report_old_reused.md',
+        target_tier: 'T1',
+        suggested_feature_key: 'core-router',
+        reason: 'Recent turn modified this archived report',
+      },
+    ],
+    duplicate_doc_twins: [
+      {
+        primary_path: 'artifacts/dup_twin.md',
+        duplicate_path: 'docs/dup_twin.md',
+        reason: 'Twin duplicate found across dirs',
+      },
+    ],
+    routing_replay: [
+      {
+        turn_id: 'TRN-99',
+        summary_excerpt: 'Updated telemetry and core-router paths',
+        matched_features: ['core-router'],
+        conflicting_keywords: ['shared_conflict_kw'],
+        change_kind: 'FEATURE',
+      },
+    ],
+    scanned_at: '2026-12-16T02:00:00Z',
+  };
+  previewObj.proposed_manifest = previewObj.current_manifest;
+
+  const { app, domById, createEl, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    patchWorkspace: async (wsId, body) => ({ workspace_id: wsId, ...body }),
+    previewWorkspaceContextRefresh: async () => previewObj,
+    applyWorkspaceContextRefresh: async (wsId, body) => {
+      applyPayloads.push({ wsId, body });
+      return {
+        workspace: { workspace_id: wsId, name: 'v210', status: 'IDLE', metadata_version: 15, context_manifest: body.context_manifest },
+        metadata_version: 15,
+        agent_sync_status: 'SYNCED',
+        checkpoint_triggered: false,
+        reanchor_scheduled: true,
+        pruned_delivery_count: 0,
+        starter_charter_written: false,
+        warnings: [],
+        applied_at: '2026-12-16T02:05:00Z',
+      };
+    },
+  });
+
+  // 1) Canonical payload omits default auto_refresh_policy and empty pending_feature_proposals
+  const canonicalDefault = app.buildCanonicalContextManifestPayload({
+    tier0_charter_files: ['README.md'],
+    tier2_index_files: [],
+    feature_context_map: [],
+    reanchor_turn_interval: 10,
+    reanchor_delta_bytes: 131072,
+    auto_refresh_policy: 'DETERMINISTIC',
+    pending_feature_proposals: [],
+  });
+  assert.equal('auto_refresh_policy' in canonicalDefault, false);
+  assert.equal('pending_feature_proposals' in canonicalDefault, false);
+
+  const canonicalCustom = app.buildCanonicalContextManifestPayload({
+    tier0_charter_files: ['README.md'],
+    tier2_index_files: [],
+    feature_context_map: [],
+    reanchor_turn_interval: 10,
+    reanchor_delta_bytes: 131072,
+    auto_refresh_policy: 'HYBRID_LLM',
+    pending_feature_proposals: previewObj.current_manifest.pending_feature_proposals,
+  });
+  assert.equal(canonicalCustom.auto_refresh_policy, 'HYBRID_LLM');
+  assert.equal(canonicalCustom.pending_feature_proposals.length, 2);
+
+  // 2) Patch modal binds pm-ctx-auto-refresh-policy and preserves pending proposals without false ctxChanged
+  const wsV210 = {
+    workspace_id: 'WS-V210-UI',
+    name: 'v210UI',
+    status: 'IDLE',
+    priority: 'P1',
+    common_goal: previewObj.common_goal,
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 14,
+    context_manifest: previewObj.current_manifest,
+  };
+  app.state.workspaces = [wsV210];
+  app.state.allWorkspaces = [wsV210];
+  app.openPatchWorkspaceModal('WS-V210-UI');
+  const pmPolicyEl = domById.get('pm-ctx-auto-refresh-policy');
+  assert.equal(pmPolicyEl.value, 'DETERMINISTIC');
+  pmPolicyEl.value = 'OFF';
+  const patchRead = app.readContextManifestForm();
+  assert.equal(patchRead.ok, true);
+  assert.equal(patchRead.manifest.auto_refresh_policy, 'OFF');
+  assert.equal(patchRead.manifest.pending_feature_proposals.length, 2);
+
+  // 3) Read-only Context Drawer shows policy + pending proposals with ZERO interactive controls or inline events
+  app.state.openCtxWsId = 'WS-V210-UI';
+  app.state.ctxData = { workspace_id: 'WS-V210-UI', commit_sha: 'deadbeef', context_revision: 14, context_json: {}, outcomes: {}, files: [] };
+  app.state.ctxStates = [];
+  app.renderContextDrawer();
+  const drawerHtml = domById.get('ctx-drawer-body').innerHTML;
+  const ovStart = drawerHtml.indexOf('id="ctx-drawer-tiered-overview"');
+  const ovEnd = drawerHtml.indexOf('保留策略与清理概况', ovStart);
+  const ovHtml = drawerHtml.slice(ovStart, ovEnd);
+  assert.ok(ovHtml.includes('id="ctx-drawer-auto-policy-badge"'));
+  assert.ok(ovHtml.includes('轮后策略: DETERMINISTIC'));
+  assert.ok(ovHtml.includes('id="ctx-drawer-pending-proposals"'));
+  assert.ok(ovHtml.includes('telemetry-mod'));
+  assert.equal(ovHtml.includes('<button'), false);
+  assert.equal(ovHtml.includes('<input'), false);
+  assert.equal(ovHtml.includes('<select'), false);
+  assert.equal(/\bon[a-z]+\s*=/i.test(ovHtml), false);
+
+  // 4) Wizard flows: Step 1 policy -> Step 2 lock-suggested -> Step 3 adopt/dismiss proposals & Q1 apply -> Step 4 repromote & archive twins -> Step 5 routing replay -> submit
+  await app.openContextRefreshWizard('WS-V210-UI');
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+  const step1Html = domById.get('crw-body').innerHTML;
+  assert.ok(step1Html.includes('id="crw-auto-refresh-policy"'));
+  const crwPolicySel = createEl('select', 'crw-auto-refresh-policy');
+  crwPolicySel.value = 'HYBRID_LLM';
+  modalEl.dispatchEvent({ type: 'change', target: crwPolicySel });
+  assert.equal(app.state.ctxRefreshWizard.draft.autoRefreshPolicy, 'HYBRID_LLM');
+
+  // Step 2: lock-suggested-paths
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
+  const step2Html = domById.get('crw-body').innerHTML;
+  assert.ok(step2Html.includes('id="crw-suggested-locked-paths"'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('lock-suggested-paths') });
+  assert.ok(app.state.ctxRefreshWizard.draft.lockedPaths.includes('artifacts/product_spec_and_ui_invariants.md'));
+
+  // Step 3: pending proposals + Q1 signals
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  const step3Html = domById.get('crw-body').innerHTML;
+  assert.ok(step3Html.includes('id="crw-new-feature-proposals"'));
+  assert.ok(step3Html.includes('跨特性冲突词: shared_conflict_kw'));
+  assert.ok(step3Html.includes('与治理守卫冗余: node frontend/tests/run.mjs'));
+  assert.ok(step3Html.includes('缺规范文档'));
+  assert.ok(step3Html.includes('推荐前缀: crates/control'));
+  assert.ok(step3Html.includes('推荐守卫: cargo test -p taskflow-core --locked'));
+  assert.equal(/\bon[a-z]+\s*=/i.test(step3Html), false);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('adopt-pending-proposal', { 'data-crw-prop-key': 'telemetry-mod' }) });
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('dismiss-pending-proposal', { 'data-crw-prop-key': 'discard-me' }) });
+  assert.equal(app.state.ctxRefreshWizard.draft.features.length, 2);
+  assert.equal(app.state.ctxRefreshWizard.draft.pendingFeatureProposals.length, 0);
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-all-feature-suggestions') });
+  const f0 = app.state.ctxRefreshWizard.draft.features[0];
+  assert.deepEqual(Array.from(f0.match_keywords), ['router']);
+  assert.deepEqual(Array.from(f0.path_prefixes), ['crates/core', 'crates/control']);
+  assert.deepEqual(Array.from(f0.test_commands), ['cargo test -p taskflow-core --locked']);
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('清理 1 冗余守卫')));
+
+  // Step 4: repromote-t3-doc & archive-duplicate-twins
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  const step4Html = domById.get('crw-body').innerHTML;
+  assert.ok(step4Html.includes('id="crw-t3-repromote-list"'));
+  assert.ok(step4Html.includes('id="crw-duplicate-doc-twins"'));
+  await modalEl.dispatchEvent({
+    type: 'click',
+    target: makeCrwBtn('repromote-t3-doc', {
+      'data-crw-path': 'artifacts/report_old_reused.md',
+      'data-crw-tier': 'T1',
+      'data-crw-feat': 'core-router',
+    }),
+  });
+  assert.equal(app.state.ctxRefreshWizard.draft.tier3Files.includes('artifacts/report_old_reused.md'), false);
+  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('artifacts/report_old_reused.md'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('archive-duplicate-twins') });
+  assert.ok(app.state.ctxRefreshWizard.draft.tier3Files.includes('docs/dup_twin.md'));
+  assert.equal(app.state.ctxRefreshWizard.draft.tier2Files.includes('docs/dup_twin.md'), false);
+
+  // Step 5: #crw-routing-replay + clean apply payload
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  const step5Html = domById.get('crw-body').innerHTML;
+  assert.ok(step5Html.includes('id="crw-routing-replay"'));
+  assert.ok(step5Html.includes('TRN-99'));
+  assert.ok(step5Html.includes('FEATURE'));
+  assert.ok(step5Html.includes('触发冲突关键词: shared_conflict_kw'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(applyPayloads.length, 1);
+  assert.equal(applyPayloads[0].body.context_manifest.auto_refresh_policy, 'HYBRID_LLM');
+  assert.equal('pending_feature_proposals' in applyPayloads[0].body.context_manifest, false);
+});

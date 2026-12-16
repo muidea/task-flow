@@ -3748,11 +3748,8 @@ async fn spawn_item_into_runtime(
                 redactor,
             )
         };
-        if ok_exit
-            && let Some(ref gov_pol) = gov_pty_snap
-            && gov_pol.guard_rules.iter().any(|r| r.auto_run)
-            && let Ok(git_lease_pty) = git_handle_for_pty.acquire()
-        {
+        let mut pty_changed_files: Vec<String> = Vec::new();
+        if ok_exit && let Ok(git_lease_pty) = git_handle_for_pty.acquire() {
             let (ws_changed, data_changed, changed_files_err) = match git_lease_pty
                 .list_changed_files_for_guards(
                     &ws_dir_pty_snap,
@@ -3767,42 +3764,54 @@ async fn spawn_item_into_runtime(
                 Ok((ws_c, data_c)) => (ws_c, data_c, None),
                 Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
             };
-            let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
-            let cancel_bridge_app = app_cancel.clone();
-            let guard_cancel_bridge = tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel_bridge_app.cancelled() => {
-                        let _ = guard_cancel_tx.send(true);
-                    }
-                    res = stop_rx => {
-                        if res.is_ok() {
+            if changed_files_err.is_none() {
+                let pty_paths_norm = normalize_changed_paths_for_routing(
+                    &ws_changed,
+                    &data_changed,
+                    pds_pty_snap.as_ref(),
+                );
+                pty_changed_files = collect_turn_changed_files(&pty_paths_norm);
+            }
+            if let Some(ref gov_pol) = gov_pty_snap
+                && gov_pol.guard_rules.iter().any(|r| r.auto_run)
+            {
+                let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
+                let cancel_bridge_app = app_cancel.clone();
+                let guard_cancel_bridge = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel_bridge_app.cancelled() => {
                             let _ = guard_cancel_tx.send(true);
                         }
+                        res = stop_rx => {
+                            if res.is_ok() {
+                                let _ = guard_cancel_tx.send(true);
+                            }
+                        }
                     }
+                });
+                let pty_guard_runs = run_governance_guards(GuardExecutionContext {
+                    policy: gov_pol,
+                    workspace_dir: &ws_dir_pty_snap,
+                    data_dir: data_dir_pty_snap.as_deref(),
+                    process_data_store: pds_pty_snap.as_ref(),
+                    ws_changed_files: &ws_changed,
+                    data_changed_files: &data_changed,
+                    changed_files_error: changed_files_err.as_deref(),
+                    secret_redactor: &redactor_pty_snap,
+                    filter_rule_ids: None,
+                    manual_run: false,
+                    cancel_rx: Some(guard_cancel_rx),
+                    host_env: None,
+                })
+                .await;
+                guard_cancel_bridge.abort();
+                if !pty_guard_runs.is_empty() {
+                    let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
+                    if let Some(obj) = doc.as_object_mut() {
+                        obj.insert("guard_runs".to_string(), json!(pty_guard_runs));
+                    }
+                    outcome_val = Some(doc);
                 }
-            });
-            let pty_guard_runs = run_governance_guards(GuardExecutionContext {
-                policy: gov_pol,
-                workspace_dir: &ws_dir_pty_snap,
-                data_dir: data_dir_pty_snap.as_deref(),
-                process_data_store: pds_pty_snap.as_ref(),
-                ws_changed_files: &ws_changed,
-                data_changed_files: &data_changed,
-                changed_files_error: changed_files_err.as_deref(),
-                secret_redactor: &redactor_pty_snap,
-                filter_rule_ids: None,
-                manual_run: false,
-                cancel_rx: Some(guard_cancel_rx),
-                host_env: None,
-            })
-            .await;
-            guard_cancel_bridge.abort();
-            if !pty_guard_runs.is_empty() {
-                let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
-                if let Some(obj) = doc.as_object_mut() {
-                    obj.insert("guard_runs".to_string(), json!(pty_guard_runs));
-                }
-                outcome_val = Some(doc);
             }
         }
 
@@ -3975,6 +3984,7 @@ async fn spawn_item_into_runtime(
                         dbranch,
                         dsha,
                         false,
+                        pty_changed_files.clone(),
                     )
                     .await
                     {
@@ -5447,6 +5457,7 @@ async fn quiesce_workspace_inner_impl(
             data_repo_branch_out.clone(),
             final_data_commit_sha_out.clone(),
             false,
+            Vec::new(),
         )
         .await
         {
@@ -7248,6 +7259,7 @@ async fn post_workspace_state_commit(
     data_repo_branch: Option<String>,
     data_repo_commit_sha: Option<String>,
     item_status_already_reported: bool,
+    turn_changed_files: Vec<String>,
 ) -> TaskFlowResult<Option<String>> {
     let url = format!(
         "{}/internal/v1/workspaces/{}/states",
@@ -7282,6 +7294,7 @@ async fn post_workspace_state_commit(
         data_repos_snapshot: ckpt.context_file.process_data_anchors.clone(),
         runtime_seq,
         item_status_already_reported,
+        turn_changed_files,
     };
     const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
     let mut attempt = 0usize;
@@ -7870,6 +7883,21 @@ impl RoutingDirtyPaths {
     fn is_empty(&self) -> bool {
         self.ws_paths.is_empty() && self.data_paths.is_empty() && self.repo_ids.is_empty()
     }
+}
+
+fn collect_turn_changed_files(paths: &RoutingDirtyPaths) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in paths.all_paths() {
+        if out.len() >= 128 {
+            break;
+        }
+        let clean = raw.trim();
+        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean.to_string());
+        }
+    }
+    out
 }
 
 fn resolve_repo_mount_prefix(
@@ -9008,12 +9036,12 @@ fn compose_budgeted_goal_anchor_with_signals(
     };
     let footer = if inp.is_multi_repo {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
             inp.task_id
         )
     } else {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
             inp.task_id
         )
     };
@@ -10978,6 +11006,11 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
             }
         });
 
+    let change_kind = map
+        .get("change_kind")
+        .and_then(Value::as_str)
+        .and_then(taskflow_proto::TurnChangeKind::parse_tolerant);
+
     Some(TurnHarvestRecord {
         scope,
         goal_alignment,
@@ -10988,6 +11021,7 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         source_kind: String::new(),
         review_verdict,
         severity_counts,
+        change_kind,
     })
 }
 
@@ -11134,6 +11168,7 @@ fn extract_turn_harvest(
         source_kind: "FINAL_SEGMENT".to_string(),
         review_verdict: None,
         severity_counts: None,
+        change_kind: None,
     }
 }
 
@@ -12227,6 +12262,7 @@ async fn launch_acp_turn(
                         None,
                         false,
                         None,
+                        Vec::new(),
                     )
                     .await;
                     let _ = finished_tx.send(());
@@ -13899,11 +13935,12 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
+            let acp_turn_succeeded = turn_res.is_ok();
             let (acp_guard_runs, acp_changed_paths, acp_pds_snap): (
                 Vec<GuardRunEvidence>,
                 RoutingDirtyPaths,
                 Option<taskflow_proto::ProcessDataStoreConfig>,
-            ) = if turn_res.is_ok() {
+            ) = if acp_turn_succeeded {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
                     let redactor = build_guard_secret_redactor(
@@ -13920,10 +13957,7 @@ async fn launch_acp_turn(
                         redactor,
                     )
                 };
-                if let Some(ref gov_pol) = gov_snap
-                    && gov_pol.guard_rules.iter().any(|r| r.auto_run)
-                    && let Ok(git_lease_acp) = git_handle.acquire()
-                {
+                if let Ok(git_lease_acp) = git_handle.acquire() {
                     let mut pre_repo_heads_map: HashMap<String, String> = pre_turn_repo_heads_snap
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
@@ -13969,47 +14003,59 @@ async fn launch_acp_turn(
                         Ok((ws_c, data_c)) => (ws_c, data_c, None),
                         Err(err) => (Vec::new(), Vec::new(), Some(err.to_string())),
                     };
-                    let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
-                    let cancel_bridge_app = app_cancel.clone();
-                    let guard_cancel_bridge = tokio::spawn(async move {
-                        tokio::select! {
-                            _ = cancel_bridge_app.cancelled() => {
-                                let _ = guard_cancel_tx.send(true);
-                            }
-                            maybe_reason = async {
-                                if stop_rx_open {
-                                    stop_rx.recv().await
-                                } else {
-                                    std::future::pending::<Option<StopReason>>().await
-                                }
-                            } => {
-                                if maybe_reason.is_some() {
+                    let runs = if let Some(ref gov_pol) = gov_snap
+                        && gov_pol.guard_rules.iter().any(|r| r.auto_run)
+                    {
+                        let (guard_cancel_tx, guard_cancel_rx) =
+                            tokio::sync::watch::channel(false);
+                        let cancel_bridge_app = app_cancel.clone();
+                        let guard_cancel_bridge = tokio::spawn(async move {
+                            tokio::select! {
+                                _ = cancel_bridge_app.cancelled() => {
                                     let _ = guard_cancel_tx.send(true);
                                 }
+                                maybe_reason = async {
+                                    if stop_rx_open {
+                                        stop_rx.recv().await
+                                    } else {
+                                        std::future::pending::<Option<StopReason>>().await
+                                    }
+                                } => {
+                                    if maybe_reason.is_some() {
+                                        let _ = guard_cancel_tx.send(true);
+                                    }
+                                }
                             }
-                        }
-                    });
-                    let runs = run_governance_guards(GuardExecutionContext {
-                        policy: gov_pol,
-                        workspace_dir: &ws_snap,
-                        data_dir: data_snap.as_deref(),
-                        process_data_store: pds_snap.as_ref(),
-                        ws_changed_files: &ws_changed,
-                        data_changed_files: &data_changed,
-                        changed_files_error: changed_files_err.as_deref(),
-                        secret_redactor: &redactor_snap,
-                        filter_rule_ids: None,
-                        manual_run: false,
-                        cancel_rx: Some(guard_cancel_rx),
-                        host_env: None,
-                    })
-                    .await;
-                    guard_cancel_bridge.abort();
-                    let changed_norm = normalize_changed_paths_for_routing(
-                        &ws_changed,
-                        &data_changed,
-                        pds_snap.as_ref(),
-                    );
+                        });
+                        let runs = run_governance_guards(GuardExecutionContext {
+                            policy: gov_pol,
+                            workspace_dir: &ws_snap,
+                            data_dir: data_snap.as_deref(),
+                            process_data_store: pds_snap.as_ref(),
+                            ws_changed_files: &ws_changed,
+                            data_changed_files: &data_changed,
+                            changed_files_error: changed_files_err.as_deref(),
+                            secret_redactor: &redactor_snap,
+                            filter_rule_ids: None,
+                            manual_run: false,
+                            cancel_rx: Some(guard_cancel_rx),
+                            host_env: None,
+                        })
+                        .await;
+                        guard_cancel_bridge.abort();
+                        runs
+                    } else {
+                        Vec::new()
+                    };
+                    let changed_norm = if changed_files_err.is_none() {
+                        normalize_changed_paths_for_routing(
+                            &ws_changed,
+                            &data_changed,
+                            pds_snap.as_ref(),
+                        )
+                    } else {
+                        dirty_paths_snap
+                    };
                     (runs, changed_norm, pds_snap)
                 } else {
                     (Vec::new(), dirty_paths_snap, pds_snap)
@@ -14404,6 +14450,11 @@ async fn launch_acp_turn(
                 }
             }
 
+            let acp_changed_files = if acp_turn_succeeded {
+                collect_turn_changed_files(&acp_changed_paths)
+            } else {
+                Vec::new()
+            };
             commit_acp_turn_outcome(
                 &rt,
                 &git_handle,
@@ -14429,6 +14480,7 @@ async fn launch_acp_turn(
                 writable_repo_ids_snap,
                 recorded_t2_delivery,
                 idle_data_archive_guard,
+                acp_changed_files,
             )
             .await;
             rt.lock()
@@ -14578,6 +14630,7 @@ async fn commit_acp_turn_outcome(
     writable_repo_ids: Option<std::collections::HashSet<String>>,
     already_recorded_t2: bool,
     mut idle_data_archive_guard: Option<IdleDataArchiveGuard>,
+    turn_changed_files: Vec<String>,
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
@@ -14820,6 +14873,7 @@ async fn commit_acp_turn_outcome(
                     dbranch,
                     dsha,
                     eff_item_status_already_reported && item_still_at_expected_seq,
+                    turn_changed_files.clone(),
                 )
                 .await
                 {
@@ -15653,6 +15707,7 @@ async fn handle_acp_complete_session_turn(
         None,
         false,
         None,
+        Vec::new(),
     )
     .await;
 
@@ -16232,6 +16287,7 @@ async fn commit_idle_maintenance_checkpoint(
                     dbranch,
                     dsha,
                     false,
+                    Vec::new(),
                 )
                 .await
                 {
@@ -16484,6 +16540,7 @@ async fn handle_acp_close_session(
             None,
             false,
             None,
+            Vec::new(),
         )
         .await;
     } else if purge
@@ -19942,6 +19999,7 @@ while True:
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .expect("503 followed by 201 should succeed");
@@ -19977,6 +20035,7 @@ while True:
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -20018,6 +20077,7 @@ while True:
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .expect("duplicate state commit on retry should resolve cleanly");
@@ -20138,6 +20198,7 @@ while True:
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -20176,6 +20237,7 @@ while True:
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -20664,6 +20726,7 @@ while True:
             None,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -20719,6 +20782,7 @@ while True:
             None,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -21551,6 +21615,7 @@ while True:
             source_kind: "STRUCTURED_BLOCK".into(),
             review_verdict: None,
             severity_counts: None,
+            change_kind: None,
         };
         assert!(!super::is_substantive_t2_delivery(&qa_unchanged, None));
         assert!(!super::is_substantive_t2_delivery(
@@ -26213,5 +26278,69 @@ for raw in sys.stdin:
         );
         assert_eq!(split_quoted.len(), 2);
         assert_eq!(split_quoted[1], "cargo test");
+    }
+
+    #[test]
+    fn v210_harvest_contract_includes_change_kind_within_budget_and_parses_tolerantly() {
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier0_charter_files: vec!["README.md".into()],
+            ..Default::default()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("README.md"), "# Charter\nGoal").unwrap();
+        let inp = super::GoalAnchorInput {
+            session_key: "main",
+            common_goal: "Test anchor with change_kind",
+            manifest: &manifest,
+            task_id: "TSK-CK-1",
+            item_id: "ITM-CK-1",
+            item_name: "Bugfix item",
+            prompt_text: "fix bug",
+            workspace_dir: tmp.path(),
+            shared_facts: &json!({}),
+            inherited_feature_keys: &[],
+            is_multi_repo: false,
+            effective_governance_policy: None,
+        };
+        let (anchor, _files, truncated) = super::compose_budgeted_goal_anchor_with_meta(&inp);
+        assert!(anchor.contains("change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA"));
+        assert!(!truncated);
+        assert!(
+            anchor.chars().count() <= taskflow_proto::GOVERNANCE_DEFAULT_ANCHOR_BUDGET,
+            "default anchor exceeded budget: {} > {}",
+            anchor.chars().count(),
+            taskflow_proto::GOVERNANCE_DEFAULT_ANCHOR_BUDGET
+        );
+
+        let raw = r#"Done.
+```taskflow-harvest
+{"scope":"TSK-CK-1","goal_alignment":"PASS","change_kind":"bug-fix","summary":"Fixed race","deliverables":{"workspace_docs":[],"data_repo_commit":"abc","release_tag":null},"verification":[],"open_items":[]}
+```"#;
+        let rec = super::extract_turn_harvest(
+            &[raw.to_string()],
+            raw,
+            &super::SecretRedactor::default(),
+            "TSK-CK-1",
+            "ITM-CK-1",
+            &[],
+            "main",
+        );
+        assert_eq!(
+            rec.change_kind,
+            Some(taskflow_proto::TurnChangeKind::Bugfix)
+        );
+        assert_eq!(rec.source_kind, "STRUCTURED_BLOCK");
+
+        let raw_missing = "Just text without harvest block";
+        let rec_fallback = super::extract_turn_harvest(
+            &[raw_missing.to_string()],
+            raw_missing,
+            &super::SecretRedactor::default(),
+            "TSK-CK-1",
+            "ITM-CK-1",
+            &[],
+            "main",
+        );
+        assert_eq!(rec_fallback.change_kind, None);
     }
 }

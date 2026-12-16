@@ -6770,22 +6770,70 @@ impl TaskFlowRepo {
                 } else {
                     None
                 };
-                let outcome_json = if allow_meta_enrichment {
-                    req.structured_outcome
-                        .as_ref()
-                        .and_then(|v| serde_json::to_string(v).ok())
+                let sanitized_outcome: Option<serde_json::Value> = if allow_meta_enrichment {
+                    req.structured_outcome.clone().map(|mut val| {
+                        if !req.turn_changed_files.is_empty()
+                            && let Some(obj) = val.as_object_mut()
+                        {
+                            let mut merged: Vec<String> = Vec::new();
+                            let mut seen = HashSet::new();
+                            if let Some(existing) =
+                                obj.get("turn_changed_files").and_then(|v| v.as_array())
+                            {
+                                for item in existing {
+                                    if merged.len() >= 128 {
+                                        break;
+                                    }
+                                    if let Some(raw) = item.as_str() {
+                                        let norm = raw.trim().replace('\\', "/");
+                                        if !norm.is_empty()
+                                            && validate_safe_rel_path_or_dir(
+                                                &norm,
+                                                "turn_changed_files",
+                                            )
+                                            .is_ok()
+                                            && seen.insert(norm.to_ascii_lowercase())
+                                        {
+                                            merged.push(norm);
+                                        }
+                                    }
+                                }
+                            }
+                            for raw in &req.turn_changed_files {
+                                if merged.len() >= 128 {
+                                    break;
+                                }
+                                let norm = raw.trim().replace('\\', "/");
+                                if !norm.is_empty()
+                                    && validate_safe_rel_path_or_dir(&norm, "turn_changed_files")
+                                        .is_ok()
+                                    && seen.insert(norm.to_ascii_lowercase())
+                                {
+                                    merged.push(norm);
+                                }
+                            }
+                            if !merged.is_empty() {
+                                obj.insert(
+                                    "turn_changed_files".to_string(),
+                                    serde_json::Value::Array(
+                                        merged.into_iter().map(serde_json::Value::String).collect(),
+                                    ),
+                                );
+                            }
+                        }
+                        val
+                    })
                 } else {
                     None
                 };
-                let turn_harvest_json = if allow_meta_enrichment {
-                    req.structured_outcome
-                        .as_ref()
-                        .and_then(|v| v.get("turn_harvest"))
-                        .and_then(|hv| serde_json::from_value::<TurnHarvestRecord>(hv.clone()).ok())
-                        .and_then(|r| serde_json::to_string(&r).ok())
-                } else {
-                    None
-                };
+                let outcome_json = sanitized_outcome
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok());
+                let turn_harvest_json = sanitized_outcome
+                    .as_ref()
+                    .and_then(|v| v.get("turn_harvest"))
+                    .and_then(|hv| serde_json::from_value::<TurnHarvestRecord>(hv.clone()).ok())
+                    .and_then(|r| serde_json::to_string(&r).ok());
                 let guard_runs_json: Option<String> = if allow_meta_enrichment {
                     if !req.guard_runs.is_empty() {
                         serde_json::to_string(&req.guard_runs).ok()
@@ -9227,91 +9275,151 @@ pub fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlo
             ));
         }
     }
-    let mut seen_feature_keys = std::collections::HashSet::new();
+    const MAX_PENDING_PROPOSALS: usize = 6;
+    let mut seen_feature_keys = HashSet::new();
     for entry in &manifest.feature_context_map {
-        if entry.feature_key.trim().is_empty() {
-            return Err(TaskFlowError::InvalidRequest(
-                "context_manifest feature_key cannot be empty".into(),
-            ));
+        validate_feature_context_entry(
+            entry,
+            &mut seen_feature_keys,
+            MAX_FEATURE_ITEMS,
+            MAX_FEATURE_KEYWORDS,
+            "context_manifest",
+        )?;
+    }
+    if manifest.pending_feature_proposals.len() > MAX_PENDING_PROPOSALS {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.pending_feature_proposals exceeds {MAX_PENDING_PROPOSALS} entries"
+        )));
+    }
+    for proposal in &manifest.pending_feature_proposals {
+        validate_feature_context_entry(
+            &proposal.entry,
+            &mut seen_feature_keys,
+            MAX_FEATURE_ITEMS,
+            MAX_FEATURE_KEYWORDS,
+            "context_manifest.pending_feature_proposals",
+        )?;
+        validate_manifest_string(
+            &proposal.reason,
+            "context_manifest.pending_feature_proposals.reason",
+        )?;
+        if let Some(ref tid) = proposal.source_turn_id {
+            validate_manifest_string(
+                tid,
+                "context_manifest.pending_feature_proposals.source_turn_id",
+            )?;
         }
-        validate_manifest_string(&entry.feature_key, "context_manifest.feature_key")?;
-        if !(1..=100).contains(&entry.weight) {
+        if proposal.evidence_paths.len() > MAX_FEATURE_ITEMS {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest feature '{}' weight ({}) must be in 1..=100",
-                entry.feature_key.trim(),
-                entry.weight
+                "context_manifest.pending_feature_proposals.evidence_paths exceeds {MAX_FEATURE_ITEMS} entries"
             )));
         }
-        let norm_key = entry.feature_key.trim().to_ascii_lowercase();
-        if !seen_feature_keys.insert(norm_key) {
+        for p in &proposal.evidence_paths {
+            validate_safe_rel_path_or_dir(
+                p,
+                "context_manifest.pending_feature_proposals.evidence_paths",
+            )?;
+        }
+        let proposed_at = proposal.proposed_at.trim();
+        if !proposed_at.is_empty()
+            && (proposal.proposed_at.chars().count() > 64
+                || proposal.proposed_at.chars().any(|c| c.is_control())
+                || chrono::DateTime::parse_from_rfc3339(proposed_at).is_err())
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_manifest.pending_feature_proposals.proposed_at must be valid RFC3339 timestamp".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_feature_context_entry(
+    entry: &taskflow_proto::FeatureContextEntry,
+    seen_feature_keys: &mut HashSet<String>,
+    max_feature_items: usize,
+    max_feature_keywords: usize,
+    field_prefix: &str,
+) -> TaskFlowResult<()> {
+    if entry.feature_key.trim().is_empty() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} feature_key cannot be empty"
+        )));
+    }
+    validate_manifest_string(&entry.feature_key, &format!("{field_prefix}.feature_key"))?;
+    if !(1..=100).contains(&entry.weight) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} feature '{}' weight ({}) must be in 1..=100",
+            entry.feature_key.trim(),
+            entry.weight
+        )));
+    }
+    let norm_key = entry.feature_key.trim().to_ascii_lowercase();
+    if !seen_feature_keys.insert(norm_key) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} duplicate feature_key '{}'",
+            entry.feature_key.trim()
+        )));
+    }
+    if entry.match_keywords.len() > max_feature_keywords {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} match_keywords exceeds {max_feature_keywords} entries"
+        )));
+    }
+    if entry.spec_files.len() > max_feature_items {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} spec_files exceeds {max_feature_items} entries"
+        )));
+    }
+    if entry.test_commands.len() > max_feature_items {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} test_commands exceeds {max_feature_items} entries"
+        )));
+    }
+    for kw in &entry.match_keywords {
+        validate_manifest_string(kw, &format!("{field_prefix}.match_keywords"))?;
+    }
+    for p in &entry.spec_files {
+        validate_safe_rel_path(p, &format!("{field_prefix}.spec_files"))?;
+    }
+    for cmd in &entry.test_commands {
+        validate_manifest_string(cmd, &format!("{field_prefix}.test_commands"))?;
+    }
+    if entry.repo_ids.len() > max_feature_items {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} repo_ids exceeds {max_feature_items} entries"
+        )));
+    }
+    let mut seen_repo_ids = HashSet::new();
+    for rid in &entry.repo_ids {
+        let clean = validate_repo_id(rid, field_prefix)?;
+        if !seen_repo_ids.insert(clean.to_ascii_lowercase()) {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest duplicate feature_key '{}'",
+                "{field_prefix} feature '{}' duplicate repo_id '{clean}'",
                 entry.feature_key.trim()
             )));
         }
-        if entry.match_keywords.len() > MAX_FEATURE_KEYWORDS {
+    }
+    if entry.path_prefixes.len() > max_feature_items {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_prefix} path_prefixes exceeds {max_feature_items} entries"
+        )));
+    }
+    let mut seen_prefixes = HashSet::new();
+    for pref in &entry.path_prefixes {
+        validate_safe_rel_path_or_dir(pref, &format!("{field_prefix}.path_prefixes"))?;
+        let norm = pref
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .trim()
+            .to_ascii_lowercase();
+        if !seen_prefixes.insert(norm) {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest match_keywords exceeds {MAX_FEATURE_KEYWORDS} entries"
+                "{field_prefix} feature '{}' duplicate path_prefix '{}'",
+                entry.feature_key.trim(),
+                pref.trim()
             )));
-        }
-        if entry.spec_files.len() > MAX_FEATURE_ITEMS {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest spec_files exceeds {MAX_FEATURE_ITEMS} entries"
-            )));
-        }
-        if entry.test_commands.len() > MAX_FEATURE_ITEMS {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest test_commands exceeds {MAX_FEATURE_ITEMS} entries"
-            )));
-        }
-        for kw in &entry.match_keywords {
-            validate_manifest_string(kw, "context_manifest.match_keywords")?;
-        }
-        for p in &entry.spec_files {
-            validate_safe_rel_path(p, "context_manifest.feature_context_map.spec_files")?;
-        }
-        for cmd in &entry.test_commands {
-            validate_manifest_string(cmd, "context_manifest.test_commands")?;
-        }
-        if entry.repo_ids.len() > MAX_FEATURE_ITEMS {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest repo_ids exceeds {MAX_FEATURE_ITEMS} entries"
-            )));
-        }
-        let mut seen_repo_ids = HashSet::new();
-        for rid in &entry.repo_ids {
-            let clean = validate_repo_id(rid, "context_manifest.feature_context_map")?;
-            if !seen_repo_ids.insert(clean.to_ascii_lowercase()) {
-                return Err(TaskFlowError::InvalidRequest(format!(
-                    "context_manifest feature '{}' duplicate repo_id '{clean}'",
-                    entry.feature_key.trim()
-                )));
-            }
-        }
-        if entry.path_prefixes.len() > MAX_FEATURE_ITEMS {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "context_manifest path_prefixes exceeds {MAX_FEATURE_ITEMS} entries"
-            )));
-        }
-        let mut seen_prefixes = HashSet::new();
-        for pref in &entry.path_prefixes {
-            validate_safe_rel_path_or_dir(
-                pref,
-                "context_manifest.feature_context_map.path_prefixes",
-            )?;
-            let norm = pref
-                .trim()
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .trim()
-                .to_ascii_lowercase();
-            if !seen_prefixes.insert(norm) {
-                return Err(TaskFlowError::InvalidRequest(format!(
-                    "context_manifest feature '{}' duplicate path_prefix '{}'",
-                    entry.feature_key.trim(),
-                    pref.trim()
-                )));
-            }
         }
     }
     Ok(())

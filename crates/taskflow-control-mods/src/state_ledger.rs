@@ -1401,6 +1401,8 @@ impl SerialHandler for StateLedgerHandler {
                     let req_trigger_item_id = msg.req.trigger_item_id.clone();
                     let req_structured_outcome = msg.req.structured_outcome.clone();
                     let req_item_error = msg.req.item_error.clone();
+                    let req_commit_reason = msg.req.commit_reason;
+                    let req_turn_changed_files = msg.req.turn_changed_files.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         if item_done || item_session_idle || deferred_pref.is_some() {
                             const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
@@ -1526,8 +1528,8 @@ impl SerialHandler for StateLedgerHandler {
                             );
                         }
                         if !triggered_followup
-                            && let (Some(st), Some(ref trigger_item_id)) =
-                                (req_item_status, req_trigger_item_id)
+                            && let (Some(st), Some(trigger_item_id)) =
+                                (req_item_status, req_trigger_item_id.as_ref())
                         {
                             crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
                                 &repo_handle,
@@ -1550,13 +1552,63 @@ impl SerialHandler for StateLedgerHandler {
                             let git_handle_cal = git_handle.clone();
                             let transport_cal = transport.clone();
                             let ws_id_cal = ws_id.clone();
+                            let item_id_cal = req_trigger_item_id.clone();
+                            let outcome_cal = req_structured_outcome.clone();
+                            let changed_files_cal = if !req_turn_changed_files.is_empty() {
+                                req_turn_changed_files.clone()
+                            } else {
+                                req_structured_outcome
+                                    .as_ref()
+                                    .and_then(|v| v.get("turn_changed_files"))
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
                             tokio::spawn(async move {
+                                let trigger = if req_commit_reason
+                                    == taskflow_proto::CommitReason::TaskOutcome
+                                {
+                                    let turn_id = outcome_cal
+                                        .as_ref()
+                                        .and_then(|v| v.get("turn_id"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_string);
+                                    let mut harvest = outcome_cal
+                                        .as_ref()
+                                        .and_then(|v| v.get("turn_harvest"))
+                                        .and_then(|hv| {
+                                            serde_json::from_value::<
+                                                taskflow_proto::TurnHarvestRecord,
+                                            >(hv.clone())
+                                            .ok()
+                                        });
+                                    if harvest.is_none()
+                                        && let (Some(iid), Ok(l)) =
+                                            (item_id_cal.as_deref(), repo_handle_cal.acquire())
+                                        && let Ok(it) = l.get_task_item(iid).await
+                                    {
+                                        harvest = it.turn_harvest;
+                                    }
+                                    crate::context_refresh::AutoCalibrateTrigger::TurnCompleted {
+                                        item_id: item_id_cal,
+                                        turn_id,
+                                        harvest: harvest.map(Box::new),
+                                        changed_files: changed_files_cal,
+                                    }
+                                } else {
+                                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone
+                                };
                                 let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
                                     &repo_handle_cal,
                                     git_handle_cal.as_ref(),
                                     &transport_cal,
                                     &ws_id_cal,
-                                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
+                                    trigger,
                                 )
                                 .await;
                             });

@@ -587,6 +587,7 @@ async fn commit_active_item_session_idle(client: &reqwest::Client, ctrl_url: &st
             data_repos_snapshot: Vec::new(),
             runtime_seq: ws.runtime_seq + 1,
             item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
         })
         .send()
         .await
@@ -1598,6 +1599,7 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
             data_repos_snapshot: Vec::new(),
             runtime_seq: detail_c.workspace.runtime_seq + 1,
             item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
         })
         .send()
         .await

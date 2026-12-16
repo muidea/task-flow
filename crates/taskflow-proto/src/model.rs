@@ -1072,7 +1072,92 @@ pub fn is_noisy_generic_feature_keyword(kw: &str) -> bool {
             | "检查"
             | "data"
             | "数据"
+            | "整理"
+            | "清单"
+            | "回收"
+            | "刷新"
     )
+}
+
+/// Post-turn automatic context organization mode configured per workspace manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContextAutoRefreshPolicy {
+    Off,
+    #[default]
+    Deterministic,
+    HybridLlm,
+}
+
+impl ContextAutoRefreshPolicy {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Deterministic)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Deterministic => "DETERMINISTIC",
+            Self::HybridLlm => "HYBRID_LLM",
+        }
+    }
+}
+
+/// Reviewable new-feature proposal surfaced after a FEATURE turn when no existing feature matched.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingFeatureProposal {
+    #[serde(default)]
+    pub entry: FeatureContextEntry,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_paths: Vec<String>,
+    #[serde(default)]
+    pub proposed_at: String,
+}
+
+/// Semantic classification of a completed turn's primary work kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnChangeKind {
+    Feature,
+    Bugfix,
+    RefactorOps,
+    ResearchQa,
+}
+
+impl TurnChangeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Feature => "FEATURE",
+            Self::Bugfix => "BUGFIX",
+            Self::RefactorOps => "REFACTOR_OPS",
+            Self::ResearchQa => "RESEARCH_QA",
+        }
+    }
+
+    pub fn parse_tolerant(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .trim()
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '/' | '_'))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join("_");
+        match norm.as_str() {
+            "FEATURE" | "FEAT" | "NEW_FEATURE" => Some(Self::Feature),
+            "BUGFIX" | "BUG_FIX" | "FIX" | "HOTFIX" => Some(Self::Bugfix),
+            "REFACTOR_OPS" | "REFACTOR" | "OPS" | "MAINTENANCE" | "CHORE" | "SYNC" | "DEPLOY" => {
+                Some(Self::RefactorOps)
+            }
+            "RESEARCH_QA" | "RESEARCH" | "QA" | "AUDIT" | "REVIEW" | "QUESTION" => {
+                Some(Self::ResearchQa)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Stratified T0–T3 workspace context manifest & re-anchor cadence configuration.
@@ -1106,6 +1191,10 @@ pub struct WorkspaceContextManifest {
     pub last_auto_calibrated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "ContextAutoRefreshPolicy::is_default")]
+    pub auto_refresh_policy: ContextAutoRefreshPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_feature_proposals: Vec<PendingFeatureProposal>,
 }
 
 impl Default for WorkspaceContextManifest {
@@ -1125,6 +1214,8 @@ impl Default for WorkspaceContextManifest {
             last_refresh_mode: None,
             last_auto_calibrated_at: None,
             drift_hints: Vec::new(),
+            auto_refresh_policy: ContextAutoRefreshPolicy::default(),
+            pending_feature_proposals: Vec::new(),
         }
     }
 }
@@ -1175,6 +1266,8 @@ pub struct TurnHarvestRecord {
     pub review_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity_counts: Option<crate::governance::ReviewSeverityCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kind: Option<TurnChangeKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2394,7 +2487,12 @@ mod tests {
         assert!(is_noisy_generic_feature_keyword("Workspace"));
         assert!(is_noisy_generic_feature_keyword("工作区"));
         assert!(is_noisy_generic_feature_keyword("列表"));
+        assert!(is_noisy_generic_feature_keyword("整理"));
+        assert!(is_noisy_generic_feature_keyword("清单"));
+        assert!(is_noisy_generic_feature_keyword("回收"));
         assert!(!is_noisy_generic_feature_keyword("console-ui"));
+        assert!(!is_noisy_generic_feature_keyword("草案整理"));
+        assert!(!is_noisy_generic_feature_keyword("强制刷新"));
         assert!(!is_noisy_generic_feature_keyword("反向隧道"));
 
         assert!(path_matches_prefix("frontend/src/app.js", "frontend/src"));
@@ -2425,5 +2523,37 @@ mod tests {
             "edit my-frontend/src/app.js",
             "frontend/src"
         ));
+    }
+
+    #[test]
+    fn context_manifest_v210_defaults_and_turn_change_kind_roundtrip() {
+        let legacy: WorkspaceContextManifest =
+            serde_json::from_str(r#"{"feature_context_map":[]}"#).unwrap();
+        assert_eq!(
+            legacy.auto_refresh_policy,
+            ContextAutoRefreshPolicy::Deterministic
+        );
+        assert!(legacy.pending_feature_proposals.is_empty());
+        let val = serde_json::to_value(&legacy).unwrap();
+        assert!(val.get("auto_refresh_policy").is_none());
+        assert!(val.get("pending_feature_proposals").is_none());
+
+        assert_eq!(
+            TurnChangeKind::parse_tolerant("bug-fix"),
+            Some(TurnChangeKind::Bugfix)
+        );
+        assert_eq!(
+            TurnChangeKind::parse_tolerant("refactor_ops"),
+            Some(TurnChangeKind::RefactorOps)
+        );
+        assert_eq!(
+            TurnChangeKind::parse_tolerant("research / qa"),
+            Some(TurnChangeKind::ResearchQa)
+        );
+        assert_eq!(
+            TurnChangeKind::parse_tolerant("FEATURE"),
+            Some(TurnChangeKind::Feature)
+        );
+        assert_eq!(TurnChangeKind::parse_tolerant("unknown"), None);
     }
 }
