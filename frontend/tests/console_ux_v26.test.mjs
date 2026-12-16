@@ -75,6 +75,15 @@ function createConsoleUxHarness(apiOverrides = {}) {
       scrollHeight: 1000,
       clientHeight: 400,
       children: [],
+      parentNode: null,
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      get nextElementSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
+      },
       _attrs: {},
       _listeners: {},
       setAttribute(k, v) {
@@ -84,8 +93,31 @@ function createConsoleUxHarness(apiOverrides = {}) {
         return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
       },
       appendChild(c) {
+        if (c && c.parentNode && Array.isArray(c.parentNode.children)) {
+          const prevIdx = c.parentNode.children.indexOf(c);
+          if (prevIdx >= 0) c.parentNode.children.splice(prevIdx, 1);
+        }
+        if (c && typeof c === 'object') c.parentNode = this;
         this.children.push(c);
         return c;
+      },
+      insertBefore(c, ref) {
+        if (c && c.parentNode && Array.isArray(c.parentNode.children)) {
+          const prevIdx = c.parentNode.children.indexOf(c);
+          if (prevIdx >= 0) c.parentNode.children.splice(prevIdx, 1);
+        }
+        if (c && typeof c === 'object') c.parentNode = this;
+        const refIdx = ref ? this.children.indexOf(ref) : -1;
+        if (refIdx >= 0) this.children.splice(refIdx, 0, c);
+        else this.children.push(c);
+        return c;
+      },
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        }
+        this.parentNode = null;
       },
       addEventListener(type, fn) {
         if (!this._listeners[type]) this._listeners[type] = [];
@@ -423,6 +455,12 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.match(moreBlock, /role="menuitem"[^>]*id="wc-more-refresh-status"/);
   assert.match(moreBlock, /role="menuitem"[^>]*id="wc-more-complete-session"/);
   assert.equal(moreBlock.includes('id="wc-more-release-host"'), false);
+
+  // PTY toolbar includes explicit quick switch-to-ACP button alongside quick-launch
+  const ptyCtrlStart = indexHtmlRaw.indexOf('id="wc-pty-controls"');
+  assert.ok(ptyCtrlStart > 0 && moreIdx > ptyCtrlStart);
+  const ptyCtrlSlice = indexHtmlRaw.slice(ptyCtrlStart, moreIdx);
+  assert.match(ptyCtrlSlice, /<button[^>]*id="wc-pty-switch-acp-btn"[^>]*type="button"[^>]*>切换 ACP 对话<\/button>/);
 
   // T0 Invariant: #wc-jump-bottom-btn must sit immediately after #wc-primary-viewport inside same relative container
   const vpIdx = indexHtmlRaw.indexOf('id="wc-primary-viewport"');
@@ -2577,4 +2615,211 @@ test('triggerWorkspaceResourcesSync distinguishes Agent init 409 toast from Cont
   await app.triggerWorkspaceResourcesSync('WS-T1');
   assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
   assert.equal(domById.get('confirm-modal').classList.contains('flex'), true);
+});
+
+test('openLiveConsole does not force ACTIVE empty snapshot into PTY and #wc-pty-switch-acp-btn switches immediately without blocking on history', async () => {
+  let wsDetail = {
+    workspace: {
+      workspace_id: 'WS-7B3BC7',
+      name: 'magicLicense',
+      status: 'ACTIVE',
+      assigned_node_id: 'node-1',
+      current_epoch: 1,
+      active_item_id: null,
+      version: 17,
+    },
+    tasks: [],
+    items: [],
+    queued_turns: [],
+  };
+  let runtimeSnap = {
+    workspace_status: 'ACTIVE',
+    driver_mode: null,
+    active_item_id: null,
+    sessions: [],
+    recent_output_tail: [],
+  };
+  let historyImpl = async () => ({ workspace_id: 'WS-7B3BC7', session_key: 'main', events: [] });
+  const actionCalls = [];
+  let pendingSkipResolve = null;
+
+  const { app, doc, domById, pendingTimers } = createConsoleUxHarness({
+    getNodes: async () => [{ node: { node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY', endpoint: 'tunnel://node-1' } }],
+    getWorkspaceDetail: async wsId => ({ ...wsDetail, workspace: { ...wsDetail.workspace, workspace_id: wsId } }),
+    getWorkspaceRuntime: async wsId => ({ ...runtimeSnap, workspace_id: wsId }),
+    getWorkspaceResources: async () => ({ resources: [], resource_bundle_digest: 'd1', node_synced_resource_digest: 'd1' }),
+    getWorkspaceSessionHistory: async (wsId, sk) => historyImpl(wsId, sk),
+    getWorkspaceQueuedTurns: async () => ({ queued_turns: [] }),
+    issueStreamTicket: async () => ({ ticket: 'sse-1', expires_in_secs: 30 }),
+    buildStreamUrl: wsId => `http://127.0.0.1/api/v1/workspaces/${wsId}/stream`,
+    postTaskItemAction: async (itemId, payload) => {
+      actionCalls.push({ itemId, payload });
+      if (pendingSkipResolve) {
+        await new Promise(resolve => {
+          const prev = pendingSkipResolve;
+          pendingSkipResolve = () => {
+            prev();
+            resolve();
+          };
+        });
+      }
+      wsDetail = {
+        ...wsDetail,
+        workspace: { ...wsDetail.workspace, status: 'IDLE', active_item_id: null, version: 18 },
+        items: [{ ...wsDetail.items[0], status: 'SKIPPED' }],
+      };
+      runtimeSnap = { ...runtimeSnap, workspace_status: 'IDLE', driver_mode: null, active_item_id: null };
+      return { ok: true };
+    },
+  });
+
+  app.state.allWorkspaces = [wsDetail.workspace];
+  app.state.nodes = [{ node_id: 'node-1', admin_status: 'ONLINE', health_status: 'HEALTHY', endpoint: 'tunnel://node-1' }];
+  app.state.nodesLoaded = true;
+
+  // (1) ACTIVE workspace with empty driver_mode=null snapshot lands in 'idle' (NOT black-screen PTY)
+  await app.openLiveConsole('WS-7B3BC7');
+  assert.equal(app.state.liveConsole.channel, 'idle');
+  assert.equal(domById.get('wc-composer-input').disabled, false);
+  assert.equal(domById.get('wc-composer-prefix').textContent, 'ACP >');
+  assert.equal(domById.get('wc-pty-controls').classList.contains('hidden'), true);
+
+  // (2) Re-entering same workspace preserves user-selected 'acp' channel when no PTY item is active
+  app.state.liveConsole.channel = 'acp';
+  await app.openLiveConsole('WS-7B3BC7');
+  assert.equal(app.state.liveConsole.channel, 'acp');
+
+  // (3) Explicit snap.driver_mode === 'PTY_CONSOLE' on ACTIVE workspace still opens 'pty'
+  runtimeSnap = { ...runtimeSnap, driver_mode: 'PTY_CONSOLE', active_item_id: 'ITM-PTY-LIVE' };
+  wsDetail = {
+    ...wsDetail,
+    workspace: { ...wsDetail.workspace, active_item_id: 'ITM-PTY-LIVE' },
+    items: [
+      {
+        item_id: 'ITM-PTY-LIVE',
+        name: '构建终端',
+        driver_mode: 'PTY_CONSOLE',
+        driver_config: { on_demand_pty: false },
+        status: 'RUNNING',
+      },
+    ],
+  };
+  await app.openLiveConsole('WS-7B3BC7');
+  assert.equal(app.state.liveConsole.channel, 'pty');
+  assert.equal(domById.get('wc-pty-controls').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-pty-switch-acp-btn').disabled, false);
+
+  // (4a) Clicking #wc-pty-switch-acp-btn with running DAG PTY & pending history switches UI synchronously before history resolves
+  let resolveHist1 = null;
+  historyImpl = () =>
+    new Promise(resolve => {
+      resolveHist1 = resolve;
+    });
+  const switchPromise = domById.get('wc-pty-switch-acp-btn').dispatchEvent({ type: 'click' });
+  assert.equal(app.state.liveConsole.channel, 'acp');
+  assert.equal(domById.get('wc-pty-controls').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-acp-controls').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-composer-input').disabled, false);
+  assert.ok(resolveHist1, 'history fetch must have started');
+
+  resolveHist1({
+    workspace_id: 'WS-7B3BC7',
+    session_key: 'main',
+    events: [
+      { kind: 'USER_PROMPT', session_key: 'main', turn_index: 1, timestamp: '2026-12-16T15:00:00Z', payload: { text: 'hi' } },
+      { kind: 'AGENT_MESSAGE_CHUNK', session_key: 'main', turn_index: 1, timestamp: '2026-12-16T15:00:01Z', payload: { text: 'hello' } },
+      { kind: 'TURN_COMPLETED', session_key: 'main', turn_index: 1, timestamp: '2026-12-16T15:00:02Z', payload: { stop_reason: 'END_TURN' } },
+    ],
+  });
+  await switchPromise;
+  assert.equal(app.state.liveConsole.turnsBySession.main.turnOrder.length, 1);
+
+  // (4b) No running PTY + pending history: synchronously switches to ACP AND focuses #wc-composer-input before history resolves
+  app.state.liveConsole.turnsBySession.main = { turnOrder: [], turns: {} };
+  app.state.liveConsole.detail = { ...wsDetail, items: [] };
+  app.state.liveConsole.activeItemId = null;
+  app.state.liveConsole.driverMode = null;
+  app.state.liveConsole.channel = 'pty';
+  app.renderConsoleOutput();
+  let resolveHistIdle = null;
+  historyImpl = () =>
+    new Promise(resolve => {
+      resolveHistIdle = resolve;
+    });
+  doc.activeElement = null;
+  const idleSwitchPromise = domById.get('wc-pty-switch-acp-btn').dispatchEvent({ type: 'click' });
+  assert.equal(app.state.liveConsole.channel, 'acp');
+  assert.equal(domById.get('wc-pty-controls').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-input').disabled, false);
+  assert.equal(doc.activeElement, domById.get('wc-composer-input'));
+  resolveHistIdle({ workspace_id: 'WS-7B3BC7', session_key: 'main', events: [] });
+  await idleSwitchPromise;
+
+  // Guard: if user switches back to PTY before pending history resolves, stale history must not hijack UI
+  app.state.liveConsole.turnsBySession.main = { turnOrder: [], turns: {} };
+  app.state.liveConsole.channel = 'pty';
+  app.renderConsoleOutput();
+  let resolveHist2 = null;
+  historyImpl = () =>
+    new Promise(resolve => {
+      resolveHist2 = resolve;
+    });
+  const staleSwitch = domById.get('wc-pty-switch-acp-btn').dispatchEvent({ type: 'click' });
+  app.state.liveConsole.channel = 'pty';
+  app.renderWorkspaceConsoleControls();
+  resolveHist2({
+    workspace_id: 'WS-7B3BC7',
+    session_key: 'main',
+    events: [
+      { kind: 'USER_PROMPT', session_key: 'main', turn_index: 2, timestamp: '2026-12-16T15:01:00Z', payload: { text: 'stale' } },
+    ],
+  });
+  await staleSwitch;
+  assert.equal(app.state.liveConsole.channel, 'pty');
+  assert.equal(domById.get('wc-pty-controls').classList.contains('hidden'), false);
+
+  // (5) Active on-demand PTY: #wc-pty-switch-acp-btn disables in-flight, sends SKIP, and switches to ACP
+  actionCalls.length = 0;
+  historyImpl = async () => ({ workspace_id: 'WS-7B3BC7', session_key: 'main', events: [] });
+  wsDetail = {
+    ...wsDetail,
+    items: [
+      {
+        item_id: 'ITM-PTY-ONDEMAND',
+        name: '按需终端: bash -i',
+        driver_mode: 'PTY_CONSOLE',
+        driver_config: { on_demand_pty: true },
+        status: 'RUNNING',
+      },
+    ],
+  };
+  app.state.liveConsole.detail = wsDetail;
+  app.state.liveConsole.activeItemId = 'ITM-PTY-ONDEMAND';
+  app.state.liveConsole.channel = 'pty';
+  app.renderConsoleOutput();
+  let skipDone = false;
+  pendingSkipResolve = () => {
+    skipDone = true;
+  };
+  const onDemandSwitch = domById.get('wc-pty-switch-acp-btn').dispatchEvent({ type: 'click' });
+  assert.equal(domById.get('wc-pty-switch-acp-btn').disabled, true);
+  assert.equal(skipDone, false);
+  pendingSkipResolve();
+  await onDemandSwitch;
+  assert.equal(skipDone, true);
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].payload.action, 'SKIP');
+  assert.equal(app.state.liveConsole.channel, 'acp');
+  assert.equal(domById.get('wc-pty-switch-acp-btn').disabled, false);
+
+  // (6) PAUSED workspace on PTY channel renders actionable switch-to-ACP prompt in banner & placeholder
+  app.state.liveConsole.detail = { ...wsDetail, items: [] };
+  app.state.liveConsole.activeItemId = null;
+  app.state.liveConsole.wsStatus = 'PAUSED';
+  app.state.liveConsole.interactive = false;
+  app.state.liveConsole.channel = 'pty';
+  app.renderConsoleOutput();
+  assert.ok(domById.get('wc-truncation-banner').textContent.includes('切换 ACP 对话'));
+  assert.ok(domById.get('wc-composer-input').placeholder.includes('切换 ACP 对话'));
+  pendingTimers.clear();
 });

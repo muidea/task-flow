@@ -12475,7 +12475,7 @@ function renderWorkspaceConsoleControls() {
     if (lc.channel === 'pty') {
       chPill.className = 'px-2 py-0.5 rounded-md border border-slate-800 bg-slate-900 text-white text-[11px] font-semibold';
       chPill.textContent = 'PTY';
-      chPill.title = `当前通道：${DRIVER_MODE_META[lc.driverMode] || '托管终端'}`;
+      chPill.title = `当前通道：${DRIVER_MODE_META[lc.driverMode] || '托管终端'}（可点击「切换 ACP 对话」返回智能体对话）`;
     } else if (lc.channel === 'acp') {
       chPill.className = 'px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 text-[11px] font-semibold';
       chPill.textContent = 'ACP';
@@ -12500,6 +12500,10 @@ function renderWorkspaceConsoleControls() {
     ptyStopBtn.classList.toggle('hidden', !(lc.channel === 'pty' && hasActivePty));
     ptyStopBtn.disabled = Boolean(lc._stoppingOtherItem);
     ptyStopBtn.textContent = lc._stoppingOtherItem ? '结束中...' : '结束终端';
+  }
+  const ptySwitchAcpBtn = document.getElementById('wc-pty-switch-acp-btn');
+  if (ptySwitchAcpBtn) {
+    ptySwitchAcpBtn.disabled = Boolean(lc._stoppingOtherItem);
   }
 
   const sessSel = document.getElementById('wc-session-select');
@@ -12688,7 +12692,7 @@ function renderWorkspaceConsoleControls() {
       inpEl.disabled = !ptyReady;
       inpEl.placeholder = ptyReady
         ? '输入文本按 Enter 发送至终端标准输入（Shift+Enter 换行，↑/↓ 复用历史输入）...'
-        : '当前无运行中的 PTY 终端，可点击上方「启动终端」或在「更多」中按需开启';
+        : '当前无运行中的 PTY 终端，可点击上方「启动终端」或「切换 ACP 对话」';
     }
     const attachBtn = document.getElementById('wc-composer-attach-btn');
     if (attachBtn) {
@@ -13858,7 +13862,10 @@ function renderConsoleBanner() {
   } else if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
     const stLabel = WS_STATUS_META[lc.wsStatus]?.label || lc.wsStatus;
     truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
-    truncBanner.textContent = `当前工作区状态为「${stLabel}」，暂无实时输出流；仍可直接在下方输入框发送指令重新激活。`;
+    truncBanner.textContent =
+      lc.channel === 'pty'
+        ? `当前工作区状态为「${stLabel}」，暂无实时终端流；可点击上方「切换 ACP 对话」后发送指令重新激活。`
+        : `当前工作区状态为「${stLabel}」，暂无实时输出流；仍可直接在下方输入框发送指令重新激活。`;
     truncBanner.classList.remove('hidden');
   } else {
     truncBanner.className = `hidden ${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
@@ -15030,6 +15037,7 @@ async function openLiveConsole(wsId, opts = {}) {
 
   const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.workspaces.find(w => w.workspace_id === wsId);
   const prevOpenSameWs = state.liveConsole.wsId === wsId;
+  const prevChannel = prevOpenSameWs ? state.liveConsole.channel : 'idle';
   const defaultProf = state.clusterProfiles.find(v => v?.profile?.available)?.profile?.id || 'agy';
 
   const lc = (state.liveConsole = {
@@ -15042,7 +15050,7 @@ async function openLiveConsole(wsId, opts = {}) {
     epoch: ws?.current_epoch || 1,
     activeItemId: ws?.active_item_id || null,
     driverMode: 'PTY_CONSOLE',
-    channel: opts.channel || (prevOpenSameWs ? state.liveConsole.channel : 'idle'),
+    channel: opts.channel || prevChannel,
     sessionKey: opts.sessionKey || 'main',
     agentProfile: opts.agentProfile || defaultProf,
     permissionMode: opts.permissionMode || 'AUTO_IN_WORKSPACE',
@@ -15268,21 +15276,26 @@ async function openLiveConsole(wsId, opts = {}) {
       const activeItemObj = items.find(it => it.item_id === lc.activeItemId);
       const hasHistory = Boolean(hist?.events?.length);
       const hasQueuedTurns = Boolean(lc.queuedPrompts?.length);
-      if (
-        (snap?.driver_mode === 'PTY_CONSOLE' || snap?.driver_mode === 'STRUCTURED_IPC') &&
-        ['ACTIVE', 'AWAITING_INPUT'].includes(lc.wsStatus)
-      ) {
+      const hasActiveNonAcp =
+        Boolean(getActiveConsolePtyItem(lc)) ||
+        ((snap?.driver_mode === 'PTY_CONSOLE' || snap?.driver_mode === 'STRUCTURED_IPC') &&
+          ['ACTIVE', 'AWAITING_INPUT'].includes(lc.wsStatus)) ||
+        Boolean(
+          activeItemObj &&
+            ['PTY_CONSOLE', 'STRUCTURED_IPC'].includes(activeItemObj.driver_mode) &&
+            ['RUNNING', 'AWAITING_INPUT'].includes(activeItemObj.status)
+        );
+      if (hasActiveNonAcp) {
         lc.channel = 'pty';
       } else if (
         snap?.driver_mode === 'ACP_AGENT' ||
         activeItemObj?.driver_mode === 'ACP_AGENT' ||
         acpItems.some(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
         hasHistory ||
-        hasQueuedTurns
+        hasQueuedTurns ||
+        (prevOpenSameWs && prevChannel === 'acp')
       ) {
         lc.channel = 'acp';
-      } else if (lc.wsStatus === 'ACTIVE' && snap) {
-        lc.channel = 'pty';
       } else {
         lc.channel = 'idle';
       }
@@ -16023,10 +16036,6 @@ async function switchConsoleToAcpMode() {
     return;
   }
   lc.channel = 'acp';
-  if (wsId && !lc.turnsBySession?.[lc.sessionKey]?.turnOrder?.length) {
-    await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
-  }
-  if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
   reconcileActiveAcpRuntimeState();
   renderConsoleOutput();
   if (targetId) {
@@ -16035,6 +16044,21 @@ async function switchConsoleToAcpMode() {
     );
   } else {
     document.getElementById('wc-composer-input')?.focus();
+  }
+  const targetSessionKey = lc.sessionKey;
+  if (wsId && !lc.turnsBySession?.[targetSessionKey]?.turnOrder?.length) {
+    await loadSessionHistoryIntoConsole(wsId, targetSessionKey);
+    if (
+      state.liveConsole !== lc ||
+      !lc.open ||
+      lc.wsId !== wsId ||
+      lc.channel !== 'acp' ||
+      lc.sessionKey !== targetSessionKey
+    ) {
+      return;
+    }
+    reconcileActiveAcpRuntimeState();
+    renderConsoleOutput();
   }
 }
 
@@ -19655,6 +19679,9 @@ document.getElementById('wc-more-switch-pty')?.addEventListener('click', () => {
   }
 });
 document.getElementById('wc-more-switch-acp')?.addEventListener('click', async () => {
+  await switchConsoleToAcpMode();
+});
+document.getElementById('wc-pty-switch-acp-btn')?.addEventListener('click', async () => {
   await switchConsoleToAcpMode();
 });
 document.getElementById('wc-more-reconnect')?.addEventListener('click', async () => {
