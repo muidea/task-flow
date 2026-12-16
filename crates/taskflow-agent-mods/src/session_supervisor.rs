@@ -3690,6 +3690,8 @@ async fn spawn_item_into_runtime(
 
         // Normal child exit path.
         let ok_exit = exit_code == Some(0);
+        let is_on_demand_pty = item.is_on_demand_pty();
+        let effective_ok_exit = ok_exit || is_on_demand_pty;
         let ipc_outcome = rt_clone.lock().await.last_ipc_outcome.take();
         let redactor = ring.lock().unwrap().redactor();
         let mut outcome_val = file_patch
@@ -3707,8 +3709,13 @@ async fn spawn_item_into_runtime(
             redactor.redact_json_value(fp);
         }
 
-        let (item_status, final_pct, item_err) = if ok_exit {
-            (TaskItemStatus::Completed, 100u8, None)
+        let (item_status, final_pct, item_err) = if effective_ok_exit {
+            let note = if !ok_exit {
+                Some(format!("on-demand PTY exited with code {:?}", exit_code))
+            } else {
+                None
+            };
+            (TaskItemStatus::Completed, 100u8, note)
         } else {
             (
                 TaskItemStatus::Failed,
@@ -3721,6 +3728,7 @@ async fn spawn_item_into_runtime(
             epoch,
             item_id = %item.item_id,
             exit_code = ?exit_code,
+            is_on_demand_pty,
             item_status = ?item_status,
             "workspace item process exited"
         );
@@ -3832,7 +3840,7 @@ async fn spawn_item_into_runtime(
             g.pending_interaction = None;
             g.items_runtime_summary
                 .insert(item.item_id.clone(), (item_status, final_pct));
-            if ok_exit {
+            if effective_ok_exit {
                 g.active_item = None;
                 g.status = WorkspaceStatus::Idle;
             } else {
@@ -5569,13 +5577,22 @@ async fn stop_active_item_keep_hosted(
         .cloned()
         .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
 
-    let (stopped_item_id, finished_rx, process_to_kill, acp_finished_rx, scratch_dir, tmp_dir) = {
+    let (
+        stopped_task_id,
+        stopped_item_id,
+        finished_rx,
+        process_to_kill,
+        acp_finished_rx,
+        scratch_dir,
+        tmp_dir,
+    ) = {
         let mut g = rt.lock().await;
         if g.epoch != epoch || g.instance_token != instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {workspace_id} epoch/token mismatch"
             )));
         }
+        let stopped_task_id = g.active_item.as_ref().map(|i| i.task_id.clone());
         let stopped_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
         g.quiescing = true;
 
@@ -5625,6 +5642,7 @@ async fn stop_active_item_keep_hosted(
         }
 
         (
+            stopped_task_id,
             stopped_item_id,
             finished_rx,
             process_to_kill,
@@ -5678,10 +5696,26 @@ async fn stop_active_item_keep_hosted(
             g.status = WorkspaceStatus::Idle;
         }
         g.apply_pending_redactor_if_idle(None);
-        g.ring.lock().unwrap().push_system_note(format!(
-            "stopped active item {} (workspace kept idle)",
-            stopped_item_id.as_deref().unwrap_or("-")
-        ));
+        let sse_ws_id = g.workspace_id.clone();
+        let sse_epoch = g.epoch;
+        let sse_status = g.status;
+        {
+            let mut r = g.ring.lock().unwrap();
+            r.push_system_note(format!(
+                "stopped active item {} (workspace kept idle)",
+                stopped_item_id.as_deref().unwrap_or("-")
+            ));
+            r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
+                workspace_id: sse_ws_id,
+                epoch: sse_epoch,
+                workspace_status: sse_status,
+                active_task_id: stopped_task_id.clone(),
+                active_item_id: None,
+                item_status: None,
+                progress_pct: 0,
+                timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
+        }
         let _ = g.next_runtime_seq();
         (g.status, g.local_head_sha.clone())
     };
@@ -23869,6 +23903,7 @@ while True:
             );
         }
 
+        let mut sse_rx = rt.lock().await.ring.lock().unwrap().tx.subscribe();
         let started = tokio::time::Instant::now();
         let resp = super::handle_workspace_action(
             &workspaces,
@@ -23897,6 +23932,24 @@ while True:
         );
         assert_eq!(resp.status, WorkspaceStatus::Idle);
 
+        let mut saw_idle_sse = false;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), sse_rx.recv()).await
+        {
+            if let ConsoleStreamEvent::StateChanged {
+                workspace_status: WorkspaceStatus::Idle,
+                active_item_id: None,
+                ..
+            } = ev
+            {
+                saw_idle_sse = true;
+                break;
+            }
+        }
+        assert!(
+            saw_idle_sse,
+            "stop_active_item_keep_hosted must broadcast StateChanged(Idle, active_item_id=None)"
+        );
+
         {
             let g = rt.lock().await;
             assert!(g.active_run.is_none());
@@ -23904,6 +23957,229 @@ while True:
             assert!(!g.quiescing);
             assert_eq!(g.status, WorkspaceStatus::Idle);
             assert!(!g.items_runtime_summary.contains_key("ITM-PTY-UNIT"));
+        }
+
+        drop(git_lease);
+        let _ = app
+            .shutdown_checked(modorch::ShutdownOptions::default())
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_pty_nonzero_exit_completes_and_returns_workspace_idle_while_dag_pty_blocks()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_od_dir = tmp.path().join("ws-od");
+        let ws_dag_dir = tmp.path().join("ws-dag");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_od_dir.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(ws_dag_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-pty-exit".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+
+        #[cfg(windows)]
+        let exit_cmd = "cmd /C exit 7".to_string();
+        #[cfg(not(windows))]
+        let exit_cmd = "sh -c \"exit 7\"".to_string();
+        let now = "2026-12-16T00:00:00Z".to_string();
+
+        // 1. On-demand PTY exiting non-zero -> Completed / Idle (does not block workspace).
+        let (rt_od, workspaces_od) =
+            make_test_runtime("WS-OD-NZ", &ws_od_dir, None, None, WorkspaceStatus::Idle);
+        std::fs::create_dir_all(&rt_od.lock().await.tmp_dir).unwrap();
+        let mut sse_od = rt_od.lock().await.ring.lock().unwrap().tx.subscribe();
+        let task_od = WorkTask {
+            task_id: "TSK-OD-NZ".into(),
+            workspace_id: "WS-OD-NZ".into(),
+            seq_order: 1,
+            name: "OnDemand Shell".into(),
+            goal_description: "test".into(),
+            priority: TaskPriority::P1,
+            status: TaskStatus::InProgress,
+            progress_pct: 0,
+            task_params: json!({}),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        let item_od = TaskItem {
+            item_id: "ITM-OD-NZ".into(),
+            task_id: task_od.task_id.clone(),
+            workspace_id: "WS-OD-NZ".into(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "按需终端: sh".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "on_demand_pty": true })),
+            exec_command: exit_cmd.clone(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: false,
+            status: TaskItemStatus::Ready,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: Vec::new(),
+            last_error: None,
+            started_at: None,
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        super::execute_workspace_item(
+            &workspaces_od,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-OD-NZ",
+            &task_od,
+            &item_od,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("spawn on-demand PTY");
+
+        let mut od_exit_sse = false;
+        let deadline_od = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline_od {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(250), sse_od.recv()).await
+                && let ConsoleStreamEvent::StateChanged {
+                    workspace_status: WorkspaceStatus::Idle,
+                    active_item_id: Some(ref iid),
+                    item_status: Some(TaskItemStatus::Completed),
+                    ..
+                } = ev
+                && iid == "ITM-OD-NZ"
+            {
+                od_exit_sse = true;
+                break;
+            }
+        }
+        assert!(
+            od_exit_sse,
+            "on-demand PTY non-zero exit must emit StateChanged(Idle, Completed)"
+        );
+        {
+            let g = rt_od.lock().await;
+            assert_eq!(g.status, WorkspaceStatus::Idle);
+            assert!(g.active_item.is_none());
+            assert_eq!(
+                g.items_runtime_summary.get("ITM-OD-NZ"),
+                Some(&(TaskItemStatus::Completed, 100))
+            );
+        }
+
+        // 2. Planned non-on-demand DAG PTY exiting non-zero -> Failed / Blocked.
+        let (rt_dag, workspaces_dag) =
+            make_test_runtime("WS-DAG-NZ", &ws_dag_dir, None, None, WorkspaceStatus::Idle);
+        std::fs::create_dir_all(&rt_dag.lock().await.tmp_dir).unwrap();
+        let mut sse_dag = rt_dag.lock().await.ring.lock().unwrap().tx.subscribe();
+        let task_dag = WorkTask {
+            task_id: "TSK-DAG-NZ".into(),
+            workspace_id: "WS-DAG-NZ".into(),
+            seq_order: 1,
+            name: "DAG Build".into(),
+            goal_description: "test".into(),
+            priority: TaskPriority::P1,
+            status: TaskStatus::InProgress,
+            progress_pct: 0,
+            task_params: json!({}),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        let item_dag = TaskItem {
+            item_id: "ITM-DAG-NZ".into(),
+            task_id: task_dag.task_id.clone(),
+            workspace_id: "WS-DAG-NZ".into(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "build step".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: exit_cmd,
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: false,
+            status: TaskItemStatus::Ready,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: Vec::new(),
+            last_error: None,
+            started_at: None,
+            updated_at: now,
+            completed_at: None,
+        };
+        super::execute_workspace_item(
+            &workspaces_dag,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-DAG-NZ",
+            &task_dag,
+            &item_dag,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("spawn DAG PTY");
+
+        let mut dag_exit_sse = false;
+        let deadline_dag = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline_dag {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(250), sse_dag.recv()).await
+                && let ConsoleStreamEvent::StateChanged {
+                    workspace_status: WorkspaceStatus::Blocked,
+                    active_item_id: Some(ref iid),
+                    item_status: Some(TaskItemStatus::Failed),
+                    ..
+                } = ev
+                && iid == "ITM-DAG-NZ"
+            {
+                dag_exit_sse = true;
+                break;
+            }
+        }
+        assert!(
+            dag_exit_sse,
+            "planned DAG PTY non-zero exit must still emit StateChanged(Blocked, Failed)"
+        );
+        {
+            let g = rt_dag.lock().await;
+            assert_eq!(g.status, WorkspaceStatus::Blocked);
+            assert_eq!(
+                g.items_runtime_summary.get("ITM-DAG-NZ"),
+                Some(&(TaskItemStatus::Failed, 0))
+            );
         }
 
         drop(git_lease);

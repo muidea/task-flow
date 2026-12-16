@@ -280,6 +280,11 @@ function createConsoleUxHarness(apiOverrides = {}) {
         applyFetchedConsoleState,
         reconcileConsoleDetailItemsWithSnapshot,
         renderConsoleOutput,
+        openLiveConsole,
+        disconnectConsoleSse,
+        schedulePtyDispatchResync,
+        resolveActivePtyTargetItemId,
+        markAcpRuntimeIdleInMemory,
         switchConsoleToAcpMode,
         getActiveConsolePtyItem,
         isOnDemandPtyItem,
@@ -301,6 +306,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
     app: sandbox.__v26,
     doc: sandbox.document,
     domById,
+    pendingTimers,
     toasts,
     createEl,
     dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
@@ -1340,25 +1346,56 @@ test('P1/P2 remediation: effort snapshot preservation, clock DOM safety, dirty c
 
 test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, confirms DAG stop, toggles PTY controls, and guards stale snapshot', async () => {
   const actionCalls = [];
+  const inputCalls = [];
+  let detailFetchCount = 0;
+  let holdActionPromise = null;
   let wsDetailState = null;
   let runtimeSnapState = null;
-  const { app, domById, dispatchDocClick, toasts } = createConsoleUxHarness({
+  const { app, domById, pendingTimers, dispatchDocClick, toasts } = createConsoleUxHarness({
     postTaskItemAction: async (itemId, payload) => {
       actionCalls.push({ itemId, payload });
+      if (holdActionPromise) {
+        await holdActionPromise;
+      }
+      const nextStatus =
+        payload?.action === 'SKIP'
+          ? 'SKIPPED'
+          : payload?.action === 'RESUME' || payload?.action === 'START'
+            ? 'RUNNING'
+            : 'PAUSED';
       if (wsDetailState) {
         const it = wsDetailState.items.find(x => x.item_id === itemId);
-        if (it) it.status = 'PAUSED';
-        wsDetailState.workspace.status = 'IDLE';
-        wsDetailState.workspace.active_item_id = null;
+        if (it) it.status = nextStatus;
+        if (nextStatus === 'RUNNING') {
+          wsDetailState.workspace.status = 'ACTIVE';
+          wsDetailState.workspace.active_item_id = itemId;
+        } else {
+          wsDetailState.workspace.status = 'IDLE';
+          wsDetailState.workspace.active_item_id = null;
+        }
       }
       if (runtimeSnapState) {
-        runtimeSnapState.workspace_status = 'IDLE';
-        runtimeSnapState.active_item_id = null;
-        delete runtimeSnapState.items_runtime_summary[itemId];
+        if (nextStatus === 'RUNNING') {
+          runtimeSnapState.workspace_status = 'ACTIVE';
+          runtimeSnapState.active_item_id = itemId;
+          runtimeSnapState.driver_mode = 'PTY_CONSOLE';
+          runtimeSnapState.items_runtime_summary[itemId] = ['RUNNING', 0];
+        } else {
+          runtimeSnapState.workspace_status = 'IDLE';
+          runtimeSnapState.active_item_id = null;
+          delete runtimeSnapState.items_runtime_summary[itemId];
+        }
       }
-      return { item_id: itemId, status: 'PAUSED' };
+      return { item_id: itemId, status: nextStatus };
     },
-    getWorkspaceDetail: async () => structuredClone(wsDetailState),
+    sendWorkspaceInput: async (wsId, body) => {
+      inputCalls.push({ wsId, body });
+      return { accepted: true };
+    },
+    getWorkspaceDetail: async () => {
+      detailFetchCount += 1;
+      return structuredClone(wsDetailState);
+    },
     getWorkspaceRuntime: async () => structuredClone(runtimeSnapState),
     getWorkspaceSessionHistory: async () => ({ events: [] }),
     issueStreamTicket: async () => ({ ticket: 'tkt-1' }),
@@ -1428,7 +1465,7 @@ test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, conf
     return origWs;
   };
 
-  // Scenario 1: Active on-demand PTY in PTY view -> click #wc-more-switch-acp stops PTY, refreshes snapshot/detail immutably, and leaves ACP ready to send
+  // Scenario 1: Active on-demand PTY in PTY view -> click #wc-more-switch-acp sends SKIP (terminal), refreshes snapshot/detail immutably, and leaves ACP ready to send
   actionCalls.length = 0;
   const origWs1 = makeLivePtyConsole({
     itemName: '按需终端: bash -i',
@@ -1442,7 +1479,7 @@ test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, conf
   await domById.get('wc-more-switch-acp').dispatchEvent({ type: 'click' });
   assert.equal(actionCalls.length, 1);
   assert.equal(actionCalls[0].itemId, 'ITM-PTY-1');
-  assert.equal(actionCalls[0].payload.action, 'PAUSE');
+  assert.equal(actionCalls[0].payload.action, 'SKIP');
   assert.equal(app.state.liveConsole.channel, 'acp');
   const stAfter1 = app.deriveAcpExecutionStatus();
   assert.equal(stAfter1.isBusy, false);
@@ -1452,7 +1489,7 @@ test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, conf
   assert.equal(app.state.allWorkspaces[0].status, 'IDLE');
   assert.equal(origWs1.status, 'ACTIVE', 'syncWorkspaceRecordImmutably must not mutate prior workspace ref');
 
-  // Scenario 2: Already on ACP view while on-demand PTY occupies workspace -> banner renders 回到 PTY 终端 + 结束终端 (NO broken wc-interrupt-turn), clicking wc-stop-other-item releases workspace
+  // Scenario 2: Already on ACP view while on-demand PTY occupies workspace -> banner renders 回到 PTY 终端 + 结束终端 (NO broken wc-interrupt-turn), clicking wc-stop-other-item sends SKIP and releases workspace
   actionCalls.length = 0;
   makeLivePtyConsole({
     itemName: '按需终端: bash -i',
@@ -1474,7 +1511,7 @@ test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, conf
   };
   await dispatchDocClick(stopTarget);
   assert.equal(actionCalls.length, 1);
-  assert.equal(actionCalls[0].payload.action, 'PAUSE');
+  assert.equal(actionCalls[0].payload.action, 'SKIP');
   const stAfter2 = app.deriveAcpExecutionStatus();
   assert.equal(stAfter2.isBusy, false);
   assert.equal(stAfter2.code, 'session_idle');
@@ -1525,4 +1562,198 @@ test('PTY -> ACP switch releases on-demand PTY, replaces broken SIGINT bar, conf
   const patchedMixed = app.reconcileConsoleDetailItemsWithSnapshot(app.state.liveConsole, detailMixed, snapMixed);
   assert.equal(patchedMixed, false);
   assert.equal(detailMixed.items[0].status, 'PAUSED');
+
+  // Scenario 6: Resuming PAUSED on-demand PTY via wc-start-queued-item switches channel -> 'pty', clears _localTurnEndedAt, merges tail, unlocks composer & stop button
+  actionCalls.length = 0;
+  makeLivePtyConsole({
+    itemName: '按需终端: bash -l',
+    driverConfig: { on_demand_pty: true },
+    initialChannel: 'acp',
+  });
+  wsDetailState.workspace.status = 'IDLE';
+  wsDetailState.workspace.active_item_id = null;
+  wsDetailState.items[0].status = 'PAUSED';
+  runtimeSnapState.workspace_status = 'IDLE';
+  runtimeSnapState.active_item_id = null;
+  runtimeSnapState.driver_mode = null;
+  runtimeSnapState.items_runtime_summary = { 'ITM-PTY-1': ['PAUSED', 0] };
+  runtimeSnapState.recent_output_tail = [
+    { workspace_id: 'WS-PTY-1', seq: 6, channel: 'STDOUT', text: 'user@host:~/ws$ ' },
+  ];
+  runtimeSnapState.latest_output_seq = 6;
+  app.state.liveConsole.wsStatus = 'IDLE';
+  app.state.liveConsole.activeItemId = null;
+  app.state.liveConsole.detail = structuredClone(wsDetailState);
+  app.state.liveConsole.snapshot = structuredClone(runtimeSnapState);
+  app.state.liveConsole._localTurnEndedAt = Date.now();
+  app.state.liveConsole._localTurnEndedItemId = 'ITM-PTY-1';
+  app.state.liveConsole.chunks = [];
+  app.renderConsoleOutput();
+
+  const startQueuedTarget = {
+    dataset: {
+      action: 'wc-start-queued-item',
+      itemId: 'ITM-PTY-1',
+      draftId: '',
+      itemStatus: 'PAUSED',
+    },
+    closest: sel => (sel === '[data-action]' ? startQueuedTarget : null),
+  };
+  await dispatchDocClick(startQueuedTarget);
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].payload.action, 'RESUME');
+  assert.equal(app.state.liveConsole.channel, 'pty');
+  assert.equal(app.state.liveConsole._localTurnEndedAt, null);
+  assert.equal(app.state.liveConsole.chunks.some(c => c.seq === 6 && c.text.includes('user@host')), true);
+  assert.equal(domById.get('wc-composer-input').disabled, false);
+  assert.equal(domById.get('wc-pty-stop-btn').classList.contains('hidden'), false);
+
+  // Scenario 7: Active running PTY inside 15s inLocalEndGuard window (snap.sessions=[] & snap.workspace_status=ACTIVE) is NOT clobbered to SESSION_IDLE
+  app.state.liveConsole._localTurnEndedAt = Date.now();
+  app.state.liveConsole._localTurnEndedItemId = 'ITM-PTY-1';
+  app.state.liveConsole._turnSubmittedAt = null;
+  app.applyFetchedConsoleState(
+    'WS-PTY-1',
+    {
+      workspace: {
+        workspace_id: 'WS-PTY-1',
+        status: 'ACTIVE',
+        current_epoch: 2,
+        active_item_id: 'ITM-PTY-1',
+      },
+      items: [
+        {
+          item_id: 'ITM-PTY-1',
+          driver_mode: 'PTY_CONSOLE',
+          driver_config: { on_demand_pty: true },
+          name: '按需终端: bash -l',
+          status: 'RUNNING',
+        },
+      ],
+    },
+    {
+      workspace_status: 'ACTIVE',
+      epoch: 2,
+      active_item_id: 'ITM-PTY-1',
+      driver_mode: 'PTY_CONSOLE',
+      sessions: [],
+      items_runtime_summary: { 'ITM-PTY-1': ['RUNNING', 0] },
+      recent_output_tail: [],
+    }
+  );
+  app.renderWorkspaceConsoleControls();
+  assert.equal(app.state.liveConsole.wsStatus, 'ACTIVE');
+  assert.equal(app.state.liveConsole.detail.items[0].status, 'RUNNING');
+  assert.equal(app.resolveActivePtyTargetItemId(app.state.liveConsole), 'ITM-PTY-1');
+  assert.equal(domById.get('wc-composer-input').disabled, false);
+  assert.equal(domById.get('wc-pty-stop-btn').classList.contains('hidden'), false);
+
+  // Scenario 8: Ctrl+D sends single EOF (input_text='' + close_stdin_eof=true), and #wc-queued-items-bar exposes wc-skip-queued-item (1-click on-demand vs confirm modal for DAG)
+  inputCalls.length = 0;
+  await domById.get('wc-pty-ctrld-btn').dispatchEvent({ type: 'click' });
+  assert.equal(inputCalls.length, 1);
+  assert.equal(inputCalls[0].body.payload.action, 'RAW_STDIN');
+  assert.equal(inputCalls[0].body.payload.input_text, '');
+  assert.equal(inputCalls[0].body.payload.close_stdin_eof, true);
+
+  actionCalls.length = 0;
+  app.state.liveConsole.wsStatus = 'IDLE';
+  app.state.liveConsole.channel = 'acp';
+  wsDetailState.workspace.status = 'IDLE';
+  wsDetailState.workspace.active_item_id = null;
+  wsDetailState.items = [
+    {
+      item_id: 'ITM-OD-Q',
+      driver_mode: 'PTY_CONSOLE',
+      driver_config: { on_demand_pty: true },
+      name: '按需终端: bash -l',
+      status: 'PAUSED',
+    },
+    {
+      item_id: 'ITM-DAG-Q',
+      driver_mode: 'PTY_CONSOLE',
+      driver_config: null,
+      name: 'Planned Build',
+      status: 'READY',
+    },
+  ];
+  runtimeSnapState.workspace_status = 'IDLE';
+  runtimeSnapState.active_item_id = null;
+  app.state.liveConsole.detail = structuredClone(wsDetailState);
+  app.state.liveConsole.snapshot = structuredClone(runtimeSnapState);
+  app.renderConsoleOutput();
+  const qBarHtml = domById.get('wc-queued-items-bar').innerHTML;
+  assert.ok(qBarHtml.includes('data-action="wc-skip-queued-item"'));
+  assert.ok(qBarHtml.includes('中止 ✕'));
+  assert.ok(qBarHtml.includes('跳过 ✕'));
+
+  // 1-click abort on on-demand PTY queued item
+  const skipOdTarget = {
+    dataset: {
+      action: 'wc-skip-queued-item',
+      itemId: 'ITM-OD-Q',
+      draftId: '',
+      onDemandPty: '1',
+    },
+    closest: sel => (sel === '[data-action]' ? skipOdTarget : null),
+  };
+  await dispatchDocClick(skipOdTarget);
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].itemId, 'ITM-OD-Q');
+  assert.equal(actionCalls[0].payload.action, 'SKIP');
+
+  // Confirm modal required for planned DAG queued item
+  actionCalls.length = 0;
+  const skipDagTarget = {
+    dataset: {
+      action: 'wc-skip-queued-item',
+      itemId: 'ITM-DAG-Q',
+      draftId: '',
+      onDemandPty: '0',
+    },
+    closest: sel => (sel === '[data-action]' ? skipDagTarget : null),
+  };
+  await dispatchDocClick(skipDagTarget);
+  assert.equal(actionCalls.length, 0);
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+  await domById.get('confirm-modal-ok').dispatchEvent({ type: 'click' });
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].itemId, 'ITM-DAG-Q');
+  assert.equal(actionCalls[0].payload.action, 'SKIP');
+
+  // Scenario 9: disconnectConsoleSse/workspace switch clears _ptyDispatchResyncTimer and drops stale in-flight wc-skip-queued-item workspace mutation
+  app.schedulePtyDispatchResync('WS-PTY-1', 'ITM-OD-Q', 2);
+  const resyncTimerId = app.state.liveConsole._ptyDispatchResyncTimer;
+  assert.ok(resyncTimerId);
+  app.disconnectConsoleSse();
+  assert.equal(app.state.liveConsole._ptyDispatchResyncTimer, null);
+  assert.equal(pendingTimers.has(resyncTimerId), false);
+
+  let releaseStaleSkip = null;
+  holdActionPromise = new Promise(resolve => {
+    releaseStaleSkip = resolve;
+  });
+  const staleSkipPromise = dispatchDocClick(skipOdTarget);
+  await new Promise(r => setImmediate(r));
+  app.state.liveConsole = {
+    open: true,
+    wsId: 'WS-PTY-2',
+    wsStatus: 'IDLE',
+    channel: 'acp',
+    sessionKey: 'main',
+    chunks: [],
+    rawEvents: [],
+    turnsBySession: { main: { turns: {}, turnOrder: [], seenSeqs: new Set(), events: [] } },
+    queuedPrompts: [],
+    pendingAttachments: [],
+    executions: [],
+    detail: { workspace: { workspace_id: 'WS-PTY-2', status: 'IDLE' }, tasks: [], items: [] },
+    snapshot: null,
+  };
+  const fetchesBeforeSwitch = detailFetchCount;
+  releaseStaleSkip();
+  holdActionPromise = null;
+  await staleSkipPromise;
+  assert.equal(detailFetchCount, fetchesBeforeSwitch);
+  assert.equal(app.state.liveConsole.wsId, 'WS-PTY-2');
 });

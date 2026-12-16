@@ -18737,3 +18737,354 @@ async fn migration_0025_deduplicates_preexisting_active_update_jobs() {
     pool2.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-pty-idle".into()),
+        name: "n-pty-idle".into(),
+        endpoint: "tunnel://n-pty-idle".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 10000,
+        disk_used_mb: 500,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    // Workspace A: hosted workspace with an on-demand PTY item skipped, then another on-demand PTY completed.
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PTY-IDLE".into()),
+                name: "PTY Idle Guard".into(),
+                owner_group: "qa".into(),
+                common_goal: "Keep hosted workspace idle when on-demand PTY ends".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pty-idle".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("n-pty-idle"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Interactive Terminal".into(),
+                goal_description: "On-demand shell".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let pty1 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-OD-SKIP".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "按需终端: bash -l".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "on_demand_pty": true })),
+                exec_command: "bash -l".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pty1.is_on_demand_pty());
+
+    let skipped = repo
+        .apply_task_item_action(&pty1.item_id, TaskItemAction::Skip, Some("close pty"))
+        .await
+        .unwrap();
+    assert_eq!(skipped.status, TaskItemStatus::Skipped);
+    let ws_after_skip = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after_skip.status, WorkspaceStatus::Idle);
+
+    // Add a completed planned item first, then complete an on-demand PTY via report + commit_authoritative_state:
+    // workspace must STILL stay IDLE (never auto-COMPLETED by exiting on-demand PTY).
+    let planned_done = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-PRE-DONE".into()),
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "Pre step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&planned_done.item_id, TaskItemAction::Skip, None)
+        .await
+        .unwrap();
+
+    let pty2 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-OD-EXIT".into()),
+                step_index: Some(3),
+                depends_on: vec![],
+                name: "按需终端: bash -l".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "on_demand_pty": true })),
+                exec_command: "bash -l".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_item_dispatched_running(&ws.workspace_id, &pty2.item_id, ws_bound.current_epoch,)
+            .await
+            .unwrap()
+    );
+    let ws_after_rep = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(pty2.item_id.clone()),
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 1,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_after_rep.status, WorkspaceStatus::Idle);
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: 1,
+            instance_token: tok,
+            git_branch: "ws/pty-idle/ep1".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(pty2.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-pty-idle".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 2,
+            item_status_already_reported: true,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let ws_after_commit = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after_commit.status, WorkspaceStatus::Idle);
+
+    // Workspace B: planned DAG PtyConsole completion still transitions workspace to Completed.
+    let (ws_dag, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-DAG-DONE".into()),
+                name: "DAG PTY Complete".into(),
+                owner_group: "qa".into(),
+                common_goal: "Planned DAG step completes workspace".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord_dag = repo
+        .create_migration_order(
+            &ws_dag.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-pty-idle".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_dag_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws_dag.workspace_id,
+            &ord_dag.order_id,
+            Some("n-pty-idle"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let dag_tok = ws_dag_bound.instance_token.clone().unwrap();
+    let dag_task = repo
+        .create_work_task(
+            &ws_dag.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Build & Test".into(),
+                goal_description: "DAG step".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let dag_item = repo
+        .create_task_item(
+            &ws_dag.workspace_id,
+            &dag_task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-DAG-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "build-release".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "cargo test".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!dag_item.is_on_demand_pty());
+    repo.commit_authoritative_state(
+        &ws_dag.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_dag_bound.current_epoch,
+            context_revision: 1,
+            instance_token: dag_tok,
+            git_branch: "ws/dag/ep1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(dag_task.task_id.clone()),
+            trigger_item_id: Some(dag_item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-pty-idle".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let ws_dag_after = repo.get_workspace(&ws_dag.workspace_id).await.unwrap();
+    assert_eq!(ws_dag_after.status, WorkspaceStatus::Completed);
+}

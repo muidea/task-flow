@@ -1833,6 +1833,26 @@ impl TaskItem {
             TaskItemStatus::Running | TaskItemStatus::AwaitingInput
         ) || (self.status == TaskItemStatus::SessionIdle && !self.is_multiturn_acp())
     }
+
+    /// Whether this item is an interactive on-demand PTY console shell launched from the UI.
+    pub fn is_on_demand_pty(&self) -> bool {
+        is_on_demand_pty_fields(self.driver_mode, self.driver_config.as_ref(), &self.name)
+    }
+}
+
+/// Returns `true` when the item metadata identifies an interactive on-demand PTY shell.
+/// Matches frontend `isOnDemandPtyItem`.
+pub fn is_on_demand_pty_fields(
+    driver_mode: ExecutionDriverMode,
+    driver_config: Option<&Value>,
+    name: &str,
+) -> bool {
+    driver_mode == ExecutionDriverMode::PtyConsole
+        && (driver_config
+            .and_then(|v| v.get("on_demand_pty"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || name.trim().starts_with("按需终端:"))
 }
 
 /// Dynamic follow-up TaskItem proposal (shown & approved in `ApproveProposedItems` UI).
@@ -2682,5 +2702,61 @@ mod tests {
                 "node frontend/tests/run.mjs".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn is_on_demand_pty_matches_driver_config_or_prefix_only_for_pty_console() {
+        assert!(is_on_demand_pty_fields(
+            ExecutionDriverMode::PtyConsole,
+            Some(&serde_json::json!({ "on_demand_pty": true })),
+            "Custom terminal",
+        ));
+        assert!(is_on_demand_pty_fields(
+            ExecutionDriverMode::PtyConsole,
+            None,
+            "  按需终端: bash -l",
+        ));
+        assert!(!is_on_demand_pty_fields(
+            ExecutionDriverMode::PtyConsole,
+            Some(&serde_json::json!({ "on_demand_pty": false })),
+            "build-and-test",
+        ));
+        assert!(!is_on_demand_pty_fields(
+            ExecutionDriverMode::AcpAgent,
+            Some(&serde_json::json!({ "on_demand_pty": true })),
+            "按需终端: bash -l",
+        ));
+        assert!(!is_on_demand_pty_fields(
+            ExecutionDriverMode::StructuredIpc,
+            None,
+            "按需终端: bash -l",
+        ));
+
+        let item = TaskItem {
+            item_id: "ITM-OD".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "按需终端: bash -l".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "bash -l".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: false,
+            status: TaskItemStatus::Ready,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: Vec::new(),
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-16T00:00:00Z".into(),
+            completed_at: None,
+        };
+        assert!(item.is_on_demand_pty());
     }
 }

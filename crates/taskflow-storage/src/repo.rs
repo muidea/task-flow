@@ -3745,7 +3745,13 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         }
 
-        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, !req.pre_checkpoint)
+        let triggered_on_demand_pty = if let Some(ref item_id) = req.active_item_id {
+            Self::is_item_on_demand_pty_tx(&mut tx, workspace_id, item_id).await?
+        } else {
+            false
+        };
+        let allow_ws_completed = !req.pre_checkpoint && !triggered_on_demand_pty;
+        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, allow_ws_completed)
             .await?;
         tx.commit().await.map_err(db_err)?;
         Ok((self.get_workspace(workspace_id).await?, true))
@@ -4440,7 +4446,9 @@ impl TaskFlowRepo {
             }
         }
 
-        self.recompute_rollup_tx(tx, &item.workspace_id).await?;
+        let allow_ws_completed = !(item.is_on_demand_pty() && action == TaskItemAction::Skip);
+        self.recompute_rollup_tx_with_options(tx, &item.workspace_id, allow_ws_completed)
+            .await?;
         if was_blocking && matches!(action, TaskItemAction::Pause | TaskItemAction::Skip) {
             let remaining_blocking: (i64,) = sqlx::query_as(
                 "SELECT COUNT(*) FROM task_items WHERE workspace_id = ? AND status IN ('RUNNING', 'AWAITING_INPUT')",
@@ -6245,6 +6253,28 @@ impl TaskFlowRepo {
             .await
     }
 
+    async fn is_item_on_demand_pty_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        item_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT driver_mode, driver_config_json, name FROM task_items WHERE item_id = ? AND workspace_id = ?",
+        )
+        .bind(item_id)
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(row.is_some_and(|(dm_raw, cfg_raw, name)| {
+            let dm = ExecutionDriverMode::parse(&dm_raw).unwrap_or_default();
+            let cfg = cfg_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            taskflow_proto::is_on_demand_pty_fields(dm, cfg.as_ref(), &name)
+        }))
+    }
+
     pub(crate) async fn recompute_rollup_tx_full(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
@@ -6268,6 +6298,9 @@ impl TaskFlowRepo {
             depends_on_json: String,
             status: String,
             progress_pct: i32,
+            driver_mode: String,
+            driver_config_json: Option<String>,
+            name: String,
         }
 
         struct RollupItem {
@@ -6276,6 +6309,7 @@ impl TaskFlowRepo {
             depends_on: Vec<String>,
             status: TaskItemStatus,
             progress_pct: u8,
+            is_on_demand_pty: bool,
         }
 
         let task_rows: Vec<RollupTaskRow> = sqlx::query_as(
@@ -6293,7 +6327,7 @@ impl TaskFlowRepo {
 
         let item_rows: Vec<RollupItemRow> = sqlx::query_as(
             r#"
-            SELECT item_id, task_id, depends_on_json, status, progress_pct
+            SELECT item_id, task_id, depends_on_json, status, progress_pct, driver_mode, driver_config_json, name
             FROM task_items
             WHERE workspace_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -6311,12 +6345,23 @@ impl TaskFlowRepo {
             })?;
             let depends_on: Vec<String> =
                 serde_json::from_str(&r.depends_on_json).unwrap_or_default();
+            let driver_mode = ExecutionDriverMode::parse(&r.driver_mode).unwrap_or_default();
+            let driver_config = r
+                .driver_config_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let is_on_demand_pty = taskflow_proto::is_on_demand_pty_fields(
+                driver_mode,
+                driver_config.as_ref(),
+                &r.name,
+            );
             items.push(RollupItem {
                 item_id: r.item_id,
                 task_id: r.task_id,
                 depends_on,
                 status,
                 progress_pct: r.progress_pct.clamp(0, 100) as u8,
+                is_on_demand_pty,
             });
         }
 
@@ -6445,6 +6490,11 @@ impl TaskFlowRepo {
                 cur,
                 WorkspaceStatus::Unbound | WorkspaceStatus::Migrating | WorkspaceStatus::Paused
             ) {
+                let only_on_demand_pty_items =
+                    !items.is_empty() && items.iter().all(|i| i.is_on_demand_pty);
+                let effective_allow_completed = allow_workspace_completed
+                    && !(only_on_demand_pty_items && assigned_node_id.is_some());
+
                 let next_ws = if !task_statuses.is_empty()
                     && task_statuses.iter().all(|s| *s == TaskStatus::Completed)
                 {
@@ -6454,7 +6504,7 @@ impl TaskFlowRepo {
                         } else {
                             WorkspaceStatus::Unbound
                         }
-                    } else if allow_workspace_completed || assigned_node_id.is_none() {
+                    } else if effective_allow_completed || assigned_node_id.is_none() {
                         WorkspaceStatus::Completed
                     } else {
                         WorkspaceStatus::Idle
@@ -6479,7 +6529,7 @@ impl TaskFlowRepo {
                     && items.iter().all(|i| i.status.is_satisfied_dependency())
                 {
                     if task_statuses.is_empty()
-                        || !allow_workspace_completed
+                        || !effective_allow_completed
                         || has_active_queued_turns
                     {
                         WorkspaceStatus::Idle
@@ -7091,7 +7141,13 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        let triggered_on_demand_pty = if let Some(ref item_id) = req.trigger_item_id {
+            Self::is_item_on_demand_pty_tx(&mut tx, workspace_id, item_id).await?
+        } else {
+            false
+        };
+        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, !triggered_on_demand_pty)
+            .await?;
         tx.commit().await.map_err(db_err)?;
         self.get_state(&state_id).await
     }

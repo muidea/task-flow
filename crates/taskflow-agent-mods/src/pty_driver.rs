@@ -87,6 +87,12 @@ enum DriverBackend {
     },
 }
 
+/// Returns `true` when closing PTY stdin requires appending a single `0x04` (Ctrl+D) byte.
+/// Prevents double-writing `0x04` when callers pass both `\u0004` in `bytes` and `close_eof=true`.
+fn should_append_pty_eof_byte(bytes: &[u8], close_eof: bool) -> bool {
+    close_eof && !bytes.ends_with(&[0x04])
+}
+
 pub struct ProcessHandle {
     pub pid: Option<u32>,
     pub used_pty: bool,
@@ -149,9 +155,11 @@ impl ProcessHandle {
                 let Some(ref mut w) = *guard else {
                     return Err(TaskFlowError::Conflict("pty stdin already closed".into()));
                 };
-                w.write_all(bytes)
-                    .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
-                if close_eof {
+                if !bytes.is_empty() {
+                    w.write_all(bytes)
+                        .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
+                }
+                if should_append_pty_eof_byte(bytes, close_eof) {
                     let _ = w.write_all(&[0x04]);
                 }
                 let _ = w.flush();
@@ -165,9 +173,11 @@ impl ProcessHandle {
                 let Some(ref mut w) = *guard else {
                     return Err(TaskFlowError::Conflict("pty stdin already closed".into()));
                 };
-                w.write_all(bytes)
-                    .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
-                if close_eof {
+                if !bytes.is_empty() {
+                    w.write_all(bytes)
+                        .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
+                }
+                if should_append_pty_eof_byte(bytes, close_eof) {
                     let _ = w.write_all(&[0x04]);
                 }
                 let _ = w.flush();
@@ -1214,5 +1224,15 @@ mod tests {
         assert!(!merged.contains_key("TASKFLOW_DATA_BRANCH"));
         assert!(!merged.contains_key("TASKFLOW_RESOURCES_FILE"));
         assert!(!merged.contains_key("TASKFLOW_SSH_CONFIG"));
+    }
+
+    #[test]
+    fn should_append_pty_eof_byte_avoids_duplicate_ctrl_d() {
+        assert!(super::should_append_pty_eof_byte(b"", true));
+        assert!(super::should_append_pty_eof_byte(b"exit\n", true));
+        assert!(!super::should_append_pty_eof_byte(b"\x04", true));
+        assert!(!super::should_append_pty_eof_byte(b"ls\x04", true));
+        assert!(!super::should_append_pty_eof_byte(b"", false));
+        assert!(!super::should_append_pty_eof_byte(b"\x04", false));
     }
 }

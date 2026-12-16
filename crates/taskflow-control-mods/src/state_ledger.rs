@@ -981,7 +981,32 @@ impl SerialHandler for StateLedgerHandler {
             }
             CONTROL_ITEMS_ACTION => {
                 let msg = extract_payload::<TaskItemActionMsg>(&message)?;
+                let needs_dispatch_lock =
+                    matches!(msg.req.action, TaskItemAction::Pause | TaskItemAction::Skip);
+                let _dispatch_guard = if needs_dispatch_lock {
+                    let target_ws_id = lease
+                        .get_task_item(&msg.item_id)
+                        .await
+                        .ok()
+                        .map(|it| it.workspace_id);
+                    if let Some(ref ws_id) = target_ws_id {
+                        Some(lease.acquire_workspace_dispatch_lock(ws_id).await)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 let item_before = lease.get_task_item(&msg.item_id).await.ok();
+                if matches!(
+                    msg.req.action,
+                    TaskItemAction::Start | TaskItemAction::Resume
+                ) && let Some(ref it) = item_before
+                    && it.status == TaskItemStatus::Running
+                {
+                    return reply_result(Ok(it.clone()));
+                }
                 let ws_before = if let Some(ref it) = item_before {
                     lease.get_workspace(&it.workspace_id).await.ok()
                 } else {
@@ -1024,6 +1049,8 @@ impl SerialHandler for StateLedgerHandler {
                 let res = lease
                     .apply_task_item_action(&msg.item_id, msg.req.action, msg.req.reason.as_deref())
                     .await;
+                let mut follow_up_dispatch_ws: Option<(String, WorkspaceStatus, Option<String>)> =
+                    None;
                 if let Ok(ref item) = res {
                     if let Ok(ws) = lease.get_workspace(&item.workspace_id).await {
                         if should_stop_agent_run {
@@ -1032,98 +1059,75 @@ impl SerialHandler for StateLedgerHandler {
                                     if !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
                                         && node_view.node.health_status
                                             != NodeHealthStatus::Unreachable
-                                    {
-                                        let _dispatch_guard = lease
-                                            .acquire_workspace_dispatch_lock(&ws.workspace_id)
-                                            .await;
-                                        if let Ok(cur_ws) =
+                                        && let Ok(cur_ws) =
                                             lease.get_workspace(&ws.workspace_id).await
-                                            && matches!(
-                                                cur_ws.status,
-                                                WorkspaceStatus::Active
-                                                    | WorkspaceStatus::AwaitingInput
-                                                    | WorkspaceStatus::Idle
-                                                    | WorkspaceStatus::Blocked
-                                                    | WorkspaceStatus::Completed
+                                        && matches!(
+                                            cur_ws.status,
+                                            WorkspaceStatus::Active
+                                                | WorkspaceStatus::AwaitingInput
+                                                | WorkspaceStatus::Idle
+                                                | WorkspaceStatus::Blocked
+                                                | WorkspaceStatus::Completed
+                                        )
+                                        && cur_ws.assigned_node_id.as_deref()
+                                            == Some(node_id.as_str())
+                                        && cur_ws.current_epoch == ws.current_epoch
+                                        && cur_ws.instance_token == ws.instance_token
+                                    {
+                                        let rpc_req = AgentWorkspaceActionRequest {
+                                            epoch: cur_ws.current_epoch,
+                                            instance_token: cur_ws
+                                                .instance_token
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            action: WorkspaceAction::Pause,
+                                            retention_policy: None,
+                                            git_repo_url: None,
+                                            scoped_git_token: None,
+                                            process_data_store: None,
+                                            action_version: None,
+                                            keep_workspace_active: true,
+                                        };
+                                        let action_path = format!(
+                                            "/agent/v1/workspaces/{}/action",
+                                            cur_ws.workspace_id
+                                        );
+                                        let rpc_res = self
+                                            .transport
+                                            .post_json(
+                                                node_id,
+                                                &action_path,
+                                                &rpc_req,
+                                                Some(Duration::from_secs(12)),
                                             )
-                                            && cur_ws.assigned_node_id.as_deref()
-                                                == Some(node_id.as_str())
-                                            && cur_ws.current_epoch == ws.current_epoch
-                                            && cur_ws.instance_token == ws.instance_token
-                                        {
-                                            let rpc_req = AgentWorkspaceActionRequest {
-                                                epoch: cur_ws.current_epoch,
-                                                instance_token: cur_ws
-                                                    .instance_token
-                                                    .clone()
-                                                    .unwrap_or_default(),
-                                                action: WorkspaceAction::Pause,
-                                                retention_policy: None,
-                                                git_repo_url: None,
-                                                scoped_git_token: None,
-                                                process_data_store: None,
-                                                action_version: None,
-                                                keep_workspace_active: true,
-                                            };
-                                            let action_path = format!(
-                                                "/agent/v1/workspaces/{}/action",
-                                                cur_ws.workspace_id
-                                            );
-                                            let rpc_res = self
-                                                .transport
-                                                .post_json(
-                                                    node_id,
-                                                    &action_path,
-                                                    &rpc_req,
-                                                    Some(Duration::from_secs(12)),
-                                                )
-                                                .await;
-                                            let stop_err = match rpc_res {
-                                                Ok(resp) if resp.status().is_success() => None,
-                                                Ok(resp) => {
-                                                    let st = resp.status();
-                                                    let body =
-                                                        resp.text().await.unwrap_or_default();
-                                                    Some(format!(
-                                                        "node {node_id} {action_path} returned {st}: {body}"
-                                                    ))
-                                                }
-                                                Err(e) => Some(format!(
-                                                    "node {node_id} {action_path}: {e}"
-                                                )),
-                                            };
-                                            if let Some(err) = stop_err {
-                                                tracing::warn!(
-                                                    workspace_id = %cur_ws.workspace_id,
-                                                    item_id = %item.item_id,
-                                                    error = %err,
-                                                    "synchronous agent item-stop RPC failed after DB item pause/skip"
-                                                );
+                                            .await;
+                                        let stop_err = match rpc_res {
+                                            Ok(resp) if resp.status().is_success() => None,
+                                            Ok(resp) => {
+                                                let st = resp.status();
+                                                let body = resp.text().await.unwrap_or_default();
+                                                Some(format!(
+                                                    "node {node_id} {action_path} returned {st}: {body}"
+                                                ))
                                             }
+                                            Err(e) => {
+                                                Some(format!("node {node_id} {action_path}: {e}"))
+                                            }
+                                        };
+                                        if let Some(err) = stop_err {
+                                            tracing::warn!(
+                                                workspace_id = %cur_ws.workspace_id,
+                                                item_id = %item.item_id,
+                                                error = %err,
+                                                "synchronous agent item-stop RPC failed after DB item pause/skip"
+                                            );
                                         }
                                     }
                                 }
                             }
                             if msg.req.action == TaskItemAction::Skip {
-                                let repo_handle = self.repo_handle.clone();
-                                let git_handle = self.git_handle.clone();
-                                let dispatch_locks = self.dispatch_locks.clone();
-                                let transport = self.transport.clone();
-                                let advertise_url = self.config.control_advertise_url.clone();
-                                let ws_id = ws.workspace_id.clone();
-                                let _ = self.tasks.spawn(move |_cancel| async move {
-                                    let _ = dispatch_next_runnable_item(
-                                        &repo_handle,
-                                        git_handle.as_ref(),
-                                        &dispatch_locks,
-                                        &transport,
-                                        advertise_url.as_deref(),
-                                        &ws_id,
-                                        None,
-                                    )
-                                    .await;
-                                    Ok(())
-                                });
+                                follow_up_dispatch_ws =
+                                    Some((ws.workspace_id.clone(), ws.status, None));
                             }
                         } else if matches!(
                             msg.req.action,
@@ -1152,40 +1156,11 @@ impl SerialHandler for StateLedgerHandler {
                                         item.item_id.clone(),
                                     );
                                 } else {
-                                    let repo_handle = self.repo_handle.clone();
-                                    let git_handle = self.git_handle.clone();
-                                    let deferred_dispatches = self.deferred_dispatches.clone();
-                                    let dispatch_locks = self.dispatch_locks.clone();
-                                    let transport = self.transport.clone();
-                                    let advertise_url = self.config.control_advertise_url.clone();
-                                    let ws_id = ws.workspace_id.clone();
-                                    let pref_id = item.item_id.clone();
-                                    let _ = self.tasks.spawn(move |_cancel| async move {
-                                        let res = dispatch_next_runnable_item_inner(
-                                            &repo_handle,
-                                            git_handle.as_ref(),
-                                            &dispatch_locks,
-                                            &transport,
-                                            advertise_url.as_deref(),
-                                            &ws_id,
-                                            Some(pref_id.as_str()),
-                                            false,
-                                        )
-                                        .await;
-                                        if matches!(
-                                            res,
-                                            Ok(DispatchAttempt::Busy)
-                                                | Err(TaskFlowError::Conflict(_))
-                                        ) {
-                                            enqueue_deferred_dispatch_map(
-                                                &deferred_dispatches,
-                                                &ws_id,
-                                                pref_id,
-                                                false,
-                                            );
-                                        }
-                                        Ok(())
-                                    });
+                                    follow_up_dispatch_ws = Some((
+                                        ws.workspace_id.clone(),
+                                        ws.status,
+                                        Some(item.item_id.clone()),
+                                    ));
                                 }
                             } else if ws.status == WorkspaceStatus::Unbound {
                                 let _ = ctx.event_hub.publish(
@@ -1205,25 +1180,8 @@ impl SerialHandler for StateLedgerHandler {
                                     | WorkspaceStatus::Idle
                                     | WorkspaceStatus::Blocked
                             ) {
-                                let repo_handle = self.repo_handle.clone();
-                                let git_handle = self.git_handle.clone();
-                                let dispatch_locks = self.dispatch_locks.clone();
-                                let transport = self.transport.clone();
-                                let advertise_url = self.config.control_advertise_url.clone();
-                                let ws_id = ws.workspace_id.clone();
-                                let _ = self.tasks.spawn(move |_cancel| async move {
-                                    let _ = dispatch_next_runnable_item(
-                                        &repo_handle,
-                                        git_handle.as_ref(),
-                                        &dispatch_locks,
-                                        &transport,
-                                        advertise_url.as_deref(),
-                                        &ws_id,
-                                        None,
-                                    )
-                                    .await;
-                                    Ok(())
-                                });
+                                follow_up_dispatch_ws =
+                                    Some((ws.workspace_id.clone(), ws.status, None));
                             } else if ws.status == WorkspaceStatus::Unbound {
                                 let _ = ctx.event_hub.publish(
                                     WORKSPACE_SCHEDULABLE,
@@ -1236,6 +1194,61 @@ impl SerialHandler for StateLedgerHandler {
                                 );
                             }
                         }
+                    }
+                }
+                drop(_dispatch_guard);
+                if let Some((ws_id, _ws_status, pref_opt)) = follow_up_dispatch_ws {
+                    if let Some(pref_id) = pref_opt {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let deferred_dispatches = self.deferred_dispatches.clone();
+                        let dispatch_locks = self.dispatch_locks.clone();
+                        let transport = self.transport.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let _ = self.tasks.spawn(move |_cancel| async move {
+                            let res = dispatch_next_runnable_item_inner(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &dispatch_locks,
+                                &transport,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                Some(pref_id.as_str()),
+                                false,
+                            )
+                            .await;
+                            if matches!(
+                                res,
+                                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                            ) {
+                                enqueue_deferred_dispatch_map(
+                                    &deferred_dispatches,
+                                    &ws_id,
+                                    pref_id,
+                                    false,
+                                );
+                            }
+                            Ok(())
+                        });
+                    } else {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let dispatch_locks = self.dispatch_locks.clone();
+                        let transport = self.transport.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let _ = self.tasks.spawn(move |_cancel| async move {
+                            let _ = dispatch_next_runnable_item(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &dispatch_locks,
+                                &transport,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                None,
+                            )
+                            .await;
+                            Ok(())
+                        });
                     }
                 }
                 reply_result(res)
