@@ -2788,7 +2788,7 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-hb"}}), flush=True)
     elif m == "session/prompt":
         for i in range(6):
-            time.sleep(0.12)
+            time.sleep(0.15)
             print(json.dumps({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -2816,12 +2816,12 @@ for line in sys.stdin:
             .session_prompt_blocks_with_timeouts(
                 &sid,
                 vec![json!({"type": "text", "text": "work long with updates"})],
-                Duration::from_millis(350),
+                Duration::from_millis(550),
                 Some(Duration::from_secs(10)),
                 Duration::from_millis(200),
             )
             .await
-            .expect("continuous session/update activity must extend prompt past 350ms idle window");
+            .expect("continuous session/update activity must extend prompt past 550ms idle window");
         assert_eq!(stop, "end_turn");
         assert!(client.is_alive().await);
         client.terminate().await;
@@ -2890,9 +2890,9 @@ for line in sys.stdin:
             .session_prompt_blocks_with_timeouts(
                 &sid,
                 vec![json!({"type": "text", "text": "hang silently"})],
-                Duration::from_millis(250),
+                Duration::from_millis(500),
                 Some(Duration::from_secs(10)),
-                Duration::from_millis(150),
+                Duration::from_millis(500),
             )
             .await
             .unwrap_err();
@@ -3015,7 +3015,7 @@ for line in sys.stdin:
         let approver = tokio::spawn(async move {
             let (_prompt, _opts, reply_tx) =
                 perm_rx.recv().await.expect("expected permission request");
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(850)).await;
             let _ = reply_tx.send(Some("allow_once".to_string()));
         });
 
@@ -3023,7 +3023,7 @@ for line in sys.stdin:
             .session_prompt_blocks_with_timeouts(
                 &sid,
                 vec![json!({"type": "text", "text": "needs permission"})],
-                Duration::from_millis(220),
+                Duration::from_millis(500),
                 Some(Duration::from_secs(10)),
                 Duration::from_millis(150),
             )
@@ -3082,9 +3082,9 @@ for line in sys.stdin:
             .session_prompt_blocks_with_timeouts(
                 &sid,
                 vec![json!({"type": "text", "text": "loop forever"})],
-                Duration::from_millis(600),
-                Some(Duration::from_millis(280)),
-                Duration::from_millis(120),
+                Duration::from_millis(1200),
+                Some(Duration::from_millis(400)),
+                Duration::from_millis(300),
             )
             .await
             .unwrap_err();

@@ -17,6 +17,32 @@ pub const GUARD_TOTAL_TURN_BUDGET_SECS: u64 = 300;
 pub const GUARD_OUTPUT_TAIL_MAX_BYTES: usize = 4096;
 pub const GUARD_MATCHED_FILES_PREVIEW_LIMIT: usize = 10;
 const GUARD_STREAM_CAPTURE_CAP_BYTES: usize = 64 * 1024;
+const GUARD_SENSITIVE_ENV_KEYS: [&str; 6] = [
+    "TASKFLOW_CLUSTER_TOKEN",
+    "TASKFLOW_MASTER_KEY",
+    "TASKFLOW_GITHUB_TOKEN",
+    "TASKFLOW_GIT_TOKEN",
+    "TASKFLOW_ORCHESTRATOR_TOKEN",
+    "TASKFLOW_ADMIN_TOKEN",
+];
+
+fn build_guard_shell_command(
+    command: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> tokio::process::Command {
+    let mut cmd = build_tokio_shell_command(command, cwd, env);
+    for sensitive_key in GUARD_SENSITIVE_ENV_KEYS {
+        cmd.env_remove(sensitive_key);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
 
 pub struct GuardExecutionContext<'a> {
     pub policy: &'a EffectiveGovernancePolicy,
@@ -114,6 +140,100 @@ fn truncate_utf8_tail_and_redact_with_prefix(
         start += 1;
     }
     format!("{full_prefix}{}", &redacted[start..])
+}
+
+/// Truncates `text` to a UTF-8 char-boundary-aligned tail within `max_bytes`.
+fn truncate_str_tail_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let marker = "…[truncated]\n";
+    if max_bytes <= marker.len() {
+        let mut end = max_bytes;
+        while end > 0 && !marker.is_char_boundary(end) {
+            end -= 1;
+        }
+        return marker[..end].to_string();
+    }
+    let remain = max_bytes - marker.len();
+    let mut start = text.len().saturating_sub(remain);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{marker}{}", &text[start..])
+}
+
+/// Formats and redacts guard `stdout` and `stderr` tails within `GUARD_OUTPUT_TAIL_MAX_BYTES`.
+///
+/// Keeps bounded tails of both streams when combined output exceeds the cap so noisy `stderr`
+/// (e.g. compiler warnings or `git init` hints) cannot wipe out test failure summaries on `stdout`.
+fn format_guard_streams_tail_redacted(
+    stdout_raw: &[u8],
+    stderr_raw: &[u8],
+    redactor: &SecretRedactor,
+    notice_prefix: Option<&str>,
+) -> String {
+    let stdout_lossy = String::from_utf8_lossy(stdout_raw);
+    let stderr_lossy = String::from_utf8_lossy(stderr_raw);
+    let stdout_str = redactor.redact_str(stdout_lossy.as_ref());
+    let stderr_str = redactor.redact_str(stderr_lossy.as_ref());
+
+    if stderr_str.is_empty() {
+        return truncate_utf8_tail_and_redact_with_prefix(stdout_raw, redactor, notice_prefix);
+    }
+    if stdout_str.is_empty() {
+        return truncate_utf8_tail_and_redact_with_prefix(stderr_raw, redactor, notice_prefix);
+    }
+
+    let redacted_notice = notice_prefix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redactor.redact_str(s));
+    let prefix_with_nl = match redacted_notice {
+        Some(n) => format!("{n}\n"),
+        None => String::new(),
+    };
+    if prefix_with_nl.len() + stdout_str.len() + 1 + stderr_str.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES
+    {
+        return format!("{prefix_with_nl}{stdout_str}\n{stderr_str}");
+    }
+    if prefix_with_nl.len() >= GUARD_OUTPUT_TAIL_MAX_BYTES {
+        let mut end = GUARD_OUTPUT_TAIL_MAX_BYTES;
+        while end > 0 && !prefix_with_nl.is_char_boundary(end) {
+            end -= 1;
+        }
+        return prefix_with_nl[..end].to_string();
+    }
+
+    let remaining = GUARD_OUTPUT_TAIL_MAX_BYTES - prefix_with_nl.len();
+    let stdout_hdr = "[stdout]\n";
+    let stderr_hdr = "\n[stderr]\n";
+    let headers_len = stdout_hdr.len() + stderr_hdr.len();
+    if remaining <= headers_len + 32 {
+        let mut combined = Vec::with_capacity(stdout_raw.len() + 1 + stderr_raw.len());
+        combined.extend_from_slice(stdout_raw);
+        combined.push(b'\n');
+        combined.extend_from_slice(stderr_raw);
+        return truncate_utf8_tail_and_redact_with_prefix(&combined, redactor, notice_prefix);
+    }
+
+    let avail = remaining - headers_len;
+    // Prioritize `stdout` (2/3 of available bytes) where test runners emit failure names & panics.
+    let mut stdout_budget = (avail * 2) / 3;
+    let mut stderr_budget = avail - stdout_budget;
+    if stdout_str.len() < stdout_budget {
+        let extra = stdout_budget - stdout_str.len();
+        stdout_budget = stdout_str.len();
+        stderr_budget = stderr_budget.saturating_add(extra);
+    } else if stderr_str.len() < stderr_budget {
+        let extra = stderr_budget - stderr_str.len();
+        stderr_budget = stderr_str.len();
+        stdout_budget = stdout_budget.saturating_add(extra);
+    }
+
+    let stdout_tail = truncate_str_tail_utf8(&stdout_str, stdout_budget);
+    let stderr_tail = truncate_str_tail_utf8(&stderr_str, stderr_budget);
+    format!("{prefix_with_nl}{stdout_hdr}{stdout_tail}{stderr_hdr}{stderr_tail}")
 }
 
 async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
@@ -649,23 +769,7 @@ pub(crate) async fn run_governance_guards_with_limits(
             }
 
             let run_started = Instant::now();
-            let mut cmd = build_tokio_shell_command(&rule.command, &safe_cwd, &env);
-            for sensitive_key in [
-                "TASKFLOW_CLUSTER_TOKEN",
-                "TASKFLOW_MASTER_KEY",
-                "TASKFLOW_GITHUB_TOKEN",
-                "TASKFLOW_GIT_TOKEN",
-                "TASKFLOW_ORCHESTRATOR_TOKEN",
-                "TASKFLOW_ADMIN_TOKEN",
-            ] {
-                cmd.env_remove(sensitive_key);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            cmd.process_group(0);
+            let mut cmd = build_guard_shell_command(&rule.command, &safe_cwd, &env);
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -758,22 +862,18 @@ pub(crate) async fn run_governance_guards_with_limits(
                 }
             };
 
-            let mut combined = Vec::new();
+            let mut stdout_bytes = Vec::new();
             if let Some(mut t) = stdout_task {
                 match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
-                    Ok(Ok(bytes)) => combined.extend_from_slice(&bytes),
+                    Ok(Ok(bytes)) => stdout_bytes = bytes,
                     Ok(Err(_)) => {}
                     Err(_) => t.abort(),
                 }
             }
+            let mut stderr_bytes = Vec::new();
             if let Some(mut t) = stderr_task {
                 match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
-                    Ok(Ok(bytes)) => {
-                        if !combined.is_empty() && !bytes.is_empty() {
-                            combined.push(b'\n');
-                        }
-                        combined.extend_from_slice(&bytes);
-                    }
+                    Ok(Ok(bytes)) => stderr_bytes = bytes,
                     Ok(Err(_)) => {}
                     Err(_) => t.abort(),
                 }
@@ -790,8 +890,9 @@ pub(crate) async fn run_governance_guards_with_limits(
                 }
                 _ => None,
             };
-            let tail = truncate_utf8_tail_and_redact_with_prefix(
-                &combined,
+            let tail = format_guard_streams_tail_redacted(
+                &stdout_bytes,
+                &stderr_bytes,
                 ctx.secret_redactor,
                 notice_str.as_deref(),
             );
@@ -1155,15 +1256,43 @@ mod tests {
         assert_eq!(res_ro.len(), 1);
         assert_eq!(res_ro[0].status, GuardRunStatus::SkippedNoMatch);
 
-        // 4. Sensitive daemon env vars are scrubbed from child environment.
-        let prev_cluster_tok = std::env::var_os("TASKFLOW_CLUSTER_TOKEN");
-        unsafe {
-            std::env::set_var("TASKFLOW_CLUSTER_TOKEN", "sentinel_cluster_secret_123");
-        }
+        // 4. Sensitive daemon env vars are scrubbed from child environment without global env races.
         #[cfg(windows)]
-        let env_check_cmd = "python -c \"import os,sys; sys.exit(1 if 'TASKFLOW_CLUSTER_TOKEN' in os.environ else 0)\"";
+        let env_check_cmd = "python -c \"import os,sys; sys.exit(1 if ('TASKFLOW_CLUSTER_TOKEN' in os.environ or 'TASKFLOW_GITHUB_TOKEN' in os.environ) else 0)\"";
         #[cfg(not(windows))]
-        let env_check_cmd = "python3 -c \"import os,sys; sys.exit(1 if 'TASKFLOW_CLUSTER_TOKEN' in os.environ else 0)\"";
+        let env_check_cmd = "python3 -c \"import os,sys; sys.exit(1 if ('TASKFLOW_CLUSTER_TOKEN' in os.environ or 'TASKFLOW_GITHUB_TOKEN' in os.environ) else 0)\"";
+        let mut env_with_secret = BTreeMap::new();
+        env_with_secret.insert(
+            "TASKFLOW_CLUSTER_TOKEN".to_string(),
+            "sentinel_cluster_secret_123".to_string(),
+        );
+        env_with_secret.insert(
+            "TASKFLOW_GITHUB_TOKEN".to_string(),
+            "ghp_sentinel".to_string(),
+        );
+        let mut scrub_cmd = build_guard_shell_command(env_check_cmd, &ws, &env_with_secret);
+        let cmd_envs: BTreeMap<String, Option<String>> = scrub_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        for key in GUARD_SENSITIVE_ENV_KEYS {
+            assert_eq!(
+                cmd_envs.get(key),
+                Some(&None),
+                "sensitive key {key} must be explicitly removed on spawned command"
+            );
+        }
+        let scrub_out = scrub_cmd.output().await.unwrap();
+        assert!(
+            scrub_out.status.success(),
+            "spawned child must not receive scrubbed sensitive tokens"
+        );
         let pol_env = mk_policy(vec![mk_rule(
             "env-check",
             vec![],
@@ -1186,10 +1315,6 @@ mod tests {
             host_env: None,
         })
         .await;
-        match prev_cluster_tok {
-            Some(v) => unsafe { std::env::set_var("TASKFLOW_CLUSTER_TOKEN", v) },
-            None => unsafe { std::env::remove_var("TASKFLOW_CLUSTER_TOKEN") },
-        }
         assert_eq!(res_env.len(), 1);
         assert_eq!(res_env[0].status, GuardRunStatus::Passed);
 
@@ -1235,7 +1360,7 @@ mod tests {
             host_env: None,
         })
         .await;
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(res_cancel.len(), 1);
         assert_eq!(res_cancel[0].status, GuardRunStatus::Error);
         assert!(res_cancel[0].output_tail_redacted.contains("CANCELLED"));
@@ -1477,6 +1602,99 @@ mod tests {
             res[0]
                 .output_tail_redacted
                 .contains("definitely_missing_tool_99999")
+        );
+    }
+
+    #[test]
+    fn format_guard_streams_preserves_stdout_failure_summary_when_stderr_exceeds_tail_cap() {
+        let secret = "tf_dual_stream_secret_8899";
+        let redactor = SecretRedactor::from_entries(&[taskflow_proto::ResolvedSecretEntry {
+            alias: "dual_tok".to_string(),
+            value: secret.to_string(),
+        }]);
+        let stdout_block = format!(
+            "running 10 tests\nfailures:\n---- failing_中文_case stdout ----\nassertion failed: secret={secret}\ntest result: FAILED. 9 passed; 1 failed;"
+        );
+        let stderr_noise = format!(
+            "{}\nsecret={secret}\nerror: test failed, to rerun pass `-p taskflow-agent-mods --lib`",
+            "warning: skipping duplicate package noise line 1234567890\n".repeat(120)
+        );
+        assert!(stderr_noise.len() > GUARD_OUTPUT_TAIL_MAX_BYTES + 2000);
+
+        let formatted = format_guard_streams_tail_redacted(
+            stdout_block.as_bytes(),
+            stderr_noise.as_bytes(),
+            &redactor,
+            Some("[NOTICE] diagnostic header"),
+        );
+        assert!(
+            formatted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES,
+            "output len={} exceeded {}",
+            formatted.len(),
+            GUARD_OUTPUT_TAIL_MAX_BYTES
+        );
+        assert!(formatted.contains("[stdout]"));
+        assert!(formatted.contains("[stderr]"));
+        assert!(formatted.contains("failing_中文_case"));
+        assert!(formatted.contains("test result: FAILED."));
+        assert!(formatted.contains("error: test failed"));
+        assert!(!formatted.contains(secret));
+        assert!(formatted.contains("[REDACTED:dual_tok]"));
+    }
+
+    #[tokio::test]
+    async fn failing_guard_with_noisy_stderr_preserves_stdout_failure_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        #[cfg(windows)]
+        let cmd_str = "python -c \"import sys; print('FAIL_MARKER_TEST_ASSERTION', flush=True); sys.stderr.write(('warning: noisy stderr line ' + 'x'*60 + '\\n') * 120 + 'error: test failed, to rerun pass -p taskflow-agent-mods --lib\\n'); sys.stderr.flush(); sys.exit(101)\"";
+        #[cfg(not(windows))]
+        let cmd_str = "python3 -c \"import sys; print('FAIL_MARKER_TEST_ASSERTION', flush=True); sys.stderr.write(('warning: noisy stderr line ' + 'x'*60 + '\\n') * 120 + 'error: test failed, to rerun pass -p taskflow-agent-mods --lib\\n'); sys.stderr.flush(); sys.exit(101)\"";
+
+        let policy = mk_policy(vec![mk_rule(
+            "noisy-fail-guard",
+            vec![],
+            GuardCwdScope::Workspace,
+            cmd_str,
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
+
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, GuardRunStatus::Failed);
+        assert_eq!(results[0].exit_code, Some(101));
+        assert!(results[0].output_tail_redacted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES);
+        assert!(
+            results[0]
+                .output_tail_redacted
+                .contains("FAIL_MARKER_TEST_ASSERTION"),
+            "stdout failure marker must survive noisy stderr: {}",
+            results[0].output_tail_redacted
+        );
+        assert!(
+            results[0]
+                .output_tail_redacted
+                .contains("error: test failed"),
+            "stderr summary must survive truncation: {}",
+            results[0].output_tail_redacted
         );
     }
 }

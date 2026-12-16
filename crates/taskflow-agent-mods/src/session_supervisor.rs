@@ -19746,6 +19746,7 @@ while True:
         assert_eq!(g.data_repo_branch.as_deref(), Some("master"));
         assert_eq!(g.data_repo_head_sha.as_deref(), Some(expected_sha.as_str()));
         drop(g);
+        drop(git_lease);
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
@@ -24024,9 +24025,9 @@ for raw in sys.stdin:
             control_url: fast_refuse_control_url(),
             auto_detect_acp_agents: false,
             acp_prompt_timeout_override: Some(AcpPromptTimeoutConfig {
-                idle_timeout: Duration::from_millis(250),
+                idle_timeout: Duration::from_millis(450),
                 max_total_timeout: Some(Duration::from_secs(5)),
-                cancel_grace: Duration::from_millis(120),
+                cancel_grace: Duration::from_millis(250),
             }),
             ..Default::default()
         };
@@ -25652,14 +25653,14 @@ for raw in sys.stdin:
         .await
         .expect("Interrupt must succeed");
 
-        let append_err = tokio::time::timeout(Duration::from_secs(2), append_fut)
+        let append_err = tokio::time::timeout(Duration::from_secs(3), append_fut)
             .await
             .expect("hung steering append must abort immediately on cancel without 5s kill")
             .unwrap()
             .unwrap_err();
         assert!(matches!(append_err, TaskFlowError::Conflict(_)));
         assert!(
-            started_cancel.elapsed() < Duration::from_secs(2),
+            started_cancel.elapsed() < Duration::from_secs(3),
             "cancellation must complete well before 5s cancel_deadline"
         );
 

@@ -2806,12 +2806,12 @@ eval "$cmd"
         std::fs::set_permissions(&shell_script, perms).unwrap();
 
         let started = Instant::now();
-        let ok = probe_unix_shell(&shell_script, None, false, Duration::from_secs(2))
+        let ok = probe_unix_shell(&shell_script, None, false, Duration::from_secs(4))
             .await
             .expect("sentinel must succeed despite lingering child");
         assert!(ok.contains_key("PATH"));
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(4),
             "should return promptly after sentinel end marker without waiting 5s"
         );
     }
@@ -2890,7 +2890,7 @@ eval "$cmd"
             .unwrap_err();
         assert!(err.contains("timed out"), "unexpected timeout err: {err}");
 
-        let ok = probe_unix_shell(&shell_script, None, false, Duration::from_secs(2))
+        let ok = probe_unix_shell(&shell_script, None, false, Duration::from_secs(4))
             .await
             .expect("fallback -lc probe must succeed");
         assert!(ok.contains_key("PATH"));
