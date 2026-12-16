@@ -631,6 +631,66 @@ async fn wait_for_prompt_count(rec: &MockAgentRecorder, expected_len: usize) -> 
     );
 }
 
+async fn bind_workspace_idle_on_node(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    target_node_id: &str,
+    reason: &str,
+) {
+    client
+        .post(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/migrate"))
+        .json(&json!({
+            "target_node_id": target_node_id,
+            "mode": "LIVE_CHECKPOINT",
+            "operator": "qa",
+            "reason": reason,
+            "force_takeover": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut last_status = None;
+    let mut last_node = None;
+    for _ in 0..160 {
+        let detail: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if detail.workspace.status == WorkspaceStatus::Idle
+            && detail.workspace.assigned_node_id.as_deref() == Some(target_node_id)
+        {
+            return;
+        }
+        last_status = Some(detail.workspace.status);
+        last_node = detail.workspace.assigned_node_id;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "timed out waiting for workspace {ws_id} Idle on node {target_node_id}; last_status={last_status:?}, last_node={last_node:?}"
+    );
+}
+
+async fn wait_for_prompt_contains(rec: &MockAgentRecorder, needle: &str) -> Vec<String> {
+    for _ in 0..160 {
+        let p = rec.prompts();
+        if p.iter().any(|s| s == needle) {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "timed out waiting for prompt {needle:?}; got {:?}",
+        rec.prompts()
+    );
+}
+
 #[tokio::test]
 async fn queued_turns_persist_and_auto_drain_fifo_after_turn_completes() {
     let dir = TempDir::new().unwrap();
@@ -1413,6 +1473,15 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
         .json()
         .await
         .unwrap();
+    // Bind ws_c before creating _i_c so AutoScheduler cannot race with POST /migrate on UNBOUND.
+    bind_workspace_idle_on_node(
+        &client,
+        &ctrl_url,
+        &ws_c.workspace_id,
+        "node-h1",
+        "bind for pty",
+    )
+    .await;
     let t_c: WorkTask = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/tasks",
@@ -1460,23 +1529,6 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
         .unwrap()
         .json()
         .await
-        .unwrap();
-    client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/migrate",
-            ws_c.workspace_id
-        ))
-        .json(&json!({
-            "target_node_id": "node-h1",
-            "mode": "LIVE_CHECKPOINT",
-            "operator": "qa",
-            "reason": "bind for pty",
-            "force_takeover": false
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
         .unwrap();
     wait_for_item_running(&client, &ctrl_url, &ws_c.workspace_id).await;
 
@@ -1553,7 +1605,7 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
         .error_for_status()
         .unwrap();
 
-    let prompts_h1 = wait_for_prompt_count(&rec1, 3).await;
+    let prompts_h1 = wait_for_prompt_contains(&rec1, "after-pty-completed").await;
     assert!(prompts_h1.iter().any(|p| p == "after-pty-completed"));
 
     // --- Part D: P1-10 Unbound workspace target_node_id schedules explicitly to node-h2 (rec2) ---
@@ -2236,6 +2288,15 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
         .json()
         .await
         .unwrap();
+    // Bind ws_trv before creating _trv_item so AutoScheduler cannot race with POST /migrate on UNBOUND.
+    bind_workspace_idle_on_node(
+        &client,
+        &ctrl_url,
+        &ws_trv.workspace_id,
+        "node-app2",
+        "bind for trv turn",
+    )
+    .await;
     let trv_task: WorkTask = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/tasks",
@@ -2290,23 +2351,6 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
         .unwrap()
         .json()
         .await
-        .unwrap();
-    client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/migrate",
-            ws_trv.workspace_id
-        ))
-        .json(&json!({
-            "target_node_id": "node-app2",
-            "mode": "LIVE_CHECKPOINT",
-            "operator": "qa",
-            "reason": "bind for trv turn",
-            "force_takeover": false
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
         .unwrap();
     wait_for_item_running(&client, &ctrl_url, &ws_trv.workspace_id).await;
     let trv_sub: SubmitWorkspaceTurnResponse = client
