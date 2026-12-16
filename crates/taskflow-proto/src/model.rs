@@ -1847,12 +1847,18 @@ pub fn is_on_demand_pty_fields(
     driver_config: Option<&Value>,
     name: &str,
 ) -> bool {
-    driver_mode == ExecutionDriverMode::PtyConsole
-        && (driver_config
-            .and_then(|v| v.get("on_demand_pty"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || name.trim().starts_with("按需终端:"))
+    if driver_mode != ExecutionDriverMode::PtyConsole {
+        return false;
+    }
+    if let Some(explicit) = driver_config
+        .and_then(|v| v.get("on_demand_pty"))
+        .and_then(Value::as_bool)
+    {
+        return explicit;
+    }
+    name.trim()
+        .trim_start_matches('\u{feff}')
+        .starts_with("按需终端:")
 }
 
 /// Dynamic follow-up TaskItem proposal (shown & approved in `ApproveProposedItems` UI).
@@ -2721,6 +2727,22 @@ mod tests {
             Some(&serde_json::json!({ "on_demand_pty": false })),
             "build-and-test",
         ));
+        assert!(
+            !is_on_demand_pty_fields(
+                ExecutionDriverMode::PtyConsole,
+                Some(&serde_json::json!({ "on_demand_pty": false })),
+                "按需终端: planned DAG step",
+            ),
+            "explicit on_demand_pty: false must override display name prefix"
+        );
+        assert!(
+            is_on_demand_pty_fields(
+                ExecutionDriverMode::PtyConsole,
+                None,
+                "\u{feff}按需终端: bash -l",
+            ),
+            "BOM-prefixed legacy on-demand PTY name must still be recognized"
+        );
         assert!(!is_on_demand_pty_fields(
             ExecutionDriverMode::AcpAgent,
             Some(&serde_json::json!({ "on_demand_pty": true })),

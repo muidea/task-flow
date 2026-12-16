@@ -2761,7 +2761,7 @@ async fn reroute_draft(
                     req: pause_req,
                 },
                 MessageOptions {
-                    lane_key: Some(old_ws_id.clone()),
+                    lane_key: Some(format!("action:{old_ws_id}")),
                     ..Default::default()
                 },
             ) {
@@ -2780,7 +2780,7 @@ async fn reroute_draft(
                 req: act_req,
             },
             MessageOptions {
-                lane_key: Some(old_ws_id.clone()),
+                lane_key: Some(format!("action:{old_ws_id}")),
                 ..Default::default()
             },
         ) {

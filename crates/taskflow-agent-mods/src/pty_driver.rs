@@ -160,7 +160,9 @@ impl ProcessHandle {
                         .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
                 }
                 if should_append_pty_eof_byte(bytes, close_eof) {
-                    let _ = w.write_all(&[0x04]);
+                    w.write_all(&[0x04]).map_err(|e| {
+                        TaskFlowError::Internal(format!("pty eof write failed: {e}"))
+                    })?;
                 }
                 let _ = w.flush();
                 Ok(())
@@ -178,7 +180,9 @@ impl ProcessHandle {
                         .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
                 }
                 if should_append_pty_eof_byte(bytes, close_eof) {
-                    let _ = w.write_all(&[0x04]);
+                    w.write_all(&[0x04]).map_err(|e| {
+                        TaskFlowError::Internal(format!("conpty eof write failed: {e}"))
+                    })?;
                 }
                 let _ = w.flush();
                 Ok(())
@@ -186,10 +190,12 @@ impl ProcessHandle {
             DriverBackend::Piped { stdin } => {
                 let mut guard = stdin.lock().await;
                 if let Some(ref mut sin) = *guard {
-                    sin.write_all(bytes)
-                        .await
-                        .map_err(|e| TaskFlowError::Internal(format!("stdin write failed: {e}")))?;
-                    let _ = sin.flush().await;
+                    if !bytes.is_empty() && !(close_eof && bytes == b"\x04") {
+                        sin.write_all(bytes).await.map_err(|e| {
+                            TaskFlowError::Internal(format!("stdin write failed: {e}"))
+                        })?;
+                        let _ = sin.flush().await;
+                    }
                     if close_eof {
                         let _ = sin.shutdown().await;
                         guard.take();
@@ -1234,5 +1240,93 @@ mod tests {
         assert!(!super::should_append_pty_eof_byte(b"ls\x04", true));
         assert!(!super::should_append_pty_eof_byte(b"", false));
         assert!(!super::should_append_pty_eof_byte(b"\x04", false));
+    }
+
+    #[tokio::test]
+    async fn piped_write_stdin_skips_literal_eof_byte_and_errors_after_close() {
+        #[cfg(not(windows))]
+        let echo_cmd = "cat";
+        #[cfg(windows)]
+        let echo_cmd = "cmd /C findstr .*";
+
+        let (handle, mut rx) = super::ProcessHandle::spawn(super::SpawnProcessSpec {
+            command_line: echo_cmd.to_string(),
+            cwd: std::env::temp_dir(),
+            env: BTreeMap::new(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::StructuredIpc,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .expect("spawn piped process");
+
+        handle
+            .write_stdin(b"\x04", true, false)
+            .await
+            .expect("EOF close on piped stdin succeeds cleanly");
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(Some(super::RawProcessOutput::Chunk(_, bytes))) => {
+                    received.extend_from_slice(&bytes);
+                }
+                Ok(Some(super::RawProcessOutput::Exited(_))) | Ok(None) => break,
+                _ => {}
+            }
+        }
+        assert!(
+            !received.contains(&0x04),
+            "piped close_eof must not forward literal 0x04 byte: {:?}",
+            received
+        );
+        let err = handle.write_stdin(b"more", false, false).await.unwrap_err();
+        assert!(matches!(err, taskflow_proto::TaskFlowError::Conflict(_)));
+
+        // Writing after piped child has exited propagates an I/O Internal error (no silent Ok).
+        #[cfg(not(windows))]
+        let exit_cmd = "sh -c \"exit 0\"";
+        #[cfg(windows)]
+        let exit_cmd = "cmd /C exit 0";
+        let (broken_handle, mut broken_rx) = super::ProcessHandle::spawn(super::SpawnProcessSpec {
+            command_line: exit_cmd.to_string(),
+            cwd: std::env::temp_dir(),
+            env: BTreeMap::new(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::StructuredIpc,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .expect("spawn short-lived piped process");
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < exit_deadline {
+            if matches!(
+                tokio::time::timeout(Duration::from_millis(200), broken_rx.recv()).await,
+                Ok(Some(super::RawProcessOutput::Exited(_))) | Ok(None)
+            ) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let payload = vec![b'x'; 4096];
+        let mut observed_err = None;
+        for _ in 0..8 {
+            match broken_handle.write_stdin(&payload, false, false).await {
+                Err(e) => {
+                    observed_err = Some(e);
+                    break;
+                }
+                Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        assert!(
+            matches!(
+                observed_err,
+                Some(taskflow_proto::TaskFlowError::Internal(_))
+            ),
+            "writing to exited piped child must fail with Internal error: {:?}",
+            observed_err
+        );
     }
 }

@@ -231,13 +231,19 @@ function createConsoleUxHarness(apiOverrides = {}) {
       }
     },
   };
+  const windowListeners = new Map();
   sandbox.window = sandbox;
+  sandbox.window.innerWidth = 1280;
   sandbox.location = { hash: '' };
   sandbox.history = { replaceState() {}, pushState() {} };
   sandbox.window.location = sandbox.location;
   sandbox.window.history = sandbox.history;
   sandbox.window.scrollTo = () => {};
-  sandbox.window.addEventListener = () => {};
+  sandbox.window.addEventListener = (type, fn) => {
+    const arr = windowListeners.get(type) || [];
+    arr.push(fn);
+    windowListeners.set(type, arr);
+  };
 
   vm.createContext(sandbox);
 
@@ -256,7 +262,9 @@ function createConsoleUxHarness(apiOverrides = {}) {
         state,
         feState,
         api,
+        window,
         toast: msg => globalThis.__toasts.push(msg),
+        render,
         switchTab,
         openLiveConsole,
         openModal,
@@ -264,9 +272,11 @@ function createConsoleUxHarness(apiOverrides = {}) {
         syncConsoleImmersiveChrome,
         syncWorkspaceConsoleHeaderMeta,
         syncWorkspaceFilesHeaderMeta,
+        resolveConsoleEffectiveWorkspaceStatus,
         WS_STATUS_META,
         renderWorkspaceSwitcher,
         setWorkspaceSwitcherOpen,
+        positionWorkspaceSwitcherMenu,
         selectWorkspaceFromSwitcher,
         resolveWorkspaceSwitcherItems,
         closeAllWorkspaceSwitchers,
@@ -278,6 +288,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
         renderAcpModelEffortPill,
         renderAcpStatusIndicators,
         renderWorkspaceConsoleControls,
+        renderConsoleQueuedItemsBar,
         renderAcpTurnCard,
         renderWsDetail,
         syncAcpDefaultSelectPair,
@@ -287,9 +298,12 @@ function createConsoleUxHarness(apiOverrides = {}) {
         deriveAcpExecutionStatus,
         applyAcpModelEffortPayload,
         applyFetchedConsoleState,
+        isSnapshotRunningNonAcp,
         reconcileConsoleDetailItemsWithSnapshot,
+        mergeConsoleOutputTail,
         renderConsoleOutput,
-        openLiveConsole,
+        launchOnDemandPtyShell,
+        stopOccupyingOtherItemForAcp,
         disconnectConsoleSse,
         schedulePtyDispatchResync,
         resolveActivePtyTargetItemId,
@@ -314,11 +328,16 @@ function createConsoleUxHarness(apiOverrides = {}) {
   return {
     app: sandbox.__v26,
     doc: sandbox.document,
+    win: sandbox.window,
     domById,
     pendingTimers,
     toasts,
     createEl,
     dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
+    dispatchWindowResize: () => {
+      const arr = windowListeners.get('resize') || [];
+      for (const fn of arr) fn({ type: 'resize' });
+    },
     dispatchDocClick: async target => {
       const arr = docListeners.get('click') || [];
       const evt = { preventDefault() {}, target };
@@ -346,9 +365,11 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.match(indexHtmlRaw, /<div class="sb-label flex items-center gap-1\.5 min-w-0 flex-1">\s*<div id="conn-badge"/);
   assert.match(indexHtmlRaw, /<button id="wc-ws-manage-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-manage-menu"/);
   assert.match(indexHtmlRaw, /<div id="wc-ws-manage-menu"[^>]*role="menu"[^>]*aria-labelledby="wc-ws-manage-btn"/);
-  assert.match(indexHtmlRaw, /<button id="wc-ws-switcher"[^>]*aria-haspopup="listbox"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-switcher-menu"/);
+  assert.match(indexHtmlRaw, /<div id="wc-ws-switcher-wrap"[^>]*\bmax-w-full\b/);
+  assert.match(indexHtmlRaw, /<button id="wc-ws-switcher"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-switcher-menu"[^>]*\bmin-w-0\b[^>]*\bmax-w-full\b/);
   assert.match(indexHtmlRaw, /<div id="wc-ws-switcher-list"[^>]*role="listbox"[^>]*aria-labelledby="wc-ws-switcher"/);
-  assert.match(indexHtmlRaw, /<button id="fe-ws-switcher"[^>]*aria-haspopup="listbox"[^>]*aria-expanded="false"[^>]*aria-controls="fe-ws-switcher-menu"/);
+  assert.match(indexHtmlRaw, /<div id="fe-ws-switcher-wrap"[^>]*\bmax-w-full\b/);
+  assert.match(indexHtmlRaw, /<button id="fe-ws-switcher"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"[^>]*aria-controls="fe-ws-switcher-menu"[^>]*\bmin-w-0\b[^>]*\bmax-w-full\b/);
   assert.match(indexHtmlRaw, /<div id="fe-ws-switcher-list"[^>]*role="listbox"[^>]*aria-labelledby="fe-ws-switcher"/);
   assert.doesNotMatch(indexHtmlRaw, /<select[^>]*id="(?:wc|fe)-ws-switcher"/);
   assert.match(indexHtmlRaw, /<button id="wc-more-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-more-menu"/);
@@ -1802,9 +1823,11 @@ function wireWorkspaceSwitcherDomMock(doc, domById, createEl, kind) {
     while ((m = optRe.exec(String(html || ''))) !== null) {
       const attrs = `${m[1]} ${m[3]} ${m[5]}`;
       const selectedM = /aria-selected="([^"]*)"/.exec(attrs);
+      const tabIndexM = /tabindex="([^"]*)"/.exec(attrs);
       const optEl = createEl('button', '');
       optEl._attrs.role = 'option';
       optEl._attrs['aria-selected'] = selectedM ? selectedM[1] : 'false';
+      if (tabIndexM) optEl._attrs.tabindex = tabIndexM[1];
       optEl._attrs['data-ws-switcher-opt'] = decodeAttr(m[2]);
       optEl._attrs['data-ws-id'] = decodeAttr(m[4]);
       optEl.dataset.wsSwitcherOpt = decodeAttr(m[2]);
@@ -1845,6 +1868,13 @@ function wireWorkspaceSwitcherDomMock(doc, domById, createEl, kind) {
     return null;
   };
   listEl.contains = target => optionEls.includes(target);
+  wrapEl.contains = target =>
+    target === wrapEl ||
+    target === btnEl ||
+    target === menuEl ||
+    target === searchInput ||
+    optionEls.includes(target) ||
+    target?.closest?.(`#${kind}-ws-switcher-wrap`) === wrapEl;
   return {
     wrapEl,
     btnEl,
@@ -2081,7 +2111,17 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
   assert.equal(app.feState.wsId, 'WS-1');
   assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
 
-  // Confirming discard switches feState.wsId to WS-4; Escape on open fe switcher restores focus
+  // Confirming discard switches feState.wsId to WS-4; cancelling keeps WS-1 unchanged (P2-11)
+  await dispatchDocClick({
+    closest: sel => (sel === '[data-close-modal]' ? { dataset: { closeModal: 'confirm-modal' } } : null),
+  });
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), true);
+  assert.equal(app.feState.wsId, 'WS-1');
+
+  // Re-open dirty confirm and accept discard -> switches to WS-4
+  await feMock.btnEl.dispatchEvent({ type: 'click' });
+  await dispatchDocClick(feMock.getOptions()[3]);
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
   await domById.get('confirm-modal-ok').dispatchEvent({ type: 'click' });
   await new Promise(r => setImmediate(r));
   assert.equal(app.feState.wsId, 'WS-4');
@@ -2089,8 +2129,233 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
 
   await feMock.btnEl.dispatchEvent({ type: 'click' });
   assert.equal(feMock.menuEl.classList.contains('hidden'), false);
-  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  let feEscPrevented = false;
+  dispatchDocEvent({ type: 'keydown', key: 'Escape', preventDefault: () => { feEscPrevented = true; } });
+  assert.equal(feEscPrevented, true);
   assert.equal(feMock.menuEl.classList.contains('hidden'), true);
   assert.equal(feMock.btnEl.getAttribute('aria-expanded'), 'false');
   assert.equal(doc.activeElement, feMock.btnEl);
+});
+
+test('P1/P2 hardening: on-demand explicit bool, snapshot non-ACP filter, tail watermark/sort, switcher clamp/IME/roving tabindex, stop fallback, queue lock & cross-ws guard', async () => {
+  const actionCalls = [];
+  let holdPromise = null;
+  const wsFixture = [
+    { workspace_id: 'WS-H1', name: 'host-one', status: 'ACTIVE', assigned_node_id: 'n1', current_epoch: 1, version: 1 },
+    { workspace_id: 'WS-H2', name: 'host-two', status: 'IDLE', assigned_node_id: 'n1', current_epoch: 1, version: 1 },
+  ];
+  let runtimeSnapOverride = {
+    workspace_status: 'ACTIVE',
+    active_item_id: 'ITM-PTY-FALLBACK',
+    driver_mode: 'PTY_CONSOLE',
+    sessions: [],
+    items_runtime_summary: {},
+  };
+  const { app, doc, win, domById, createEl, dispatchDocClick, dispatchWindowResize } = createConsoleUxHarness({
+    getWorkspaces: async () => wsFixture,
+    getWorkspaceDetail: async wsId => ({
+      workspace: wsFixture.find(w => w.workspace_id === wsId) || wsFixture[0],
+      tasks: [{ task_id: 'T1' }],
+      items: [],
+      linked_drafts: [],
+      queued_turns: [],
+    }),
+    getWorkspaceRuntime: async () => runtimeSnapOverride,
+    getWorkspaceSessionHistory: async () => [],
+    getWorkspaceQueuedTurns: async () => ({ queued_turns: [] }),
+    issueStreamTicket: async () => ({ ticket: 't-1' }),
+    postTaskItemAction: async (itemId, payload) => {
+      actionCalls.push({ itemId, payload });
+      if (holdPromise) await holdPromise;
+      return { item_id: itemId, status: payload.action === 'SKIP' ? 'SKIPPED' : 'PAUSED' };
+    },
+  });
+
+  const wcMock = wireWorkspaceSwitcherDomMock(doc, domById, createEl, 'wc');
+
+  // 1. P1-5: explicit false overrides "按需终端:" prefix; BOM prefix works as fallback
+  assert.equal(
+    app.isOnDemandPtyItem({
+      driver_mode: 'PTY_CONSOLE',
+      driver_config: { on_demand_pty: false },
+      name: '按需终端: planned step',
+    }),
+    false
+  );
+  assert.equal(
+    app.isOnDemandPtyItem({
+      driver_mode: 'PTY_CONSOLE',
+      driver_config: null,
+      name: '\uFEFF按需终端: bash',
+    }),
+    true
+  );
+
+  // 2. P1-13 & P1-14: isSnapshotRunningNonAcp excludes ACP_AGENT; markAcpRuntimeIdleInMemory is immutable and clears snapshot; render() preserves effectiveStatus
+  app.state.allWorkspaces = wsFixture.map(w => ({ ...w }));
+  app.state.activeTab = 'workspace-console';
+  app.state.liveConsole.open = true;
+  app.state.liveConsole.wsId = 'WS-H1';
+  app.state.liveConsole.wsStatus = 'IDLE';
+  app.state.liveConsole.epoch = 1;
+  app.state.liveConsole._localTurnEndedAt = Date.now();
+  app.state.liveConsole._localTurnEndedItemId = 'ITM-ACP-1';
+  app.state.liveConsole.detail = {
+    workspace: { ...wsFixture[0] },
+    tasks: [],
+    items: [{ item_id: 'ITM-ACP-1', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'main' } }],
+  };
+  app.state.liveConsole.snapshot = {
+    workspace_status: 'ACTIVE',
+    active_item_id: 'ITM-ACP-1',
+    driver_mode: 'ACP_AGENT',
+    sessions: [],
+  };
+  assert.equal(app.isSnapshotRunningNonAcp(app.state.liveConsole.snapshot, app.state.liveConsole.detail), false);
+  app.render();
+  assert.equal(domById.get('wc-ws-status').textContent, '空闲中');
+  assert.equal(
+    app.resolveConsoleEffectiveWorkspaceStatus(app.state.liveConsole, { ...wsFixture[0] }),
+    'IDLE'
+  );
+
+  const origWsRef = { ...wsFixture[0], status: 'ACTIVE' };
+  app.state.allWorkspaces = [origWsRef, ...app.state.allWorkspaces.slice(1)];
+  app.markAcpRuntimeIdleInMemory(app.state.liveConsole, { workspaceStatus: 'IDLE' });
+  assert.notEqual(app.state.allWorkspaces[0], origWsRef);
+  assert.equal(origWsRef.status, 'ACTIVE');
+  assert.equal(app.state.allWorkspaces[0].status, 'IDLE');
+  assert.equal(app.state.liveConsole.snapshot.workspace_status, 'IDLE');
+  assert.equal(app.state.liveConsole.snapshot.active_item_id, null);
+
+  // 3. P1-16: mergeConsoleOutputTail intra-batch dedup, seq sort, clear-screen watermark, and >1500 eviction floor
+  const tailLc = { chunks: [], rawEvents: [], lastSeq: 0, _clearedBeforeSeq: 0, _minRetainedChunkSeq: 0 };
+  const added1 = app.mergeConsoleOutputTail(tailLc, 'WS-H1', [
+    { seq: 5, workspace_id: 'WS-H1', text: 'b' },
+    { seq: 5, workspace_id: 'WS-H1', text: 'dup' },
+    { seq: 2, workspace_id: 'WS-H1', text: 'a' },
+  ], 5);
+  assert.equal(added1, 2);
+  assert.deepEqual(Array.from(tailLc.chunks, c => c.seq), [2, 5]);
+  const prevLc = app.state.liveConsole;
+  app.state.liveConsole = tailLc;
+  await domById.get('wc-pty-clear-btn').dispatchEvent({ type: 'click' });
+  assert.equal(tailLc._clearedBeforeSeq, 5);
+  assert.equal(app.mergeConsoleOutputTail(tailLc, 'WS-H1', [{ seq: 4, text: 'old' }, { seq: 5, text: 'edge' }, { seq: 7, text: 'new' }], 7), 1);
+  assert.deepEqual(Array.from(tailLc.chunks, c => c.seq), [7]);
+  const bigBatch = [];
+  for (let s = 10; s <= 1620; s += 1) bigBatch.push({ seq: s, workspace_id: 'WS-H1', text: 'x' });
+  app.mergeConsoleOutputTail(tailLc, 'WS-H1', bigBatch, 1620);
+  assert.equal(tailLc.chunks.length, 1500);
+  assert.equal(tailLc._minRetainedChunkSeq, tailLc.chunks[0].seq);
+  assert.equal(app.mergeConsoleOutputTail(tailLc, 'WS-H1', [{ seq: 15, workspace_id: 'WS-H1', text: 'evicted' }], 1620), 0);
+  app.state.liveConsole = prevLc;
+
+  // 4. P1-17, P1-19, P1-15, P2-6: switcher dynamic aria-label, viewport clamp on 375px & resize, IME guard, roving tabindex, focusout, fullscreen block
+  win.innerWidth = 375;
+  wcMock.wrapEl.getBoundingClientRect = () => ({ left: 260, right: 340, width: 80 });
+  wcMock.menuEl.getBoundingClientRect = () => ({ left: 260, width: 288 });
+  app.state.liveConsole.wsId = 'WS-H1';
+  app.state.liveConsole.fullscreen = false;
+  app.state.liveConsole.open = true;
+  app.renderWorkspaceSwitcher('wc', { currentWsId: 'WS-H1', currentWs: app.state.allWorkspaces[0], statusOverride: 'IDLE' });
+  assert.ok(wcMock.btnEl.getAttribute('aria-label').includes('host-one · WS-H1'));
+  const initOpts = wcMock.getOptions();
+  assert.equal(initOpts[0].getAttribute('tabindex'), '0');
+  assert.equal(initOpts[1].getAttribute('tabindex'), '-1');
+
+  await wcMock.btnEl.dispatchEvent({ type: 'click' });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), false);
+  // Clamped so left >= 12 and right <= 363: wrapLeft 260 + left = desiredLeft (75) => delta = -185px
+  assert.equal(wcMock.menuEl.style.left, '-185px');
+  win.innerWidth = 340;
+  wcMock.menuEl.getBoundingClientRect = () => ({ left: 0, width: 288 });
+  dispatchWindowResize();
+  assert.equal(wcMock.menuEl.style.left, '-220px');
+
+  // IME composing keydown ignored
+  const liveOpts = wcMock.getOptions();
+  liveOpts[0].focus();
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'ArrowDown', isComposing: true });
+  assert.equal(doc.activeElement, liveOpts[0]);
+  await wcMock.btnEl.dispatchEvent({ type: 'keydown', key: 'ArrowDown', keyCode: 229 });
+  assert.equal(doc.activeElement, liveOpts[0]);
+
+  // ArrowDown moves roving tabindex
+  await wcMock.menuEl.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+  assert.equal(doc.activeElement, liveOpts[1]);
+  assert.equal(liveOpts[1].getAttribute('tabindex'), '0');
+  assert.equal(liveOpts[0].getAttribute('tabindex'), '-1');
+
+  // focusout to outside element closes without restoring focus
+  const outsideEl = createEl('button', 'outside-btn');
+  await wcMock.wrapEl.dispatchEvent({ type: 'focusout', relatedTarget: outsideEl });
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  assert.equal(wcMock.menuEl.style.left, '');
+
+  // Fullscreen prevents opening
+  app.state.liveConsole.fullscreen = true;
+  app.setWorkspaceSwitcherOpen('wc', true);
+  assert.equal(wcMock.menuEl.classList.contains('hidden'), true);
+  app.state.liveConsole.fullscreen = false;
+
+  // 5. P1-18: #wc-pty-stop-btn uses resolveActivePtyTargetItemId fallback when detail.items lacks running item
+  actionCalls.length = 0;
+  app.state.liveConsole.channel = 'pty';
+  app.state.liveConsole.driverMode = 'PTY_CONSOLE';
+  app.state.liveConsole.activeItemId = 'ITM-PTY-FALLBACK';
+  app.state.liveConsole.detail = { workspace: wsFixture[0], tasks: [], items: [] };
+  await domById.get('wc-pty-stop-btn').dispatchEvent({ type: 'click' });
+  // Empty items -> non-on-demand fallback -> opens confirm modal
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+  await domById.get('confirm-modal-ok').dispatchEvent({ type: 'click' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].itemId, 'ITM-PTY-FALLBACK');
+
+  // 6. P2-8: Per-item in-flight lock blocks double-click on wc-skip-queued-item
+  actionCalls.length = 0;
+  let releaseHold = null;
+  holdPromise = new Promise(r => { releaseHold = r; });
+  app.state.liveConsole.detail = {
+    workspace: { ...wsFixture[0], status: 'IDLE' },
+    tasks: [],
+    items: [{ item_id: 'ITM-LOCK-1', driver_mode: 'PTY_CONSOLE', driver_config: { on_demand_pty: true }, name: '按需终端: sh', status: 'PAUSED' }],
+  };
+  app.renderConsoleQueuedItemsBar();
+  const skipTarget = {
+    dataset: { action: 'wc-skip-queued-item', itemId: 'ITM-LOCK-1', draftId: '', onDemandPty: '1' },
+    closest: sel => (sel === '[data-action]' ? skipTarget : null),
+  };
+  const p1 = dispatchDocClick(skipTarget);
+  const p2 = dispatchDocClick(skipTarget);
+  await new Promise(r => setImmediate(r));
+  assert.equal(actionCalls.length, 1);
+  assert.ok(domById.get('wc-queued-items-bar').innerHTML.includes('disabled'));
+  releaseHold();
+  holdPromise = null;
+  await Promise.all([p1, p2]);
+
+  // 7. P2-10: Cross-workspace item-act must not clear another open liveConsole's _localTurnEndedAt
+  const endTs = Date.now();
+  runtimeSnapOverride = {
+    workspace_status: 'ACTIVE',
+    active_item_id: 'ITM-ACP-1',
+    driver_mode: 'ACP_AGENT',
+    sessions: [],
+    items_runtime_summary: {},
+  };
+  app.state.openWsId = 'WS-OTHER';
+  app.state.liveConsole.open = true;
+  app.state.liveConsole.wsId = 'WS-H1';
+  app.state.liveConsole.wsStatus = 'IDLE';
+  app.state.liveConsole._localTurnEndedAt = endTs;
+  app.state.liveConsole._localTurnEndedItemId = 'ITM-ACP-1';
+  const itemActTarget = {
+    dataset: { action: 'item-act', act: 'START', id: 'ITM-OTHER-1' },
+    closest: sel => (sel === '[data-action]' ? itemActTarget : null),
+  };
+  await dispatchDocClick(itemActTarget);
+  assert.equal(app.state.liveConsole._localTurnEndedAt, endTs);
+  assert.equal(app.state.liveConsole._localTurnEndedItemId, 'ITM-ACP-1');
 });

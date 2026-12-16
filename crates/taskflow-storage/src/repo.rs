@@ -1854,7 +1854,7 @@ impl TaskFlowRepo {
                 .await
                 .map_err(db_err)?;
                 if has_inflight_migration.is_none() {
-                    self.recompute_rollup_tx_full(&mut tx, &report.workspace_id, true, true, true)
+                    self.recompute_rollup_tx_full(&mut tx, &report.workspace_id, false, true, true)
                         .await?;
                 }
             }
@@ -2953,12 +2953,13 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         let mut final_target_status = target_status;
         if target_status == WorkspaceStatus::Active {
-            let item_statuses: Vec<(String,)> =
-                sqlx::query_as("SELECT status FROM task_items WHERE workspace_id = ?")
-                    .bind(workspace_id)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+            let item_rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT status, driver_mode, driver_config_json, name FROM task_items WHERE workspace_id = ?",
+            )
+            .bind(workspace_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
 
             let has_active_queued_turns: bool = sqlx::query_scalar::<_, i64>(
                 "SELECT EXISTS(SELECT 1 FROM workspace_queued_turns WHERE workspace_id = ? AND status IN ('QUEUED', 'DISPATCHING'))",
@@ -2969,14 +2970,29 @@ impl TaskFlowRepo {
             .map_err(db_err)?
                 != 0;
 
-            if !has_active_queued_turns
-                && !item_statuses.is_empty()
-                && item_statuses
+            let has_only_finished_items = !has_active_queued_turns
+                && !item_rows.is_empty()
+                && item_rows
                     .iter()
-                    .all(|(s,)| matches!(s.as_str(), "COMPLETED" | "SKIPPED"))
-            {
+                    .all(|(s, _, _, _)| matches!(s.as_str(), "COMPLETED" | "SKIPPED"));
+            let only_on_demand_pty_items = !item_rows.is_empty()
+                && item_rows
+                    .iter()
+                    .all(|(_, dm, cfg, name)| Self::is_on_demand_pty_raw(dm, cfg.as_deref(), name));
+            let has_any_on_demand_pty = item_rows
+                .iter()
+                .any(|(_, dm, cfg, name)| Self::is_on_demand_pty_raw(dm, cfg.as_deref(), name));
+            let keep_hosted_idle_for_on_demand_pty = ws.assigned_node_id.is_some()
+                && (only_on_demand_pty_items
+                    || (has_any_on_demand_pty
+                        && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Paused)));
+
+            if has_only_finished_items && !keep_hosted_idle_for_on_demand_pty {
                 final_target_status = WorkspaceStatus::Completed;
             } else {
+                if has_only_finished_items && keep_hosted_idle_for_on_demand_pty {
+                    final_target_status = WorkspaceStatus::Idle;
+                }
                 if let Some(ref node_id) = ws.assigned_node_id {
                     let node_row: Option<(String, String)> = sqlx::query_as(
                         "SELECT admin_status, health_status FROM worker_nodes WHERE node_id = ?",
@@ -3750,7 +3766,9 @@ impl TaskFlowRepo {
         } else {
             false
         };
-        let allow_ws_completed = !req.pre_checkpoint && !triggered_on_demand_pty;
+        let allow_ws_completed = !req.pre_checkpoint
+            && req.item_status.is_some_and(|s| s.is_satisfied_dependency())
+            && !triggered_on_demand_pty;
         self.recompute_rollup_tx_with_options(&mut tx, workspace_id, allow_ws_completed)
             .await?;
         tx.commit().await.map_err(db_err)?;
@@ -4261,7 +4279,7 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<TaskItem> {
         let mut tx = self.begin_write().await?;
         let item = self.patch_task_item_tx(&mut tx, item_id, req).await?;
-        self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+        self.recompute_rollup_tx_with_options(&mut tx, &item.workspace_id, false)
             .await?;
         tx.commit().await.map_err(db_err)?;
         self.get_task_item(item_id).await
@@ -4283,7 +4301,7 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+        self.recompute_rollup_tx_with_options(&mut tx, &item.workspace_id, false)
             .await?;
         crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, &item.workspace_id)
             .await?;
@@ -4299,6 +4317,21 @@ impl TaskFlowRepo {
         reason: Option<&str>,
     ) -> TaskFlowResult<TaskItem> {
         let item = Self::get_item_tx(tx, item_id).await?;
+        let ws_status_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                .bind(&item.workspace_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        if ws_status_row
+            .as_ref()
+            .is_some_and(|(s,)| s == WorkspaceStatus::Migrating.as_str())
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot apply item action {action:?} while workspace {} is MIGRATING",
+                item.workspace_id
+            )));
+        }
         let was_blocking = item.is_blocking_serial_dispatch();
         let was_awaiting_input = item.status == TaskItemStatus::AwaitingInput;
 
@@ -5496,7 +5529,8 @@ impl TaskFlowRepo {
                 .map_err(db_err)?;
             }
         }
-        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, false)
+            .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -5785,24 +5819,25 @@ impl TaskFlowRepo {
         item_id: &str,
     ) -> TaskFlowResult<Option<u64>> {
         let mut tx = self.begin_write().await?;
-        let cur_item_row: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
-                .bind(item_id)
-                .bind(workspace_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        if !cur_item_row
-            .and_then(|(s,)| TaskItemStatus::parse(&s))
-            .is_some_and(|st| {
-                st == TaskItemStatus::SessionIdle
-                    && crate::fsm::can_transition_task_item_status(
-                        st,
-                        TaskItemStatus::Running,
-                        crate::fsm::ItemTransitionSource::ControlDispatch,
-                    )
-            })
-        {
+        let cur_item_row: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, task_id FROM task_items WHERE item_id = ? AND workspace_id = ?",
+        )
+        .bind(item_id)
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((status_raw, task_id)) = cur_item_row else {
+            return Ok(None);
+        };
+        if !TaskItemStatus::parse(&status_raw).is_some_and(|st| {
+            st == TaskItemStatus::SessionIdle
+                && crate::fsm::can_transition_task_item_status(
+                    st,
+                    TaskItemStatus::Running,
+                    crate::fsm::ItemTransitionSource::ControlDispatch,
+                )
+        }) {
             return Ok(None);
         }
         let now = now_utc_str();
@@ -5828,8 +5863,18 @@ impl TaskFlowRepo {
         let changed = res.rows_affected() == 1;
         let next_seq = if changed {
             sqlx::query(
-                "UPDATE workspaces SET runtime_seq = CASE WHEN runtime_seq > 0 THEN runtime_seq + 1 ELSE 0 END WHERE workspace_id = ?",
+                r#"
+                UPDATE workspaces
+                SET active_task_id = ?,
+                    active_item_id = ?,
+                    runtime_seq = CASE WHEN runtime_seq > 0 THEN runtime_seq + 1 ELSE 0 END,
+                    updated_at = ?
+                WHERE workspace_id = ?
+                "#,
             )
+            .bind(&task_id)
+            .bind(item_id)
+            .bind(&now)
             .bind(workspace_id)
             .execute(&mut *tx)
             .await
@@ -6253,6 +6298,12 @@ impl TaskFlowRepo {
             .await
     }
 
+    fn is_on_demand_pty_raw(dm_raw: &str, cfg_raw: Option<&str>, name: &str) -> bool {
+        let dm = ExecutionDriverMode::parse(dm_raw).unwrap_or_default();
+        let cfg = cfg_raw.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        taskflow_proto::is_on_demand_pty_fields(dm, cfg.as_ref(), name)
+    }
+
     async fn is_item_on_demand_pty_tx(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
@@ -6267,11 +6318,7 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         Ok(row.is_some_and(|(dm_raw, cfg_raw, name)| {
-            let dm = ExecutionDriverMode::parse(&dm_raw).unwrap_or_default();
-            let cfg = cfg_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-            taskflow_proto::is_on_demand_pty_fields(dm, cfg.as_ref(), &name)
+            Self::is_on_demand_pty_raw(&dm_raw, cfg_raw.as_deref(), &name)
         }))
     }
 
@@ -6504,7 +6551,12 @@ impl TaskFlowRepo {
                         } else {
                             WorkspaceStatus::Unbound
                         }
-                    } else if effective_allow_completed || assigned_node_id.is_none() {
+                    } else if only_on_demand_pty_items && assigned_node_id.is_some() {
+                        WorkspaceStatus::Idle
+                    } else if effective_allow_completed
+                        || assigned_node_id.is_none()
+                        || cur == WorkspaceStatus::Completed
+                    {
                         WorkspaceStatus::Completed
                     } else {
                         WorkspaceStatus::Idle
@@ -6529,8 +6581,9 @@ impl TaskFlowRepo {
                     && items.iter().all(|i| i.status.is_satisfied_dependency())
                 {
                     if task_statuses.is_empty()
-                        || !effective_allow_completed
                         || has_active_queued_turns
+                        || (only_on_demand_pty_items && assigned_node_id.is_some())
+                        || (!effective_allow_completed && cur != WorkspaceStatus::Completed)
                     {
                         WorkspaceStatus::Idle
                     } else {
@@ -7146,7 +7199,9 @@ impl TaskFlowRepo {
         } else {
             false
         };
-        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, !triggered_on_demand_pty)
+        let allow_ws_completed = req.item_status.is_some_and(|s| s.is_satisfied_dependency())
+            && !triggered_on_demand_pty;
+        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, allow_ws_completed)
             .await?;
         tx.commit().await.map_err(db_err)?;
         self.get_state(&state_id).await

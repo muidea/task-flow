@@ -316,6 +316,8 @@ const state = {
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _stoppingOtherItem: false,
+    _stoppingItemActionById: {},
+    _queuedItemActionInFlight: new Set(),
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -338,6 +340,8 @@ const state = {
     rawEvents: [],
     lastSeq: 0,
     oldestBufferedSeq: 0,
+    _clearedBeforeSeq: 0,
+    _minRetainedChunkSeq: 0,
     _subSessionsCollapsed: false,
     detail: null,
     snapshot: null,
@@ -3953,9 +3957,12 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
   }
   if (curItem) {
     const curSm = getWorkspaceStatusMeta(curItem.status);
-    btn.title = `${curItem.name} · ${curItem.workspace_id}（${curSm.label}）`;
+    const labelSummary = `${curItem.name} · ${curItem.workspace_id}（${curSm.label}）`;
+    btn.title = labelSummary;
+    btn.setAttribute?.('aria-label', `切换工作区，当前：${labelSummary}`);
   } else {
     btn.title = '切换工作区';
+    btn.setAttribute?.('aria-label', '切换工作区');
   }
   if (btn.dataset) {
     btn.dataset.selectedWsId = currentWsId || '';
@@ -4015,18 +4022,20 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
     : `<span>共 ${items.length} 个工作区</span>`;
   const summaryHtml = `${summaryLeft}<span class="inline-flex flex-wrap items-center gap-1.5">${countChips}</span>`;
 
+  const hasSelectedInFiltered = filtered.some(x => x.workspace_id === currentWsId);
   const listHtml = filtered.length
     ? filtered
-        .map(x => {
+        .map((x, idx) => {
           const sm = getWorkspaceStatusMeta(x.status);
           const isSelected = x.workspace_id === currentWsId;
+          const isTabbable = isSelected || (!hasSelectedInFiltered && idx === 0);
           const dotCls = `w-2 h-2 rounded-full shrink-0 ${sm.dot}${sm.pulse ? ' acp-pulse-dot' : ''}`;
           const nodeMeta = x.assigned_node_id ? ` · ${esc(x.assigned_node_id)}` : '';
           const titleText = `${x.name} · ${x.workspace_id} · ${sm.label}${
             x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
           }`;
           return (
-            `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" ` +
+            `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" tabindex="${isTabbable ? '0' : '-1'}" ` +
             `data-ws-switcher-opt="${esc(kind)}" data-ws-id="${esc(x.workspace_id)}" title="${esc(titleText)}" ` +
             `class="ws-switcher-opt w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 transition ${
               isSelected
@@ -4071,11 +4080,50 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
         const matchEl = candidates.find(
           el => (el.getAttribute?.('data-ws-id') || el.dataset?.wsId) === focusedWsId
         );
-        matchEl?.focus?.();
+        if (matchEl) {
+          candidates.forEach(o => o.setAttribute?.('tabindex', o === matchEl ? '0' : '-1'));
+          matchEl.focus?.({ preventScroll: true });
+        } else if (candidates.length > 0) {
+          candidates.forEach((o, idx) => o.setAttribute?.('tabindex', idx === 0 ? '0' : '-1'));
+          candidates[0].focus?.({ preventScroll: true });
+        } else if (searchWrap && !searchWrap.classList?.contains?.('hidden') && searchInput) {
+          searchInput.focus?.({ preventScroll: true });
+        } else {
+          btn.focus?.({ preventScroll: true });
+        }
       }
     }
   }
   st.lastSig = sig;
+}
+
+function positionWorkspaceSwitcherMenu(kind) {
+  const cfg = WS_SWITCHER_CONFIG[kind];
+  if (!cfg) return;
+  const wrap = document.getElementById(cfg.wrapId);
+  const menu = document.getElementById(cfg.menuId);
+  if (
+    !wrap ||
+    !menu ||
+    !menu.style ||
+    typeof wrap.getBoundingClientRect !== 'function' ||
+    typeof window === 'undefined'
+  ) {
+    return;
+  }
+  menu.style.left = '';
+  const vw = Number(window.innerWidth || 0);
+  if (!(vw > 0)) return;
+  const wrapRect = wrap.getBoundingClientRect();
+  if (!wrapRect || typeof wrapRect.left !== 'number') return;
+  const menuRect = typeof menu.getBoundingClientRect === 'function' ? menu.getBoundingClientRect() : null;
+  const menuWidth =
+    menuRect && menuRect.width > 0
+      ? menuRect.width
+      : Math.min(vw >= 640 ? 416 : 288, Math.max(200, vw - 32));
+  const desiredLeft = Math.max(12, Math.min(wrapRect.left, vw - 12 - menuWidth));
+  const delta = Math.round(desiredLeft - wrapRect.left);
+  menu.style.left = delta !== 0 ? `${delta}px` : '';
 }
 
 function setWorkspaceSwitcherOpen(kind, open, opts = {}) {
@@ -4085,6 +4133,11 @@ function setWorkspaceSwitcherOpen(kind, open, opts = {}) {
   const menu = document.getElementById(cfg.menuId);
   const btn = document.getElementById(cfg.btnId);
   const wantOpen = Boolean(open);
+  const isFullscreen = Boolean(
+    (kind === 'wc' && state.liveConsole?.fullscreen) ||
+      (kind === 'fe' && typeof feState !== 'undefined' && feState.fullscreen)
+  );
+  if (wantOpen && isFullscreen) return;
   const wasOpen = Boolean(st.open || (menu && !menu.classList?.contains?.('hidden')));
 
   if (wantOpen) {
@@ -4108,6 +4161,7 @@ function setWorkspaceSwitcherOpen(kind, open, opts = {}) {
   st.open = wantOpen;
 
   if (wantOpen) {
+    positionWorkspaceSwitcherMenu(kind);
     const searchWrap = document.getElementById(cfg.searchWrapId);
     const searchInput = document.getElementById(cfg.searchId);
     const listEl = document.getElementById(cfg.listId);
@@ -4122,6 +4176,7 @@ function setWorkspaceSwitcherOpen(kind, open, opts = {}) {
     const selOpt = listEl?.querySelector?.('[aria-selected="true"]');
     selOpt?.scrollIntoView?.({ block: 'nearest' });
   } else {
+    if (menu?.style) menu.style.left = '';
     const searchInput = document.getElementById(cfg.searchId);
     const hadQuery = Boolean(st.query || searchInput?.value);
     if (hadQuery) {
@@ -4166,21 +4221,24 @@ function focusWorkspaceSwitcherOption(kind, target) {
     }
   }
   if (nextEl) {
-    nextEl.focus?.();
+    opts.forEach(o => o.setAttribute?.('tabindex', o === nextEl ? '0' : '-1'));
+    nextEl.focus?.({ preventScroll: true });
     nextEl.scrollIntoView?.({ block: 'nearest' });
   }
 }
 
 function selectWorkspaceFromSwitcher(kind, targetWsId) {
-  setWorkspaceSwitcherOpen(kind, false);
-  if (!targetWsId) return;
+  const isSameWs =
+    Boolean(targetWsId) &&
+    ((kind === 'wc' && targetWsId === state.liveConsole?.wsId) ||
+      (kind === 'fe' && targetWsId === feState.wsId));
+  setWorkspaceSwitcherOpen(kind, false, { restoreFocus: isSameWs });
+  if (!targetWsId || isSameWs) return;
   if (kind === 'wc') {
-    if (targetWsId === state.liveConsole?.wsId) return;
     openLiveConsole(targetWsId);
     return;
   }
   if (kind === 'fe') {
-    if (targetWsId === feState.wsId) return;
     if (feState.editing && feState.editDraft !== feState.editOriginal) {
       feConfirmDiscardIfDirty(() => openWorkspaceFilesView(targetWsId, { scope: feState.scope }));
       return;
@@ -4193,6 +4251,7 @@ function bindWorkspaceSwitcherEvents(kind) {
   const cfg = WS_SWITCHER_CONFIG[kind];
   const st = _wsSwitcherState[kind];
   if (!cfg || !st) return;
+  const wrap = document.getElementById(cfg.wrapId);
   const btn = document.getElementById(cfg.btnId);
   const searchInput = document.getElementById(cfg.searchId);
   const menu = document.getElementById(cfg.menuId);
@@ -4203,7 +4262,19 @@ function bindWorkspaceSwitcherEvents(kind) {
     setWorkspaceSwitcherOpen(kind, !isOpen);
   });
 
+  wrap?.addEventListener?.('focusout', e => {
+    if (
+      st.open &&
+      e?.relatedTarget &&
+      typeof wrap.contains === 'function' &&
+      !wrap.contains(e.relatedTarget)
+    ) {
+      setWorkspaceSwitcherOpen(kind, false, { restoreFocus: false });
+    }
+  });
+
   btn?.addEventListener?.('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     const m = document.getElementById(cfg.menuId);
     const isOpen = Boolean(m && !m.classList?.contains?.('hidden'));
     if (e.key === 'ArrowDown') {
@@ -4230,6 +4301,7 @@ function bindWorkspaceSwitcherEvents(kind) {
   });
 
   menu?.addEventListener?.('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     const sEl = document.getElementById(cfg.searchId);
     const inSearch = Boolean(sEl && e.target === sEl);
     if (e.key === 'ArrowDown') {
@@ -5041,11 +5113,15 @@ function render() {
         state.liveConsole._sendingTurn ||
         (state.liveConsole._turnSubmittedAt && Date.now() - state.liveConsole._turnSubmittedAt < 6000)
       );
-      const snapShowsActiveItem = Boolean(
-        state.liveConsole.snapshot &&
-          ['ACTIVE', 'AWAITING_INPUT'].includes(state.liveConsole.snapshot.workspace_status) &&
-          Boolean(state.liveConsole.snapshot.active_item_id)
+      const snapHasRunningSession = Boolean(
+        Array.isArray(state.liveConsole.snapshot?.sessions) &&
+          state.liveConsole.snapshot.sessions.some(
+            s => String(s?.status || '').toUpperCase() === 'RUNNING'
+          )
       );
+      const snapShowsActiveItem =
+        snapHasRunningSession ||
+        isSnapshotRunningNonAcp(state.liveConsole.snapshot, state.liveConsole.detail);
       let effectiveStatus = curWs.status;
       if (
         inLocalEndGuard &&
@@ -5082,10 +5158,10 @@ function render() {
         refreshConsoleDetailAsync(state.liveConsole.wsId);
       }
       const nextBusy = deriveAcpExecutionStatus().isBusy;
+      syncWorkspaceConsoleHeaderMeta({ effectiveStatus });
       if (turnClosed || prevBusy !== nextBusy) {
         scheduleConsoleRender();
       } else {
-        syncWorkspaceConsoleHeaderMeta();
         renderWorkspaceConsoleControls();
         renderConsoleBanner();
       }
@@ -10532,12 +10608,33 @@ function scheduleConsoleRender() {
   }
 }
 
-function syncWorkspaceConsoleHeaderMeta() {
+function resolveConsoleEffectiveWorkspaceStatus(lc, w, overrideStatus = '') {
+  if (overrideStatus) return overrideStatus;
+  const now = Date.now();
+  const inLocalEndGuard = Boolean(
+    lc?._localTurnEndedAt &&
+      now - lc._localTurnEndedAt < 15000 &&
+      !lc._sendingTurn &&
+      !lc._turnSubmittedAt
+  );
+  const inSubmitGrace = Boolean(
+    lc?._sendingTurn || (lc?._turnSubmittedAt && now - lc._turnSubmittedAt < 6000)
+  );
+  if (inLocalEndGuard && w?.status === 'ACTIVE' && lc?.wsStatus && lc.wsStatus !== 'ACTIVE') {
+    return lc.wsStatus;
+  }
+  if (inSubmitGrace && w?.status === 'IDLE' && lc?.wsStatus === 'ACTIVE') {
+    return 'ACTIVE';
+  }
+  return w?.status || lc?.wsStatus || '';
+}
+
+function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   const lc = state.liveConsole;
   if (!lc.open || !lc.wsId) return;
   const w = getConsoleWorkspace();
   const wsName = w?.name || lc.wsId;
-  const st = w?.status || lc.wsStatus || '';
+  const st = resolveConsoleEffectiveWorkspaceStatus(lc, w, opts?.effectiveStatus || '');
   const sm = WS_STATUS_META[st] || { label: st || '--', badge: 'bg-slate-100 text-slate-700 border-slate-200' };
   renderWorkspaceSwitcher('wc', {
     currentWsId: lc.wsId,
@@ -11038,12 +11135,39 @@ function computeConsoleWorkspaceSyncSig(ws) {
 }
 
 function isOnDemandPtyItem(item) {
-  return Boolean(
-    item &&
-      item.driver_mode === 'PTY_CONSOLE' &&
-      (item.driver_config?.on_demand_pty === true ||
-        String(item.name || '').trim().startsWith('按需终端:'))
+  if (!item) return false;
+  const dm = String(item.driver_mode || '').toUpperCase();
+  if (dm !== 'PTY_CONSOLE') return false;
+  if (typeof item.driver_config?.on_demand_pty === 'boolean') {
+    return item.driver_config.on_demand_pty;
+  }
+  return String(item.name || '').trim().replace(/^\uFEFF/, '').startsWith('按需终端:');
+}
+
+function isSnapshotRunningNonAcp(snap, detail = null) {
+  if (!snap) return false;
+  const snapWsStatus = String(snap.workspace_status || '').toUpperCase();
+  if (!['ACTIVE', 'AWAITING_INPUT'].includes(snapWsStatus)) return false;
+  const snapHasRunningSession = Boolean(
+    Array.isArray(snap.sessions) &&
+      snap.sessions.some(s => String(s?.status || '').toUpperCase() === 'RUNNING')
   );
+  if (snapHasRunningSession) return false;
+  const snapDm = String(snap.driver_mode || '').toUpperCase();
+  if (snapDm === 'ACP_AGENT') return false;
+  if (snap.active_item_id) {
+    const items = Array.isArray(detail?.items)
+      ? detail.items
+      : Array.isArray(state.liveConsole?.detail?.items)
+        ? state.liveConsole.detail.items
+        : [];
+    const matched = items.find(it => it.item_id === snap.active_item_id);
+    if (matched) {
+      if (matched.driver_mode === 'ACP_AGENT') return false;
+      return ['PTY_CONSOLE', 'STRUCTURED_IPC'].includes(matched.driver_mode);
+    }
+  }
+  return Boolean(snap.active_item_id || ['PTY_CONSOLE', 'STRUCTURED_IPC'].includes(snapDm));
 }
 
 function getActiveConsolePtyItem(lc = state.liveConsole) {
@@ -11202,13 +11326,7 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     Array.isArray(snap?.sessions) &&
     snap.sessions.some(s => String(s.status || '').toUpperCase() === 'RUNNING')
   );
-  const snapHasRunningNonAcp = Boolean(
-    snap &&
-    ['ACTIVE', 'AWAITING_INPUT'].includes(snapWsStatus) &&
-    (snap.active_item_id ||
-      ['PTY_CONSOLE', 'STRUCTURED_IPC'].includes(String(snap.driver_mode || '').toUpperCase())) &&
-    !snapHasRunningSession
-  );
+  const snapHasRunningNonAcp = isSnapshotRunningNonAcp(snap, detail);
   const snapHasRunningWork = snapHasRunningSession || snapHasRunningNonAcp;
   const snapSaysIdle = Boolean(
     snap &&
@@ -11318,9 +11436,8 @@ function markAcpRuntimeIdleInMemory(lc, opts = {}) {
   const targetItemId = opts.itemId || null;
   const includeNonAcp = Boolean(opts.includeNonAcp);
 
-  const w = getConsoleWorkspace();
-  if (w && opts.workspaceStatus) {
-    w.status = opts.workspaceStatus;
+  if (lc.wsId && opts.workspaceStatus) {
+    syncWorkspaceRecordImmutably({ workspace_id: lc.wsId, status: opts.workspaceStatus });
   }
   if (Array.isArray(lc.detail?.items)) {
     lc.detail.items.forEach(it => {
@@ -11341,15 +11458,18 @@ function markAcpRuntimeIdleInMemory(lc, opts = {}) {
           const safeSummarySt = ['PAUSED', 'COMPLETED', 'FAILED', 'SKIPPED'].includes(summarySt)
             ? summarySt
             : '';
+          const stoppingAct = lc._stoppingItemActionById?.[it.item_id] || '';
           it.status =
             safeSummarySt ||
-            (opts.itemStatus && opts.itemStatus !== 'SESSION_IDLE'
-              ? opts.itemStatus
-              : opts.workspaceStatus === 'BLOCKED'
-                ? 'FAILED'
-                : opts.workspaceStatus === 'COMPLETED'
-                  ? 'COMPLETED'
-                  : 'PAUSED');
+            (stoppingAct === 'SKIP'
+              ? 'SKIPPED'
+              : opts.itemStatus && opts.itemStatus !== 'SESSION_IDLE'
+                ? opts.itemStatus
+                : opts.workspaceStatus === 'BLOCKED'
+                  ? 'FAILED'
+                  : opts.workspaceStatus === 'COMPLETED'
+                    ? 'COMPLETED'
+                    : 'PAUSED');
         }
       }
     });
@@ -11365,6 +11485,10 @@ function markAcpRuntimeIdleInMemory(lc, opts = {}) {
         s.status = nextItemStatus;
       }
     });
+  }
+  if (terminalWs && lc.snapshot && (includeNonAcp || !isSnapshotRunningNonAcp(lc.snapshot, lc.detail))) {
+    lc.snapshot.workspace_status = opts.workspaceStatus;
+    lc.snapshot.active_item_id = null;
   }
 }
 
@@ -14300,6 +14424,10 @@ function renderConsoleQueuedItemsBar() {
   const wsPaused = wsStatus === 'PAUSED';
   const wsBlocked = wsStatus === 'BLOCKED';
 
+  const inFlightSet =
+    lc._queuedItemActionInFlight instanceof Set
+      ? lc._queuedItemActionInFlight
+      : (lc._queuedItemActionInFlight = new Set());
   const chipsHtml = queuedItems
     .map(it => {
       const draftId = String(draftByItem[it.item_id] || '').trim();
@@ -14320,10 +14448,11 @@ function renderConsoleQueuedItemsBar() {
           : it.status === 'PAUSED'
             ? 'bg-amber-50 text-amber-800 border-amber-200'
             : 'bg-sky-100/80 text-sky-800 border-sky-200';
+      const itemBusy = inFlightSet.has(it.item_id);
       const canStart = !wsPaused && !wsBlocked && unmetDeps.length === 0;
-      const btnLabel = it.status === 'PAUSED' ? '恢复执行 ▶' : '启动执行 ▶';
+      const btnLabel = itemBusy ? '处理中...' : it.status === 'PAUSED' ? '恢复执行 ▶' : '启动执行 ▶';
       const isOnDemandPty = isOnDemandPtyItem(it);
-      const skipLabel = isOnDemandPty ? '中止 ✕' : '跳过 ✕';
+      const skipLabel = itemBusy ? (isOnDemandPty ? '中止中...' : '跳过中...') : isOnDemandPty ? '中止 ✕' : '跳过 ✕';
       const skipTitle = isOnDemandPty ? '彻底中止并移出待执行队列' : '跳过该待执行项';
       return `
         <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-sky-200 shadow-xs max-w-full">
@@ -14333,10 +14462,10 @@ function renderConsoleQueuedItemsBar() {
           <span class="px-1.5 py-0.5 rounded-full border text-[10px] font-medium shrink-0 ${statusCls}">${statusText}</span>
           ${
             canStart
-              ? `<button type="button" data-action="wc-start-queued-item" data-item-id="${esc(it.item_id)}" data-draft-id="${esc(draftId)}" data-item-status="${esc(it.status)}" class="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-700 text-white font-semibold shrink-0">${btnLabel}</button>`
+              ? `<button type="button" data-action="wc-start-queued-item" data-item-id="${esc(it.item_id)}" data-draft-id="${esc(draftId)}" data-item-status="${esc(it.status)}" ${itemBusy ? 'disabled' : ''} class="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-semibold shrink-0">${btnLabel}</button>`
               : ''
           }
-          <button type="button" data-action="wc-skip-queued-item" data-item-id="${esc(it.item_id)}" data-draft-id="${esc(draftId)}" data-on-demand-pty="${isOnDemandPty ? '1' : '0'}" title="${esc(skipTitle)}" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold shrink-0">${skipLabel}</button>
+          <button type="button" data-action="wc-skip-queued-item" data-item-id="${esc(it.item_id)}" data-draft-id="${esc(draftId)}" data-on-demand-pty="${isOnDemandPty ? '1' : '0'}" title="${esc(skipTitle)}" ${itemBusy ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold shrink-0">${skipLabel}</button>
         </div>
       `;
     })
@@ -14445,21 +14574,32 @@ function mergeConsoleOutputTail(lc, wsId, tail, latestSeq = 0) {
     }
     return 0;
   }
+  const clearedBefore = Number(lc._clearedBeforeSeq || 0);
+  const retainedFloor = Number(lc._minRetainedChunkSeq || 0);
   const seen = new Set((lc.chunks || []).map(c => c?.seq).filter(s => typeof s === 'number'));
   const fresh = tail
-    .filter(
-      c =>
-        c &&
-        typeof c.seq === 'number' &&
-        (!c.workspace_id || c.workspace_id === wsId) &&
-        !seen.has(c.seq)
-    )
+    .filter(c => {
+      if (
+        !c ||
+        typeof c.seq !== 'number' ||
+        (c.workspace_id && c.workspace_id !== wsId) ||
+        c.seq <= clearedBefore ||
+        c.seq < retainedFloor ||
+        seen.has(c.seq)
+      ) {
+        return false;
+      }
+      seen.add(c.seq);
+      return true;
+    })
     .sort((a, b) => a.seq - b.seq);
   if (fresh.length) {
-    lc.chunks = [...(lc.chunks || []), ...fresh];
+    lc.chunks = [...(lc.chunks || []), ...fresh].sort((a, b) => (a.seq || 0) - (b.seq || 0));
     if (lc.chunks.length > 1500) {
       lc.chunks.splice(0, lc.chunks.length - 1500);
+      lc._minRetainedChunkSeq = Math.max(retainedFloor, Number(lc.chunks[0]?.seq || 0));
     }
+    if (!Array.isArray(lc.rawEvents)) lc.rawEvents = [];
     fresh.forEach(c => {
       lc.rawEvents.push(
         `[${c.channel || 'STDOUT'} seq=${c.seq}] ${String(c.text || '').trimEnd()}`
@@ -14476,10 +14616,20 @@ function appendConsoleChunk(chunk) {
   const lc = state.liveConsole;
   if (!chunk || typeof chunk.seq !== 'number') return;
   if (chunk.workspace_id && lc.wsId && chunk.workspace_id !== lc.wsId) return;
+  if (chunk.seq <= Number(lc._clearedBeforeSeq || 0)) return;
+  if (chunk.seq < Number(lc._minRetainedChunkSeq || 0)) return;
   if (lc.chunks.some(c => c.seq === chunk.seq)) return;
+  const lastChunkSeq = lc.chunks.length ? Number(lc.chunks[lc.chunks.length - 1]?.seq || 0) : 0;
   lc.chunks.push(chunk);
+  if (chunk.seq < lastChunkSeq) {
+    lc.chunks.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  }
   if (lc.chunks.length > 1500) {
     lc.chunks.splice(0, lc.chunks.length - 1500);
+    lc._minRetainedChunkSeq = Math.max(
+      Number(lc._minRetainedChunkSeq || 0),
+      Number(lc.chunks[0]?.seq || 0)
+    );
   }
   lc.rawEvents.push(`[${chunk.channel || 'STDOUT'} seq=${chunk.seq}] ${String(chunk.text || '').trimEnd()}`);
   if (lc.rawEvents.length > 600) lc.rawEvents.splice(0, lc.rawEvents.length - 600);
@@ -14490,7 +14640,7 @@ function appendConsoleChunk(chunk) {
 let _consoleSseEpoch = 0;
 const _activeConsoleEventSources = new Set();
 
-function disconnectConsoleSse() {
+function disconnectConsoleSse({ keepPtyResync = false } = {}) {
   _consoleSseEpoch += 1;
   stopAcpStatusTicker();
   if (state.liveConsole) {
@@ -14504,7 +14654,7 @@ function disconnectConsoleSse() {
     clearTimeout(state.liveConsole._idleResyncTimer);
     state.liveConsole._idleResyncTimer = null;
   }
-  if (state.liveConsole._ptyDispatchResyncTimer) {
+  if (!keepPtyResync && state.liveConsole._ptyDispatchResyncTimer) {
     clearTimeout(state.liveConsole._ptyDispatchResyncTimer);
     state.liveConsole._ptyDispatchResyncTimer = null;
   }
@@ -14557,7 +14707,7 @@ async function connectConsoleSse(isRetry = false) {
     syncLiveConsoleInteractiveState();
     return;
   }
-  disconnectConsoleSse();
+  disconnectConsoleSse({ keepPtyResync: true });
   const mySseEpoch = ++_consoleSseEpoch;
   lc._sseConnecting = true;
   if (!isRetry) lc.reconnectAttempts = 0;
@@ -14929,6 +15079,8 @@ async function openLiveConsole(wsId, opts = {}) {
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _stoppingOtherItem: false,
+    _stoppingItemActionById: {},
+    _queuedItemActionInFlight: new Set(),
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -14949,6 +15101,8 @@ async function openLiveConsole(wsId, opts = {}) {
     rawEvents: [],
     lastSeq: 0,
     oldestBufferedSeq: 0,
+    _clearedBeforeSeq: 0,
+    _minRetainedChunkSeq: 0,
     _subSessionsCollapsed: false,
     detail: null,
     snapshot: null,
@@ -15741,6 +15895,13 @@ async function launchOnDemandPtyShell(commandText) {
       state.liveConsole._localTurnEndedItemId = null;
       if (item?.item_id) {
         state.liveConsole.activeItemId = item.item_id;
+        renderWorkspaceConsoleControls();
+        const curIt = (state.liveConsole.detail?.items || []).find(it => it.item_id === item.item_id);
+        if (!curIt || !['RUNNING', 'COMPLETED', 'FAILED', 'SKIPPED'].includes(curIt.status)) {
+          schedulePtyDispatchResync(wsId, item.item_id, 4);
+        }
+      } else {
+        renderWorkspaceConsoleControls();
       }
     }
     toast(`已启动托管终端 (${cmd})`);
@@ -15760,6 +15921,8 @@ async function stopOccupyingOtherItemForAcp(
   const isOnDemandPty = isOnDemandPtyItem(targetItem);
   const resolvedAction = action || (isOnDemandPty ? 'SKIP' : 'PAUSE');
   lc._stoppingOtherItem = true;
+  if (!lc._stoppingItemActionById) lc._stoppingItemActionById = {};
+  lc._stoppingItemActionById[itemId] = resolvedAction;
   renderWorkspaceConsoleControls();
   try {
     await api.postTaskItemAction(itemId, {
@@ -15771,6 +15934,8 @@ async function stopOccupyingOtherItemForAcp(
           : 'stop occupying non-ACP item from console',
     });
     if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
+    patchConsoleItemStatusInMemory(lc, itemId, resolvedAction === 'SKIP' ? 'SKIPPED' : 'PAUSED');
+    scheduleRefreshData(200);
     if (switchChannel) {
       lc.channel = 'acp';
     }
@@ -15810,6 +15975,9 @@ async function stopOccupyingOtherItemForAcp(
     }
     toast(`停止终端/任务失败: ${err.message}`, true);
   } finally {
+    if (lc._stoppingItemActionById) {
+      delete lc._stoppingItemActionById[itemId];
+    }
     if (state.liveConsole === lc && lc.wsId === wsId) {
       lc._stoppingOtherItem = false;
       if (lc.open) renderWorkspaceConsoleControls();
@@ -15843,8 +16011,11 @@ async function switchConsoleToAcpMode() {
   if (!lc?.open) return;
   const wsId = lc.wsId;
   const activePty = getActiveConsolePtyItem(lc);
-  if (activePty && isOnDemandPtyItem(activePty)) {
-    await stopOccupyingOtherItemForAcp(activePty.item_id, {
+  const targetId = activePty?.item_id || resolveActivePtyTargetItemId(lc);
+  const targetItem =
+    activePty || (targetId ? (lc.detail?.items || []).find(it => it.item_id === targetId) || null : null);
+  if (targetId && isOnDemandPtyItem(targetItem)) {
+    await stopOccupyingOtherItemForAcp(targetId, {
       switchChannel: true,
       toastMsg: '已结束按需终端并切换至 ACP 对话',
     });
@@ -15857,9 +16028,9 @@ async function switchConsoleToAcpMode() {
   if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
   reconcileActiveAcpRuntimeState();
   renderConsoleOutput();
-  if (activePty) {
+  if (targetId) {
     toast(
-      `任务项「${activePty.name || activePty.item_id}」仍在运行，可在下方状态栏点击「停止任务」释放工作区或切回 PTY 终端`
+      `任务项「${targetItem?.name || targetId}」仍在运行，可在下方状态栏点击「停止任务」释放工作区或切回 PTY 终端`
     );
   } else {
     document.getElementById('wc-composer-input')?.focus();
@@ -19552,17 +19723,24 @@ document.getElementById('wc-pty-ctrld-btn')?.addEventListener('click', async () 
   }
 });
 document.getElementById('wc-pty-stop-btn')?.addEventListener('click', async () => {
-  const activePty = getActiveConsolePtyItem(state.liveConsole);
-  if (!activePty) {
+  const lc = state.liveConsole;
+  const targetItemId = resolveActivePtyTargetItemId(lc);
+  if (!targetItemId) {
     toast('当前没有运行中的托管终端', true);
     return;
   }
-  await requestStopOtherConsoleItem(activePty.item_id, {
+  const targetItem = (lc?.detail?.items || []).find(it => it.item_id === targetItemId) || null;
+  const isOnDemandPty = isOnDemandPtyItem(targetItem);
+  await requestStopOtherConsoleItem(targetItemId, {
     switchChannel: false,
-    toastMsg: '已结束托管终端，工作区已空闲',
+    toastMsg: isOnDemandPty ? '已停止按需终端，工作区已空闲' : '已暂停终端任务，工作区已释放',
   });
 });
 document.getElementById('wc-pty-clear-btn')?.addEventListener('click', () => {
+  state.liveConsole._clearedBeforeSeq = Math.max(
+    Number(state.liveConsole._clearedBeforeSeq || 0),
+    Number(state.liveConsole.lastSeq || 0)
+  );
   state.liveConsole.chunks = [];
   renderConsoleOutput();
   toast('已清屏本地输出显示');
@@ -20688,6 +20866,13 @@ document.addEventListener('click', async e => {
       const itemStatus = btn.dataset.itemStatus || '';
       const lc = state.liveConsole;
       const wsId = lc?.wsId;
+      if (!itemId || !lc) return;
+      const inFlight =
+        lc._queuedItemActionInFlight instanceof Set
+          ? lc._queuedItemActionInFlight
+          : (lc._queuedItemActionInFlight = new Set());
+      if (inFlight.has(itemId)) return;
+      inFlight.add(itemId);
       const targetItem = (lc?.detail?.items || []).find(it => it.item_id === itemId) || null;
       const isPtyLike = Boolean(
         targetItem && ['PTY_CONSOLE', 'STRUCTURED_IPC'].includes(targetItem.driver_mode)
@@ -20695,9 +20880,12 @@ document.addEventListener('click', async e => {
       const prevText = btn.textContent;
       btn.disabled = true;
       btn.textContent = '触发中...';
+      renderConsoleQueuedItemsBar();
+      let wasBusyBeforeTrigger = false;
       try {
         if (draftId) {
           const resp = await api.triggerDraft(draftId);
+          wasBusyBeforeTrigger = resp?.dispatch_state === 'QUEUED_FOR_NEXT_IDLE';
           const migNote =
             resp?.migrated_session_key && resp?.session_key
               ? `（已自动隔离至会话 ${resp.session_key}）`
@@ -20734,6 +20922,7 @@ document.addEventListener('click', async e => {
             sameActive &&
             (deriveAcpExecutionStatus().isBusy ||
               ['ACTIVE', 'AWAITING_INPUT'].includes(lc.wsStatus));
+          wasBusyBeforeTrigger = busy;
           if (sameActive && !busy) {
             lc._turnSubmittedAt = Date.now();
             lc.wsStatus = 'ACTIVE';
@@ -20756,6 +20945,7 @@ document.addEventListener('click', async e => {
           await refreshConsoleRuntimeSnapshotAsync(wsId, { reconnectSse: true });
           if (
             isPtyLike &&
+            !wasBusyBeforeTrigger &&
             state.liveConsole === lc &&
             lc.open &&
             lc.wsId === wsId &&
@@ -20764,27 +20954,42 @@ document.addEventListener('click', async e => {
             const updatedItem = (lc.detail?.items || []).find(it => it.item_id === itemId);
             const stillQueued =
               updatedItem && ['READY', 'PENDING', 'PAUSED'].includes(updatedItem.status);
-            if (stillQueued || (lc.wsStatus !== 'ACTIVE' && !updatedItem?.status?.match(/^(COMPLETED|FAILED|SKIPPED)$/))) {
+            if (
+              stillQueued ||
+              (updatedItem &&
+                lc.wsStatus !== 'ACTIVE' &&
+                !updatedItem.status?.match(/^(COMPLETED|FAILED|SKIPPED)$/))
+            ) {
               schedulePtyDispatchResync(wsId, itemId, 4);
             }
           }
         }
         scheduleRefreshData(200);
       } finally {
+        inFlight.delete(itemId);
         btn.disabled = false;
         btn.textContent = prevText;
+        if (state.liveConsole === lc && lc.open) renderConsoleQueuedItemsBar();
       }
     } else if (action === 'wc-skip-queued-item') {
       const itemId = btn.dataset.itemId;
       const isOnDemandPty = btn.dataset.onDemandPty === '1';
       const lc = state.liveConsole;
       const wsId = lc?.wsId;
-      if (!itemId) return;
+      if (!itemId || !lc) return;
+      const inFlight =
+        lc._queuedItemActionInFlight instanceof Set
+          ? lc._queuedItemActionInFlight
+          : (lc._queuedItemActionInFlight = new Set());
+      if (inFlight.has(itemId)) return;
       const targetItem = (lc?.detail?.items || []).find(it => it.item_id === itemId) || null;
       const doSkip = async () => {
+        if (inFlight.has(itemId)) return;
+        inFlight.add(itemId);
         const prevText = btn.textContent;
         btn.disabled = true;
         btn.textContent = isOnDemandPty ? '中止中...' : '跳过中...';
+        renderConsoleQueuedItemsBar();
         try {
           await api.postTaskItemAction(itemId, {
             action: 'SKIP',
@@ -20803,8 +21008,10 @@ document.addEventListener('click', async e => {
         } catch (err) {
           toast(`${isOnDemandPty ? '中止终端失败' : '跳过执行项失败'}: ${err.message}`, true);
         } finally {
+          inFlight.delete(itemId);
           btn.disabled = false;
           btn.textContent = prevText;
+          if (state.liveConsole === lc && lc.open) renderConsoleQueuedItemsBar();
         }
       };
       if (isOnDemandPty) {
@@ -20823,7 +21030,11 @@ document.addEventListener('click', async e => {
     } else if (action === 'item-act') {
       const actName = btn.dataset.act;
       await api.postTaskItemAction(btn.dataset.id, { action: actName });
-      if (['START', 'RESUME', 'RETRY'].includes(actName) && state.liveConsole?.open) {
+      if (
+        ['START', 'RESUME', 'RETRY'].includes(actName) &&
+        state.liveConsole?.open &&
+        (!state.openWsId || state.openWsId === state.liveConsole.wsId)
+      ) {
         state.liveConsole._localTurnEndedAt = null;
         state.liveConsole._localTurnEndedItemId = null;
       }
@@ -27817,7 +28028,10 @@ document.addEventListener('keydown', e => {
             !state.liveConsole?.fullscreen &&
             !document.getElementById('wc-ws-switcher-menu')?.classList.contains('hidden')
         ),
-      fn: () => setWorkspaceSwitcherOpen('wc', false, { restoreFocus: true }),
+      fn: () => {
+        e.preventDefault?.();
+        setWorkspaceSwitcherOpen('wc', false, { restoreFocus: true });
+      },
     },
     {
       isOpen: () =>
@@ -27826,7 +28040,10 @@ document.addEventListener('keydown', e => {
             !feState?.fullscreen &&
             !document.getElementById('fe-ws-switcher-menu')?.classList.contains('hidden')
         ),
-      fn: () => setWorkspaceSwitcherOpen('fe', false, { restoreFocus: true }),
+      fn: () => {
+        e.preventDefault?.();
+        setWorkspaceSwitcherOpen('fe', false, { restoreFocus: true });
+      },
     },
   ];
   for (const layer of dismissLayers) {
@@ -27862,6 +28079,8 @@ document.addEventListener('keydown', e => {
 });
 window.addEventListener('resize', () => {
   if (state.openRowMenuWsId) closeWsRowMenu();
+  if (_wsSwitcherState.wc.open) positionWorkspaceSwitcherMenu('wc');
+  if (_wsSwitcherState.fe.open) positionWorkspaceSwitcherMenu('fe');
 });
 window.addEventListener('scroll', () => {
   if (state.openRowMenuWsId) closeWsRowMenu();

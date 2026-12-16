@@ -19087,4 +19087,440 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
     .unwrap();
     let ws_dag_after = repo.get_workspace(&ws_dag.workspace_id).await.unwrap();
     assert_eq!(ws_dag_after.status, WorkspaceStatus::Completed);
+
+    // P1-2 continuation on completed planned DAG workspace: itemless maintenance commit preserves Completed!
+    repo.commit_authoritative_state(
+        &ws_dag.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_dag_bound.current_epoch,
+            context_revision: 2,
+            instance_token: ws_dag_bound.instance_token.clone().unwrap(),
+            git_branch: "ws/dag/ep1".into(),
+            git_commit_sha: sha1_hex('e'),
+            context_digest_sha256: sha256_hex('f'),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-pty-idle".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 2,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws_dag.workspace_id)
+            .await
+            .unwrap()
+            .status,
+        WorkspaceStatus::Completed
+    );
+
+    // P1-2 on mixed-item hosted workspace (`ws` kept Idle above): itemless commits/reports/delete/patch must keep Idle.
+    let ws_tok = repo
+        .get_workspace(&ws.workspace_id)
+        .await
+        .unwrap()
+        .instance_token
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 3,
+            instance_token: ws_tok.clone(),
+            git_branch: "ws/pty/ep1".into(),
+            git_commit_sha: sha1_hex('1'),
+            context_digest_sha256: sha256_hex('2'),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-pty-idle".into()),
+            commit_reason: CommitReason::PeriodicSafepoint,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 3,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle,
+        "itemless maintenance commit must keep mixed Idle workspace Idle"
+    );
+
+    let ws_after_rep = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: 1,
+                instance_token: ws_tok.clone(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: None,
+                active_item_id: None,
+                item_status: None,
+                item_progress_pct: None,
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 4,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_after_rep.status, WorkspaceStatus::Idle);
+
+    // P1-1: START and PAUSED -> RESUME on hosted workspace with on-demand PTY must keep Idle and NOT auto-complete DISPATCHED drafts!
+    use taskflow_proto::DraftStatus;
+    let d_keep = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "inspect pty".into(),
+            source: DraftSource::WebQuick,
+            title: Some("Linked draft must stay awaiting review".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t_linked = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(9),
+                name: "Linked OnDemand Task".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let d_disp = repo
+        .dispatch_draft_work_task_atomic(taskflow_storage::AtomicWorkTaskDraftDispatch {
+            draft_id: d_keep.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: Some(t_linked.task_id.clone()),
+            create_task_req: None,
+            create_item_req: CreateTaskItemRequest {
+                item_id: Some("ITM-LINKED-OD".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "按需终端: bash -l".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({ "on_demand_pty": true })),
+                exec_command: "bash -l".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    repo.mark_item_dispatched_running(&ws.workspace_id, &d_disp.item.item_id, 1)
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: 1,
+            instance_token: ws_tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(t_linked.task_id.clone()),
+            active_item_id: Some(d_disp.item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 5,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_draft(&d_keep.draft_id).await.unwrap().status,
+        DraftStatus::Dispatched,
+        "completing on-demand PTY leaves linked draft Dispatched awaiting manual review"
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+
+    let ws_after_start = repo
+        .apply_workspace_action(&ws.workspace_id, WorkspaceAction::Start, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ws_after_start.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        repo.get_draft(&d_keep.draft_id).await.unwrap().status,
+        DraftStatus::Dispatched
+    );
+
+    let ws_paused = repo
+        .apply_workspace_action(&ws.workspace_id, WorkspaceAction::Pause, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ws_paused.status, WorkspaceStatus::Paused);
+    let ws_resumed = repo
+        .apply_workspace_action(&ws.workspace_id, WorkspaceAction::Resume, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ws_resumed.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        repo.get_draft(&d_keep.draft_id).await.unwrap().status,
+        DraftStatus::Dispatched,
+        "RESUME must NOT auto-complete dispatched draft on on-demand PTY workspace"
+    );
+
+    repo.delete_task_item(&d_disp.item.item_id).await.unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle,
+        "delete_task_item of on-demand PTY must keep mixed workspace Idle"
+    );
+
+    // P1-10: apply_task_item_action_tx rejects MIGRATING workspaces with Conflict.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    let new_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &t_linked.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-MIG-GUARD".into()),
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "ordinary step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mig_err = repo
+        .apply_task_item_action(&new_item.item_id, TaskItemAction::Pause, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(mig_err, TaskFlowError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn mark_session_idle_item_running_seq_updates_workspace_active_item_id() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-acp-seq".into()),
+        name: "ACP Node".into(),
+        endpoint: "tunnel://n-acp-seq".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-ACP-ACT-ID".into()),
+                name: "ACP Active Item".into(),
+                owner_group: "qa".into(),
+                common_goal: "sync active_item_id on idle reuse".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-acp-seq".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-acp-seq"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "ACP Chat".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let i1 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-ACP-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "session main".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "main", "session_mode": "MULTI_TURN", "prompt": "p1", "agent_profile": "agy" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let i2 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-ACP-2".into()),
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "session side".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "side", "session_mode": "MULTI_TURN", "prompt": "p2", "agent_profile": "agy" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Put both items into SESSION_IDLE with stale active_item_id = ITM-ACP-1.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: 1,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(i2.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: 1,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(i1.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let seq = repo
+        .mark_session_idle_item_running_seq(&ws.workspace_id, &i2.item_id)
+        .await
+        .unwrap();
+    assert!(seq.is_some());
+    let ws_now = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_now.status, WorkspaceStatus::Active);
+    assert_eq!(ws_now.active_item_id.as_deref(), Some(i2.item_id.as_str()));
+    assert_eq!(
+        ws_now.active_task_id.as_deref(),
+        Some(task.task_id.as_str())
+    );
 }

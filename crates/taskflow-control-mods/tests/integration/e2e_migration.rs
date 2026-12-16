@@ -9772,7 +9772,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     }
     assert!(acp_idle);
 
-    // 2. Resume followed immediately by Skip on a second paused on-demand PTY must converge cleanly without orphan process.
+    // 2. Wait for PTY2 to actively run, verify P1-10 (MIGRATING) & P0-1 (PAUSED ws + RUNNING item -> 409),
+    //    then pause PTY2 and execute concurrent Resume + Skip under dispatch lock serialization.
     let pty2: TaskItem = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
@@ -9799,6 +9800,92 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json()
         .await
         .unwrap();
+
+    let mut pty2_running = false;
+    for _ in 0..160 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.active_item_id.as_deref() == Some(pty2.item_id.as_str())
+            && d.items
+                .iter()
+                .any(|i| i.item_id == pty2.item_id && i.status == TaskItemStatus::Running)
+        {
+            pty2_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        pty2_running,
+        "PTY2 must reach RUNNING with workspace.active_item_id == pty2"
+    );
+
+    // Verify P1-10 (MIGRATING rejects all actions) and P0-1 (PAUSED ws + RUNNING item rejects RESUME with 409).
+    let db_url = format!("sqlite://{}", ctrl_root.join("control.db").display());
+    {
+        let repo_tmp = taskflow_storage::TaskFlowRepo::connect(&db_url)
+            .await
+            .unwrap();
+        repo_tmp
+            .set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+            .await
+            .unwrap();
+        for action in [
+            TaskItemAction::Resume,
+            TaskItemAction::Pause,
+            TaskItemAction::Skip,
+        ] {
+            let resp = client
+                .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
+                .bearer_auth(admin_tok)
+                .json(&TaskItemActionRequest {
+                    action,
+                    reason: Some("reject while MIGRATING".into()),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::CONFLICT,
+                "action {action:?} must return 409 while workspace is MIGRATING"
+            );
+        }
+
+        repo_tmp
+            .set_workspace_status(&ws.workspace_id, WorkspaceStatus::Paused, None)
+            .await
+            .unwrap();
+        let paused_resume = client
+            .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
+            .bearer_auth(admin_tok)
+            .json(&TaskItemActionRequest {
+                action: TaskItemAction::Resume,
+                reason: Some("must not fast-return OK when workspace is PAUSED".into()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            paused_resume.status(),
+            reqwest::StatusCode::CONFLICT,
+            "RESUME on RUNNING item inside PAUSED workspace must return 409 Conflict"
+        );
+
+        repo_tmp
+            .set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
+            .await
+            .unwrap();
+        repo_tmp.close().await;
+    }
+
     let pause_pty2 = client
         .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
         .bearer_auth(admin_tok)
@@ -9810,66 +9897,136 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     assert_eq!(pause_pty2.status(), reqwest::StatusCode::OK);
+    let paused_pty2: TaskItem = pause_pty2.json().await.unwrap();
+    assert_eq!(paused_pty2.status, TaskItemStatus::Paused);
 
-    let r_res = client
-        .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
-        .bearer_auth(admin_tok)
-        .json(&TaskItemActionRequest {
-            action: TaskItemAction::Resume,
-            reason: Some("resume PTY2".into()),
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_res.status(), reqwest::StatusCode::OK);
-
-    let s_res = client
-        .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
-        .bearer_auth(admin_tok)
-        .json(&TaskItemActionRequest {
-            action: TaskItemAction::Skip,
-            reason: Some("abort PTY2 immediately".into()),
-        })
-        .send()
-        .await
-        .unwrap();
+    let (r_res, s_res) = tokio::join!(
+        client
+            .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
+            .bearer_auth(admin_tok)
+            .json(&TaskItemActionRequest {
+                action: TaskItemAction::Resume,
+                reason: Some("resume PTY2".into()),
+            })
+            .send(),
+        client
+            .post(format!("{ctrl_url}/api/v1/items/{}/actions", pty2.item_id))
+            .bearer_auth(admin_tok)
+            .json(&TaskItemActionRequest {
+                action: TaskItemAction::Skip,
+                reason: Some("abort PTY2 concurrently".into()),
+            })
+            .send(),
+    );
+    let r_res = r_res.unwrap();
+    let s_res = s_res.unwrap();
     assert_eq!(s_res.status(), reqwest::StatusCode::OK);
+    assert!(
+        matches!(
+            r_res.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::CONFLICT
+        ),
+        "concurrent RESUME returned unexpected status {}",
+        r_res.status()
+    );
 
-    // Wait briefly so any serialized background dispatch settles cleanly.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let det_final: WorkspaceDetailResponse = client
-        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
-        .bearer_auth(admin_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(det_final.workspace.status, WorkspaceStatus::Idle);
-    assert_eq!(det_final.workspace.active_item_id, None);
-    assert_eq!(
-        det_final
+    // Poll deterministically until serialized dispatch/runtime settles cleanly to IDLE / Skipped.
+    let mut converged = false;
+    for _ in 0..100 {
+        let det_final: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let snap_final: HostedWorkspaceSnapshot = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/runtime",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pty2_skipped = det_final
             .items
             .iter()
             .find(|i| i.item_id == pty2.item_id)
-            .map(|i| i.status),
-        Some(TaskItemStatus::Skipped)
+            .is_some_and(|i| i.status == TaskItemStatus::Skipped);
+        if det_final.workspace.status == WorkspaceStatus::Idle
+            && det_final.workspace.active_item_id.as_deref() != Some(pty2.item_id.as_str())
+            && det_final.workspace.active_item_id.is_none()
+            && pty2_skipped
+            && snap_final.workspace_status == WorkspaceStatus::Idle
+            && snap_final.active_item_id.is_none()
+        {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "workspace and runtime must deterministically converge to IDLE after concurrent Resume+Skip"
     );
-    let snap_final: HostedWorkspaceSnapshot = client
-        .get(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/runtime",
+
+    // Follow-up ACP turn proves zero orphan PTY process or leaked dispatch lock remains.
+    let followup_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
             ws.workspace_id
         ))
         .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "AFTER_CONCURRENT_RESUME_SKIP".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("after-concurrent-resume-skip".into()),
+            attachments: Vec::new(),
+            ..Default::default()
+        })
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(snap_final.workspace_status, WorkspaceStatus::Idle);
-    assert_eq!(snap_final.active_item_id, None);
+    assert!(
+        followup_resp.status().is_success(),
+        "follow-up ACP turn after concurrent Resume+Skip must succeed"
+    );
+    let followup_out: SubmitWorkspaceTurnResponse = followup_resp.json().await.unwrap();
+    let mut followup_idle = false;
+    for _ in 0..160 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.items
+            .iter()
+            .any(|i| i.item_id == followup_out.item_id && i.status == TaskItemStatus::SessionIdle)
+        {
+            followup_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        followup_idle,
+        "follow-up ACP turn must reach SessionIdle after concurrent Resume+Skip"
+    );
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle

@@ -198,6 +198,8 @@ pub struct AgentWorkspaceActionRequest {
     pub action_version: Option<i64>,
     #[serde(default)]
     pub keep_workspace_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_item_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

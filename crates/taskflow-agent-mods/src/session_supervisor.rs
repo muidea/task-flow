@@ -3710,12 +3710,25 @@ async fn spawn_item_into_runtime(
         }
 
         let (item_status, final_pct, item_err) = if effective_ok_exit {
-            let note = if !ok_exit {
-                Some(format!("on-demand PTY exited with code {:?}", exit_code))
-            } else {
-                None
-            };
-            (TaskItemStatus::Completed, 100u8, note)
+            if !ok_exit {
+                let code_desc = exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal/unknown".to_string());
+                ring.lock().unwrap().push_system_note(format!(
+                    "on-demand PTY {} exited with code {code_desc}",
+                    item.item_id
+                ));
+                let mut doc = match outcome_val.take() {
+                    Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                    Some(other) => json!({ "result": other }),
+                    None => json!({}),
+                };
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert("on_demand_exit_code".to_string(), json!(exit_code));
+                }
+                outcome_val = Some(doc);
+            }
+            (TaskItemStatus::Completed, 100u8, None)
         } else {
             (
                 TaskItemStatus::Failed,
@@ -3757,7 +3770,7 @@ async fn spawn_item_into_runtime(
             )
         };
         let mut pty_changed_files: Vec<String> = Vec::new();
-        if ok_exit && let Ok(git_lease_pty) = git_handle_for_pty.acquire() {
+        if effective_ok_exit && let Ok(git_lease_pty) = git_handle_for_pty.acquire() {
             let has_auto_run = gov_pty_snap
                 .as_ref()
                 .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
@@ -3829,6 +3842,11 @@ async fn spawn_item_into_runtime(
 
         let (ckpt_lock, end_runtime_seq, outcome_commit_guard) = {
             let mut g = rt_clone.lock().await;
+            if g.quiescing {
+                g.active_run.take();
+                let _ = finished_tx.send(());
+                return Ok(());
+            }
             let outcome_guard = OutcomeCommitGuard::acquire(
                 &g.committing_outcome_item_id,
                 &g.committing_outcome_notify,
@@ -4022,7 +4040,12 @@ async fn spawn_item_into_runtime(
                             if !matches!(err, TaskFlowError::EpochFenced(_)) {
                                 let fail_seq_opt = {
                                     let mut g = rt_clone.lock().await;
-                                    if g.epoch == epoch && g.instance_token == instance_token {
+                                    if g.epoch == epoch
+                                        && g.instance_token == instance_token
+                                        && !g.quiescing
+                                        && g.item_transition_seqs.get(&item.item_id).copied()
+                                            == Some(expected_item_seq)
+                                    {
                                         g.status = WorkspaceStatus::Blocked;
                                         g.items_runtime_summary.insert(
                                             item.item_id.clone(),
@@ -4071,31 +4094,41 @@ async fn spawn_item_into_runtime(
                     ring.lock()
                         .unwrap()
                         .push_system_note(format!("checkpoint_push failed: {e}"));
-                    let fail_seq = {
+                    let fail_seq_opt = {
                         let mut g = rt_clone.lock().await;
-                        g.next_item_runtime_seq(&item.item_id)
+                        if g.epoch == epoch
+                            && g.instance_token == instance_token
+                            && !g.quiescing
+                            && g.item_transition_seqs.get(&item.item_id).copied()
+                                == Some(expected_item_seq)
+                        {
+                            Some(g.next_item_runtime_seq(&item.item_id))
+                        } else {
+                            None
+                        }
                     };
-                    if let Err(report_err) = post_workspace_status_report(
-                        &http,
-                        &config,
-                        &ws_id,
-                        ReportWorkspaceStatusRequest {
-                            epoch,
-                            instance_token: instance_token.clone(),
-                            status: Some(WorkspaceStatus::Blocked),
-                            active_task_id: Some(task.task_id.clone()),
-                            active_item_id: Some(item.item_id.clone()),
-                            item_status: Some(TaskItemStatus::Failed),
-                            item_progress_pct: Some(final_pct),
-                            pending_interaction: None,
-                            clear_pending_interaction: true,
-                            last_error: Some(e.to_string()),
-                            disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
-                            runtime_seq: fail_seq,
-                            pre_checkpoint: false,
-                        },
-                    )
-                    .await
+                    if let Some(fail_seq) = fail_seq_opt
+                        && let Err(report_err) = post_workspace_status_report(
+                            &http,
+                            &config,
+                            &ws_id,
+                            ReportWorkspaceStatusRequest {
+                                epoch,
+                                instance_token: instance_token.clone(),
+                                status: Some(WorkspaceStatus::Blocked),
+                                active_task_id: Some(task.task_id.clone()),
+                                active_item_id: Some(item.item_id.clone()),
+                                item_status: Some(TaskItemStatus::Failed),
+                                item_progress_pct: Some(final_pct),
+                                pending_interaction: None,
+                                clear_pending_interaction: true,
+                                last_error: Some(e.to_string()),
+                                disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                                runtime_seq: fail_seq,
+                                pre_checkpoint: false,
+                            },
+                        )
+                        .await
                     {
                         tracing::warn!(
                             workspace_id = %ws_id,
@@ -5569,6 +5602,7 @@ async fn stop_active_item_keep_hosted(
     workspace_id: &str,
     epoch: i64,
     instance_token: &str,
+    expected_item_id: Option<&str>,
 ) -> TaskFlowResult<AgentWorkspaceActionResponse> {
     let rt = workspaces
         .read()
@@ -5585,12 +5619,31 @@ async fn stop_active_item_keep_hosted(
         acp_finished_rx,
         scratch_dir,
         tmp_dir,
+        ckpt_lock,
+        committing_item,
+        committing_notify,
     ) = {
         let mut g = rt.lock().await;
         if g.epoch != epoch || g.instance_token != instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {workspace_id} epoch/token mismatch"
             )));
+        }
+        if g.quiescing {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is currently quiescing"
+            )));
+        }
+        if let Some(exp_id) = expected_item_id
+            && let Some(cur_id) = g.active_item.as_ref().map(|i| i.item_id.as_str())
+            && cur_id != exp_id
+        {
+            return Ok(AgentWorkspaceActionResponse {
+                workspace_id: workspace_id.to_string(),
+                status: g.status,
+                commit_sha: g.local_head_sha.clone(),
+                context_digest_sha256: None,
+            });
         }
         let stopped_task_id = g.active_item.as_ref().map(|i| i.task_id.clone());
         let stopped_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
@@ -5649,6 +5702,9 @@ async fn stop_active_item_keep_hosted(
             acp_finished_rx,
             scratch_dir,
             g.tmp_dir.clone(),
+            g.checkpoint_commit_lock.clone(),
+            g.committing_outcome_item_id.clone(),
+            g.committing_outcome_notify.clone(),
         )
     };
 
@@ -5669,6 +5725,22 @@ async fn stop_active_item_keep_hosted(
     }
     let _ = tokio::fs::remove_dir_all(tmp_dir.join("runs")).await;
 
+    let commit_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let notified = committing_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if committing_item.lock().unwrap().is_none() {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= commit_wait_deadline {
+            break;
+        }
+        let _ = tokio::time::timeout(commit_wait_deadline - now, notified).await;
+    }
+
+    let _ckpt_guard = ckpt_lock.lock_owned().await;
     let (final_status, head_sha) = {
         let mut g = rt.lock().await;
         if g.epoch != epoch || g.instance_token != instance_token {
@@ -5678,8 +5750,10 @@ async fn stop_active_item_keep_hosted(
         }
         g.active_run.take();
         g.active_acp_turn.take();
+        g.active_task = None;
         g.active_item = None;
         g.active_stage_name = None;
+        g.live_progress_pct = 0;
         g.pending_interaction = None;
         g.quiescing = false;
         g.items_runtime_summary.retain(|iid, (st, _)| {
@@ -5701,8 +5775,13 @@ async fn stop_active_item_keep_hosted(
         let sse_status = g.status;
         {
             let mut r = g.ring.lock().unwrap();
+            let note_suffix = if sse_status == WorkspaceStatus::Paused {
+                "workspace remains paused"
+            } else {
+                "workspace kept idle"
+            };
             r.push_system_note(format!(
-                "stopped active item {} (workspace kept idle)",
+                "stopped active item {} ({note_suffix})",
                 stopped_item_id.as_deref().unwrap_or("-")
             ));
             r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
@@ -5716,10 +5795,15 @@ async fn stop_active_item_keep_hosted(
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
-        let _ = g.next_runtime_seq();
+        if let Some(ref iid) = stopped_item_id {
+            let _ = g.next_item_runtime_seq(iid);
+        } else {
+            let _ = g.next_runtime_seq();
+        }
         (g.status, g.local_head_sha.clone())
     };
     let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
+    drop(_ckpt_guard);
 
     Ok(AgentWorkspaceActionResponse {
         workspace_id: workspace_id.to_string(),
@@ -5745,6 +5829,7 @@ async fn handle_workspace_action(
                 workspace_id,
                 req.epoch,
                 &req.instance_token,
+                req.expected_item_id.as_deref(),
             )
             .await
         }
@@ -6176,7 +6261,7 @@ async fn handle_workspace_input_inner(
                 )));
             }
             let mut payload = input_text.into_bytes();
-            if append_newline {
+            if append_newline && !(close_stdin_eof && payload == b"\x04") {
                 payload.push(b'\n');
             }
             run.process
@@ -22550,6 +22635,7 @@ while True:
             process_data_store: None,
             action_version: Some(5),
             keep_workspace_active: false,
+            expected_item_id: None,
         };
         let r1 = super::handle_workspace_action(
             &workspaces,
@@ -22574,6 +22660,7 @@ while True:
             process_data_store: None,
             action_version: Some(4),
             keep_workspace_active: false,
+            expected_item_id: None,
         };
         let r2 = super::handle_workspace_action(
             &workspaces,
@@ -23905,6 +23992,38 @@ while True:
 
         let mut sse_rx = rt.lock().await.ring.lock().unwrap().tx.subscribe();
         let started = tokio::time::Instant::now();
+        let mismatch_resp = super::handle_workspace_action(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            "WS-PTY-STOP",
+            &taskflow_proto::AgentWorkspaceActionRequest {
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                action: taskflow_proto::WorkspaceAction::Pause,
+                retention_policy: None,
+                git_repo_url: None,
+                scoped_git_token: None,
+                process_data_store: None,
+                action_version: None,
+                keep_workspace_active: true,
+                expected_item_id: Some("ITM-OTHER".into()),
+            },
+        )
+        .await
+        .expect(
+            "mismatched expected_item_id must return Ok without touching unrelated running item",
+        );
+        assert_eq!(mismatch_resp.status, WorkspaceStatus::Active);
+        {
+            let g = rt.lock().await;
+            assert!(
+                g.active_run.is_some(),
+                "unrelated running item must remain untouched"
+            );
+        }
+
         let resp = super::handle_workspace_action(
             &workspaces,
             &git_lease,
@@ -23921,6 +24040,7 @@ while True:
                 process_data_store: None,
                 action_version: None,
                 keep_workspace_active: true,
+                expected_item_id: Some("ITM-PTY-UNIT".into()),
             },
         )
         .await
@@ -23953,10 +24073,44 @@ while True:
         {
             let g = rt.lock().await;
             assert!(g.active_run.is_none());
+            assert!(g.active_task.is_none());
             assert!(g.active_item.is_none());
+            assert_eq!(g.live_progress_pct, 0);
             assert!(!g.quiescing);
             assert_eq!(g.status, WorkspaceStatus::Idle);
             assert!(!g.items_runtime_summary.contains_key("ITM-PTY-UNIT"));
+            assert_eq!(
+                g.item_transition_seqs.get("ITM-PTY-UNIT").copied(),
+                Some(2),
+                "stop_active_item_keep_hosted must bump stopped item's transition seq"
+            );
+
+            // Re-arming quiescing rejects concurrent keep_workspace_active stops with Conflict.
+            drop(g);
+            rt.lock().await.quiescing = true;
+            let q_err = super::handle_workspace_action(
+                &workspaces,
+                &git_lease,
+                &http,
+                &cfg,
+                "WS-PTY-STOP",
+                &taskflow_proto::AgentWorkspaceActionRequest {
+                    epoch: 1,
+                    instance_token: "tok-unit-1".into(),
+                    action: taskflow_proto::WorkspaceAction::Pause,
+                    retention_policy: None,
+                    git_repo_url: None,
+                    scoped_git_token: None,
+                    process_data_store: None,
+                    action_version: None,
+                    keep_workspace_active: true,
+                    expected_item_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(q_err, taskflow_proto::TaskFlowError::Conflict(_)));
+            rt.lock().await.quiescing = false;
         }
 
         drop(git_lease);
@@ -24087,6 +24241,17 @@ while True:
             assert_eq!(
                 g.items_runtime_summary.get("ITM-OD-NZ"),
                 Some(&(TaskItemStatus::Completed, 100))
+            );
+            let has_clean_exit_note = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                matches!(
+                    ev,
+                    ConsoleStreamEvent::SystemEvent { message, .. }
+                        if message.contains("exited with code 7") && !message.contains("Some(")
+                )
+            });
+            assert!(
+                has_clean_exit_note,
+                "on-demand PTY non-zero exit must log clean exit code note"
             );
         }
 
@@ -24413,6 +24578,7 @@ for raw in sys.stdin:
                 process_data_store: None,
                 action_version: Some(2),
                 keep_workspace_active: false,
+                expected_item_id: None,
             },
         )
         .await
