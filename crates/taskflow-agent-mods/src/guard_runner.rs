@@ -2334,7 +2334,8 @@ mod tests {
         assert_eq!(single_res.len(), 1);
         assert_eq!(single_res[0].status, GuardRunStatus::Passed);
         assert_eq!(single_res[0].repo_id, None);
-        let canonical_data = std::fs::canonicalize(&data).unwrap();
+        let canonical_data =
+            crate::runtime_resources::strip_win_verbatim(&std::fs::canonicalize(&data).unwrap());
         let expected_repo_env = format!("REPO_DIR={};CWD=data", canonical_data.to_string_lossy());
         assert!(
             single_res[0]
