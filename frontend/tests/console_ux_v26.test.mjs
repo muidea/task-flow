@@ -11,6 +11,7 @@ const FRONTEND_DIR = path.resolve(__dirname, '..');
 const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
 const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
 const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+const stylesCssRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/styles.css'), 'utf8');
 
 function createConsoleUxHarness(apiOverrides = {}) {
   const domById = new Map();
@@ -1866,14 +1867,19 @@ function wireWorkspaceSwitcherDomMock(doc, domById, createEl, kind) {
       const attrs = `${m[1]} ${m[3]} ${m[5]}`;
       const selectedM = /aria-selected="([^"]*)"/.exec(attrs);
       const tabIndexM = /tabindex="([^"]*)"/.exec(attrs);
+      const statusM = /data-ws-status="([^"]*)"/.exec(attrs);
+      const classM = /class="([^"]*)"/.exec(attrs);
       const optEl = createEl('button', '');
+      if (classM) optEl.className = classM[1];
       optEl._attrs.role = 'option';
       optEl._attrs['aria-selected'] = selectedM ? selectedM[1] : 'false';
       if (tabIndexM) optEl._attrs.tabindex = tabIndexM[1];
       optEl._attrs['data-ws-switcher-opt'] = decodeAttr(m[2]);
       optEl._attrs['data-ws-id'] = decodeAttr(m[4]);
+      if (statusM) optEl._attrs['data-ws-status'] = decodeAttr(statusM[1]);
       optEl.dataset.wsSwitcherOpt = decodeAttr(m[2]);
       optEl.dataset.wsId = decodeAttr(m[4]);
+      if (statusM) optEl.dataset.wsStatus = decodeAttr(statusM[1]);
       optEl.innerHTML = m[6];
       optEl._scrolled = false;
       optEl.scrollIntoView = () => {
@@ -1990,7 +1996,24 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
   assert.ok(summaryHtml.includes('运行 1'));
   assert.ok(summaryHtml.includes('待响应 1'));
   assert.ok(summaryHtml.includes('阻塞 1'));
+  assert.ok(summaryHtml.includes('迁移 1'));
+  assert.ok(summaryHtml.includes('待调度 1'));
   assert.ok(summaryHtml.includes('空闲 1'));
+  assert.ok(summaryHtml.includes('暂停 1'));
+  assert.ok(summaryHtml.includes('完成 1'));
+
+  // All 8 states must have distinct badge styles and CSS rules
+  const allMetas = Object.values(app.WS_STATUS_META);
+  assert.equal(new Set(allMetas.map(m => m.badge)).size, 8);
+  for (const st of Object.keys(app.WS_STATUS_META)) {
+    assert.ok(
+      stylesCssRaw.includes(`.ws-switcher-opt[data-ws-status="${st}"]`),
+      `styles.css missing rule for data-ws-status="${st}"`
+    );
+  }
+  assert.ok(stylesCssRaw.includes('.ws-switcher-opt.is-selected'));
+  assert.ok(stylesCssRaw.includes('border-left-color: var(--ws-rail'));
+  assert.ok(stylesCssRaw.includes('@media (prefers-reduced-motion: reduce)'));
 
   const opts = wcMock.getOptions();
   assert.deepEqual(
@@ -2001,11 +2024,24 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
     const opt = opts.find(o => o.dataset.wsId === ws.workspace_id);
     assert.ok(opt, `missing option ${ws.workspace_id}`);
     const meta = app.WS_STATUS_META[ws.status];
+    assert.equal(opt.dataset.wsStatus, ws.status, `${ws.workspace_id} data-ws-status mismatch`);
+    assert.equal(opt.classList.contains('is-selected'), ws.workspace_id === 'WS-1', `${ws.workspace_id} is-selected mismatch`);
+    assert.equal(opt.classList.contains('is-archived'), ws.workspace_id === 'WS-7', `${ws.workspace_id} is-archived mismatch`);
+    assert.ok(opt.innerHTML.includes(`class="ws-st-indicator" data-ws-indicator="${ws.status}"`));
     assert.ok(opt.innerHTML.includes(meta.label), `${ws.workspace_id} missing badge label ${meta.label}`);
     assert.ok(opt.innerHTML.includes(meta.badge), `${ws.workspace_id} missing badge class`);
     const shouldPulse = ['ACTIVE', 'AWAITING_INPUT', 'MIGRATING'].includes(ws.status);
     assert.equal(opt.innerHTML.includes('acp-pulse-dot'), shouldPulse, `${ws.workspace_id} pulse mismatch`);
+    assert.equal(opt.innerHTML.includes('ws-st-halo'), shouldPulse, `${ws.workspace_id} halo mismatch`);
   }
+  assert.ok(opts[0].innerHTML.includes('M5 3.4L13 8l-8 4.6z')); // ACTIVE play glyph
+  assert.ok(opts[1].innerHTML.includes('M3 4.2A1.2 1.2')); // AWAITING_INPUT chat bubble
+  assert.ok(opts[2].innerHTML.includes('M8 2.2L14.2 13H1.8z')); // BLOCKED alert triangle
+  assert.ok(opts[3].innerHTML.includes('border-2 border-cyan-500 bg-white')); // IDLE hollow ring
+  assert.ok(opts[4].innerHTML.includes('M3.2 5.5h8.8')); // MIGRATING transfer glyph
+  assert.ok(opts[5].innerHTML.includes('rect x="4"')); // PAUSED double pause bars
+  assert.ok(opts[6].innerHTML.includes('M5.4 8.2l1.8 1.8 3.6-3.8')); // COMPLETED check glyph
+  assert.ok(opts[7].innerHTML.includes('border-2 border-dashed border-amber-500')); // UNBOUND dashed ring
   const xssOpt = opts.find(o => o.dataset.wsId === 'WS-8');
   assert.ok(xssOpt.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
   assert.equal(xssOpt.innerHTML.includes('<img'), false);
@@ -2141,6 +2177,17 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
   assert.equal(domById.get('fe-ws-switcher-label').textContent, 'alpha-run · WS-1');
   assert.equal(feMock.getOptions().length, 8);
   assert.ok(feMock.getOptions()[2].innerHTML.includes('已阻塞'));
+  for (const ws of app.state.allWorkspaces) {
+    const feOpt = feMock.getOptions().find(o => o.dataset.wsId === ws.workspace_id);
+    const wcOpt = wcMock.getOptions().find(o => o.dataset.wsId === ws.workspace_id);
+    assert.equal(feOpt.dataset.wsStatus, ws.status);
+    assert.equal(feOpt.classList.contains('is-selected'), ws.workspace_id === 'WS-1');
+    assert.equal(feOpt.classList.contains('is-archived'), ws.workspace_id === 'WS-7');
+    assert.ok(feOpt.innerHTML.includes(`data-ws-indicator="${ws.status}"`));
+    if (wcOpt) {
+      assert.equal(feOpt.dataset.wsStatus, wcOpt.dataset.wsStatus);
+    }
+  }
 
   // Dirty editor intercepts switch via confirm-modal without changing feState.wsId
   app.feState.editing = true;
@@ -2177,6 +2224,20 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
   assert.equal(feMock.menuEl.classList.contains('hidden'), true);
   assert.equal(feMock.btnEl.getAttribute('aria-expanded'), 'false');
   assert.equal(doc.activeElement, feMock.btnEl);
+
+  // Unknown / prototype / XSS status values normalize safely without crash or HTML injection
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-PROTO', name: 'proto-ws', status: '__proto__', assigned_node_id: null },
+    { workspace_id: 'WS-XSS-ST', name: 'xss-st', status: 'CUSTOM<img src=x onerror=alert(1)>', assigned_node_id: null },
+  ];
+  app.renderWorkspaceSwitcher('wc', { currentWsId: 'WS-PROTO', currentWs: app.state.allWorkspaces[0] });
+  const fallbackOpts = wcMock.getOptions();
+  assert.equal(fallbackOpts.length, 2);
+  assert.equal(fallbackOpts[0].dataset.wsStatus, 'UNKNOWN');
+  assert.ok(fallbackOpts[0].innerHTML.includes('__proto__'));
+  assert.equal(fallbackOpts[1].dataset.wsStatus, 'UNKNOWN');
+  assert.ok(fallbackOpts[1].innerHTML.includes('CUSTOM&lt;img src=x onerror=alert(1)&gt;'));
+  assert.equal(fallbackOpts[1].innerHTML.includes('<img'), false);
 });
 
 test('P1/P2 hardening: on-demand explicit bool, snapshot non-ACP filter, tail watermark/sort, switcher clamp/IME/roving tabindex, stop fallback, queue lock & cross-ws guard', async () => {

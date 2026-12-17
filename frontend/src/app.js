@@ -16,14 +16,102 @@ const WORKSPACE_STATES = [
 ];
 
 const WS_STATUS_META = {
-  UNBOUND: { label: '待调度', badge: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500', pulse: false },
-  ACTIVE: { label: '运行中', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-500', pulse: true },
-  AWAITING_INPUT: { label: '待响应', badge: 'bg-violet-50 text-violet-700 border-violet-200', dot: 'bg-violet-500', pulse: true },
-  IDLE: { label: '空闲中', badge: 'bg-cyan-50 text-cyan-700 border-cyan-200', dot: 'bg-cyan-500', pulse: false },
-  MIGRATING: { label: '迁移中', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200', dot: 'bg-indigo-500', pulse: true },
-  PAUSED: { label: '已暂停', badge: 'bg-slate-100 text-slate-700 border-slate-200', dot: 'bg-slate-400', pulse: false },
-  COMPLETED: { label: '已完成', badge: 'bg-teal-50 text-teal-700 border-teal-200', dot: 'bg-teal-500', pulse: false },
-  BLOCKED: { label: '已阻塞', badge: 'bg-rose-50 text-rose-700 border-rose-200', dot: 'bg-rose-500', pulse: false },
+  UNBOUND: {
+    label: '待调度',
+    shortLabel: '待调度',
+    badge: 'bg-amber-50 text-amber-800 border-amber-400 border-dashed',
+    dot: 'bg-amber-500',
+    pulse: false,
+    titleCls: 'font-semibold text-slate-800',
+    indicatorKind: 'dashed-ring',
+    haloCls: '',
+    summaryChip: 'bg-amber-50 text-amber-800 border-amber-300 border-dashed',
+    summaryDot: 'border border-dashed border-amber-600 bg-amber-100',
+  },
+  ACTIVE: {
+    label: '运行中',
+    shortLabel: '运行',
+    badge: 'bg-emerald-600 text-white border-emerald-700',
+    dot: 'bg-emerald-500',
+    pulse: true,
+    titleCls: 'font-bold text-slate-900',
+    indicatorKind: 'pulse-dot',
+    haloCls: 'bg-emerald-400',
+    summaryChip: 'bg-emerald-600 text-white border-emerald-700',
+    summaryDot: 'bg-emerald-200',
+  },
+  AWAITING_INPUT: {
+    label: '待响应',
+    shortLabel: '待响应',
+    badge: 'bg-violet-600 text-white border-violet-700',
+    dot: 'bg-violet-500',
+    pulse: true,
+    titleCls: 'font-bold text-slate-900',
+    indicatorKind: 'pulse-dot',
+    haloCls: 'bg-violet-400',
+    summaryChip: 'bg-violet-600 text-white border-violet-700',
+    summaryDot: 'bg-violet-200',
+  },
+  IDLE: {
+    label: '空闲中',
+    shortLabel: '空闲',
+    badge: 'bg-white text-cyan-800 border-cyan-300',
+    dot: 'bg-cyan-500',
+    pulse: false,
+    titleCls: 'font-medium text-slate-700',
+    indicatorKind: 'hollow-ring',
+    haloCls: '',
+    summaryChip: 'bg-white text-cyan-800 border-cyan-300',
+    summaryDot: 'border border-cyan-600 bg-white',
+  },
+  MIGRATING: {
+    label: '迁移中',
+    shortLabel: '迁移',
+    badge: 'bg-sky-100 text-sky-900 border-sky-400',
+    dot: 'bg-sky-500',
+    pulse: true,
+    titleCls: 'font-semibold text-slate-900',
+    indicatorKind: 'pulse-dot',
+    haloCls: 'bg-sky-400',
+    summaryChip: 'bg-sky-100 text-sky-900 border-sky-300',
+    summaryDot: 'bg-sky-500',
+  },
+  PAUSED: {
+    label: '已暂停',
+    shortLabel: '暂停',
+    badge: 'bg-slate-200 text-slate-700 border-slate-300',
+    dot: 'bg-slate-500',
+    pulse: false,
+    titleCls: 'font-medium text-slate-600',
+    indicatorKind: 'pause',
+    haloCls: '',
+    summaryChip: 'bg-slate-200 text-slate-700 border-slate-300',
+    summaryDot: 'bg-slate-500',
+  },
+  COMPLETED: {
+    label: '已完成',
+    shortLabel: '完成',
+    badge: 'bg-teal-50 text-teal-800 border-teal-300',
+    dot: 'bg-teal-500',
+    pulse: false,
+    titleCls: 'font-medium text-slate-500',
+    indicatorKind: 'check',
+    haloCls: '',
+    summaryChip: 'bg-teal-50 text-teal-800 border-teal-300',
+    summaryDot: 'bg-teal-500',
+  },
+  BLOCKED: {
+    label: '已阻塞',
+    shortLabel: '阻塞',
+    badge: 'bg-rose-600 text-white border-rose-700',
+    dot: 'bg-rose-600',
+    pulse: false,
+    titleCls: 'font-bold text-rose-950',
+    indicatorKind: 'alert',
+    haloCls: '',
+    summaryChip: 'bg-rose-600 text-white border-rose-700',
+    summaryDot: 'bg-rose-200',
+  },
 };
 
 const TASK_STATUS_META = {
@@ -3899,15 +3987,78 @@ const _wsSwitcherState = {
   fe: { open: false, query: '', lastSig: '', selectedId: '' },
 };
 
+const WS_STATUS_SUMMARY_ORDER = [
+  { status: 'ACTIVE', always: true },
+  { status: 'AWAITING_INPUT', always: false },
+  { status: 'BLOCKED', always: false },
+  { status: 'MIGRATING', always: false },
+  { status: 'UNBOUND', always: false },
+  { status: 'IDLE', always: true },
+  { status: 'PAUSED', always: false },
+  { status: 'COMPLETED', always: false },
+];
+
+const WS_STATUS_BADGE_ICON_PATHS = {
+  ACTIVE: '<path d="M5 3.4L13 8l-8 4.6z" fill="currentColor"/>',
+  AWAITING_INPUT: '<path d="M3 4.2A1.2 1.2 0 0 1 4.2 3h7.6A1.2 1.2 0 0 1 13 4.2v5.2a1.2 1.2 0 0 1-1.2 1.2H7L4.2 13v-2.4A1.2 1.2 0 0 1 3 9.4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
+  BLOCKED: '<path d="M8 2.6L14 13H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6.4v3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.3" r="0.85" fill="currentColor"/>',
+  MIGRATING: '<path d="M3.2 5.5h8.8m0 0L9.8 3.3M12 5.5L9.8 7.7M12.8 10.5H4m0 0l2.2-2.2M4 10.5l2.2 2.2" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>',
+  UNBOUND: '<circle cx="8" cy="8" r="4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-dasharray="2.4 2"/>',
+  IDLE: '<circle cx="8" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
+  PAUSED: '<rect x="4.2" y="3.5" width="2.6" height="9" rx="0.7" fill="currentColor"/><rect x="9.2" y="3.5" width="2.6" height="9" rx="0.7" fill="currentColor"/>',
+  COMPLETED: '<path d="M3.3 8.3l3.1 3.1 6.3-6.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+
+function normalizeWorkspaceStatusKey(status) {
+  return Object.prototype.hasOwnProperty.call(WS_STATUS_META, status) ? status : 'UNKNOWN';
+}
+
 function getWorkspaceStatusMeta(status) {
-  return (
-    WS_STATUS_META[status] || {
-      label: status || '--',
-      badge: 'bg-slate-100 text-slate-700 border-slate-200',
-      dot: 'bg-slate-400',
-      pulse: false,
-    }
-  );
+  if (Object.prototype.hasOwnProperty.call(WS_STATUS_META, status)) {
+    return WS_STATUS_META[status];
+  }
+  return {
+    label: status || '--',
+    shortLabel: status || '--',
+    badge: 'bg-slate-100 text-slate-700 border-slate-200',
+    dot: 'bg-slate-400',
+    pulse: false,
+    titleCls: 'font-semibold text-slate-700',
+    indicatorKind: 'dot',
+    haloCls: '',
+    summaryChip: 'bg-slate-100 text-slate-600 border-slate-200',
+    summaryDot: 'bg-slate-400',
+  };
+}
+
+function renderWorkspaceStatusBadgeIconSvg(statusKey) {
+  const paths = Object.prototype.hasOwnProperty.call(WS_STATUS_BADGE_ICON_PATHS, statusKey)
+    ? WS_STATUS_BADGE_ICON_PATHS[statusKey]
+    : '';
+  if (!paths) return '';
+  return `<svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 16 16" aria-hidden="true">${paths}</svg>`;
+}
+
+function renderWorkspaceStatusIndicatorHtml(statusKey, sm) {
+  let inner = `<span class="w-2 h-2 rounded-full ${sm.dot}"></span>`;
+  if (sm.indicatorKind === 'pulse-dot') {
+    const halo = sm.haloCls ? `<span class="ws-st-halo ${sm.haloCls}"></span>` : '';
+    inner = `${halo}<span class="w-2.5 h-2.5 rounded-full relative ${sm.dot}${sm.pulse ? ' acp-pulse-dot' : ''}"></span>`;
+  } else if (sm.indicatorKind === 'alert') {
+    inner =
+      '<svg class="w-3.5 h-3.5 text-rose-600 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L14.2 13H1.8z"/><path d="M8 6v3.4" stroke-linecap="round"/><circle cx="8" cy="11.3" r="0.8" fill="currentColor" stroke="none"/></svg>';
+  } else if (sm.indicatorKind === 'hollow-ring') {
+    inner = '<span class="w-2.5 h-2.5 rounded-full border-2 border-cyan-500 bg-white"></span>';
+  } else if (sm.indicatorKind === 'dashed-ring') {
+    inner = '<span class="w-2.5 h-2.5 rounded-full border-2 border-dashed border-amber-500 bg-amber-50"></span>';
+  } else if (sm.indicatorKind === 'pause') {
+    inner =
+      '<svg class="w-3.5 h-3.5 text-slate-500 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="3.2" width="2.8" height="9.6" rx="0.8"/><rect x="9.2" y="3.2" width="2.8" height="9.6" rx="0.8"/></svg>';
+  } else if (sm.indicatorKind === 'check') {
+    inner =
+      '<svg class="w-3.5 h-3.5 text-teal-600 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M5.4 8.2l1.8 1.8 3.6-3.8"/></svg>';
+  }
+  return `<span class="ws-st-indicator" data-ws-indicator="${esc(statusKey)}" aria-hidden="true">${inner}</span>`;
 }
 
 function resolveWorkspaceSwitcherItems(currentWs, currentWsId, statusOverride) {
@@ -4005,56 +4156,70 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
     return;
   }
 
-  const activeCnt = items.filter(x => x.status === 'ACTIVE').length;
-  const awaitingCnt = items.filter(x => x.status === 'AWAITING_INPUT').length;
-  const blockedCnt = items.filter(x => x.status === 'BLOCKED').length;
-  const idleCnt = items.filter(x => x.status === 'IDLE').length;
-  const countChips = [
-    `<span class="text-emerald-700 font-semibold">运行 ${activeCnt}</span>`,
-    awaitingCnt > 0 ? `<span class="text-violet-700 font-semibold">待响应 ${awaitingCnt}</span>` : '',
-    blockedCnt > 0 ? `<span class="text-rose-700 font-semibold">阻塞 ${blockedCnt}</span>` : '',
-    `<span class="text-cyan-700 font-semibold">空闲 ${idleCnt}</span>`,
-  ]
+  const statusCounts = new Map();
+  for (const item of items) {
+    const k = normalizeWorkspaceStatusKey(item.status);
+    statusCounts.set(k, (statusCounts.get(k) || 0) + 1);
+  }
+  const countChips = WS_STATUS_SUMMARY_ORDER.map(({ status, always }) => {
+    const cnt = statusCounts.get(status) || 0;
+    if (!always && cnt === 0) return '';
+    const sm = getWorkspaceStatusMeta(status);
+    const chipCls = cnt > 0 ? sm.summaryChip : 'bg-slate-100 text-slate-400 border-slate-200';
+    const dotCls = cnt > 0 ? sm.summaryDot : 'bg-slate-300';
+    return (
+      `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold leading-none ${chipCls}">` +
+      `<span class="w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}" aria-hidden="true"></span>` +
+      `<span>${esc(sm.shortLabel)} ${cnt}</span>` +
+      `</span>`
+    );
+  })
     .filter(Boolean)
-    .join('<span class="text-slate-300">·</span>');
+    .join('');
   const summaryLeft = query
-    ? `<span>匹配 ${filtered.length} / ${items.length}</span>`
-    : `<span>共 ${items.length} 个工作区</span>`;
-  const summaryHtml = `${summaryLeft}<span class="inline-flex flex-wrap items-center gap-1.5">${countChips}</span>`;
+    ? `<span class="font-medium text-slate-600">匹配 ${filtered.length} / ${items.length}</span>`
+    : `<span class="font-medium text-slate-600">共 ${items.length} 个工作区</span>`;
+  const summaryHtml = `${summaryLeft}<span class="inline-flex flex-wrap items-center gap-1">${countChips}</span>`;
 
   const hasSelectedInFiltered = filtered.some(x => x.workspace_id === currentWsId);
   const listHtml = filtered.length
     ? filtered
         .map((x, idx) => {
+          const statusKey = normalizeWorkspaceStatusKey(x.status);
           const sm = getWorkspaceStatusMeta(x.status);
           const isSelected = x.workspace_id === currentWsId;
           const isTabbable = isSelected || (!hasSelectedInFiltered && idx === 0);
-          const dotCls = `w-2 h-2 rounded-full shrink-0 ${sm.dot}${sm.pulse ? ' acp-pulse-dot' : ''}`;
+          const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
+          const badgeIcon = renderWorkspaceStatusBadgeIconSvg(statusKey);
           const nodeMeta = x.assigned_node_id ? ` · ${esc(x.assigned_node_id)}` : '';
           const titleText = `${x.name} · ${x.workspace_id} · ${sm.label}${
             x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
           }`;
+          const rowCls = [
+            'ws-switcher-opt',
+            'w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 transition',
+            isSelected ? 'is-selected text-indigo-950' : 'text-slate-800',
+            !isSelected && statusKey === 'COMPLETED' ? 'is-archived' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
           return (
             `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" tabindex="${isTabbable ? '0' : '-1'}" ` +
-            `data-ws-switcher-opt="${esc(kind)}" data-ws-id="${esc(x.workspace_id)}" title="${esc(titleText)}" ` +
-            `class="ws-switcher-opt w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 transition ${
-              isSelected
-                ? 'bg-indigo-50/90 text-indigo-950 ring-1 ring-inset ring-indigo-200/80'
-                : 'text-slate-800 hover:bg-slate-50'
-            }">` +
+            `data-ws-switcher-opt="${esc(kind)}" data-ws-id="${esc(x.workspace_id)}" data-ws-status="${esc(statusKey)}" title="${esc(titleText)}" ` +
+            `class="${rowCls}">` +
             `<span class="flex items-center gap-2 min-w-0 flex-1">` +
-            `<span class="${dotCls}" aria-hidden="true"></span>` +
+            indicatorHtml +
             `<span class="min-w-0 flex-1 block">` +
             `<span class="flex items-center gap-1.5 min-w-0">` +
-            `<span class="font-semibold truncate">${esc(x.name)}</span>` +
+            `<span class="${isSelected ? 'font-bold text-indigo-950' : sm.titleCls} truncate">${esc(x.name)}</span>` +
             (isSelected
-              ? '<span class="text-[10px] font-semibold text-indigo-600 shrink-0">当前</span>'
+              ? '<span class="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[9px] font-bold leading-none shrink-0">当前</span>'
               : '') +
             `</span>` +
-            `<span class="block text-[10px] text-slate-400 font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
+            `<span class="block text-[10px] ${isSelected ? 'text-indigo-700/75' : 'text-slate-400'} font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
             `</span>` +
             `</span>` +
-            `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold leading-tight whitespace-nowrap shrink-0 ${sm.badge}">${esc(
+            `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold leading-tight whitespace-nowrap shrink-0 ${sm.badge}">${badgeIcon}${esc(
               sm.label
             )}</span>` +
             `</button>`
@@ -5402,7 +5567,7 @@ function renderCharts(ov) {
   const sb = ov.status_breakdown || {};
   const counts = WORKSPACE_STATES.map(s => sb[s] || 0);
   const statusLabels = WORKSPACE_STATES.map(s => (WS_STATUS_META[s] ? WS_STATUS_META[s].label : s));
-  const colors = ['#f59e0b', '#10b981', '#8b5cf6', '#06b6d4', '#4f46e5', '#64748b', '#14b8a6', '#e11d48'];
+  const colors = ['#f59e0b', '#10b981', '#8b5cf6', '#06b6d4', '#0284c7', '#64748b', '#14b8a6', '#e11d48'];
   if (state.charts.status) {
     state.charts.status.data.labels = statusLabels;
     state.charts.status.data.datasets[0].data = counts;
