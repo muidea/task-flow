@@ -26,6 +26,10 @@ const GUARD_SENSITIVE_ENV_KEYS: [&str; 6] = [
     "TASKFLOW_ADMIN_TOKEN",
 ];
 
+fn guard_executed_at_now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 fn build_guard_shell_command(
     command: &str,
     cwd: &Path,
@@ -386,7 +390,7 @@ fn resolve_rule_targets(
             matched_files: vec![],
             repo_id: None,
             output_tail_redacted: reason.to_string(),
-            executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            executed_at: guard_executed_at_now(),
         })
     };
     let mk_err = |msg: String| {
@@ -401,7 +405,7 @@ fn resolve_rule_targets(
             matched_files: vec![],
             repo_id: None,
             output_tail_redacted: msg,
-            executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            executed_at: guard_executed_at_now(),
         })
     };
 
@@ -666,7 +670,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 matched_files: vec![],
                 repo_id: None,
                 output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
-                executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                executed_at: guard_executed_at_now(),
             });
             break 'rules;
         }
@@ -688,7 +692,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 matched_files: vec![],
                 repo_id: None,
                 output_tail_redacted: format!("skipped on platform '{current_os}'"),
-                executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                executed_at: guard_executed_at_now(),
             });
             continue;
         }
@@ -707,7 +711,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                     matched_files: vec![],
                     repo_id: None,
                     output_tail_redacted: err,
-                    executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    executed_at: guard_executed_at_now(),
                 });
                 continue;
             }
@@ -734,7 +738,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                     matched_files: target.matched_files,
                     repo_id: target.repo_id,
                     output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
-                    executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    executed_at: guard_executed_at_now(),
                 });
                 break 'rules;
             }
@@ -754,7 +758,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         "turn guard total budget ({}s) exhausted before starting",
                         total_budget.as_secs()
                     ),
-                    executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    executed_at: guard_executed_at_now(),
                 });
                 continue;
             }
@@ -773,7 +777,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         matched_files: target.matched_files,
                         repo_id: target.repo_id,
                         output_tail_redacted: err,
-                        executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        executed_at: guard_executed_at_now(),
                     });
                     continue;
                 }
@@ -868,7 +872,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         matched_files: target.matched_files,
                         repo_id: target.repo_id,
                         output_tail_redacted: tail,
-                        executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        executed_at: guard_executed_at_now(),
                     });
                     continue;
                 }
@@ -891,7 +895,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                         matched_files: target.matched_files,
                         repo_id: target.repo_id,
                         output_tail_redacted: format!("failed spawning guard process: {err}"),
-                        executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        executed_at: guard_executed_at_now(),
                     });
                     continue;
                 }
@@ -1014,7 +1018,7 @@ pub(crate) async fn run_governance_guards_with_limits(
                 matched_files: target.matched_files,
                 repo_id: target.repo_id,
                 output_tail_redacted: tail,
-                executed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                executed_at: guard_executed_at_now(),
             });
             if cancelled {
                 break 'rules;

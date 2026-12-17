@@ -3131,7 +3131,15 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        if !taskflow_proto::filter_p2_info_open_items(non_empty_open, p2_as_info).is_empty() {
+        if !taskflow_proto::filter_harvest_open_items(
+            non_empty_open,
+            p2_as_info,
+            ga.as_deref(),
+            th.review_verdict.as_deref(),
+            th.severity_counts,
+        )
+        .is_empty()
+        {
             return None;
         }
     }

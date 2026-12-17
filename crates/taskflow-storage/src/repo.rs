@@ -5390,6 +5390,16 @@ impl TaskFlowRepo {
             let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
                 TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
             })?;
+            if it.status == TaskItemStatus::Failed {
+                Self::preserve_workspace_latest_guard_runs_if_newer_tx(
+                    tx,
+                    workspace_id,
+                    Some(&prev_state.guard_runs_json),
+                    Some(prev_state.completed_at.as_deref().unwrap_or(&it.updated_at)),
+                    false,
+                )
+                .await?;
+            }
             sqlx::query(
                 r#"
                 UPDATE task_items
@@ -6088,6 +6098,7 @@ impl TaskFlowRepo {
                 workspace_id,
                 prev_guard_runs_json.as_deref(),
                 prev_guard_ts.as_deref(),
+                false,
             )
             .await?;
             sqlx::query(
@@ -6296,6 +6307,7 @@ impl TaskFlowRepo {
             workspace_id,
             prev_guard_runs_json.as_deref(),
             cur_item_row.prev_guard_ts.as_deref(),
+            false,
         )
         .await?;
 
@@ -7763,7 +7775,7 @@ impl TaskFlowRepo {
                 .bind(&outcome_json)
                 .bind(outcome_json.is_some() && !is_synthetic_session_close)
                 .bind(&turn_harvest_json)
-                .bind(guard_runs_json.is_some())
+                .bind(guard_runs_json.is_some() && !is_synthetic_session_close)
                 .bind(guard_runs_json.as_deref().unwrap_or("[]"))
                 .bind(&err_bind)
                 .bind(&started_at_opt)
@@ -7780,6 +7792,7 @@ impl TaskFlowRepo {
                         workspace_id,
                         guard_runs_json.as_deref(),
                         Some(&now),
+                        true,
                     )
                     .await?;
                 }

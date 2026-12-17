@@ -5747,16 +5747,7 @@ fn normalize_validated_commit_sha(raw: Option<&str>) -> Result<Option<String>, A
 }
 
 pub(crate) fn is_valid_release_tag_token(val: &str) -> bool {
-    let val = val.trim();
-    !val.is_empty()
-        && val.len() <= 64
-        && !val.starts_with('-')
-        && !val.starts_with('/')
-        && !val.ends_with('/')
-        && !val.contains("..")
-        && val
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '+' | '@'))
+    taskflow_proto::is_valid_release_tag_token(val)
 }
 
 fn normalize_validated_release_tag(raw: Option<&str>) -> Result<Option<String>, AppHttpError> {
@@ -6208,15 +6199,7 @@ pub(crate) fn is_non_placeholder_delivery_token(val: &str) -> bool {
 }
 
 pub(crate) fn is_non_placeholder_release_tag(val: &str) -> bool {
-    let val = val.trim();
-    if !is_non_placeholder_delivery_token(val) || !is_valid_release_tag_token(val) {
-        return false;
-    }
-    let low = val.to_ascii_lowercase();
-    !matches!(
-        low.as_str(),
-        "unreleased" | "no-release" | "not-released" | "no_release" | "not_released" | "tbd" | "na"
-    )
+    taskflow_proto::is_non_placeholder_release_tag(val)
 }
 
 pub(crate) fn readonly_data_repo_ids(ws: &Workspace) -> std::collections::HashSet<String> {
@@ -6505,7 +6488,18 @@ fn evaluate_outcome_integrity_check(
                 th.severity_counts,
             );
             let has_open = !filtered_open.is_empty();
-            if !matches!(ga.as_str(), "PARTIAL" | "BLOCKED") && !has_open {
+            let verdict_upper = th
+                .review_verdict
+                .as_deref()
+                .map(|v| v.trim().to_ascii_uppercase());
+            let verdict_blocked_or_fix =
+                matches!(verdict_upper.as_deref(), Some("BLOCKED" | "NEEDS_FIX"));
+            let sev_blocked = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+            if !matches!(ga.as_str(), "PARTIAL" | "BLOCKED")
+                && !verdict_blocked_or_fix
+                && !sev_blocked
+                && !has_open
+            {
                 Some(tid)
             } else {
                 None
@@ -6570,14 +6564,32 @@ fn evaluate_outcome_integrity_check(
                 th.severity_counts,
             );
             let open_count = filtered_open.len();
-            if !is_superseded && ga == "BLOCKED" {
+            let verdict_upper = th
+                .review_verdict
+                .as_deref()
+                .map(|v| v.trim().to_ascii_uppercase());
+            let verdict_blocked = verdict_upper.as_deref() == Some("BLOCKED");
+            let verdict_needs_fix = verdict_upper.as_deref() == Some("NEEDS_FIX");
+            let sev_blocked = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+            if !is_superseded && (ga == "BLOCKED" || verdict_blocked) {
                 has_blocked = true;
             }
-            if !is_superseded && (ga == "PARTIAL" || ga == "BLOCKED" || open_count > 0) {
+            if !is_superseded
+                && (ga == "PARTIAL"
+                    || ga == "BLOCKED"
+                    || verdict_blocked
+                    || verdict_needs_fix
+                    || sev_blocked
+                    || open_count > 0)
+            {
+                let effective_status = if !ga.is_empty() {
+                    ga.as_str()
+                } else {
+                    verdict_upper.as_deref().unwrap_or("UNSET")
+                };
                 completed_with_gaps.push(format!(
-                    "{} (goal_alignment={}, open_items={open_count})",
+                    "{} (goal_alignment={effective_status}, open_items={open_count})",
                     it.item_id,
-                    if ga.is_empty() { "UNSET" } else { ga.as_str() },
                 ));
             }
         } else if it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent {
@@ -12958,8 +12970,22 @@ async fn post_run_workspace_guards(
         .map_err(|e| TaskFlowError::Internal(format!("decode guards/run response: {e}")))?;
     let executed_at = parsed
         .guard_runs
-        .first()
-        .map(|g| g.executed_at.as_str())
+        .iter()
+        .filter_map(|g| {
+            let clean = g.executed_at.trim();
+            if clean.is_empty() {
+                None
+            } else {
+                Some((
+                    chrono::DateTime::parse_from_rfc3339(clean)
+                        .ok()
+                        .map(|d| d.timestamp_nanos_opt().unwrap_or(0)),
+                    clean,
+                ))
+            }
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, s)| s)
         .unwrap_or("");
     if !parsed.guard_runs.is_empty() || rule_ids_copy.is_empty() {
         lease
@@ -13708,6 +13734,33 @@ mod tests {
         let chk_d3 = super::evaluate_outcome_integrity_check(&[tech_gap], true, &mut lvl_d3);
         assert_eq!(lvl_d3, HarvestAuditLevel::Attention);
         assert_eq!(chk_d3.status, "WARN");
+
+        // P1-5: INTENTIONAL_CHANGE or None goal_alignment with NEEDS_FIX / BLOCKED / P0-P1 escalates
+        let mut ic_needs_fix = mk_item("ITM-IC-FIX", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        ic_needs_fix.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        ic_needs_fix.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("INTENTIONAL_CHANGE".into()),
+            review_verdict: Some("NEEDS_FIX".into()),
+            ..Default::default()
+        });
+        let mut lvl_ic = HarvestAuditLevel::Healthy;
+        let chk_ic = super::evaluate_outcome_integrity_check(&[ic_needs_fix], true, &mut lvl_ic);
+        assert_eq!(lvl_ic, HarvestAuditLevel::Attention);
+        assert_eq!(chk_ic.status, "WARN");
+
+        let mut none_needs_fix = mk_item("ITM-NONE-FIX", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        none_needs_fix.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        none_needs_fix.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: None,
+            review_verdict: Some("NEEDS_FIX".into()),
+            ..Default::default()
+        });
+        let mut lvl_nf = HarvestAuditLevel::Healthy;
+        let chk_nf = super::evaluate_outcome_integrity_check(&[none_needs_fix], true, &mut lvl_nf);
+        assert_eq!(lvl_nf, HarvestAuditLevel::Attention);
+        assert_eq!(chk_nf.status, "WARN");
 
         // Completed drafts whose OWN item/harvest produced data changes and lack bound commit/tag
         // surface non-escalating INFO; doc-only completed drafts whose data SHA never advanced

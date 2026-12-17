@@ -3294,6 +3294,7 @@ fn backfill_harvest_deliverables_after_archive(
     pre_turn_data_head_sha: Option<&str>,
     pre_turn_repo_heads: &BTreeMap<String, String>,
     writable_repo_ids: Option<&std::collections::HashSet<String>>,
+    skip_data_archive: bool,
 ) {
     let Some(Value::Object(map)) = outcome_val.as_mut() else {
         return;
@@ -3325,9 +3326,22 @@ fn backfill_harvest_deliverables_after_archive(
         out
     };
 
+    let single_writable = writable_repo_ids.is_none_or(|w| !w.is_empty());
+    let mut cleaned_commits = clean_map_values(&th.deliverables.data_repo_commits);
+    if let Some(allowed) = writable_repo_ids {
+        cleaned_commits.retain(|k, _| allowed.iter().any(|w| w.eq_ignore_ascii_case(k)));
+    }
+    let existing_commit_clean = if single_writable {
+        th.deliverables
+            .data_repo_commit
+            .as_deref()
+            .and_then(extract_clean_hex_sha)
+    } else {
+        None
+    };
+
     if archive.repo_anchors.is_empty() {
-        let single_writable = writable_repo_ids.is_none_or(|w| !w.is_empty());
-        let final_sha = single_writable
+        let final_sha = (!skip_data_archive && single_writable)
             .then(|| {
                 archive
                     .anchor
@@ -3336,68 +3350,61 @@ fn backfill_harvest_deliverables_after_archive(
                     .and_then(extract_clean_hex_sha)
             })
             .flatten();
-        let advanced = single_writable
+        let advanced = !skip_data_archive
+            && single_writable
             && (archive.auto_committed
                 || final_sha.as_deref().is_some_and(|fin| {
-                    pre_turn_data_head_sha.is_none_or(|pre| !sha_matches_prev(fin, pre))
+                    pre_turn_data_head_sha.is_some_and(|pre| !sha_matches_prev(fin, pre))
                 }));
-        let existing_clean = th
-            .deliverables
-            .data_repo_commit
-            .as_deref()
-            .and_then(extract_clean_hex_sha);
         if advanced && let Some(fin) = final_sha {
-            let should_backfill = existing_clean.is_none()
-                || existing_clean.as_deref().is_some_and(|ex| {
+            let should_backfill = existing_commit_clean.is_none()
+                || existing_commit_clean.as_deref().is_some_and(|ex| {
                     pre_turn_data_head_sha.is_some_and(|pre| sha_matches_prev(ex, pre))
                 });
             th.deliverables.data_repo_commit = if should_backfill {
                 Some(fin)
             } else {
-                existing_clean
+                existing_commit_clean
             };
         } else {
-            th.deliverables.data_repo_commit = existing_clean;
+            th.deliverables.data_repo_commit = existing_commit_clean;
         }
-        th.deliverables.data_repo_commits = clean_map_values(&th.deliverables.data_repo_commits);
+        th.deliverables.data_repo_commits = cleaned_commits;
     } else {
-        th.deliverables.data_repo_commit = th
-            .deliverables
-            .data_repo_commit
-            .as_deref()
-            .and_then(extract_clean_hex_sha);
-        let mut cleaned_commits = clean_map_values(&th.deliverables.data_repo_commits);
-        for ra in &archive.repo_anchors {
-            if writable_repo_ids
-                .is_some_and(|allowed| !allowed.iter().any(|w| w.eq_ignore_ascii_case(&ra.repo_id)))
-            {
-                continue;
-            }
-            let Some(fin) = ra.head_sha.as_deref().and_then(extract_clean_hex_sha) else {
-                continue;
-            };
-            let prev_opt = pre_turn_repo_heads
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&ra.repo_id))
-                .map(|(_, v)| v.as_str());
-            let repo_advanced = prev_opt.is_none_or(|pre| !sha_matches_prev(&fin, pre));
-            if repo_advanced {
-                let existing_key = cleaned_commits
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(&ra.repo_id))
-                    .cloned();
-                let should_backfill = match existing_key.as_deref() {
-                    None => true,
-                    Some(k) => {
-                        let ex = cleaned_commits.get(k).map(String::as_str).unwrap_or("");
-                        prev_opt.is_some_and(|pre| sha_matches_prev(ex, pre))
-                    }
+        th.deliverables.data_repo_commit = existing_commit_clean;
+        if !skip_data_archive {
+            for ra in &archive.repo_anchors {
+                if writable_repo_ids.is_some_and(|allowed| {
+                    !allowed.iter().any(|w| w.eq_ignore_ascii_case(&ra.repo_id))
+                }) {
+                    continue;
+                }
+                let Some(fin) = ra.head_sha.as_deref().and_then(extract_clean_hex_sha) else {
+                    continue;
                 };
-                if should_backfill {
-                    if let Some(old_k) = existing_key {
-                        cleaned_commits.remove(&old_k);
+                let prev_opt = pre_turn_repo_heads
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&ra.repo_id))
+                    .map(|(_, v)| v.as_str());
+                let repo_advanced = prev_opt.is_some_and(|pre| !sha_matches_prev(&fin, pre));
+                if repo_advanced {
+                    let existing_key = cleaned_commits
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(&ra.repo_id))
+                        .cloned();
+                    let should_backfill = match existing_key.as_deref() {
+                        None => true,
+                        Some(k) => {
+                            let ex = cleaned_commits.get(k).map(String::as_str).unwrap_or("");
+                            prev_opt.is_some_and(|pre| sha_matches_prev(ex, pre))
+                        }
+                    };
+                    if should_backfill {
+                        if let Some(old_k) = existing_key {
+                            cleaned_commits.remove(&old_k);
+                        }
+                        cleaned_commits.insert(ra.repo_id.clone(), fin);
                     }
-                    cleaned_commits.insert(ra.repo_id.clone(), fin);
                 }
             }
         }
@@ -8659,7 +8666,7 @@ fn match_feature_contexts_with_signals<'a>(
     failed_guard_paths: &[String],
 ) -> Vec<&'a FeatureContextEntry> {
     let dirty = RoutingDirtyPaths::from_flat_dirty_paths(dirty_paths);
-    let has_question = primary_haystack.contains('?') || primary_haystack.contains('？');
+    let has_question = prompt_looks_like_question(primary_haystack);
     let is_short_cont = is_short_continuation_prompt(primary_haystack);
     match_feature_contexts_with_split_signals(
         manifest,
@@ -8991,12 +8998,19 @@ fn format_recent_deliveries_t2_items(
                     .collect()
             })
             .unwrap_or_default();
-        let open_count = taskflow_proto::filter_p2_info_open_items(raw_open, p2_as_info).len();
         let goal_alignment = item
             .get("goal_alignment")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty());
+        let open_count = taskflow_proto::filter_harvest_open_items(
+            raw_open,
+            p2_as_info,
+            goal_alignment.as_deref(),
+            None,
+            None,
+        )
+        .len();
         if !tid_norm.is_empty() && tid_norm != "-" {
             distinct_tasks.insert(tid_norm.clone());
         }
@@ -9234,66 +9248,153 @@ struct GoalAnchorRuntimeSignals<'a> {
     recent_failed_guard_ids: &'a [String],
 }
 
+fn prompt_looks_like_question(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('?') || trimmed.contains('？') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        "为什么",
+        "为何",
+        "如何",
+        "怎么",
+        "怎样",
+        "哪些",
+        "哪几",
+        "哪个",
+        "哪里",
+        "什么",
+        "是否",
+        "是不是",
+        "能否",
+        "可否",
+        "有没有",
+        "解释",
+        "说明一下",
+        "讲解一下",
+        "请问",
+        "什么原因",
+        "多大",
+        "多少",
+    ]
+    .iter()
+    .any(|cue| trimmed.contains(cue))
+    {
+        return true;
+    }
+    lower.starts_with("why ")
+        || lower.starts_with("how ")
+        || lower.starts_with("what ")
+        || lower.starts_with("which ")
+        || lower.starts_with("when ")
+        || lower.starts_with("where ")
+        || lower.starts_with("who ")
+        || lower.starts_with("can you ")
+        || lower.starts_with("could you ")
+        || lower.starts_with("would you ")
+        || lower.starts_with("do we ")
+        || lower.starts_with("does ")
+        || lower.starts_with("is there ")
+        || lower.starts_with("are there ")
+        || lower.starts_with("explain ")
+        || lower.contains(" why ")
+        || lower.contains(" how does ")
+        || lower.contains(" how to ")
+        || lower.contains(" explain ")
+}
+
+fn is_short_option_selection_prompt(trimmed: &str) -> bool {
+    let head = trimmed.split(&['(', '（'][..]).next().unwrap_or("").trim();
+    if head.is_empty() || head.chars().count() > 40 {
+        return false;
+    }
+    let tokens: Vec<&str> = head
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '+' | ',' | '，' | '、' | '/' | '&' | ';')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 8 {
+        return false;
+    }
+    let is_option_tok = |tok: &str, multi: bool| -> bool {
+        if !tok.is_ascii() || tok.len() > 3 {
+            return false;
+        }
+        if tok.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        let all_alnum = tok.bytes().all(|b| b.is_ascii_alphanumeric());
+        if has_digit && all_alnum && tok.len() >= 2 {
+            return true;
+        }
+        if tok.len() == 1 {
+            let ch = tok.as_bytes()[0].to_ascii_uppercase();
+            return (!multi || tokens.len() <= 6) && (b'A'..=b'F').contains(&ch);
+        }
+        false
+    };
+    let multi = tokens.len() > 1;
+    tokens.iter().all(|tok| is_option_tok(tok, multi))
+}
+
+fn has_explicit_phase_step_cue(lower: &str) -> bool {
+    if lower.contains("分阶段") || lower.contains("连续推进") {
+        return true;
+    }
+    for (idx, _) in lower.match_indices("phase") {
+        let after = lower[idx + "phase".len()..].trim_start_matches([' ', '-', '_']);
+        if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_short_continuation_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let len = trimmed.chars().count();
-    if len == 0 || len > 80 {
+    if len == 0 || len > 80 || prompt_looks_like_question(trimmed) {
         return false;
     }
+    if is_short_option_selection_prompt(trimmed) {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "确认" | "确认执行" | "确认继续" | "好" | "好的" | "可以" | "没问题"
+    ) {
+        return true;
+    }
     let lower = trimmed.to_lowercase();
-    let cue_hit = [
+    if has_explicit_phase_step_cue(&lower) {
+        return true;
+    }
+    [
         "继续",
         "同意",
-        "确认",
-        "收口",
-        "提交",
-        "发布",
-        "评审",
-        "修复",
-        "方案",
-        "执行",
-        "处理",
-        "选项",
-        "阶段",
-        "推进",
-        "实施",
-        "落地",
-        "开始",
-        "根治",
-        "调优",
-        "改造",
+        "全量收口",
+        "一次性全量收口",
+        "按选项",
         "按方案",
-        "全量",
+        "按上述",
+        "选项",
         "ok",
         "yes",
         "go",
         "proceed",
         "lgtm",
         "continue",
-        "fix",
-        "commit",
-        "release",
-        "p0",
-        "p1",
-        "p2",
+        "approved",
         "option",
-        "phase",
-        "apply",
-        "implement",
-        "ship",
     ]
     .iter()
-    .any(|kw| taskflow_proto::keyword_matches_text(&lower, kw));
-    let looks_like_question = trimmed.contains('?')
-        || trimmed.contains('？')
-        || trimmed.contains("为什么")
-        || trimmed.contains("如何")
-        || trimmed.contains("怎么")
-        || trimmed.contains("哪些");
-    if looks_like_question {
-        return len <= 16 && cue_hit;
-    }
-    len <= 24 || cue_hit
+    .any(|kw| taskflow_proto::keyword_matches_text(&lower, kw))
 }
 
 struct GoalAnchorInput<'a> {
@@ -9611,6 +9712,7 @@ fn compose_continuation_policy_micro_anchor(
     gov_policy: Option<&EffectiveGovernancePolicy>,
     task_id: &str,
     is_multi_repo: bool,
+    recent_failed_guard_ids: &[String],
 ) -> String {
     let mut lines = vec!["[TaskFlow T1 Focus Switch]".to_string()];
     if let Some(t0_line) = gov_policy
@@ -9626,16 +9728,26 @@ fn compose_continuation_policy_micro_anchor(
     }
     let (feat_desc, guard_desc) =
         format_t1_features_and_guards(manifest, inherited, gov_policy, true);
-    if feat_desc.is_some() || guard_desc.is_some() {
+    let retry_clause = (!recent_failed_guard_ids.is_empty())
+        .then(|| format!(" | RetryGuards: {}", recent_failed_guard_ids.join(",")));
+    if feat_desc.is_some() || guard_desc.is_some() || retry_clause.is_some() {
         let mut t1_base = format!("[T1 Scope (Weight {})]", manifest.tier_weights.t1);
-        if let Some(fd) = feat_desc {
+        if let Some(ref fd) = feat_desc {
             t1_base.push_str(&format!(" Features: {fd}"));
         }
-        if let Some(gd) = guard_desc {
+        if let Some(ref gd) = guard_desc {
             t1_base.push_str(&format!(" | Guard: {gd}"));
         }
+        let eff_retry = if feat_desc.is_none() && guard_desc.is_none() {
+            retry_clause.as_deref().map(|c| c.replacen(" | ", " ", 1))
+        } else {
+            retry_clause
+        };
         lines.push(format_t1_with_reserved_retry_clause(
-            &t1_base, None, None, 320,
+            &t1_base,
+            eff_retry.as_deref(),
+            None,
+            340,
         ));
     }
     let deliverable_hint = if is_multi_repo {
@@ -9643,8 +9755,13 @@ fn compose_continuation_policy_micro_anchor(
     } else {
         "deliverables.data_repo_commit"
     };
+    let stop_hint = if gov_policy.is_some() {
+        ", review_verdict + severity_counts"
+    } else {
+        ""
+    };
     lines.push(format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, review_verdict + severity_counts)."
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only{stop_hint})."
     ));
     lines.join("\n")
 }
@@ -9789,7 +9906,7 @@ fn compose_budgeted_goal_anchor_with_signals(
         owned_dirty = RoutingDirtyPaths::from_flat_dirty_paths(signals.dirty_paths);
         &owned_dirty
     };
-    let has_question = inp.prompt_text.contains('?') || inp.prompt_text.contains('？');
+    let has_question = prompt_looks_like_question(inp.prompt_text);
     let is_short_cont = is_short_continuation_prompt(inp.prompt_text);
     let mut matched = match_feature_contexts_with_split_signals(
         inp.manifest,
@@ -12171,20 +12288,57 @@ fn is_substantive_t2_delivery_with_repos(
     )
 }
 
+fn strip_release_tag_outer_parens(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('（')
+                .and_then(|s| s.strip_suffix('）'))
+        })
+        .unwrap_or(trimmed)
+        .trim()
+}
+
 fn is_non_substantive_release_tag(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
+    let clean = strip_release_tag_outer_parens(raw);
+    let lower = clean.to_ascii_lowercase();
     if lower.is_empty()
         || !is_real_harvest_token(&lower)
         || note_indicates_readonly_or_no_change(&lower)
     {
         return true;
     }
-    matches!(
-        lower.as_str(),
-        "未发布" | "无发布" | "no release" | "no-release"
-    ) || lower.contains("未发布")
-        || lower.contains("无发布")
-        || lower.contains("no release")
+    [
+        "未发布",
+        "无发布",
+        "未打标",
+        "未触发",
+        "未推送",
+        "待发布",
+        "待确认",
+        "待触发",
+        "暂未发布",
+        "no release",
+        "no-release",
+        "not released",
+        "not tagged",
+        "not published",
+        "no tag",
+        "unreleased",
+        "untagged",
+        "unpushed",
+        "unpublished",
+        "pending",
+        "wip",
+        "tbd",
+        "to be released",
+        "draft",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
 }
 
 fn normalize_release_tag_token(raw: &str) -> Option<(String, bool)> {
@@ -12197,7 +12351,10 @@ fn normalize_release_tag_token(raw: &str) -> Option<(String, bool)> {
         .next()
         .unwrap_or("")
         .trim();
-    if leading_tok.is_empty() || is_non_substantive_release_tag(leading_tok) {
+    if leading_tok.is_empty()
+        || is_non_substantive_release_tag(leading_tok)
+        || !taskflow_proto::is_non_placeholder_release_tag(leading_tok)
+    {
         return None;
     }
     let rest = clean[leading_tok.len()..].trim();
@@ -13521,8 +13678,7 @@ async fn launch_acp_turn(
                         );
                         let hay_primary = hay.primary;
                         let hay_secondary = hay.secondary;
-                        let prompt_has_q =
-                            prompt_anchor.contains('?') || prompt_anchor.contains('？');
+                        let prompt_has_q = prompt_looks_like_question(&prompt_anchor);
                         let is_short_cont = is_short_continuation_prompt(&prompt_anchor);
                         let fresh = match_feature_contexts_with_split_signals(
                             &manifest_snap,
@@ -13554,23 +13710,26 @@ async fn launch_acp_turn(
                                 .filter(|k| !k.is_empty())
                                 .collect();
                             let switched = !next_set.is_empty() && !next_set.is_subset(&prev_set);
-                            let micro_opt = if switched || !relevant_failed_ids.is_empty() {
+                            let micro_opt = if is_short_cont && !prompt_has_q {
+                                (switched
+                                    || gov_policy_anchor.is_some()
+                                    || !relevant_failed_ids.is_empty())
+                                .then(|| {
+                                    compose_continuation_policy_micro_anchor(
+                                        &manifest_snap,
+                                        &fresh,
+                                        gov_policy_anchor.as_ref(),
+                                        &task_id_anchor,
+                                        is_multi_repo_anchor,
+                                        &relevant_failed_ids,
+                                    )
+                                })
+                            } else if switched || !relevant_failed_ids.is_empty() {
                                 Some(compose_t1_focus_switch_micro_anchor(
                                     &manifest_snap,
                                     &fresh,
                                     gov_policy_anchor.as_ref(),
                                     &relevant_failed_ids,
-                                ))
-                            } else if is_short_cont
-                                && !prompt_has_q
-                                && gov_policy_anchor.is_some()
-                            {
-                                Some(compose_continuation_policy_micro_anchor(
-                                    &manifest_snap,
-                                    &fresh,
-                                    gov_policy_anchor.as_ref(),
-                                    &task_id_anchor,
-                                    is_multi_repo_anchor,
                                 ))
                             } else {
                                 None
@@ -13595,20 +13754,27 @@ async fn launch_acp_turn(
                                             .any(|fp| dp.eq_ignore_ascii_case(fp))
                                     })))
                         {
-                            let inherited_for_retry = if is_short_cont {
-                                resolve_inherited_features(
+                            let micro = if is_short_cont && !prompt_has_q {
+                                let inherited_entries = resolve_inherited_features(
                                     &manifest_snap,
-                                    &cursor_snap.last_matched_feature_keys,
+                                    &inherited_keys,
+                                );
+                                compose_continuation_policy_micro_anchor(
+                                    &manifest_snap,
+                                    &inherited_entries,
+                                    gov_policy_anchor.as_ref(),
+                                    &task_id_anchor,
+                                    is_multi_repo_anchor,
+                                    &relevant_failed_ids,
                                 )
                             } else {
-                                Vec::new()
+                                compose_t1_focus_switch_micro_anchor(
+                                    &manifest_snap,
+                                    &[],
+                                    gov_policy_anchor.as_ref(),
+                                    &relevant_failed_ids,
+                                )
                             };
-                            let micro = compose_t1_focus_switch_micro_anchor(
-                                &manifest_snap,
-                                &inherited_for_retry,
-                                gov_policy_anchor.as_ref(),
-                                &relevant_failed_ids,
-                            );
                             let next_cursor = if !is_short_cont
                                 && !cursor_snap.last_matched_feature_keys.is_empty()
                             {
@@ -13634,6 +13800,7 @@ async fn launch_acp_turn(
                                 gov_policy_anchor.as_ref(),
                                 &task_id_anchor,
                                 is_multi_repo_anchor,
+                                &relevant_failed_ids,
                             );
                             (Some(micro), None, false)
                         } else if !is_short_cont
@@ -15687,6 +15854,7 @@ async fn commit_acp_turn_outcome(
             pre_turn_data_head_sha.as_deref(),
             &pre_turn_repo_heads,
             writable_repo_ids.as_ref(),
+            skip_data_archive,
         );
         let anchor_for_ckpt = data_archive.anchor;
         let repo_anchors_for_ckpt = data_archive.repo_anchors;
@@ -29298,6 +29466,7 @@ time.sleep(8)
             Some("a33206799887766"),
             &BTreeMap::new(),
             None,
+            false,
         );
         let th_prose: taskflow_proto::TurnHarvestRecord =
             serde_json::from_value(out_prose.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
@@ -29314,6 +29483,7 @@ time.sleep(8)
             Some("a33206799887766"),
             &BTreeMap::new(),
             None,
+            false,
         );
         let th_stale: taskflow_proto::TurnHarvestRecord =
             serde_json::from_value(out_stale.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
@@ -29347,16 +29517,17 @@ time.sleep(8)
             Some("976209c83f3b9e1"),
             &BTreeMap::new(),
             None,
+            false,
         );
         let th_ro: taskflow_proto::TurnHarvestRecord =
             serde_json::from_value(out_readonly.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
         assert_eq!(th_ro.deliverables.data_repo_commit, None);
 
-        // 3. Multi-repo: advancing writable repo backfills, read-only repo does not, prose removed.
+        // 3. Multi-repo: advancing writable repo backfills, read-only repo strips LLM hex SHA.
         let mut out_multi = mk_outcome(
             Some("none"),
-            None,
-            vec![("app", "uncommitted"), ("dep-ro", "uncommitted")],
+            Some("v0.2.0-rc.77 (pending)"),
+            vec![("app", "uncommitted"), ("dep-ro", "ccc33330000000")],
         );
         let archive_multi = super::DataArchiveCheckpointOutcome {
             anchor: None,
@@ -29393,10 +29564,12 @@ time.sleep(8)
             None,
             &pre_heads,
             Some(&writable),
+            false,
         );
         let th_multi: taskflow_proto::TurnHarvestRecord =
             serde_json::from_value(out_multi.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
         assert_eq!(th_multi.deliverables.data_repo_commit, None);
+        assert_eq!(th_multi.deliverables.release_tag, None);
         assert_eq!(
             th_multi
                 .deliverables
@@ -29411,6 +29584,85 @@ time.sleep(8)
                 .data_repo_commits
                 .contains_key("dep-ro")
         );
+
+        // 4. Missing pre_turn HEAD (with auto_committed=false) must NOT backfill, skip_data_archive=true must NOT backfill,
+        // single-root ReadOnlyPull strips LLM hex SHA, and pending/WIP/unreleased release tags strip to None.
+        let mut out_missing_pre = mk_outcome(None, Some("pending user confirmation"), vec![]);
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_missing_pre,
+            &archive_noop,
+            None,
+            &BTreeMap::new(),
+            None,
+            false,
+        );
+        let th_missing_pre: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_missing_pre.as_ref().unwrap()["turn_harvest"].clone())
+                .unwrap();
+        assert_eq!(th_missing_pre.deliverables.data_repo_commit, None);
+        assert_eq!(th_missing_pre.deliverables.release_tag, None);
+
+        let mut out_skip = mk_outcome(None, Some("v0.2.0-rc.77 (WIP)"), vec![]);
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_skip,
+            &archive_committed,
+            Some("a33206799887766"),
+            &BTreeMap::new(),
+            None,
+            true,
+        );
+        let th_skip: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_skip.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
+        assert_eq!(th_skip.deliverables.data_repo_commit, None);
+        assert_eq!(th_skip.deliverables.release_tag, None);
+
+        let mut out_single_ro = mk_outcome(
+            Some("976209c83f3b9e1"),
+            Some("v0.2.0-rc.77 (unreleased)"),
+            vec![],
+        );
+        let empty_writable = std::collections::HashSet::new();
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_single_ro,
+            &archive_noop,
+            Some("976209c83f3b9e1"),
+            &BTreeMap::new(),
+            Some(&empty_writable),
+            false,
+        );
+        let th_single_ro: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_single_ro.as_ref().unwrap()["turn_harvest"].clone())
+                .unwrap();
+        assert_eq!(th_single_ro.deliverables.data_repo_commit, None);
+        assert_eq!(th_single_ro.deliverables.release_tag, None);
+
+        let mut out_multi_missing_pre = mk_outcome(None, None, vec![]);
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_multi_missing_pre,
+            &archive_multi,
+            None,
+            &BTreeMap::new(),
+            Some(&writable),
+            false,
+        );
+        let th_multi_missing: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_multi_missing_pre.as_ref().unwrap()["turn_harvest"].clone())
+                .unwrap();
+        assert!(th_multi_missing.deliverables.data_repo_commits.is_empty());
+
+        let mut out_multi_skip = mk_outcome(None, None, vec![]);
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_multi_skip,
+            &archive_multi,
+            None,
+            &pre_heads,
+            Some(&writable),
+            true,
+        );
+        let th_multi_skip: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_multi_skip.as_ref().unwrap()["turn_harvest"].clone())
+                .unwrap();
+        assert!(th_multi_skip.deliverables.data_repo_commits.is_empty());
     }
 
     #[test]
@@ -29418,22 +29670,51 @@ time.sleep(8)
         for prompt in [
             "A",
             "选项 A",
+            "1，2，3",
             "1，2（P1 + P2）",
             "1 + 2（线上即时调优 + TaskFlow 源码根治）",
+            "1A + 2A + 3A + 4A",
+            "M1 + S1",
+            "同意，开始修改",
+            "继续修复",
+            "2 P0 + 19 P1 + 15 P2 一次性全量收口",
             "从 Phase 1 到 Phase 4 分阶段连续推进",
         ] {
             assert!(
                 super::is_short_continuation_prompt(prompt),
                 "expected short continuation: {prompt}"
             );
+            assert!(
+                !super::prompt_looks_like_question(prompt),
+                "expected non-question: {prompt}"
+            );
         }
-        for qa_prompt in [
+        for qa_or_new_prompt in [
             "为什么仍然存在漂移，而没有实现自动更新",
             "如何排查 reverse tunnel 断连？",
+            "为什么不修复",
+            "如何开始实施",
+            "什么是 epoch fencing",
+            "Can you explain why phase 2 failed",
+            "解释一下这次改造的评审方案和落地影响范围",
+            "帮我改造一下登录鉴权流程",
+            "把登录鉴权模块的阶段重试逻辑全面改造实施一下",
         ] {
             assert!(
-                !super::is_short_continuation_prompt(qa_prompt),
-                "expected Q&A silence: {qa_prompt}"
+                !super::is_short_continuation_prompt(qa_or_new_prompt),
+                "expected Q&A or unrelated imperative silence: {qa_or_new_prompt}"
+            );
+        }
+        for qa_prompt in [
+            "为什么不修复",
+            "如何开始实施",
+            "什么是 epoch fencing",
+            "Can you explain why phase 2 failed",
+            "解释一下这次改造的评审方案和落地影响范围",
+        ] {
+            assert!(
+                super::prompt_looks_like_question(qa_prompt),
+                "expected question cue: {qa_prompt}"
             );
         }
 
@@ -29471,17 +29752,22 @@ time.sleep(8)
             guard_rules: vec![],
             materializations: vec![],
         };
+        let failed_guards = vec!["rust-clippy".to_string()];
         let micro = super::compose_continuation_policy_micro_anchor(
             &manifest,
             &[&manifest.feature_context_map[0]],
             Some(&gov_policy),
             "TSK-5390CFDF",
             false,
+            &failed_guards,
         );
         assert!(micro.starts_with("[TaskFlow T1 Focus Switch]"));
         assert!(micro.contains("[T0 Policy (rev=4)]"));
         assert!(micro.contains("[T1 Scope (Weight 80)]"));
+        assert!(micro.contains("RetryGuards: rust-clippy"));
         assert!(micro.contains("[Harvest Contract]"));
+        assert!(micro.contains("change_kind"));
+        assert!(micro.contains("review_verdict + severity_counts"));
         assert!(micro.contains("TSK-5390CFDF"));
         assert!(
             micro.chars().count() < 900,
@@ -29494,5 +29780,19 @@ time.sleep(8)
             )),
             "选项 A"
         );
+
+        let micro_no_gov = super::compose_continuation_policy_micro_anchor(
+            &manifest,
+            &[],
+            None,
+            "TSK-5390CFDF",
+            true,
+            &failed_guards,
+        );
+        assert!(micro_no_gov.contains("RetryGuards: rust-clippy"));
+        assert!(micro_no_gov.contains("change_kind"));
+        assert!(micro_no_gov.contains("deliverables.data_repo_commits{}"));
+        assert!(!micro_no_gov.contains("review_verdict"));
+        assert!(!micro_no_gov.contains("severity_counts"));
     }
 }

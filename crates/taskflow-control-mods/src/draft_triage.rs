@@ -11,7 +11,7 @@ use taskflow_proto::{
     GuardEnforcementMode, GuardRunEvidence, NodeAdminStatus, NodeHealthStatus, SharedResourceSpec,
     TaskFlowError, TaskFlowResult, TaskItem, TaskPriority, TestDraftTriageSettingsResponse,
     UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace, WorkspaceListQuery,
-    filter_p2_info_open_items,
+    filter_harvest_open_items, filter_p2_info_open_items, is_human_confirmation_open_item,
 };
 use taskflow_storage::{DraftTriageUpdate, TaskFlowRepo};
 use taskflow_updater::resolve_outbound_proxy;
@@ -2823,245 +2823,6 @@ pub(crate) fn is_synthetic_l1_dispatch_hint(item: &str) -> bool {
         || s.starts_with("正式分派时同步交接附件至目标工作区 drafts/")
 }
 
-fn strip_open_item_leading_prefix(raw: &str) -> &str {
-    let mut cur = raw.trim();
-    loop {
-        let before = cur;
-        for bullet in ["- ", "* ", "• ", "· "] {
-            if let Some(rest) = cur.strip_prefix(bullet) {
-                cur = rest.trim_start();
-            }
-        }
-        let digit_len = cur.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digit_len > 0 {
-            let after_digits = &cur[digit_len..];
-            if let Some(rest) = after_digits
-                .strip_prefix('.')
-                .or_else(|| after_digits.strip_prefix('、'))
-                .or_else(|| after_digits.strip_prefix(')'))
-                .or_else(|| after_digits.strip_prefix('）'))
-            {
-                cur = rest.trim_start();
-            }
-        }
-        if let Some(rest) = cur.strip_prefix('[')
-            && let Some(end) = rest.find(']')
-            && !rest[end + 1..].trim().is_empty()
-        {
-            cur = rest[end + 1..].trim_start();
-        }
-        if let Some(rest) = cur.strip_prefix('【')
-            && let Some(end) = rest.find('】')
-            && !rest[end + '】'.len_utf8()..].trim().is_empty()
-        {
-            cur = rest[end + '】'.len_utf8()..].trim_start();
-        }
-        if cur == before {
-            break;
-        }
-    }
-    cur
-}
-
-fn contains_compound_actionable_clause(clean: &str, lower: &str) -> bool {
-    const EN_GAPS: [&str; 10] = [
-        "fix",
-        "implement",
-        "add",
-        "update",
-        "finish",
-        "complete",
-        "write",
-        "refactor",
-        "migrate",
-        "test",
-    ];
-    const ZH_GAPS: [&str; 11] = [
-        "修复", "实现", "补齐", "补充", "新增", "重构", "迁移", "单测", "测试", "回归", "报错",
-    ];
-
-    for sep in [
-        ";",
-        "；",
-        "且需",
-        "并补齐",
-        "并修复",
-        "并实现",
-        "同时需",
-        "以及补齐",
-    ] {
-        if let Some((_, tail)) = clean.split_once(sep) {
-            let tail_trim = tail.trim();
-            let tail_full = if matches!(
-                sep,
-                "且需" | "并补齐" | "并修复" | "并实现" | "同时需" | "以及补齐"
-            ) {
-                &clean[clean.find(sep).unwrap_or(0)..]
-            } else {
-                tail_trim
-            };
-            let tail_low = tail_full.to_ascii_lowercase();
-            let tail_en_words: Vec<&str> = tail_low
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .filter(|w| !w.is_empty())
-                .collect();
-            if ZH_GAPS.iter().any(|k| tail_full.contains(k))
-                || tail_en_words.iter().any(|w| EN_GAPS.contains(w))
-            {
-                return true;
-            }
-        }
-    }
-
-    if let Some((_, tail_low)) = lower.split_once(" and ") {
-        let tail_words: Vec<&str> = tail_low
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .filter(|w| !w.is_empty())
-            .collect();
-        if tail_words.iter().any(|w| EN_GAPS.contains(w)) {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn is_human_confirmation_open_item(item: &str) -> bool {
-    let head = strip_open_item_leading_prefix(item);
-    if head.is_empty() {
-        return false;
-    }
-    let lower = head.to_ascii_lowercase();
-
-    if contains_compound_actionable_clause(head, &lower) {
-        return false;
-    }
-
-    const DEFECT_OR_WORK_SIGNALS: [&str; 14] = [
-        "报错",
-        "崩溃",
-        "漏洞",
-        "异常",
-        "单测",
-        "单元测试",
-        "回归测试",
-        "需修复",
-        "需实现",
-        "需补齐",
-        "列表接口",
-        "500",
-        "crash",
-        "unit test",
-    ];
-    if DEFECT_OR_WORK_SIGNALS
-        .iter()
-        .any(|sig| head.contains(sig) || lower.contains(sig))
-    {
-        return false;
-    }
-
-    let head_prefix: String = head.chars().take(12).collect();
-    const ZH_ACTOR_PREFIXES: [&str; 18] = [
-        "待用户",
-        "等待用户",
-        "请用户",
-        "需用户",
-        "需要用户",
-        "由用户",
-        "待人工",
-        "等待人工",
-        "请人工",
-        "需人工",
-        "需要人工",
-        "由人工",
-        "待你",
-        "请你",
-        "待您",
-        "请您",
-        "需要您",
-        "需要你",
-    ];
-    const ZH_ACTIONS: [&str; 17] = [
-        "确认", "批准", "审批", "拍板", "决定", "决策", "验收", "终验", "复核", "审阅", "评审",
-        "核对", "选择", "回复", "授权", "升级", "操作",
-    ];
-    if ZH_ACTOR_PREFIXES.iter().any(|p| head.starts_with(p))
-        && ZH_ACTIONS.iter().any(|a| head_prefix.contains(a))
-    {
-        return true;
-    }
-
-    const ZH_DIRECT_PREFIXES: [&str; 9] = [
-        "待确认",
-        "等待确认",
-        "请确认",
-        "需确认",
-        "需要确认",
-        "待审批",
-        "等待审批",
-        "待人工复核",
-        "待人工终验",
-    ];
-    if ZH_DIRECT_PREFIXES.iter().any(|p| head.starts_with(p)) {
-        return true;
-    }
-
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.is_empty() {
-        return false;
-    }
-
-    let en_wait_frame = matches!(
-        words[0],
-        "awaiting" | "pending" | "needs" | "need" | "requires" | "require"
-    ) || (words.len() >= 2 && words[0] == "waiting" && words[1] == "for")
-        || (words.len() >= 2
-            && words[0] == "please"
-            && matches!(words[1], "confirm" | "approve" | "review" | "decide"));
-    if !en_wait_frame {
-        return false;
-    }
-
-    let lead_window = &words[..words.len().min(6)];
-    let has_direct_confirm_word = lead_window.iter().any(|w| {
-        matches!(
-            *w,
-            "confirm"
-                | "confirmation"
-                | "approve"
-                | "approval"
-                | "decision"
-                | "sign-off"
-                | "signoff"
-                | "acknowledge"
-                | "acknowledgement"
-        )
-    });
-    if has_direct_confirm_word {
-        return true;
-    }
-
-    let has_review_or_input = lead_window.iter().any(|w| matches!(*w, "review" | "input"));
-    let has_human_actor = lead_window.iter().any(|w| {
-        matches!(
-            *w,
-            "user"
-                | "human"
-                | "manual"
-                | "your"
-                | "stakeholder"
-                | "maintainer"
-                | "reviewer"
-                | "owner"
-                | "operator"
-        )
-    });
-    has_review_or_input && has_human_actor
-}
-
 fn severity_counts_blocked(
     counts: Option<&taskflow_proto::ReviewSeverityCounts>,
     review_policy: Option<&GovernanceReviewPolicy>,
@@ -3420,13 +3181,16 @@ fn build_bounded_review_user_prompt(
         };
         let harvest_val = effective_harvest.map(|th| {
             let (sum_c, _) = clip_head_tail_chars(&th.summary, out_lim.min(800));
-            let filtered_open = filter_p2_info_open_items(
+            let filtered_open = filter_harvest_open_items(
                 th.open_items
                     .iter()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
                 p2_as_info,
+                th.goal_alignment.as_deref(),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
             );
             json!({
                 "scope": th.scope.as_deref().map(|s| clip_head_tail_chars(s, 80).0),
@@ -3510,13 +3274,16 @@ fn build_bounded_review_user_prompt(
             })
             .collect();
         let min_harvest = effective_harvest.map(|th| {
-            let filtered_open = filter_p2_info_open_items(
+            let filtered_open = filter_harvest_open_items(
                 th.open_items
                     .iter()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
                 p2_as_info,
+                th.goal_alignment.as_deref(),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
             );
             json!({
                 "scope": th.scope.as_deref().map(|s| clip_head_tail_bytes(s, 48)),

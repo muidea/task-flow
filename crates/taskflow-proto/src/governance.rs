@@ -2151,7 +2151,7 @@ pub fn reconcile_harvest_goal_alignment(
     let verdict_blocked = verdict_upper.as_deref() == Some("BLOCKED");
     let verdict_needs_fix = verdict_upper.as_deref() == Some("NEEDS_FIX");
     let has_blocking_sev = severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
-    if normalized == "PASS" {
+    if matches!(normalized, "PASS" | "INTENTIONAL_CHANGE") {
         if verdict_blocked {
             return Some("BLOCKED".to_string());
         }
@@ -2162,12 +2162,108 @@ pub fn reconcile_harvest_goal_alignment(
     Some(normalized.to_string())
 }
 
-pub fn is_p2_or_info_open_item(item: &str) -> bool {
-    let trimmed = item.trim();
-    if trimmed.is_empty() {
+pub fn is_valid_release_tag_token(val: &str) -> bool {
+    let val = val.trim();
+    !val.is_empty()
+        && val.len() <= 64
+        && !val.starts_with('-')
+        && !val.starts_with('/')
+        && !val.ends_with('/')
+        && !val.contains("..")
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '+' | '@'))
+}
+
+pub fn is_non_placeholder_release_tag(val: &str) -> bool {
+    let val = val.trim();
+    if !is_valid_release_tag_token(val) {
         return false;
     }
-    let upper = trimmed.to_ascii_uppercase();
+    let low = val.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "none"
+            | "n/a"
+            | "na"
+            | "null"
+            | "-"
+            | "unchanged"
+            | "unreleased"
+            | "no-release"
+            | "not-released"
+            | "no_release"
+            | "not_released"
+            | "tbd"
+            | "pending"
+            | "wip"
+            | "deferred"
+            | "draft"
+            | "unbumped"
+            | "existing"
+            | "无"
+            | "暂无"
+    )
+}
+
+fn strip_bullet_prefix(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    loop {
+        let before = cur;
+        for bullet in ["- ", "* ", "• ", "· "] {
+            if let Some(rest) = cur.strip_prefix(bullet) {
+                cur = rest.trim_start();
+            }
+        }
+        let digit_len = cur.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 {
+            let after_digits = &cur[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix('、'))
+                .or_else(|| after_digits.strip_prefix(')'))
+                .or_else(|| after_digits.strip_prefix('）'))
+            {
+                cur = rest.trim_start();
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+    cur
+}
+
+pub fn strip_open_item_leading_prefix(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    loop {
+        let before = cur;
+        cur = strip_bullet_prefix(cur);
+        if let Some(rest) = cur.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+            && !rest[end + 1..].trim().is_empty()
+        {
+            cur = rest[end + 1..].trim_start();
+        }
+        if let Some(rest) = cur.strip_prefix('【')
+            && let Some(end) = rest.find('】')
+            && !rest[end + '】'.len_utf8()..].trim().is_empty()
+        {
+            cur = rest[end + '】'.len_utf8()..].trim_start();
+        }
+        if cur == before {
+            break;
+        }
+    }
+    cur
+}
+
+pub fn is_p2_or_info_open_item(item: &str) -> bool {
+    let stripped = strip_bullet_prefix(item);
+    if stripped.is_empty() {
+        return false;
+    }
+    let upper = stripped.to_ascii_uppercase();
     // Never discard any item that also mentions P0 or P1 severity.
     if contains_ascii_word_ci(&upper, "P0") || contains_ascii_word_ci(&upper, "P1") {
         return false;
@@ -2177,23 +2273,77 @@ pub fn is_p2_or_info_open_item(item: &str) -> bool {
         || upper.starts_with("P2：")
         || upper.starts_with("P2-")
         || upper.starts_with("P2 ")
+        || upper.starts_with("P2(")
+        || stripped.starts_with("P2（")
+        || stripped.starts_with("p2（")
         || upper.starts_with("(P2)")
-        || trimmed.starts_with("（P2）")
-        || trimmed.starts_with("（p2）")
+        || stripped.starts_with("（P2）")
+        || stripped.starts_with("（p2）")
         || upper.starts_with("[INFO]")
         || upper.starts_with("INFO:")
         || upper.starts_with("INFO：")
     {
         return true;
     }
-    contains_ascii_word_ci(&upper, "P2")
-        && (contains_ascii_word_ci(&upper, "INFO")
-            || contains_ascii_word_ci(&upper, "OPTIONAL")
-            || trimmed.contains("可选")
-            || trimmed.contains("仅参考")
-            || trimmed.contains("非阻断")
-            || trimmed.contains("非阻塞")
-            || trimmed.contains("信息性"))
+    if !contains_ascii_word_ci(&upper, "P2") {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    for tech in [
+        "crash",
+        "panic",
+        "fail",
+        "failed",
+        "bug",
+        "error",
+        "regression",
+        "unit test",
+        "test",
+    ] {
+        if contains_ascii_word_ci(&lower, tech) {
+            return false;
+        }
+    }
+    if [
+        "报错",
+        "崩溃",
+        "缺陷",
+        "漏洞",
+        "单测",
+        "单元测试",
+        "回归测试",
+        "测试",
+        "修复",
+        "补齐",
+        "实现",
+    ]
+    .iter()
+    .any(|cn| stripped.contains(cn))
+    {
+        return false;
+    }
+    if contains_ascii_word_ci(&upper, "INFO")
+        || stripped.contains("仅参考")
+        || stripped.contains("非阻断")
+        || stripped.contains("非阻塞")
+        || stripped.contains("信息性")
+    {
+        return true;
+    }
+    [
+        "p2 (optional)",
+        "p2(optional)",
+        "p2（可选）",
+        "p2(可选)",
+        "optional p2",
+        "p2 optional",
+        "可选 p2",
+        "可选p2",
+        "p2 可选",
+        "p2可选",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 pub fn filter_p2_info_open_items(items: Vec<String>, p2_as_info: bool) -> Vec<String> {
@@ -2206,14 +2356,77 @@ pub fn filter_p2_info_open_items(items: Vec<String>, p2_as_info: bool) -> Vec<St
         .collect()
 }
 
-/// Returns `true` when an `open_items` entry only defers a git commit, release, or manual
-/// draft completion to user approval without carrying any blocking/technical severity cues.
-pub fn is_non_technical_approval_open_item(item: &str) -> bool {
-    let trimmed = item.trim();
-    if trimmed.is_empty() {
+fn contains_compound_actionable_clause(clean: &str, lower: &str) -> bool {
+    const EN_GAPS: [&str; 10] = [
+        "fix",
+        "implement",
+        "add",
+        "update",
+        "finish",
+        "complete",
+        "write",
+        "refactor",
+        "migrate",
+        "test",
+    ];
+    const ZH_GAPS: [&str; 11] = [
+        "修复", "实现", "补齐", "补充", "新增", "重构", "迁移", "单测", "测试", "回归", "报错",
+    ];
+
+    for sep in [
+        ";",
+        "；",
+        "且需",
+        "并补齐",
+        "并修复",
+        "并实现",
+        "同时需",
+        "以及补齐",
+    ] {
+        if let Some((_, tail)) = clean.split_once(sep) {
+            let tail_trim = tail.trim();
+            let tail_full = if matches!(
+                sep,
+                "且需" | "并补齐" | "并修复" | "并实现" | "同时需" | "以及补齐"
+            ) {
+                &clean[clean.find(sep).unwrap_or(0)..]
+            } else {
+                tail_trim
+            };
+            let tail_low = tail_full.to_ascii_lowercase();
+            let tail_en_words: Vec<&str> = tail_low
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .filter(|w| !w.is_empty())
+                .collect();
+            if ZH_GAPS.iter().any(|k| tail_full.contains(k))
+                || tail_en_words.iter().any(|w| EN_GAPS.contains(w))
+            {
+                return true;
+            }
+        }
+    }
+
+    if let Some((_, tail_low)) = lower.split_once(" and ") {
+        let tail_words: Vec<&str> = tail_low
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if tail_words.iter().any(|w| EN_GAPS.contains(w)) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Hardened shared predicate matching pure user-approval / confirmation / manual-draft-completion
+/// deferrals while rejecting technical gaps, compound actionable clauses, and severity tags.
+pub fn is_human_confirmation_open_item(item: &str) -> bool {
+    let head = strip_open_item_leading_prefix(item);
+    if head.is_empty() {
         return false;
     }
-    let upper = trimmed.to_ascii_uppercase();
+    let upper = head.to_ascii_uppercase();
     for tech in [
         "P0",
         "P1",
@@ -2235,51 +2448,182 @@ pub fn is_non_technical_approval_open_item(item: &str) -> bool {
             return false;
         }
     }
-    if ["阻断", "阻塞", "失败", "报错", "异常", "缺陷", "未修复"]
+    if ["阻断", "阻塞", "失败", "缺陷", "未修复"]
         .iter()
-        .any(|cn| trimmed.contains(cn))
+        .any(|cn| head.contains(cn))
     {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    const EN_APPROVAL_CUES: &[&str] = &[
-        "await user",
-        "awaiting user",
-        "awaiting confirmation",
-        "awaiting approval",
-        "wait for user",
-        "waiting for user",
-        "pending user",
-        "pending approval",
-        "pending confirmation",
-        "pending manual",
-        "remains dispatched",
-        "user sign-off",
-        "user approval",
-        "manual draft completion",
-        "awaiting commit",
-        "awaiting release",
-        "awaiting push",
-        "before committing",
-        "before releasing",
-        "before pushing",
-        "on user request",
+
+    let lower = head.to_ascii_lowercase();
+    if contains_compound_actionable_clause(head, &lower) {
+        return false;
+    }
+
+    const DEFECT_OR_WORK_SIGNALS: [&str; 14] = [
+        "报错",
+        "崩溃",
+        "漏洞",
+        "异常",
+        "单测",
+        "单元测试",
+        "回归测试",
+        "需修复",
+        "需实现",
+        "需补齐",
+        "列表接口",
+        "500",
+        "crash",
+        "unit test",
     ];
-    const CN_APPROVAL_CUES: &[&str] = &[
+    if DEFECT_OR_WORK_SIGNALS
+        .iter()
+        .any(|sig| head.contains(sig) || lower.contains(sig))
+    {
+        return false;
+    }
+
+    if (head.starts_with("保持 dispatched")
+        || head.starts_with("保持dispatched")
+        || head.starts_with("保持 DISPATCHED")
+        || head.starts_with("保持DISPATCHED"))
+        && ["用户", "人工", "确认", "验收", "审批"]
+            .iter()
+            .any(|k| head.contains(k))
+    {
+        return true;
+    }
+
+    let head_prefix: String = head.chars().take(12).collect();
+    const ZH_ACTOR_PREFIXES: [&str; 18] = [
         "待用户",
         "等待用户",
+        "请用户",
+        "需用户",
+        "需要用户",
+        "由用户",
         "待人工",
         "等待人工",
-        "待确认提交",
-        "待确认发布",
-        "待用户确认",
-        "待用户决定",
-        "等待确认",
-        "保持 dispatched",
-        "保持dispatched",
+        "请人工",
+        "需人工",
+        "需要人工",
+        "由人工",
+        "待你",
+        "请你",
+        "待您",
+        "请您",
+        "需要您",
+        "需要你",
     ];
-    EN_APPROVAL_CUES.iter().any(|p| lower.contains(p))
-        || CN_APPROVAL_CUES.iter().any(|p| lower.contains(p))
+    const ZH_ACTIONS: [&str; 17] = [
+        "确认", "批准", "审批", "拍板", "决定", "决策", "验收", "终验", "复核", "审阅", "评审",
+        "核对", "选择", "回复", "授权", "升级", "操作",
+    ];
+    if ZH_ACTOR_PREFIXES.iter().any(|p| head.starts_with(p))
+        && ZH_ACTIONS.iter().any(|a| head_prefix.contains(a))
+    {
+        return true;
+    }
+
+    const ZH_DIRECT_PREFIXES: [&str; 9] = [
+        "待确认",
+        "等待确认",
+        "请确认",
+        "需确认",
+        "需要确认",
+        "待审批",
+        "等待审批",
+        "待人工复核",
+        "待人工终验",
+    ];
+    if ZH_DIRECT_PREFIXES.iter().any(|p| head.starts_with(p)) {
+        return true;
+    }
+
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+
+    if words[0].starts_with("drf-")
+        && (lower.contains("remains dispatched")
+            || head.contains("保持 dispatched")
+            || head.contains("保持dispatched"))
+        && ([
+            "confirm",
+            "confirmation",
+            "approve",
+            "approval",
+            "sign-off",
+            "signoff",
+            "review",
+            "user",
+            "manual",
+        ]
+        .iter()
+        .any(|w| words.contains(w))
+            || ["确认", "审批", "验收", "终验", "用户", "人工"]
+                .iter()
+                .any(|cn| head.contains(cn)))
+    {
+        return true;
+    }
+
+    let en_wait_frame =
+        matches!(
+            words[0],
+            "await" | "awaiting" | "pending" | "needs" | "need" | "requires" | "require"
+        ) || (words.len() >= 2 && matches!(words[0], "wait" | "waiting") && words[1] == "for")
+            || (words.len() >= 2
+                && words[0] == "please"
+                && matches!(words[1], "confirm" | "approve" | "review" | "decide"));
+    if !en_wait_frame {
+        return false;
+    }
+
+    let lead_window = &words[..words.len().min(6)];
+    let has_direct_confirm_word = lead_window.iter().any(|w| {
+        matches!(
+            *w,
+            "confirm"
+                | "confirmation"
+                | "approve"
+                | "approval"
+                | "decision"
+                | "sign-off"
+                | "signoff"
+                | "acknowledge"
+                | "acknowledgement"
+        )
+    });
+    if has_direct_confirm_word {
+        return true;
+    }
+
+    let has_review_or_input = lead_window.iter().any(|w| matches!(*w, "review" | "input"));
+    let has_human_actor = lead_window.iter().any(|w| {
+        matches!(
+            *w,
+            "user"
+                | "human"
+                | "manual"
+                | "your"
+                | "stakeholder"
+                | "maintainer"
+                | "reviewer"
+                | "owner"
+                | "operator"
+        )
+    });
+    has_review_or_input && has_human_actor
+}
+
+/// Alias delegating to `is_human_confirmation_open_item`.
+pub fn is_non_technical_approval_open_item(item: &str) -> bool {
+    is_human_confirmation_open_item(item)
 }
 
 /// Applies StopRule `p2_as_info` filtering and, on clean (`PASS`/`INTENTIONAL_CHANGE`, non-failing
@@ -2308,7 +2652,7 @@ pub fn filter_harvest_open_items(
     if ga_clean && verdict_clean && sev_clean {
         p2_filtered
             .into_iter()
-            .filter(|item| !is_non_technical_approval_open_item(item))
+            .filter(|item| !is_human_confirmation_open_item(item))
             .collect()
     } else {
         p2_filtered
@@ -2316,14 +2660,57 @@ pub fn filter_harvest_open_items(
 }
 
 /// Enforces platform-side StopRule & Harvest Contract invariants on an extracted `TurnHarvestRecord`:
-/// filters P2/optional/approval noise, reconciles failed `REQUIRED` guards into `NEEDS_FIX`/`PARTIAL`,
-/// and fills omitted `review_verdict` / `severity_counts` on `STRUCTURED_BLOCK` harvests.
+/// normalizes verdict, checks failed `REQUIRED` guards before `open_items` filtering,
+/// downgrades contradictory `LGTM` verdicts, and fills missing `LGTM` / `{0,0,0}` on clean structured harvests.
 pub fn reconcile_harvest_governance_fields(
     harvest: &mut crate::model::TurnHarvestRecord,
     guard_runs: &[GuardRunEvidence],
     gov_policy: Option<&EffectiveGovernancePolicy>,
 ) {
     let p2_as_info = gov_policy.is_some_and(|p| p.review_policy.p2_as_info);
+    let is_structured_governed = gov_policy.is_some() && harvest.source_kind == "STRUCTURED_BLOCK";
+
+    if is_structured_governed {
+        harvest.review_verdict = harvest.review_verdict.as_deref().and_then(|v| {
+            match v.trim().to_ascii_uppercase().as_str() {
+                "LGTM" => Some("LGTM".to_string()),
+                "NEEDS_FIX" => Some("NEEDS_FIX".to_string()),
+                "BLOCKED" => Some("BLOCKED".to_string()),
+                _ => None,
+            }
+        });
+    }
+
+    let has_failed_required_guard = is_structured_governed
+        && guard_runs.iter().any(|g| {
+            g.enforcement == GuardEnforcementMode::Required
+                && matches!(
+                    g.status,
+                    GuardRunStatus::Failed | GuardRunStatus::TimedOut | GuardRunStatus::Error
+                )
+        });
+    if has_failed_required_guard {
+        if harvest.review_verdict.as_deref() != Some("BLOCKED") {
+            harvest.review_verdict = Some("NEEDS_FIX".to_string());
+        }
+        if harvest.goal_alignment.is_none() {
+            harvest.goal_alignment =
+                Some(if harvest.review_verdict.as_deref() == Some("BLOCKED") {
+                    "BLOCKED".to_string()
+                } else {
+                    "PARTIAL".to_string()
+                });
+        }
+    }
+
+    if harvest.goal_alignment.is_some() {
+        harvest.goal_alignment = reconcile_harvest_goal_alignment(
+            harvest.goal_alignment.as_deref(),
+            harvest.review_verdict.as_deref(),
+            harvest.severity_counts,
+        );
+    }
+
     let open_items = std::mem::take(&mut harvest.open_items);
     harvest.open_items = filter_harvest_open_items(
         open_items,
@@ -2333,32 +2720,16 @@ pub fn reconcile_harvest_governance_fields(
         harvest.severity_counts,
     );
 
-    if gov_policy.is_some() && harvest.source_kind == "STRUCTURED_BLOCK" {
-        harvest.review_verdict = harvest.review_verdict.as_deref().and_then(|v| {
-            match v.trim().to_ascii_uppercase().as_str() {
-                "LGTM" => Some("LGTM".to_string()),
-                "NEEDS_FIX" => Some("NEEDS_FIX".to_string()),
-                "BLOCKED" => Some("BLOCKED".to_string()),
-                _ => None,
-            }
-        });
-        let has_failed_required_guard = guard_runs.iter().any(|g| {
-            g.enforcement == GuardEnforcementMode::Required
-                && matches!(
-                    g.status,
-                    GuardRunStatus::Failed | GuardRunStatus::TimedOut | GuardRunStatus::Error
-                )
-        });
-        if has_failed_required_guard {
-            if harvest.review_verdict.as_deref() != Some("BLOCKED") {
-                harvest.review_verdict = Some("NEEDS_FIX".to_string());
-            }
-        } else if harvest.review_verdict.is_none() {
-            let ga = reconcile_harvest_goal_alignment(
-                harvest.goal_alignment.as_deref(),
-                None,
-                harvest.severity_counts,
-            );
+    if is_structured_governed && !has_failed_required_guard {
+        let has_blocking_sev = harvest
+            .severity_counts
+            .is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+        let ga = reconcile_harvest_goal_alignment(
+            harvest.goal_alignment.as_deref(),
+            harvest.review_verdict.as_deref(),
+            harvest.severity_counts,
+        );
+        if matches!(harvest.review_verdict.as_deref(), None | Some("LGTM")) {
             match ga.as_deref() {
                 Some("BLOCKED") => {
                     harvest.review_verdict = Some("BLOCKED".to_string());
@@ -2367,11 +2738,7 @@ pub fn reconcile_harvest_governance_fields(
                     harvest.review_verdict = Some("NEEDS_FIX".to_string());
                 }
                 Some("PASS" | "INTENTIONAL_CHANGE") => {
-                    if harvest
-                        .severity_counts
-                        .is_some_and(|c| c.p0 > 0 || c.p1 > 0)
-                        || !harvest.open_items.is_empty()
-                    {
+                    if has_blocking_sev || !harvest.open_items.is_empty() {
                         harvest.review_verdict = Some("NEEDS_FIX".to_string());
                     } else {
                         harvest.review_verdict = Some("LGTM".to_string());
@@ -2384,17 +2751,21 @@ pub fn reconcile_harvest_governance_fields(
                         }
                     }
                 }
+                None if harvest.review_verdict.as_deref() == Some("LGTM")
+                    && (has_blocking_sev || !harvest.open_items.is_empty()) =>
+                {
+                    harvest.review_verdict = Some("NEEDS_FIX".to_string());
+                }
                 _ => {}
             }
         }
-    }
-
-    if harvest.goal_alignment.is_some() {
-        harvest.goal_alignment = reconcile_harvest_goal_alignment(
-            harvest.goal_alignment.as_deref(),
-            harvest.review_verdict.as_deref(),
-            harvest.severity_counts,
-        );
+        if harvest.goal_alignment.is_some() {
+            harvest.goal_alignment = reconcile_harvest_goal_alignment(
+                harvest.goal_alignment.as_deref(),
+                harvest.review_verdict.as_deref(),
+                harvest.severity_counts,
+            );
+        }
     }
 }
 
@@ -3036,15 +3407,70 @@ mod tests {
 
     #[test]
     fn stop_rule_open_items_filter_and_harvest_reconciliation() {
+        // P2-3: bullet/parenthesis prefixes allowed; Priority P2 crash/test gaps never stripped.
         assert!(is_p2_or_info_open_item("P2（可选）：优化注释"));
         assert!(is_p2_or_info_open_item("Optional P2 cleanup"));
+        assert!(is_p2_or_info_open_item("- [P2] minor polish"));
+        assert!(is_p2_or_info_open_item("P2(建议): 优化注释"));
         assert!(!is_p2_or_info_open_item("P1/P2 mixed issue"));
+        assert!(!is_p2_or_info_open_item(
+            "Fix optional parameter crash on P2 tasks"
+        ));
+        assert!(!is_p2_or_info_open_item("补齐 P2 任务可选字段的校验与单测"));
 
+        // P1-2 release tag validation
+        assert!(is_non_placeholder_release_tag("v0.2.0-rc.76"));
+        assert!(!is_non_placeholder_release_tag("pending"));
+        assert!(!is_non_placeholder_release_tag("WIP"));
+        assert!(!is_non_placeholder_release_tag("unreleased"));
+        assert!(!is_non_placeholder_release_tag("pending user confirmation"));
+
+        // P0-2 adversarial technical gaps MUST NOT be stripped by is_human_confirmation_open_item
+        for adversarial_gap in [
+            "Fix user review modal crash",
+            "Update manual input validation",
+            "Add unit tests for user confirmation dialog",
+            "Implement manual approval webhook retry",
+            "Implement user approval webhook retry",
+            "Add migration tests before pushing",
+            "Fix auth edge case before releasing",
+            "Finish unit tests; awaiting approval to merge",
+            "修复无需用户确认直接删除数据的越权漏洞",
+            "实现无需人工操作的自动故障恢复",
+            "补齐申请人工审批接口的权限校验与单测",
+            "补齐待人工审批列表接口的权限校验与单测",
+            "修复邀请用户确认加入工作区邮件链接失效",
+            "实现需用户确认的二次删除弹窗",
+            "修复待人工审批列表接口 500 报错",
+            "补齐由用户选择导出格式的单元测试",
+            "修复等待用户回复超时后状态未重置的 bug",
+            "补齐 E2E 回归测试，待用户确认后发布",
+            "实现数据库迁移脚本，确认后再上线",
+            "待人工审批列表接口 500 报错需修复",
+        ] {
+            assert!(
+                !is_human_confirmation_open_item(adversarial_gap),
+                "must NOT classify technical gap as confirmation: {adversarial_gap}"
+            );
+        }
+
+        // Genuine confirmations & non-technical deferrals MUST be filtered on clean PASS turns
         let cleaned = filter_harvest_open_items(
             vec![
                 "Await user confirmation before committing/releasing".to_string(),
                 "DRF-20261217-19F684 remains DISPATCHED pending user confirmation".to_string(),
                 "待用户确认后提交并发布".to_string(),
+                "需要用户确认是否实施方案 A".to_string(),
+                "需要人工确认上线窗口".to_string(),
+                "请您确认是否执行修复".to_string(),
+                "待您确认方案".to_string(),
+                "待用户复核最终文档".to_string(),
+                "请用户审阅排查报告".to_string(),
+                "待确认方案后实施".to_string(),
+                "Please confirm whether to proceed with option A".to_string(),
+                "Waiting for your approval before applying migration".to_string(),
+                "Awaiting stakeholder sign-off".to_string(),
+                "Pending maintainer review".to_string(),
                 "P2（可选）：补充注释".to_string(),
             ],
             true,
@@ -3096,6 +3522,7 @@ mod tests {
             materializations: vec![],
         };
 
+        // Clean STRUCTURED_BLOCK harvest infers LGTM + {0,0,0} and strips approval items
         let mut clean_harvest = crate::model::TurnHarvestRecord {
             scope: Some("TSK-1".to_string()),
             goal_alignment: Some("PASS".to_string()),
@@ -3121,6 +3548,24 @@ mod tests {
         );
         assert!(clean_harvest.open_items.is_empty());
 
+        // P1-6: unrecognized raw review_verdict ("OK") normalizes before open_items filtering
+        let mut bad_verdict_clean = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "All good".to_string(),
+            open_items: vec!["Await user confirmation before committing".to_string()],
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("OK".to_string()),
+            severity_counts: None,
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut bad_verdict_clean, &[], Some(&policy));
+        assert_eq!(bad_verdict_clean.goal_alignment.as_deref(), Some("PASS"));
+        assert_eq!(bad_verdict_clean.review_verdict.as_deref(), Some("LGTM"));
+        assert!(bad_verdict_clean.open_items.is_empty());
+
+        // Failed REQUIRED guard reconciles BEFORE open_items filtering (P1-6)
+        // and downgrades PASS, INTENTIONAL_CHANGE, and None goal_alignment (P1-5)
         let failed_req_guard = GuardRunEvidence {
             rule_id: "rust-clippy".to_string(),
             rule_name: "Clippy".to_string(),
@@ -3134,13 +3579,113 @@ mod tests {
             output_tail_redacted: "err".to_string(),
             executed_at: "2026-12-17T00:00:00Z".to_string(),
         };
+        let mut guard_fail_with_approval = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("INTENTIONAL_CHANGE".to_string()),
+            summary: "Change".to_string(),
+            open_items: vec!["Await user confirmation before committing".to_string()],
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("LGTM".to_string()),
+            severity_counts: None,
+            ..Default::default()
+        };
         reconcile_harvest_governance_fields(
-            &mut clean_harvest,
+            &mut guard_fail_with_approval,
             std::slice::from_ref(&failed_req_guard),
             Some(&policy),
         );
-        assert_eq!(clean_harvest.review_verdict.as_deref(), Some("NEEDS_FIX"));
-        assert_eq!(clean_harvest.goal_alignment.as_deref(), Some("PARTIAL"));
+        assert_eq!(
+            guard_fail_with_approval.review_verdict.as_deref(),
+            Some("NEEDS_FIX")
+        );
+        assert_eq!(
+            guard_fail_with_approval.goal_alignment.as_deref(),
+            Some("PARTIAL")
+        );
+        assert_eq!(guard_fail_with_approval.open_items.len(), 1);
+
+        let mut unset_goal_guard_fail = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: None,
+            summary: "Missing ga".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(
+            &mut unset_goal_guard_fail,
+            std::slice::from_ref(&failed_req_guard),
+            Some(&policy),
+        );
+        assert_eq!(
+            unset_goal_guard_fail.goal_alignment.as_deref(),
+            Some("PARTIAL")
+        );
+        assert_eq!(
+            unset_goal_guard_fail.review_verdict.as_deref(),
+            Some("NEEDS_FIX")
+        );
+
+        // P1-7: contradictory explicit LGTM downgrades on P0/P1, technical open_items, or BLOCKED/PARTIAL
+        let mut explicit_lgtm_with_p0 = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "Contradictory".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("LGTM".to_string()),
+            severity_counts: Some(ReviewSeverityCounts {
+                p0: 1,
+                p1: 0,
+                p2: 0,
+            }),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut explicit_lgtm_with_p0, &[], Some(&policy));
+        assert_eq!(
+            explicit_lgtm_with_p0.review_verdict.as_deref(),
+            Some("NEEDS_FIX")
+        );
+        assert_eq!(
+            explicit_lgtm_with_p0.goal_alignment.as_deref(),
+            Some("PARTIAL")
+        );
+
+        let mut explicit_lgtm_with_gap = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "Open gap".to_string(),
+            open_items: vec!["Fix null deref in auth".to_string()],
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("LGTM".to_string()),
+            severity_counts: Some(ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            }),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut explicit_lgtm_with_gap, &[], Some(&policy));
+        assert_eq!(
+            explicit_lgtm_with_gap.review_verdict.as_deref(),
+            Some("NEEDS_FIX")
+        );
+        assert_eq!(
+            explicit_lgtm_with_gap.goal_alignment.as_deref(),
+            Some("PARTIAL")
+        );
+
+        let mut explicit_lgtm_blocked = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("BLOCKED".to_string()),
+            summary: "Blocked".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("LGTM".to_string()),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut explicit_lgtm_blocked, &[], Some(&policy));
+        assert_eq!(
+            explicit_lgtm_blocked.review_verdict.as_deref(),
+            Some("BLOCKED")
+        );
 
         // Non-STRUCTURED_BLOCK leaves omitted review_verdict None.
         let mut fallback_harvest = crate::model::TurnHarvestRecord {

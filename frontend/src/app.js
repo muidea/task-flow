@@ -9205,7 +9205,10 @@ function summarizeInjectedContextTags(sysCtx) {
   const tags = [];
   if (txt.includes('[TaskFlow Directory Layout]')) tags.push('目录布局');
   if (txt.includes('[TaskFlow Goal & Contract Anchor]')) tags.push('目标契约锚点');
-  if (txt.includes('[TaskFlow T1 Focus Switch]')) tags.push('T1 特性切换');
+  if (txt.includes('[TaskFlow T1 Focus Switch]')) {
+    const isContPolicy = txt.includes('[T0 Policy') || txt.includes('[Harvest Contract]');
+    tags.push(isContPolicy ? '续轮规程锚点' : 'T1 特性切换');
+  }
   if (txt.includes('[TaskFlow Controlled Subsession Orchestration]')) tags.push('受控子会话编排');
   if (txt.includes('[TaskFlow 派生子会话')) tags.push('派生子会话感知');
   if (txt.includes('[Shared Resources & Credentials]')) tags.push('共享资源与凭据');

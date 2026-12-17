@@ -2999,6 +2999,13 @@ test('Option A: [TaskFlow T1 Focus Switch] preamble, path_prefixes/auto-cal/drif
   const microTags = app.summarizeInjectedContextTags(parsedMicro.systemContext);
   assert.deepEqual(Array.from(microTags), ['T1 特性切换']);
 
+  // 1b) Continuation policy micro-anchor carrying [T0 Policy] / [Harvest Contract] emits distinct tag
+  const contPolicyPrompt = '[TaskFlow T1 Focus Switch]\n[T0 Policy (rev=4)] SelfCheck: run guards\n[T1 Scope (Weight 80)] Features: existing-feat | RetryGuards: rust-clippy\n[Harvest Contract] End with ```taskflow-harvest JSON (scope: include TSK-1, goal_alignment, change_kind, deliverables.data_repo_commit clean hex/null, open_items[] technical P0/P1 gaps only, review_verdict + severity_counts).\n\n[Current Instruction]\n1 + 2';
+  const parsedContPolicy = app.splitAcpUserPrompt(contPolicyPrompt, '');
+  assert.equal(parsedContPolicy.userText, '1 + 2');
+  const contTags = app.summarizeInjectedContextTags(parsedContPolicy.systemContext);
+  assert.deepEqual(Array.from(contTags), ['续轮规程锚点']);
+
   // 2) Canonical serialization omits empty optional Option A keys and keeps populated ones
   const bareCanonical = app.buildCanonicalContextManifestPayload({
     tier0_charter_files: ['artifacts/t0.md'],

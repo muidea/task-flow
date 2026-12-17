@@ -1854,11 +1854,9 @@ impl TaskFlowRepo {
         };
         let runs_json = serde_json::to_string(&merged)
             .map_err(|e| TaskFlowError::Internal(format!("serialize manual guard_runs: {e}")))?;
-        let clean_ts = if executed_at.trim().is_empty() {
-            now_utc_str()
-        } else {
-            executed_at.trim().to_string()
-        };
+        let arg_ts = Some(executed_at.trim()).filter(|s| !s.is_empty());
+        let runs_max_ts = max_guard_executed_at(&merged);
+        let clean_ts = max_opt_guard_ts(arg_ts, runs_max_ts.as_deref()).unwrap_or_else(now_utc_str);
         sqlx::query(
             r#"
             UPDATE workspaces
@@ -1895,7 +1893,7 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let item_row: Option<(String, Option<String>)> = sqlx::query_as(
+        let item_rows: Vec<(String, Option<String>)> = sqlx::query_as(
             r#"
             SELECT guard_runs_json, COALESCE(completed_at, updated_at) AS ts
             FROM task_items
@@ -1903,11 +1901,11 @@ impl TaskFlowRepo {
               AND guard_runs_json IS NOT NULL
               AND TRIM(guard_runs_json) NOT IN ('', '[]', 'null')
             ORDER BY COALESCE(completed_at, updated_at) DESC, rowid DESC
-            LIMIT 1
+            LIMIT 8
             "#,
         )
         .bind(workspace_id)
-        .fetch_optional(&mut **tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(db_err)?;
 
@@ -1915,22 +1913,49 @@ impl TaskFlowRepo {
             serde_json::from_str::<Vec<GuardRunEvidence>>(&raw)
                 .ok()
                 .filter(|v| !v.is_empty())
-                .map(|v| (v, ts))
+                .map(|v| {
+                    let eff_ts =
+                        max_opt_guard_ts(ts.as_deref(), max_guard_executed_at(&v).as_deref());
+                    (v, eff_ts)
+                })
         });
-        let item_runs = item_row.and_then(|(raw, ts)| {
-            serde_json::from_str::<Vec<GuardRunEvidence>>(&raw)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(|v| (v, ts))
-        });
+        let mut best_item_runs: Option<(Vec<GuardRunEvidence>, Option<String>)> = None;
+        for (raw, row_ts) in item_rows {
+            let Ok(v) = serde_json::from_str::<Vec<GuardRunEvidence>>(&raw) else {
+                continue;
+            };
+            if v.is_empty() {
+                continue;
+            }
+            // Prefer intrinsic guard execution timestamps so metadata-only patches (`updated_at`)
+            // never inflate stale item guard runs past newer manual runs.
+            let eff_ts = max_guard_executed_at(&v).or_else(|| {
+                row_ts
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            let replaces = match best_item_runs.as_ref() {
+                None => true,
+                Some((_, cur_ts)) => {
+                    matches!(
+                        compare_opt_guard_ts(eff_ts.as_deref(), cur_ts.as_deref()),
+                        Some(std::cmp::Ordering::Greater)
+                    ) || (eff_ts.is_some() && cur_ts.is_none())
+                }
+            };
+            if replaces {
+                best_item_runs = Some((v, eff_ts));
+            }
+        }
 
-        match (manual_runs, item_runs) {
+        match (manual_runs, best_item_runs) {
             (Some((m_vec, m_ts)), Some((i_vec, i_ts))) => {
-                let m_wins = match (m_ts.as_deref(), i_ts.as_deref()) {
-                    (Some(ms), Some(is)) => is_guard_ts_newer_or_equal(ms, Some(is)),
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => true,
+                let m_wins = match compare_opt_guard_ts(m_ts.as_deref(), i_ts.as_deref()) {
+                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => true,
+                    Some(std::cmp::Ordering::Less) => false,
+                    None => m_ts.is_some() || i_ts.is_none(),
                 };
                 if m_wins { Ok(m_vec) } else { Ok(i_vec) }
             }
@@ -1941,13 +1966,14 @@ impl TaskFlowRepo {
     }
 
     /// Preserves the most recent non-empty item guard evidence onto `workspaces.latest_manual_guard_runs_json`
-    /// so subsequent `SESSION_IDLE -> RUNNING` transitions on a persistent multi-turn item do not cause
+    /// so subsequent `SESSION_IDLE -> RUNNING` (or `FAILED` item reuse) transitions do not cause
     /// `list_latest_workspace_guard_runs` to silently fall back to an older completed item.
     pub(crate) async fn preserve_workspace_latest_guard_runs_if_newer_tx(
         tx: &mut Transaction<'_, Sqlite>,
         workspace_id: &str,
         guard_runs_json: Option<&str>,
         observed_at: Option<&str>,
+        allow_equal: bool,
     ) -> TaskFlowResult<()> {
         let Some(raw) = guard_runs_json.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());
@@ -1958,10 +1984,13 @@ impl TaskFlowRepo {
         if runs.is_empty() {
             return Ok(());
         }
-        let obs_ts = observed_at
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+        let obs_ts = max_guard_executed_at(&runs)
+            .or_else(|| {
+                observed_at
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(now_utc_str);
         let cur_row: Option<(String, Option<String>)> = sqlx::query_as(
             r#"
@@ -1977,10 +2006,30 @@ impl TaskFlowRepo {
         let Some((cur_raw, cur_ts)) = cur_row else {
             return Ok(());
         };
-        let has_existing = serde_json::from_str::<Vec<GuardRunEvidence>>(&cur_raw)
+        let cur_runs = serde_json::from_str::<Vec<GuardRunEvidence>>(&cur_raw)
             .ok()
-            .is_some_and(|v| !v.is_empty());
-        if !has_existing || is_guard_ts_newer_or_equal(&obs_ts, cur_ts.as_deref()) {
+            .filter(|v| !v.is_empty());
+        let has_existing = cur_runs.is_some();
+        let cur_eff_ts = max_opt_guard_ts(
+            cur_ts.as_deref(),
+            cur_runs
+                .as_deref()
+                .and_then(max_guard_executed_at)
+                .as_deref(),
+        );
+        let should_write = if !has_existing {
+            true
+        } else {
+            match cur_eff_ts.as_deref() {
+                None => true,
+                Some(cur_s) => match compare_guard_ts(&obs_ts, cur_s) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => allow_equal,
+                    std::cmp::Ordering::Less => false,
+                },
+            }
+        };
+        if should_write {
             let normalized_json = serde_json::to_string(&runs).map_err(|e| {
                 TaskFlowError::Internal(format!("serialize preserved guard_runs: {e}"))
             })?;
@@ -2011,17 +2060,50 @@ impl TaskFlowRepo {
     }
 }
 
-fn is_guard_ts_newer_or_equal(candidate_ts: &str, current_ts: Option<&str>) -> bool {
-    let Some(cur_str) = current_ts.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let cand_trimmed = candidate_ts.trim();
-    match (parse_utc(cand_trimmed), parse_utc(cur_str)) {
-        (Some(cd), Some(cur)) => cd >= cur,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => cand_trimmed >= cur_str,
+fn compare_guard_ts(cand: &str, cur: &str) -> std::cmp::Ordering {
+    let cand_t = cand.trim();
+    let cur_t = cur.trim();
+    match (parse_utc(cand_t), parse_utc(cur_t)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => cand_t.cmp(cur_t),
     }
+}
+
+fn max_opt_guard_ts(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    let a_clean = a.map(str::trim).filter(|s| !s.is_empty());
+    let b_clean = b.map(str::trim).filter(|s| !s.is_empty());
+    match (a_clean, b_clean) {
+        (Some(sa), Some(sb)) => match compare_guard_ts(sa, sb) {
+            std::cmp::Ordering::Less => Some(sb.to_string()),
+            _ => Some(sa.to_string()),
+        },
+        (Some(sa), None) => Some(sa.to_string()),
+        (None, Some(sb)) => Some(sb.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn compare_opt_guard_ts(a: Option<&str>, b: Option<&str>) -> Option<std::cmp::Ordering> {
+    let a_clean = a.map(str::trim).filter(|s| !s.is_empty());
+    let b_clean = b.map(str::trim).filter(|s| !s.is_empty());
+    match (a_clean, b_clean) {
+        (Some(sa), Some(sb)) => Some(compare_guard_ts(sa, sb)),
+        _ => None,
+    }
+}
+
+fn max_guard_executed_at(runs: &[GuardRunEvidence]) -> Option<String> {
+    let mut best: Option<String> = None;
+    for r in runs {
+        let ts = r.executed_at.trim();
+        if ts.is_empty() {
+            continue;
+        }
+        best = max_opt_guard_ts(best.as_deref(), Some(ts));
+    }
+    best
 }
 
 fn compile_from_join_rows(
@@ -3403,10 +3485,16 @@ mod tests {
         assert_eq!(latest_after_manual[0].executed_at, "2026-12-17T12:00:00Z");
 
         // Now suppose a fresh turn at T5 > T3 finishes with FAILED guard_runs and transitions again: must overwrite T3.
+        let t5_failed_json = serde_json::to_string(&vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Failed,
+            "2026-12-17T15:00:00Z",
+        )])
+        .unwrap();
         sqlx::query(
             "UPDATE task_items SET status = 'SESSION_IDLE', guard_runs_json = ?, updated_at = '2026-12-17T15:00:00Z' WHERE item_id = ?",
         )
-        .bind(&multi_failed_json)
+        .bind(&t5_failed_json)
         .bind(&multi_item.item_id)
         .execute(&repo.pool)
         .await
@@ -3421,5 +3509,126 @@ mod tests {
             .unwrap();
         assert_eq!(latest_after_t5.len(), 1);
         assert_eq!(latest_after_t5[0].status, GuardRunStatus::Failed);
+        assert_eq!(latest_after_t5[0].executed_at, "2026-12-17T15:00:00Z");
+
+        // P0-1 regression: manual PASSED at T6 > T5 followed by patch_task_item (bumping updated_at to now)
+        // must STILL return T6 PASSED both before and after mark_session_idle_item_running_seq.
+        let t6_passed = vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Passed,
+            "2026-12-17T16:00:00Z",
+        )];
+        repo.record_manual_workspace_guard_runs(
+            &ws.workspace_id,
+            &t6_passed,
+            &[],
+            "2026-12-17T16:00:00Z",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE task_items SET status = 'SESSION_IDLE', guard_runs_json = ? WHERE item_id = ?",
+        )
+        .bind(&t5_failed_json)
+        .bind(&multi_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let _ = repo
+            .patch_task_item(
+                &multi_item.item_id,
+                taskflow_proto::PatchTaskItemRequest {
+                    exec_command: Some("next turn prompt".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let latest_after_patch = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_patch[0].status, GuardRunStatus::Passed);
+        let _ = repo
+            .mark_session_idle_item_running_seq(&ws.workspace_id, &multi_item.item_id)
+            .await
+            .unwrap();
+        let latest_after_patched_run = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_patched_run[0].status, GuardRunStatus::Passed);
+        assert_eq!(
+            latest_after_patched_run[0].executed_at,
+            "2026-12-17T16:00:00Z"
+        );
+
+        // P1-8 tie regression: same-second item FAILED (16:00:00Z) must NOT clobber manual PASSED (16:00:00Z).
+        let t6_tie_failed = serde_json::to_string(&vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Failed,
+            "2026-12-17T16:00:00Z",
+        )])
+        .unwrap();
+        sqlx::query(
+            "UPDATE task_items SET status = 'SESSION_IDLE', guard_runs_json = ? WHERE item_id = ?",
+        )
+        .bind(&t6_tie_failed)
+        .bind(&multi_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let _ = repo
+            .mark_session_idle_item_running_seq(&ws.workspace_id, &multi_item.item_id)
+            .await
+            .unwrap();
+        let latest_after_tie = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_tie[0].status, GuardRunStatus::Passed);
+
+        // P2-2 regression: clearing workspaces snapshot and reusing a FAILED item preserves its guard runs.
+        sqlx::query(
+            "UPDATE workspaces SET latest_manual_guard_runs_json = '[]', latest_manual_guard_runs_at = NULL WHERE workspace_id = ?",
+        )
+        .bind(&ws.workspace_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let t7_failed = serde_json::to_string(&vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Failed,
+            "2026-12-17T17:00:00Z",
+        )])
+        .unwrap();
+        sqlx::query(
+            "UPDATE task_items SET status = 'FAILED', guard_runs_json = ?, updated_at = '2026-12-17T17:00:00Z' WHERE item_id = ?",
+        )
+        .bind(&t7_failed)
+        .bind(&multi_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let _ = repo
+            .ensure_session_turn_item(
+                &ws.workspace_id,
+                "main",
+                "mock",
+                taskflow_proto::AcpPermissionMode::ApproveAll,
+                "retry failed item",
+            )
+            .await
+            .unwrap();
+        let latest_after_failed_reuse = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_failed_reuse.len(), 1);
+        assert_eq!(latest_after_failed_reuse[0].status, GuardRunStatus::Failed);
+        assert_eq!(
+            latest_after_failed_reuse[0].executed_at,
+            "2026-12-17T17:00:00Z"
+        );
     }
 }
