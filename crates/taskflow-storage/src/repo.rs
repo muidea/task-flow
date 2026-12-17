@@ -5167,6 +5167,7 @@ impl TaskFlowRepo {
             cfg.attachments = attachments.to_vec();
             cfg.system_context = system_context.map(str::to_string);
             cfg.turn_id = turn_id.map(str::to_string);
+            cfg.guard_auto_fix = None;
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
                 if m.to_ascii_lowercase().contains("orchestrator")
@@ -5292,6 +5293,7 @@ impl TaskFlowRepo {
             attachments: attachments.to_vec(),
             system_context: system_context.map(str::to_string),
             turn_id: turn_id.map(str::to_string),
+            guard_auto_fix: None,
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))

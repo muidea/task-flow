@@ -10416,6 +10416,8 @@ function ingestSessionUpdate(rec, opts = {}) {
       thoughtLevelName: '',
       userPromptSeq: 0,
       userPromptTs: '',
+      guardRuns: null,
+      guardAutoFix: null,
     };
     bucket.turnOrder.push(slotKey);
     bucket.turnOrder.sort((a, b) => a - b);
@@ -10507,6 +10509,8 @@ function ingestSessionUpdate(rec, opts = {}) {
       turn.completed = false;
       turn.hasCompletionEvent = false;
       turn.optimisticFailed = false;
+      turn.guardRuns = null;
+      turn.guardAutoFix = null;
       for (const n of [...bucket.turnOrder]) {
         const gt = bucket.turns[n];
         if (
@@ -10569,6 +10573,21 @@ function ingestSessionUpdate(rec, opts = {}) {
     }
     if (parsedPrompt.systemContext) {
       turn.systemContext = parsedPrompt.systemContext;
+    }
+    if (payload?.guard_auto_fix && typeof payload.guard_auto_fix === 'object') {
+      turn.guardAutoFix = {
+        round: Number(payload.guard_auto_fix.round || 1),
+        maxRounds: Number(payload.guard_auto_fix.max_rounds || 1),
+        failedRuleIds: Array.isArray(payload.guard_auto_fix.failed_rule_ids)
+          ? payload.guard_auto_fix.failed_rule_ids.map(String).filter(Boolean)
+          : [],
+        sourceTurnCount:
+          payload.guard_auto_fix.source_turn_count != null
+            ? Number(payload.guard_auto_fix.source_turn_count)
+            : null,
+      };
+    } else {
+      turn.guardAutoFix = null;
     }
     turn.timestamp = rec.timestamp || turn.timestamp;
     const hasModelMeta = Boolean(String(payload.current_model || '').trim());
@@ -13098,6 +13117,9 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
   const guardSig = resolveTurnGuardRuns(lc, turn, bucketForSig, visibleOrderForSig)
     .map(g => `${g.rule_id}:${g.status}:${g.duration_ms}:${isPreflightMissingGuardRun(g) ? 1 : 0}`)
     .join(',');
+  const autoFixSig = turn.guardAutoFix
+    ? `${turn.guardAutoFix.round}/${turn.guardAutoFix.maxRounds}:${(turn.guardAutoFix.failedRuleIds || []).join(',')}`
+    : '';
   return [
     lc.wsId || '',
     lc.sessionKey || '',
@@ -13105,7 +13127,9 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     w?.work_dir || '',
     w?.active_data_dir || '',
     turn.turnIndex,
+    turn.completed ? 1 : 0,
     turn.optimisticFailed ? 1 : 0,
+    autoFixSig,
     isTurnRecallCommitted(getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex)) ? 1 : 0,
     turn.stopReason || '',
     turn.timestamp || '',
@@ -13206,7 +13230,9 @@ function renderAcpTurnCard(turn) {
   const cardSlotKey = turn.slotKey ?? turn.turnIndex;
   const isLatestOpenTurn = !turn.completed && cardSlotKey === visibleOrder.at(-1);
   const recallStatus = isLatestOpenTurn ? deriveAcpExecutionStatus() : null;
+  const autoFixMeta = turn.guardAutoFix || null;
   const canRecallActive =
+    !autoFixMeta &&
     isLatestOpenTurn &&
     !rawRecallInfo &&
     !turn._recalling &&
@@ -13214,15 +13240,35 @@ function renderAcpTurnCard(turn) {
     lc.channel === 'acp' &&
     !['busy_other_session', 'busy_other_item', 'migrating'].includes(recallStatus?.code || '') &&
     (lc.interactive || lc._sendingTurn);
-  const userHtml = cleanUserText || turnAtts.length ? `
-    <div class="flex justify-end">
-      <div class="max-w-[82%] space-y-1">
-        <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+  const canStopAutoFix =
+    Boolean(autoFixMeta) &&
+    isLatestOpenTurn &&
+    !turn.optimisticFailed &&
+    lc.channel === 'acp' &&
+    !['busy_other_session', 'busy_other_item', 'migrating'].includes(recallStatus?.code || '') &&
+    lc.interactive;
+  const userHeaderHtml = autoFixMeta
+    ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+          <span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">🛡 门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>
+          ${(autoFixMeta.failedRuleIds || []).slice(0, 3).map(rid => `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-semibold">${esc(rid)}</span>`).join('')}
+          <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
+          ${canStopAutoFix ? '<button type="button" data-action="wc-stop-autofix-turn" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="立即中断本轮门禁自动修复">⏹ 中止修复</button>' : ''}
+        </div>`
+    : `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
           <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
           ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
           ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
-        </div>
-        ${cleanUserText ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>` : ''}
+        </div>`;
+  const userBubbleHtml = cleanUserText
+    ? autoFixMeta
+      ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-amber-50 border border-amber-200 text-amber-950 shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
+      : `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
+    : '';
+  const userHtml = cleanUserText || turnAtts.length ? `
+    <div class="flex justify-end">
+      <div class="max-w-[82%] space-y-1">
+        ${userHeaderHtml}
+        ${userBubbleHtml}
         ${userAttsHtml}
         ${sysCtxHtml}
       </div>
@@ -13425,6 +13471,7 @@ function renderAcpTurnCard(turn) {
             <span>Turn #${turn.turnIndex}</span>
             ${turnModelLabel ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnIsOrch ? 'bg-violet-50 border-violet-200 text-violet-800' : 'bg-slate-100 border-slate-200 text-slate-700'}" title="模型: ${esc(turn.modelId || turn.modelName)}">${esc(turnModelLabel)}</span>` : ''}
             ${turnEffortMeta ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnEffortMeta.badgeCls}" title="${esc(turnEffortMeta.tooltip)}">Effort: ${esc(turnEffortMeta.label)}</span>` : ''}
+            ${autoFixMeta ? `<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-semibold">门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>` : ''}
             ${isCancelledBadge ? '<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-semibold">已中止</span>' : ''}
             ${activeBadge}
           </div>
@@ -19974,7 +20021,7 @@ document.getElementById('wc-pty-quick-launch-btn')?.addEventListener('click', as
   const w = getConsoleWorkspace();
   await launchOnDemandPtyShell(resolveDefaultPtyCommand(w));
 });
-document.getElementById('wc-stop-turn-btn')?.addEventListener('click', async () => {
+async function requestStopActiveConsoleTurn() {
   const st = deriveAcpExecutionStatus();
   if (st.code === 'busy_other_item') {
     await requestStopOtherConsoleItem(st.itemId);
@@ -19992,7 +20039,8 @@ document.getElementById('wc-stop-turn-btn')?.addEventListener('click', async () 
   } catch (err) {
     toast(err.message, true);
   }
-});
+}
+document.getElementById('wc-stop-turn-btn')?.addEventListener('click', () => requestStopActiveConsoleTurn());
 document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
   if (!ensureLiveConsoleInteractive()) return;
   const [cols, rows] = String(e.target.value || '120x36').split('x').map(Number);
@@ -20770,6 +20818,8 @@ document.addEventListener('click', async e => {
       undoPendingAcpSubmit();
     } else if (action === 'wc-recall-turn') {
       await recallActiveAcpTurn(Number(btn.dataset.turn));
+    } else if (action === 'wc-stop-autofix-turn') {
+      await requestStopActiveConsoleTurn();
     } else if (action === 'wc-remove-pending-att') {
       const idx = Number(btn.dataset.idx);
       const list = state.liveConsole.pendingAttachments || [];

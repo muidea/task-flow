@@ -10322,6 +10322,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 attachments: preflight.attachments.clone(),
                 system_context: main_system_context,
                 turn_id: None,
+                guard_auto_fix: None,
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =

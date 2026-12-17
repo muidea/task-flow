@@ -1341,6 +1341,7 @@ async fn dispatch_prepared_main_turn_unlocked(
                 attachments: Vec::new(),
                 system_context: sys_ctx.map(str::to_string),
                 turn_id: turn_id.map(str::to_string),
+                guard_auto_fix: None,
             },
         };
         let input_path = format!("/agent/v1/workspaces/{}/input", ws_latest.workspace_id);

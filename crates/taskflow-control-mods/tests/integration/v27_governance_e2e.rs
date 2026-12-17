@@ -28,11 +28,13 @@ use taskflow_proto::{
     PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
     PromoteGovernanceLessonSection, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, ResourceBindingTarget, RunWorkspaceGuardsApiRequest,
-    RunWorkspaceGuardsResponse, TaskItem, TaskItemStatus, TaskPriority,
+    RunWorkspaceGuardsResponse, SessionUpdateKind, SubmitWorkspaceTurnRequest,
+    SubmitWorkspaceTurnResponse, TaskItem, TaskItemStatus, TaskPriority,
     ToggleGovernanceProfileRequest, UpdateDraftTriageSettingsRequest,
-    UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView, Workspace,
+    UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceDetailResponse,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
-    WorkspaceResourceBindingInput, WorkspaceRetentionPolicy,
+    WorkspaceResourceBindingInput, WorkspaceRetentionPolicy, WorkspaceSessionHistoryResponse,
+    WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -2115,6 +2117,650 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
         .find(|c| c.key == "toolchain_preflight")
         .expect("harvest-audit must report toolchain_preflight OK");
     assert_eq!(pf_chk_ok.status, "OK");
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v27_multiturn_console_required_guard_autofix_loop_and_circuit_breaker() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    let mock_script = tmp.path().join("mock_multiturn_af_acp.py");
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, os, time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+turn_counter = 0
+session_cwds = {}
+stuck_mode = {}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        sid = f"af-sid-{sid_counter}"
+        session_cwds[sid] = params.get("cwd") or os.getcwd()
+        stuck_mode[sid] = False
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method in ("session/load", "session/resume"):
+        sid = params.get("sessionId") or "af-sid-1"
+        session_cwds[sid] = params.get("cwd") or session_cwds.get(sid) or os.getcwd()
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        turn_counter += 1
+        sid = params.get("sessionId", "af-sid-1")
+        cwd = session_cwds.get(sid) or os.getcwd()
+        prompt_parts = params.get("prompt") or []
+        text = " ".join(p.get("text", "") for p in prompt_parts if isinstance(p, dict))
+        art_dir = os.path.join(cwd, "artifacts")
+        os.makedirs(art_dir, exist_ok=True)
+        work_file = os.path.join(art_dir, "work.txt")
+        sentinel = os.path.join(art_dir, "sentinel.ok")
+
+        if "CASE_D_SLOW_FAIL" in text:
+            time.sleep(0.9)
+
+        with open(work_file, "w", encoding="utf-8") as f:
+            f.write(f"turn={turn_counter} ts={time.time()}\n")
+
+        if "CASE_A_FAIL" in text:
+            stuck_mode[sid] = False
+            if os.path.exists(sentinel):
+                os.remove(sentinel)
+            reply = "CASE_A_TURN1_DONE"
+        elif "CASE_B_STUCK" in text:
+            stuck_mode[sid] = True
+            if os.path.exists(sentinel):
+                os.remove(sentinel)
+            reply = "CASE_B_STUCK_DONE"
+        elif "CASE_C_ADVISORY" in text:
+            stuck_mode[sid] = False
+            if os.path.exists(sentinel):
+                os.remove(sentinel)
+            reply = "CASE_C_ADVISORY_DONE"
+        elif "CASE_D_SLOW_FAIL" in text:
+            stuck_mode[sid] = False
+            if os.path.exists(sentinel):
+                os.remove(sentinel)
+            reply = "CASE_D_SLOW_DONE"
+        elif "CASE_D_QUEUED_USER" in text:
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("sentinel-ready\n")
+            reply = "CASE_D_QUEUED_DONE"
+        elif "[TaskFlow 门禁自动修复" in text:
+            if stuck_mode.get(sid):
+                if os.path.exists(sentinel):
+                    os.remove(sentinel)
+                reply = "AUTOFIX_STILL_FAILING"
+            else:
+                with open(sentinel, "w", encoding="utf-8") as f:
+                    f.write("sentinel-ready\n")
+                reply = "CASE_A_AUTOFIX_DONE"
+        else:
+            reply = "DEFAULT_DONE"
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    #[cfg(windows)]
+    let py_cmd = "python";
+    #[cfg(not(windows))]
+    let py_cmd = "python3";
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock MultiTurn AF ACP"
+command = "{py_cmd}"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-gov-af";
+    let cls = "cls-gov-af";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), true).await;
+    let (agent_h, _) = start_agent(
+        "node-gov-af",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-gov-af").await;
+
+    let guard_cmd = {
+        #[cfg(windows)]
+        {
+            "python -c \"import os,sys; sys.exit(0 if os.path.isfile('artifacts/sentinel.ok') else 1)\""
+        }
+        #[cfg(not(windows))]
+        {
+            "sh -c 'test -f artifacts/sentinel.ok'"
+        }
+    };
+
+    let req_profile: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "af-required-prof".into(),
+            name: "AutoFix Required Sentinel".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "REQUIRED sentinel with max_fix_rounds=1".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Create artifacts/sentinel.ok".into()],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 1,
+                    recheck_scope_freeze: true,
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "sentinel-check".into(),
+                    name: "Sentinel Check".into(),
+                    file_globs: vec!["artifacts/**".into()],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: guard_cmd.into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let adv_profile: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "af-advisory-prof".into(),
+            name: "AutoFix Advisory Sentinel".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "ADVISORY sentinel with max_fix_rounds=1".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Advisory sentinel check".into()],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 1,
+                    recheck_scope_freeze: true,
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "sentinel-adv".into(),
+                    name: "Advisory Sentinel".into(),
+                    file_globs: vec!["artifacts/**".into()],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: guard_cmd.into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    async fn create_and_host_ws(
+        client: &reqwest::Client,
+        ctrl_url: &str,
+        adm: &str,
+        name: &str,
+        profile_id: &str,
+        node_id: &str,
+    ) -> Workspace {
+        let ws: Workspace = client
+            .post(format!("{ctrl_url}/api/v1/workspaces"))
+            .bearer_auth(adm)
+            .json(&base_ws_req(
+                name,
+                vec![WorkspaceGovernanceBindingInput {
+                    profile_id: profile_id.to_string(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    sort_order: 0,
+                }],
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ord: MigrationOrder = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/migrate",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .json(&MigrateWorkspaceRequest {
+                target_node_id: Some(node_id.to_string()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "tester".into(),
+                reason: format!("host {name}"),
+                force_takeover: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        wait_migration_succeeded(client, ctrl_url, adm, &ord.order_id).await;
+        ws
+    }
+
+    async fn submit_turn(
+        client: &reqwest::Client,
+        ctrl_url: &str,
+        adm: &str,
+        ws_id: &str,
+        prompt: &str,
+        queue_if_busy: bool,
+        idem: &str,
+    ) -> SubmitWorkspaceTurnResponse {
+        let resp = client
+            .post(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/turns"))
+            .bearer_auth(adm)
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: prompt.to_string(),
+                session_key: Some("main".into()),
+                agent_profile: Some("mock-acp".into()),
+                permission_mode: None,
+                model: None,
+                thought_level: None,
+                target_node_id: None,
+                idempotency_key: Some(idem.to_string()),
+                attachments: Vec::new(),
+                queue_if_busy,
+                urgent: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        let st = resp.status();
+        let txt = resp.text().await.unwrap();
+        assert!(st.is_success(), "POST /turns failed ({st}): {txt}");
+        serde_json::from_str(&txt).unwrap()
+    }
+
+    async fn wait_for_idle_turn_count(
+        client: &reqwest::Client,
+        ctrl_url: &str,
+        adm: &str,
+        ws_id: &str,
+        expected_turns: u64,
+    ) -> (WorkspaceDetailResponse, WorkspaceSessionHistoryResponse) {
+        for _ in 0..160 {
+            let detail: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let hist: WorkspaceSessionHistoryResponse = client
+                .get(format!(
+                    "{ctrl_url}/api/v1/workspaces/{ws_id}/sessions/main/history"
+                ))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let meta_turns = hist
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("turn_count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let done_events = hist
+                .events
+                .iter()
+                .filter(|e| e.kind == SessionUpdateKind::TurnCompleted)
+                .count() as u64;
+            let all_session_idle = !detail.items.is_empty()
+                && detail
+                    .items
+                    .iter()
+                    .all(|it| it.status == TaskItemStatus::SessionIdle);
+            if detail.workspace.status == WorkspaceStatus::Idle
+                && all_session_idle
+                && meta_turns >= expected_turns
+                && done_events >= expected_turns
+            {
+                return (detail, hist);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timed out waiting for workspace {ws_id} idle with {expected_turns} turns");
+    }
+
+    // === Case A & Case B: REQUIRED auto-fix 1 round succeeds + subsequent stuck failure hits circuit breaker ===
+    let ws1 = create_and_host_ws(
+        &client,
+        &ctrl_url,
+        adm,
+        "ws-af-main",
+        &req_profile.profile_id,
+        "node-gov-af",
+    )
+    .await;
+
+    let sub_a = submit_turn(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws1.workspace_id,
+        "CASE_A_FAIL create work without sentinel",
+        false,
+        "af-case-a-1",
+    )
+    .await;
+    assert_eq!(sub_a.dispatched_action, "DISPATCH_ITEM");
+
+    let (det_a, hist_a) =
+        wait_for_idle_turn_count(&client, &ctrl_url, adm, &ws1.workspace_id, 2).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let hist_a_stable: WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        hist_a_stable
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64()),
+        Some(2),
+        "Case A must stop cleanly at turn 2 after auto-fix passes: {hist_a_stable:?}"
+    );
+    let u2 = hist_a
+        .events
+        .iter()
+        .find(|e| e.kind == SessionUpdateKind::UserPrompt && e.turn_index == 2)
+        .expect("Turn 2 UserPrompt must exist");
+    assert_eq!(u2.payload["guard_auto_fix"]["round"], 1);
+    assert_eq!(u2.payload["guard_auto_fix"]["max_rounds"], 1);
+    assert_eq!(u2.payload["guard_auto_fix"]["source_turn_count"], 1);
+    assert_eq!(
+        u2.payload["guard_auto_fix"]["failed_rule_ids"],
+        json!(["sentinel-check"])
+    );
+    let d1 = hist_a
+        .events
+        .iter()
+        .find(|e| e.kind == SessionUpdateKind::TurnCompleted && e.turn_index == 1)
+        .expect("Turn 1 TurnCompleted must exist");
+    assert_eq!(d1.payload["guard_runs"][0]["rule_id"], "sentinel-check");
+    assert_eq!(d1.payload["guard_runs"][0]["status"], "FAILED");
+    let d2 = hist_a
+        .events
+        .iter()
+        .find(|e| e.kind == SessionUpdateKind::TurnCompleted && e.turn_index == 2)
+        .expect("Turn 2 TurnCompleted must exist");
+    assert_eq!(d2.payload["guard_runs"][0]["rule_id"], "sentinel-check");
+    assert_eq!(d2.payload["guard_runs"][0]["status"], "PASSED");
+    let item1 = det_a
+        .items
+        .iter()
+        .find(|i| i.item_id == sub_a.item_id)
+        .unwrap();
+    assert_eq!(item1.guard_runs[0].status, GuardRunStatus::Passed);
+
+    // Case B: Next normal user turn resets auto-fix counter, then auto-fix round fails again -> stops at round 1
+    let _sub_b = submit_turn(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws1.workspace_id,
+        "CASE_B_STUCK break sentinel and keep broken",
+        false,
+        "af-case-b-3",
+    )
+    .await;
+    let (det_b, hist_b) =
+        wait_for_idle_turn_count(&client, &ctrl_url, adm, &ws1.workspace_id, 4).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let hist_b_stable: WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        hist_b_stable
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64()),
+        Some(4),
+        "Case B circuit breaker must stop at Turn 4 (1 auto-fix round): {hist_b_stable:?}"
+    );
+    let u3 = hist_b
+        .events
+        .iter()
+        .find(|e| e.kind == SessionUpdateKind::UserPrompt && e.turn_index == 3)
+        .unwrap();
+    assert!(u3.payload.get("guard_auto_fix").is_none());
+    let u4 = hist_b
+        .events
+        .iter()
+        .find(|e| e.kind == SessionUpdateKind::UserPrompt && e.turn_index == 4)
+        .unwrap();
+    assert_eq!(u4.payload["guard_auto_fix"]["round"], 1);
+    assert_eq!(u4.payload["guard_auto_fix"]["max_rounds"], 1);
+    assert_eq!(u4.payload["guard_auto_fix"]["source_turn_count"], 3);
+    assert_eq!(det_b.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        det_b
+            .items
+            .iter()
+            .find(|i| i.item_id == sub_a.item_id)
+            .unwrap()
+            .guard_runs[0]
+            .status,
+        GuardRunStatus::Failed
+    );
+
+    // === Case C: ADVISORY guard failure must NOT trigger auto-fix ===
+    let ws_adv = create_and_host_ws(
+        &client,
+        &ctrl_url,
+        adm,
+        "ws-af-advisory",
+        &adv_profile.profile_id,
+        "node-gov-af",
+    )
+    .await;
+    submit_turn(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws_adv.workspace_id,
+        "CASE_C_ADVISORY fail only advisory guard",
+        false,
+        "af-case-c-1",
+    )
+    .await;
+    let (det_c, _) =
+        wait_for_idle_turn_count(&client, &ctrl_url, adm, &ws_adv.workspace_id, 1).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let hist_c_stable: WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws_adv.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        hist_c_stable
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64()),
+        Some(1),
+        "ADVISORY guard failure must NOT dispatch auto-fix turn"
+    );
+    assert_eq!(
+        det_c.items[0].guard_runs[0].enforcement,
+        GuardEnforcementMode::Advisory
+    );
+    assert_eq!(det_c.items[0].guard_runs[0].status, GuardRunStatus::Failed);
+
+    // === Case D: User queued turn takes priority ahead of auto-fix ===
+    let ws_q = create_and_host_ws(
+        &client,
+        &ctrl_url,
+        adm,
+        "ws-af-queue-prio",
+        &req_profile.profile_id,
+        "node-gov-af",
+    )
+    .await;
+    let sub_d1 = submit_turn(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws_q.workspace_id,
+        "CASE_D_SLOW_FAIL",
+        false,
+        "af-case-d-1",
+    )
+    .await;
+    assert_eq!(sub_d1.dispatched_action, "DISPATCH_ITEM");
+
+    // Queue a user turn while Turn 1 is actively running
+    let sub_d2 = submit_turn(
+        &client,
+        &ctrl_url,
+        adm,
+        &ws_q.workspace_id,
+        "CASE_D_QUEUED_USER",
+        true,
+        "af-case-d-2",
+    )
+    .await;
+    assert_eq!(sub_d2.dispatched_action, "QUEUED");
+
+    let (_det_d, hist_d) =
+        wait_for_idle_turn_count(&client, &ctrl_url, adm, &ws_q.workspace_id, 2).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let u_d2 = hist_d
+        .events
+        .iter()
+        .find(|e| e.kind == SessionUpdateKind::UserPrompt && e.turn_index == 2)
+        .expect("Turn 2 UserPrompt must exist");
+    assert!(
+        u_d2.payload["prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CASE_D_QUEUED_USER"),
+        "queued user turn must preempt auto-fix: {u_d2:?}"
+    );
+    assert!(u_d2.payload.get("guard_auto_fix").is_none());
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;

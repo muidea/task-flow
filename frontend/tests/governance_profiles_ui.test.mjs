@@ -794,7 +794,7 @@ function createGovernanceHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
+      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1769,4 +1769,205 @@ test('Scene 2c: prepareCreateWorkspaceGovernance async race cancellation, CORE f
   await new Promise(r => setTimeout(r, 20));
   assert.equal(h3.hooks.state.cwGovBindings.length, 0);
   assert.ok(h3.domById.get('cw-gov-profiles-list').innerHTML.includes('暂无可用的共享工程规程'));
+});
+
+test('Console MultiTurn guard_auto_fix cards, stop action, and TURN_COMPLETED guard_runs persistence', async () => {
+  const sentCmds = [];
+  const wsId = 'WS-AUTOFX';
+  const { hooks, sandbox, createEl, dispatchDocEvent } = createGovernanceHarness({
+    sendWorkspaceInput: async (targetWsId, cmd) => {
+      sentCmds.push({ targetWsId, cmd });
+      return { accepted: true };
+    },
+  });
+
+  hooks.state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'AutoFix Console',
+      work_dir: wsId,
+      status: 'ACTIVE',
+      assigned_node_id: 'node-1',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      process_data_store: { enabled: false },
+    },
+  ];
+  const lc = hooks.state.liveConsole;
+  lc.open = true;
+  lc.wsId = wsId;
+  lc.channel = 'acp';
+  lc.sessionKey = 'main';
+  lc.agentProfile = 'agy';
+  lc.interactive = true;
+  lc.activeItemId = 'ITM-MAIN';
+  lc.detail = {
+    workspace: hooks.state.workspaces[0],
+    items: [
+      {
+        item_id: 'ITM-MAIN',
+        name: 'ACP 会话 (main)',
+        status: 'RUNNING',
+        driver_mode: 'ACP_AGENT',
+        driver_config: { session_key: 'main', session_mode: 'MULTI_TURN' },
+        guard_runs: [],
+      },
+    ],
+  };
+
+  // Turn 1: user turn completes with REQUIRED guard failure embedded on TURN_COMPLETED
+  hooks.ingestSessionUpdate({
+    seq: 1,
+    workspace_id: wsId,
+    task_id: 'TSK-1',
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'implement feature' },
+    timestamp: '2026-12-17T03:00:00Z',
+  });
+  hooks.ingestSessionUpdate({
+    seq: 2,
+    workspace_id: wsId,
+    task_id: 'TSK-1',
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'AGENT_MESSAGE_CHUNK',
+    payload: { content: { text: 'initial impl done' } },
+    timestamp: '2026-12-17T03:00:05Z',
+  });
+  const failedT1Guards = [
+    {
+      rule_id: 'rust-clippy',
+      rule_name: 'Rust Clippy',
+      source_profile_slug: 'rust-workspace',
+      enforcement: 'REQUIRED',
+      status: 'FAILED',
+      exit_code: 101,
+      duration_ms: 420,
+      matched_files: ['crates/foo/src/lib.rs'],
+      output_tail_redacted: 'error: unused import',
+      executed_at: '2026-12-17T03:00:06Z',
+    },
+  ];
+  hooks.ingestSessionUpdate({
+    seq: 3,
+    workspace_id: wsId,
+    task_id: 'TSK-1',
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'TURN_COMPLETED',
+    payload: {
+      stop_reason: 'end_turn',
+      turn_count: 1,
+      guard_runs: failedT1Guards,
+    },
+    timestamp: '2026-12-17T03:00:06Z',
+  });
+
+  // Turn 2: system-triggered guard_auto_fix turn arrives while active
+  hooks.ingestSessionUpdate({
+    seq: 4,
+    workspace_id: wsId,
+    task_id: 'TSK-1',
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'USER_PROMPT',
+    payload: {
+      prompt: '[TaskFlow 门禁自动修复 1/1]\n请修复 rust-clippy',
+      guard_auto_fix: {
+        round: 1,
+        max_rounds: 1,
+        failed_rule_ids: ['rust-clippy'],
+        source_turn_count: 1,
+      },
+    },
+    timestamp: '2026-12-17T03:00:07Z',
+  });
+
+  const bucket = hooks.ensureSessionBucket('main');
+  const turn1 = bucket.turns[1];
+  const turn2 = bucket.turns[2];
+  assert.ok(turn2.guardAutoFix, 'USER_PROMPT with guard_auto_fix must populate turn.guardAutoFix');
+  assert.equal(turn2.guardAutoFix.round, 1);
+  assert.equal(turn2.guardAutoFix.maxRounds, 1);
+  assert.deepEqual(plain(turn2.guardAutoFix.failedRuleIds), ['rust-clippy']);
+
+  const activeT2Html = hooks.renderAcpTurnCard(turn2);
+  assert.ok(activeT2Html.includes('🛡 门禁自动修复 1/1'));
+  assert.ok(activeT2Html.includes('rust-clippy'));
+  assert.ok(activeT2Html.includes('系统自动触发'));
+  assert.ok(activeT2Html.includes('bg-amber-50 border border-amber-200 text-amber-950'));
+  assert.equal(activeT2Html.includes('bg-indigo-600 text-white'), false, 'auto-fix prompt must not use indigo user bubble');
+  assert.equal(activeT2Html.includes('data-action="wc-recall-turn"'), false, 'auto-fix prompt must not expose recall button');
+  assert.ok(activeT2Html.includes('data-action="wc-stop-autofix-turn"'));
+  assert.ok(activeT2Html.includes('⏹ 中止修复'));
+  assert.ok(activeT2Html.includes('门禁自动修复 1/1'));
+
+  assert.equal(
+    hooks.computeAcpTurnRenderSig(turn2, lc, hooks.state.workspaces[0], {}),
+    null,
+    'active auto-fix turn must bypass signature cache so elapsed/stop controls refresh'
+  );
+
+  // Clicking data-action="wc-stop-autofix-turn" sends INTERRUPT
+  const stopBtn = createEl('button');
+  stopBtn.setAttribute('data-action', 'wc-stop-autofix-turn');
+  stopBtn.dataset.action = 'wc-stop-autofix-turn';
+  await dispatchDocEvent({ type: 'click', target: stopBtn });
+  assert.equal(sentCmds.length, 1);
+  assert.equal(sentCmds[0].targetWsId, wsId);
+  assert.equal(sentCmds[0].cmd.payload.action, 'INTERRUPT');
+  assert.equal(sentCmds[0].cmd.payload.item_id, 'ITM-MAIN');
+
+  // Complete Turn 2 with PASSED guards and update detail.items[0].guard_runs to PASSED
+  const passedT2Guards = [
+    {
+      rule_id: 'rust-clippy',
+      rule_name: 'Rust Clippy',
+      source_profile_slug: 'rust-workspace',
+      enforcement: 'REQUIRED',
+      status: 'PASSED',
+      exit_code: 0,
+      duration_ms: 310,
+      matched_files: ['crates/foo/src/lib.rs'],
+      output_tail_redacted: '',
+      executed_at: '2026-12-17T03:00:12Z',
+    },
+  ];
+  hooks.ingestSessionUpdate({
+    seq: 5,
+    workspace_id: wsId,
+    task_id: 'TSK-1',
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'TURN_COMPLETED',
+    payload: {
+      stop_reason: 'end_turn',
+      turn_count: 2,
+      guard_runs: passedT2Guards,
+    },
+    timestamp: '2026-12-17T03:00:12Z',
+  });
+  lc.detail.items[0].status = 'SESSION_IDLE';
+  lc.detail.items[0].guard_runs = passedT2Guards;
+
+  const sigCompleted = hooks.computeAcpTurnRenderSig(turn2, lc, hooks.state.workspaces[0], {});
+  assert.ok(sigCompleted, 'completed auto-fix turn must produce non-null render signature');
+  turn2.guardAutoFix.round = 2;
+  const sigRound2 = hooks.computeAcpTurnRenderSig(turn2, lc, hooks.state.workspaces[0], {});
+  assert.notEqual(sigRound2, sigCompleted, 'computeAcpTurnRenderSig must reflect guardAutoFix changes');
+  turn2.guardAutoFix.round = 1;
+  const completedT2Html = hooks.renderAcpTurnCard(turn2);
+  assert.equal(completedT2Html.includes('data-action="wc-stop-autofix-turn"'), false, 'completed auto-fix card must hide stop button');
+  assert.ok(completedT2Html.includes('门禁 1/1 通过'));
+
+  // Turn 1 must preserve its historical FAILED guard evidence card even after Turn 2 updated detail.items[0]
+  const preservedT1Html = hooks.renderAcpTurnCard(turn1);
+  assert.ok(preservedT1Html.includes('门禁拦截 1 项 REQUIRED 失败'));
+  assert.ok(preservedT1Html.includes('error: unused import'));
 });

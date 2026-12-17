@@ -41,21 +41,22 @@ use taskflow_proto::{
     ActiveExecutionContext, AgentProfileInfo, AgentTriageRequest, AgentTriageResponse,
     AgentWorkspaceActionResponse, CommitReason, CommitWorkspaceStateRequest, ConsoleStreamEvent,
     DataRepoAnchor, DataRepoRole, DataRepoRuntimeState, DataRepoSyncPolicy, DataStoreLayoutMode,
-    EffectiveGovernancePolicy, ExecutionDriverMode, FeatureContextEntry, GuardRunEvidence,
-    HostedSessionSummary, HostedWorkspaceReport, HostedWorkspaceSnapshot, InteractionPromptKind,
-    InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage, OutputChunk,
-    OutputStreamChannel, PendingInteraction, ProcessDataAnchor, ProcessDataStoreConfig,
-    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, ReportWorkspaceStatusRequest, ReviewSeverityCounts,
-    RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, SealedDataRepoRef, SessionMode,
-    SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest, SyncDataRepoConfigRequest,
-    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
-    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus,
-    TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord, WorkTask, WorkspaceAction,
-    WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
-    WorkspaceStatus, filter_p2_info_open_items, sanitize_git_url_for_display, sanitize_session_key,
+    EffectiveGovernancePolicy, ExecutionDriverMode, FeatureContextEntry, GuardAutoFixMeta,
+    GuardRunEvidence, HostedSessionSummary, HostedWorkspaceReport, HostedWorkspaceSnapshot,
+    InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage,
+    OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
+    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest,
+    ReviewSeverityCounts, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, SealedDataRepoRef,
+    SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
+    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    TaskItem, TaskItemStatus, TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord,
+    WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
+    WorkspaceRuntimeStateFile, WorkspaceStatus, filter_p2_info_open_items,
+    sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -6272,6 +6273,7 @@ async fn handle_workspace_input(
             attachments,
             system_context,
             turn_id,
+            guard_auto_fix,
         } => {
             handle_acp_send_turn(
                 &rt,
@@ -6292,6 +6294,7 @@ async fn handle_workspace_input(
                 attachments,
                 system_context.as_deref(),
                 turn_id.as_deref(),
+                guard_auto_fix.as_ref(),
             )
             .await
         }
@@ -12812,6 +12815,7 @@ async fn launch_acp_turn(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let guard_auto_fix_meta = item_cfg.guard_auto_fix.clone();
             let current_jsonl_bytes = tokio::fs::metadata(&jsonl_path)
                 .await
                 .map(|m| m.len())
@@ -13473,6 +13477,12 @@ async fn launch_acp_turn(
                     Some(ctx) => json!({ "prompt": raw_user_prompt, "injected_context": ctx }),
                     None => json!({ "prompt": raw_user_prompt }),
                 };
+                if let Some(ref af) = guard_auto_fix_meta
+                    && let Some(obj) = user_payload.as_object_mut()
+                    && let Ok(v) = serde_json::to_value(af)
+                {
+                    obj.insert("guard_auto_fix".to_string(), v);
+                }
                 if !turn_attachments.is_empty() {
                     if let Some(obj) = user_payload.as_object_mut() {
                         obj.insert(
@@ -14640,6 +14650,12 @@ async fn launch_acp_turn(
                             {
                                 obj.insert("turn_id".to_string(), json!(tid));
                             }
+                            if let Some(ref af) = guard_auto_fix_meta
+                                && let Some(obj) = outcome.as_object_mut()
+                                && let Ok(v) = serde_json::to_value(af)
+                            {
+                                obj.insert("guard_auto_fix".to_string(), v);
+                            }
                             if session_mode == SessionMode::MultiTurn {
                                 let pct = g.live_progress_pct.clamp(25, 95);
                                 g.live_progress_pct = pct;
@@ -14779,10 +14795,17 @@ async fn launch_acp_turn(
 
             if stop_reason_done.is_some() || item_err.is_some() {
                 let done_payload = if let Some(ref stop_reason) = stop_reason_done {
-                    json!({
+                    let mut payload = json!({
                         "stop_reason": stop_reason,
                         "turn_count": turn_count,
-                    })
+                    });
+                    if !acp_guard_runs.is_empty()
+                        && item_err.is_none()
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
+                    }
+                    payload
                 } else {
                     json!({
                         "stop_reason": "error",
@@ -15532,6 +15555,7 @@ async fn handle_acp_send_turn(
     attachments: &[TurnAttachmentRef],
     system_context: Option<&str>,
     turn_id: Option<&str>,
+    guard_auto_fix: Option<&GuardAutoFixMeta>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
@@ -15614,11 +15638,13 @@ async fn handle_acp_send_turn(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        // Always overwrite `turn_id` so normal user turns never echo an earlier reclaim turn UUID.
+        // Always overwrite `turn_id` and `guard_auto_fix` so normal user turns never inherit
+        // metadata from an earlier reclaim or guard auto-fix turn.
         cfg.turn_id = turn_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        cfg.guard_auto_fix = guard_auto_fix.cloned();
         (task, item, cfg, g.epoch)
     };
 
@@ -18127,6 +18153,7 @@ while True:
                 attachments: Vec::new(),
                 system_context: None,
                 turn_id: None,
+                guard_auto_fix: None,
             },
         };
         let bad_res = handle_acp_send_turn(
@@ -18146,6 +18173,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
         )
@@ -18192,6 +18220,7 @@ while True:
                 attachments: Vec::new(),
                 system_context: None,
                 turn_id: None,
+                guard_auto_fix: None,
             },
         };
         let ok_ack = handle_acp_send_turn(
@@ -18211,6 +18240,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
         )
@@ -20877,6 +20907,7 @@ while True:
                 attachments: Vec::new(),
                 system_context: None,
                 turn_id: None,
+                guard_auto_fix: None,
             },
         };
 
@@ -20899,6 +20930,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
         )
@@ -20930,6 +20962,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
         )
@@ -27514,5 +27547,397 @@ for raw in sys.stdin:
                 "{label}: duplicate prefix in {rendered}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_send_turn_propagates_and_clears_guard_auto_fix_and_emits_turn_completed_guard_runs()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-GUARD-AF");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "qa@example.com"],
+            vec!["config", "user.name", "QA"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let bare = tmp.path().join("bare-af.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare", "-q"])
+                .current_dir(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let init_ctx = taskflow_proto::WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-ACP-GUARD-AF".into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "test guard_auto_fix propagation".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: serde_json::json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &init_ctx)
+            .await
+            .unwrap();
+        std::fs::write(ws_dir.join("seed.txt"), "seed\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "init"],
+            vec!["branch", "-M", "ws/WS-ACP-GUARD-AF/epoch-1"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            std::process::Command::new("git")
+                .args(["remote", "add", "origin", &bare.to_string_lossy()])
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let py_bin = test_python_bin();
+        let script_path = tmp.path().join("mock_af_acp.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Mock ACP", "version": "1.0"},
+                "agentCapabilities": {}
+            }
+        })
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-af-1"}})
+    elif m == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Handled turn"}}
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-GUARD-AF",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-GUARD-AF",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Idle,
+        );
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+            g.effective_governance_policy = Some(taskflow_proto::EffectiveGovernancePolicy {
+                workspace_id: "WS-ACP-GUARD-AF".to_string(),
+                policy_revision: 1,
+                compiled_hash: "hash-af-1".to_string(),
+                t0_compiled_anchor: "[T0 Policy] rev=1".to_string(),
+                source_profiles: Vec::new(),
+                charter_rules: Vec::new(),
+                preflight_checklist: Vec::new(),
+                review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+                guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                    rule_id: "rust-clippy".to_string(),
+                    name: "Clippy Guard".to_string(),
+                    source_profile_id: "prof-1".to_string(),
+                    source_profile_slug: "gov-rust".to_string(),
+                    file_globs: Vec::new(),
+                    cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "echo AF_GUARD_OK".to_string(),
+                    enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: Vec::new(),
+                    required_tools: Vec::new(),
+                }],
+                materializations: Vec::new(),
+            });
+        }
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        let captured_states: Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let states_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(
+                    |State(st): State<
+                        Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
+                    >,
+                     Json(body): Json<taskflow_proto::CommitWorkspaceStateRequest>| async move {
+                        st.lock().unwrap().push(body);
+                        (StatusCode::OK, "{}")
+                    },
+                ),
+            )
+            .with_state(captured_states.clone());
+        let state_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state_addr = state_listener.local_addr().unwrap();
+        let state_server = tokio::spawn(async move {
+            let _ = axum::serve(state_listener, states_router).await;
+        });
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-af".to_string(),
+            control_url: format!("http://{state_addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let af_meta = taskflow_proto::GuardAutoFixMeta {
+            round: 1,
+            max_rounds: 2,
+            failed_rule_ids: vec!["rust-clippy".to_string()],
+            source_turn_count: Some(3),
+        };
+        let af_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "af-turn-1".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "main".into(),
+                item_id: Some(item1.item_id.clone()),
+                prompt: "[TaskFlow 门禁自动修复 1/2]\nfix clippy".into(),
+                model: None,
+                thought_level: None,
+                attachments: Vec::new(),
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: Some(af_meta.clone()),
+            },
+        };
+        let ack1 = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-GUARD-AF",
+            af_cmd,
+        )
+        .await
+        .expect("guard_auto_fix SendTurn must succeed");
+        assert!(ack1.accepted);
+
+        // Wait for Turn 1 UserPrompt (with guard_auto_fix) + TurnCompleted (with guard_runs) + state commit
+        let mut t1_user_payload = None;
+        let mut t1_done_payload = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+                Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) => {
+                    if update.turn_index == 1 && update.kind == SessionUpdateKind::UserPrompt {
+                        t1_user_payload = Some(update.payload.clone());
+                    }
+                    if update.turn_index == 1 && update.kind == SessionUpdateKind::TurnCompleted {
+                        t1_done_payload = Some(update.payload.clone());
+                        break;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        let u1 = t1_user_payload.expect("Turn 1 UserPrompt must be emitted");
+        assert_eq!(u1["guard_auto_fix"]["round"], 1);
+        assert_eq!(u1["guard_auto_fix"]["max_rounds"], 2);
+        assert_eq!(u1["guard_auto_fix"]["source_turn_count"], 3);
+        assert_eq!(
+            u1["guard_auto_fix"]["failed_rule_ids"],
+            json!(["rust-clippy"])
+        );
+
+        let d1 = t1_done_payload.expect("Turn 1 TurnCompleted must be emitted");
+        assert_eq!(d1["stop_reason"], "end_turn");
+        let d1_guards = d1["guard_runs"]
+            .as_array()
+            .expect("TurnCompleted must embed per-turn guard_runs when guards ran");
+        assert_eq!(d1_guards.len(), 1);
+        assert_eq!(d1_guards[0]["rule_id"], "rust-clippy");
+        assert_eq!(d1_guards[0]["status"], "PASSED");
+
+        let wait_commit = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut outcome1 = None;
+        while tokio::time::Instant::now() < wait_commit {
+            if let Some(found) = captured_states
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.structured_outcome.is_some())
+                .cloned()
+            {
+                outcome1 = found.structured_outcome;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let o1 = outcome1.expect("Turn 1 structured_outcome must be committed");
+        assert_eq!(o1["guard_auto_fix"]["round"], 1);
+        assert_eq!(o1["guard_auto_fix"]["source_turn_count"], 3);
+
+        // Wait briefly for runtime to settle back to Idle before normal SendTurn
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < settle_deadline {
+            let busy = rt.lock().await.is_busy_for_new_execution();
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Send subsequent normal user SendTurn (guard_auto_fix = None) -> must clear stale metadata
+        let norm_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "normal-turn-2".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "main".into(),
+                item_id: Some(item1.item_id.clone()),
+                prompt: "normal follow-up question".into(),
+                model: None,
+                thought_level: None,
+                attachments: Vec::new(),
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+            },
+        };
+        let ack2 = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-GUARD-AF",
+            norm_cmd,
+        )
+        .await
+        .expect("normal SendTurn after auto-fix must succeed");
+        assert!(ack2.accepted);
+
+        let mut t2_user_payload = None;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline2 {
+            match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+                Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) => {
+                    if update.turn_index == 2 && update.kind == SessionUpdateKind::UserPrompt {
+                        t2_user_payload = Some(update.payload.clone());
+                    }
+                    if update.turn_index == 2 && update.kind == SessionUpdateKind::TurnCompleted {
+                        break;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        let u2 = t2_user_payload.expect("Turn 2 UserPrompt must be emitted");
+        assert!(
+            u2.get("guard_auto_fix").is_none(),
+            "normal Turn 2 UserPrompt must not inherit guard_auto_fix: {u2:?}"
+        );
+
+        let wait_commit2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut outcome2 = None;
+        while tokio::time::Instant::now() < wait_commit2 {
+            let list = captured_states.lock().unwrap().clone();
+            let with_outcome: Vec<_> = list
+                .into_iter()
+                .filter_map(|r| r.structured_outcome)
+                .collect();
+            if with_outcome.len() >= 2 {
+                outcome2 = with_outcome.into_iter().nth(1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let o2 = outcome2.expect("Turn 2 structured_outcome must be committed");
+        assert!(
+            o2.get("guard_auto_fix").is_none(),
+            "normal Turn 2 structured_outcome must clear guard_auto_fix: {o2:?}"
+        );
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        state_server.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

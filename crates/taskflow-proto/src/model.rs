@@ -816,6 +816,17 @@ pub struct TurnAttachmentRef {
     pub sha256: String,
 }
 
+/// Metadata attached to a system-initiated guard auto-fix turn in MultiTurn ACP sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardAutoFixMeta {
+    pub round: u8,
+    pub max_rounds: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_rule_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_count: Option<u32>,
+}
+
 /// Per-TaskItem configuration for `ExecutionDriverMode::AcpAgent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDriverConfig {
@@ -843,6 +854,8 @@ pub struct AcpDriverConfig {
     pub system_context: Option<String>,
     #[serde(default)]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_auto_fix: Option<GuardAutoFixMeta>,
 }
 
 fn default_acp_profile_id() -> String {
@@ -864,6 +877,7 @@ impl Default for AcpDriverConfig {
             attachments: Vec::new(),
             system_context: None,
             turn_id: None,
+            guard_auto_fix: None,
         }
     }
 }
@@ -2101,6 +2115,8 @@ pub enum WorkspaceInputPayload {
         system_context: Option<String>,
         #[serde(default)]
         turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_auto_fix: Option<GuardAutoFixMeta>,
     },
     AppendTurn {
         session_key: String,
@@ -2780,5 +2796,67 @@ mod tests {
             completed_at: None,
         };
         assert!(item.is_on_demand_pty());
+    }
+
+    #[test]
+    fn guard_auto_fix_meta_roundtrip_and_legacy_deser() {
+        let meta = GuardAutoFixMeta {
+            round: 1,
+            max_rounds: 2,
+            failed_rule_ids: vec!["rust-clippy".to_string(), "rust-fmt".to_string()],
+            source_turn_count: Some(7),
+        };
+        let cfg = AcpDriverConfig {
+            agent_profile: "agy".to_string(),
+            session_key: Some("main".to_string()),
+            session_mode: SessionMode::MultiTurn,
+            prompt: "fix clippy".to_string(),
+            guard_auto_fix: Some(meta.clone()),
+            ..Default::default()
+        };
+        let cfg_json = serde_json::to_string(&cfg).unwrap();
+        let cfg_parsed: AcpDriverConfig = serde_json::from_str(&cfg_json).unwrap();
+        assert_eq!(cfg_parsed.guard_auto_fix.as_ref(), Some(&meta));
+
+        let payload = WorkspaceInputPayload::SendTurn {
+            session_key: "main".to_string(),
+            item_id: Some("ITM-1".to_string()),
+            prompt: "fix".to_string(),
+            model: None,
+            thought_level: None,
+            attachments: Vec::new(),
+            system_context: None,
+            turn_id: None,
+            guard_auto_fix: Some(meta.clone()),
+        };
+        let payload_json = serde_json::to_string(&payload).unwrap();
+        let payload_parsed: WorkspaceInputPayload = serde_json::from_str(&payload_json).unwrap();
+        match payload_parsed {
+            WorkspaceInputPayload::SendTurn { guard_auto_fix, .. } => {
+                assert_eq!(guard_auto_fix.as_ref(), Some(&meta));
+            }
+            other => panic!("unexpected payload variant: {other:?}"),
+        }
+
+        // Legacy JSON without `guard_auto_fix` must deserialize cleanly.
+        let legacy_cfg: AcpDriverConfig =
+            serde_json::from_str(r#"{"agent_profile":"agy","prompt":"hi"}"#).unwrap();
+        assert_eq!(legacy_cfg.guard_auto_fix, None);
+
+        let legacy_send_turn: WorkspaceInputPayload =
+            serde_json::from_str(r#"{"action":"SEND_TURN","session_key":"main","prompt":"hi"}"#)
+                .unwrap();
+        match legacy_send_turn {
+            WorkspaceInputPayload::SendTurn { guard_auto_fix, .. } => {
+                assert_eq!(guard_auto_fix, None);
+            }
+            other => panic!("unexpected legacy variant: {other:?}"),
+        }
+
+        // GuardAutoFixMeta missing optional fields must deserialize with defaults.
+        let minimal_meta: GuardAutoFixMeta =
+            serde_json::from_str(r#"{"round":1,"max_rounds":1}"#).unwrap();
+        assert!(minimal_meta.failed_rule_ids.is_empty());
+        assert_eq!(minimal_meta.source_turn_count, None);
     }
 }

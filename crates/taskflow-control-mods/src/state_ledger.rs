@@ -14,7 +14,7 @@ use crate::{
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::Duration,
@@ -22,11 +22,14 @@ use std::{
 use taskflow_proto::{
     AcpDriverConfig, AcpPermissionMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse,
     AgentWorkspaceActionRequest, CommitReason, DraftDispatchMode, DraftStatus,
-    ExecuteWorkspaceItemRequest, GitRepoSource, MigrateWorkspaceRequest, MigrationMode,
-    NodeHealthStatus, PatchTaskItemRequest, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus, TaskStatus, TurnAttachmentRef,
-    UpdateRole, WorkspaceAction, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceRuntimeSpec, WorkspaceStatus,
+    EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, ExecutionDriverMode,
+    GOVERNANCE_MAX_FIX_ROUNDS_LIMIT, GitRepoSource, GuardAutoFixMeta, GuardEnforcementMode,
+    GuardRunEvidence, MAX_QUEUED_TURN_PROMPT_BYTES, MigrateWorkspaceRequest, MigrationMode,
+    NodeAdminStatus, NodeHealthStatus, PatchTaskItemRequest, SessionMode,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
+    TaskItemAction, TaskItemStatus, TaskStatus, TurnAttachmentRef, UpdateRole, WorkspaceAction,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRuntimeSpec,
+    WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -1563,6 +1566,7 @@ impl SerialHandler for StateLedgerHandler {
                     let req_turn_changed_files = msg.req.turn_changed_files.clone();
                     let req_data_repo_commit_sha = msg.req.data_repo_commit_sha.clone();
                     let req_data_repos_snapshot = msg.req.data_repos_snapshot.clone();
+                    let req_guard_runs = msg.req.guard_runs.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         if item_done || item_session_idle || deferred_pref.is_some() {
                             const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
@@ -1632,6 +1636,27 @@ impl SerialHandler for StateLedgerHandler {
                             crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
                                 req_structured_outcome.as_ref(),
                             );
+                        if !was_explicitly_destroyed
+                            && !is_synthetic_session_close
+                            && !triggered_followup
+                            && req_item_status == Some(TaskItemStatus::SessionIdle)
+                            && req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
+                            && let Some(ref idle_item_id) = req_trigger_item_id
+                        {
+                            triggered_followup = maybe_auto_fix_multiturn_guard_failure(
+                                &repo_handle,
+                                &dispatch_locks,
+                                &transport,
+                                &ws_id,
+                                idle_item_id,
+                                req_item_status,
+                                req_commit_reason,
+                                &req_guard_runs,
+                                req_structured_outcome.as_ref(),
+                                req_item_error.as_deref(),
+                            )
+                            .await;
+                        }
                         let commit_reason_eligible = (req_commit_reason
                             == taskflow_proto::CommitReason::TaskOutcome
                             && item_done)
@@ -2576,6 +2601,7 @@ pub(crate) fn apply_acp_driver_config_patch(
     cfg.attachments = attachments.to_vec();
     cfg.system_context = system_context;
     cfg.turn_id = None;
+    cfg.guard_auto_fix = None;
     if let Some(m) = model {
         cfg.model = Some(m.to_string());
         if m.to_ascii_lowercase().contains("orchestrator") && thought_level.is_none() {
@@ -2793,6 +2819,7 @@ async fn dispatch_next_queued_turn_unlocked(
                     attachments: qt.attachments.clone(),
                     system_context: main_system_context,
                     turn_id: None,
+                    guard_auto_fix: None,
                 },
             };
             let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
@@ -4080,6 +4107,482 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
 }
 
 const AUTO_REVIEW_DIFF_STAT_MAX_BYTES: usize = 4096;
+const PREFLIGHT_MISSING_DEP_MARKER: &str = "[PREFLIGHT_MISSING_DEPENDENCY]";
+const MULTITURN_AUTOFIX_TAIL_MAX_CHARS: usize = 600;
+
+fn clip_guard_output_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars || max_chars < 40 {
+        return trimmed.to_string();
+    }
+    let head_chars = (max_chars * 6) / 10;
+    let tail_chars = max_chars.saturating_sub(head_chars);
+    let head_end = trimmed
+        .char_indices()
+        .nth(head_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let tail_start = if tail_chars == 0 {
+        trimmed.len()
+    } else {
+        trimmed
+            .char_indices()
+            .rev()
+            .nth(tail_chars - 1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    };
+    if tail_start <= head_end {
+        return trimmed.to_string();
+    }
+    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+    format!(
+        "{}\n... (省略 {omitted} 字符) ...\n{}",
+        &trimmed[..head_end],
+        &trimmed[tail_start..]
+    )
+}
+
+fn filter_actionable_required_guard_failures<'a>(
+    guard_runs: &'a [GuardRunEvidence],
+    policy: &EffectiveGovernancePolicy,
+) -> Vec<&'a GuardRunEvidence> {
+    let active_required_ids: HashSet<String> = policy
+        .guard_rules
+        .iter()
+        .filter(|r| r.enforcement == GuardEnforcementMode::Required)
+        .map(|r| r.rule_id.trim().to_ascii_lowercase())
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    guard_runs
+        .iter()
+        .filter(|g| {
+            g.enforcement == GuardEnforcementMode::Required
+                && g.status.is_failure()
+                && !g
+                    .output_tail_redacted
+                    .contains(PREFLIGHT_MISSING_DEP_MARKER)
+                && active_required_ids.contains(&g.rule_id.trim().to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn build_multiturn_guard_autofix_prompt(
+    round: u8,
+    max_rounds: u8,
+    failures: &[&GuardRunEvidence],
+) -> String {
+    let mut lines = Vec::new();
+    for g in failures.iter().take(6) {
+        let exit_desc = g
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let matched_note = if g.matched_files.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [matched: {}]",
+                g.matched_files
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let tail_preview = clip_guard_output_preview(
+            &g.output_tail_redacted.replace('\r', ""),
+            MULTITURN_AUTOFIX_TAIL_MAX_CHARS,
+        );
+        if tail_preview.is_empty() {
+            lines.push(format!(
+                "- `{}` ({}, status={}, exit={}){matched_note}",
+                g.rule_id,
+                g.rule_name,
+                g.status.as_str(),
+                exit_desc
+            ));
+        } else {
+            let indented_tail = tail_preview.replace('\n', "\n    ");
+            lines.push(format!(
+                "- `{}` ({}, status={}, exit={}){matched_note}\n  tail: {}",
+                g.rule_id,
+                g.rule_name,
+                g.status.as_str(),
+                exit_desc,
+                indented_tail
+            ));
+        }
+    }
+    let prompt = format!(
+        "[TaskFlow 门禁自动修复 {round}/{max_rounds}]\n\
+         上一轮执行后，平台托管 Guard Runner 检测到 {} 条 REQUIRED 客观门禁未通过。请仅针对以下失败项完成最小必要修复并实跑验证，切勿扩大改动范围或引入额外重构：\n{}",
+        failures.len(),
+        lines.join("\n")
+    );
+    truncate_utf8_bytes_with_suffix(&prompt, MAX_QUEUED_TURN_PROMPT_BYTES, "\n... (truncated)")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    workspace_id: &str,
+    idle_item_id: &str,
+    req_item_status: Option<TaskItemStatus>,
+    req_commit_reason: CommitReason,
+    req_guard_runs: &[GuardRunEvidence],
+    req_structured_outcome: Option<&serde_json::Value>,
+    req_item_error: Option<&str>,
+) -> bool {
+    if req_item_status != Some(TaskItemStatus::SessionIdle)
+        || req_commit_reason != CommitReason::IdleSuspend
+    {
+        return false;
+    }
+    if req_item_error.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    let Some(outcome_val) = req_structured_outcome else {
+        return false;
+    };
+    if outcome_val
+        .get("driver")
+        .and_then(serde_json::Value::as_str)
+        != Some("ACP_AGENT")
+    {
+        return false;
+    }
+    let stop_reason_lower = outcome_val
+        .get("stop_reason")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(stop_reason_lower.as_str(), "cancelled" | "error") {
+        return false;
+    }
+    if outcome_val
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+
+    let (pre_guard_runs, has_explicit_guards): (Vec<GuardRunEvidence>, bool) =
+        if !req_guard_runs.is_empty() {
+            (req_guard_runs.to_vec(), true)
+        } else if let Some(gv) = outcome_val.get("guard_runs")
+            && gv.is_array()
+        {
+            (
+                serde_json::from_value::<Vec<GuardRunEvidence>>(gv.clone()).unwrap_or_default(),
+                true,
+            )
+        } else {
+            (Vec::new(), false)
+        };
+    if has_explicit_guards
+        && !pre_guard_runs.iter().any(|g| {
+            g.enforcement == GuardEnforcementMode::Required
+                && g.status.is_failure()
+                && !g
+                    .output_tail_redacted
+                    .contains(PREFLIGHT_MISSING_DEP_MARKER)
+        })
+    {
+        return false;
+    }
+
+    let _dispatch_guard =
+        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+
+    let Ok(lease) = repo_handle.acquire() else {
+        return false;
+    };
+    let Ok(ws) = lease.get_workspace(workspace_id).await else {
+        return false;
+    };
+    if !matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active) {
+        return false;
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return false;
+    };
+    if lease
+        .get_active_update_job(UpdateRole::Agent, node_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return false;
+    }
+    let Ok(node) = lease.get_node(node_id).await else {
+        return false;
+    };
+    if node.node.admin_status != NodeAdminStatus::Online
+        || node.node.health_status != NodeHealthStatus::Healthy
+        || !transport.is_node_schedulable_transport(&node.node).await
+        || taskflow_proto::is_sim_endpoint(&node.node.endpoint)
+    {
+        return false;
+    }
+    let has_blocking = lease
+        .list_workspace_items(workspace_id)
+        .await
+        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+        .unwrap_or(true);
+    if has_blocking {
+        return false;
+    }
+    if lease
+        .has_dispatching_workspace_queued_turn(workspace_id)
+        .await
+        .unwrap_or(true)
+        || lease
+            .has_workspace_queued_turns(workspace_id, false, true)
+            .await
+            .unwrap_or(true)
+    {
+        return false;
+    }
+    let Ok(item) = lease.get_task_item(idle_item_id).await else {
+        return false;
+    };
+    if item.status != TaskItemStatus::SessionIdle
+        || item.driver_mode != ExecutionDriverMode::AcpAgent
+        || !item.is_multiturn_acp()
+    {
+        return false;
+    }
+    let Ok(Some(policy)) = lease
+        .compile_effective_governance_policy(workspace_id)
+        .await
+    else {
+        return false;
+    };
+    if policy.review_policy.max_fix_rounds == 0 {
+        return false;
+    }
+    let max_rounds = policy
+        .review_policy
+        .max_fix_rounds
+        .min(GOVERNANCE_MAX_FIX_ROUNDS_LIMIT);
+    let effective_guard_runs: &[GuardRunEvidence] = if !pre_guard_runs.is_empty() {
+        &pre_guard_runs
+    } else {
+        &item.guard_runs
+    };
+    let actionable = filter_actionable_required_guard_failures(effective_guard_runs, &policy);
+    if actionable.is_empty() {
+        return false;
+    }
+
+    let reported_turn_count = outcome_val
+        .get("turn_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let outcome_meta = outcome_val
+        .get("guard_auto_fix")
+        .and_then(|v| serde_json::from_value::<GuardAutoFixMeta>(v.clone()).ok());
+    let mut cfg = item.acp_driver_config().unwrap_or_default();
+    let cfg_meta = cfg.guard_auto_fix.clone();
+    if let (Some(tc), Some(cm)) = (reported_turn_count, cfg_meta.as_ref())
+        && cm.source_turn_count == Some(tc)
+    {
+        return false;
+    }
+    let current_round = outcome_meta
+        .as_ref()
+        .map(|m| m.round)
+        .unwrap_or(0)
+        .max(cfg_meta.as_ref().map(|m| m.round).unwrap_or(0));
+    if current_round >= max_rounds {
+        tracing::info!(
+            workspace_id = %workspace_id,
+            item_id = %idle_item_id,
+            current_round,
+            max_rounds,
+            "multiturn guard auto-fix circuit breaker reached; skipping follow-up"
+        );
+        return false;
+    }
+    let next_round = current_round.saturating_add(1);
+    let session_key = outcome_val
+        .get("session_key")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg.session_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("main")
+        .to_string();
+
+    let mut failed_rule_ids = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for g in &actionable {
+        let clean_id = g.rule_id.trim();
+        if !clean_id.is_empty()
+            && seen_ids.insert(clean_id.to_ascii_lowercase())
+            && failed_rule_ids.len() < 6
+        {
+            failed_rule_ids.push(clean_id.to_string());
+        }
+    }
+    let auto_fix_meta = GuardAutoFixMeta {
+        round: next_round,
+        max_rounds,
+        failed_rule_ids,
+        source_turn_count: reported_turn_count,
+    };
+    let autofix_prompt = build_multiturn_guard_autofix_prompt(next_round, max_rounds, &actionable);
+
+    let prev_cfg = item.driver_config.clone();
+    let prev_exec = item.exec_command.clone();
+    cfg.session_key = Some(session_key.clone());
+    cfg.session_mode = SessionMode::MultiTurn;
+    cfg.prompt = autofix_prompt.clone();
+    cfg.attachments = Vec::new();
+    cfg.system_context = None;
+    cfg.turn_id = None;
+    cfg.guard_auto_fix = Some(auto_fix_meta.clone());
+
+    if let Err(err) = lease
+        .patch_task_item(
+            &item.item_id,
+            PatchTaskItemRequest {
+                driver_config: serde_json::to_value(&cfg).ok(),
+                exec_command: Some(autofix_prompt.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            item_id = %item.item_id,
+            error = %err,
+            "failed to patch ACP item before multiturn guard auto-fix dispatch"
+        );
+        return false;
+    }
+
+    let marked_running_seq = lease
+        .mark_session_idle_item_running_seq(workspace_id, &item.item_id)
+        .await
+        .ok()
+        .flatten();
+    if marked_running_seq.is_none() {
+        restore_idle_item_after_failed_queued_turn(&lease, &item.item_id, prev_cfg, prev_exec)
+            .await;
+        return false;
+    }
+
+    let cmd = WorkspaceInputCommand {
+        expected_epoch: ws.current_epoch,
+        idempotency_key: format!(
+            "guard-autofix-{workspace_id}-{}-{session_key}-t{}-r{next_round}",
+            item.item_id,
+            reported_turn_count.unwrap_or(0)
+        ),
+        payload: WorkspaceInputPayload::SendTurn {
+            session_key: session_key.clone(),
+            item_id: Some(item.item_id.clone()),
+            prompt: autofix_prompt,
+            model: cfg.model.clone(),
+            thought_level: cfg.thought_level.clone(),
+            attachments: Vec::new(),
+            system_context: None,
+            turn_id: None,
+            guard_auto_fix: Some(auto_fix_meta.clone()),
+        },
+    };
+    let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
+    match transport
+        .post_json(node_id, &input_path, &cmd, Some(Duration::from_secs(30)))
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let ack: Option<WorkspaceInputAck> = resp.json().await.ok();
+            if ack.as_ref().is_some_and(|a| a.deduplicated) {
+                let _ = lease
+                    .revert_running_item_to_session_idle_with_seq(
+                        workspace_id,
+                        &item.item_id,
+                        marked_running_seq,
+                    )
+                    .await;
+                restore_idle_item_after_failed_queued_turn(
+                    &lease,
+                    &item.item_id,
+                    prev_cfg,
+                    prev_exec,
+                )
+                .await;
+                return false;
+            }
+            tracing::info!(
+                workspace_id = %workspace_id,
+                item_id = %item.item_id,
+                session_key = %session_key,
+                round = next_round,
+                max_rounds,
+                rules = ?auto_fix_meta.failed_rule_ids,
+                "triggered multiturn REQUIRED guard auto-fix turn"
+            );
+            true
+        }
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                item_id = %item.item_id,
+                status = %st,
+                body = %body,
+                "agent rejected multiturn guard auto-fix SendTurn; rolled back item state"
+            );
+            let _ = lease
+                .revert_running_item_to_session_idle_with_seq(
+                    workspace_id,
+                    &item.item_id,
+                    marked_running_seq,
+                )
+                .await;
+            restore_idle_item_after_failed_queued_turn(&lease, &item.item_id, prev_cfg, prev_exec)
+                .await;
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                item_id = %item.item_id,
+                error = %err,
+                "multiturn guard auto-fix SendTurn transport failed; rolled back item state"
+            );
+            let _ = lease
+                .revert_running_item_to_session_idle_with_seq(
+                    workspace_id,
+                    &item.item_id,
+                    marked_running_seq,
+                )
+                .await;
+            restore_idle_item_after_failed_queued_turn(&lease, &item.item_id, prev_cfg, prev_exec)
+                .await;
+            false
+        }
+    }
+}
 
 fn truncate_utf8_bytes_with_suffix(input: &str, max_bytes: usize, suffix: &str) -> String {
     if input.len() <= max_bytes {
@@ -4316,5 +4819,180 @@ mod tests {
         let out = super::compose_auto_review_diff_stat_summary(&res).unwrap();
         assert!(out.len() <= super::AUTO_REVIEW_DIFF_STAT_MAX_BYTES);
         assert!(out.ends_with("\n... (truncated)"));
+    }
+
+    fn mk_guard_run(
+        rule_id: &str,
+        enforcement: taskflow_proto::GuardEnforcementMode,
+        status: taskflow_proto::GuardRunStatus,
+        exit_code: Option<i32>,
+        matched_files: Vec<&str>,
+        tail: &str,
+    ) -> taskflow_proto::GuardRunEvidence {
+        taskflow_proto::GuardRunEvidence {
+            rule_id: rule_id.to_string(),
+            rule_name: format!("Name {rule_id}"),
+            source_profile_slug: "prof".to_string(),
+            enforcement,
+            status,
+            exit_code,
+            duration_ms: 15,
+            matched_files: matched_files.into_iter().map(String::from).collect(),
+            repo_id: None,
+            output_tail_redacted: tail.to_string(),
+            executed_at: "2026-12-17T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn filter_actionable_required_guard_failures_excludes_advisory_preflight_and_stale_rules() {
+        use taskflow_proto::{
+            EffectiveGovernancePolicy, EffectiveGuardRule, GovernanceReviewPolicy, GuardCwdScope,
+            GuardEnforcementMode, GuardRunStatus,
+        };
+
+        let policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-F".into(),
+            policy_revision: 1,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor: "[T0 Policy]".into(),
+            source_profiles: Vec::new(),
+            charter_rules: Vec::new(),
+            preflight_checklist: Vec::new(),
+            review_policy: GovernanceReviewPolicy::default(),
+            guard_rules: vec![
+                EffectiveGuardRule {
+                    rule_id: "rust-clippy".into(),
+                    name: "Clippy".into(),
+                    source_profile_id: "p1".into(),
+                    source_profile_slug: "rust".into(),
+                    file_globs: Vec::new(),
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "cargo clippy".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: Vec::new(),
+                    required_tools: Vec::new(),
+                },
+                EffectiveGuardRule {
+                    rule_id: "downgraded-rule".into(),
+                    name: "Downgraded".into(),
+                    source_profile_id: "p1".into(),
+                    source_profile_slug: "rust".into(),
+                    file_globs: Vec::new(),
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "cargo test".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: Vec::new(),
+                    required_tools: Vec::new(),
+                },
+                EffectiveGuardRule {
+                    rule_id: "missing-tool-rule".into(),
+                    name: "Missing Tool".into(),
+                    source_profile_id: "p1".into(),
+                    source_profile_slug: "rust".into(),
+                    file_globs: Vec::new(),
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "node --check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: Vec::new(),
+                    required_tools: Vec::new(),
+                },
+            ],
+            materializations: Vec::new(),
+        };
+
+        let runs = vec![
+            mk_guard_run(
+                "rust-clippy",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Failed,
+                Some(101),
+                vec!["crates/a.rs"],
+                "error: unused variable",
+            ),
+            mk_guard_run(
+                "rust-fmt",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Passed,
+                Some(0),
+                vec![],
+                "",
+            ),
+            mk_guard_run(
+                "downgraded-rule",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Failed,
+                Some(1),
+                vec![],
+                "was required when run, now advisory in policy",
+            ),
+            mk_guard_run(
+                "removed-rule",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::TimedOut,
+                None,
+                vec![],
+                "no longer in active policy",
+            ),
+            mk_guard_run(
+                "missing-tool-rule",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Error,
+                Some(127),
+                vec![],
+                "[PREFLIGHT_MISSING_DEPENDENCY] command node not found",
+            ),
+            mk_guard_run(
+                "rust-lib-unit",
+                GuardEnforcementMode::Advisory,
+                GuardRunStatus::Failed,
+                Some(101),
+                vec![],
+                "unit test failure",
+            ),
+        ];
+
+        let actionable = super::filter_actionable_required_guard_failures(&runs, &policy);
+        assert_eq!(actionable.len(), 1);
+        assert_eq!(actionable[0].rule_id, "rust-clippy");
+    }
+
+    #[test]
+    fn build_multiturn_guard_autofix_prompt_formats_header_and_respects_bounds() {
+        use taskflow_proto::{GuardEnforcementMode, GuardRunStatus, MAX_QUEUED_TURN_PROMPT_BYTES};
+
+        let huge_tail = format!(
+            "HEAD_MARKER {}\n{} TAIL_MARKER",
+            "a".repeat(200),
+            "中".repeat(2000)
+        );
+        let g1 = mk_guard_run(
+            "rust-clippy",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Failed,
+            Some(101),
+            vec!["src/lib.rs", "src/main.rs"],
+            &huge_tail,
+        );
+        let failures = vec![&g1];
+        let prompt = super::build_multiturn_guard_autofix_prompt(1, 2, &failures);
+
+        assert!(prompt.starts_with("[TaskFlow 门禁自动修复 1/2]"));
+        assert!(prompt.contains("1 条 REQUIRED 客观门禁未通过"));
+        assert!(prompt.contains("`rust-clippy` (Name rust-clippy, status=FAILED, exit=101)"));
+        assert!(prompt.contains("[matched: src/lib.rs, src/main.rs]"));
+        assert!(prompt.contains("HEAD_MARKER"));
+        assert!(prompt.contains("TAIL_MARKER"));
+        assert!(prompt.contains("... (省略"));
+        assert!(prompt.len() <= MAX_QUEUED_TURN_PROMPT_BYTES);
     }
 }
