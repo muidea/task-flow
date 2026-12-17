@@ -8205,6 +8205,20 @@ async fn post_workspace_input(
             "forwarding workspace Interrupt input to agent"
         );
     }
+    match &cmd.payload {
+        WorkspaceInputPayload::SendTurn { session_key, .. }
+        | WorkspaceInputPayload::AppendTurn { session_key, .. }
+        | WorkspaceInputPayload::CloseSession { session_key, .. }
+            if taskflow_proto::is_review_subsession_key(&sanitize_session_key(session_key)) =>
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "refusing to mutate independent review subsession '{}'; use /review-cycles/:cycle_id/skip",
+                sanitize_session_key(session_key)
+            ))
+            .into());
+        }
+        _ => {}
+    }
     let close_session_info = match &cmd.payload {
         WorkspaceInputPayload::CloseSession {
             session_key, purge, ..
@@ -8697,9 +8711,13 @@ async fn promote_workspace_queued_turn(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ = lease
+        .wait_review_eval_clear(&ws_id, Duration::from_millis(1500))
+        .await;
     let mut dispatch_guard = Some(lease.acquire_workspace_dispatch_lock(&ws_id).await);
     let ws = lease.get_workspace(&ws_id).await?;
     let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
+    let review_eval_in_flight = lease.is_review_eval_in_flight(&ws_id);
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
@@ -8786,6 +8804,32 @@ async fn promote_workspace_queued_turn(
                 }
             }
         }
+    } else if review_eval_in_flight {
+        let _ = dispatch_guard.take();
+        match delivery_mode {
+            PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly => {
+                fallback_reason = Some(
+                    "当前工作区正在执行独立评审门禁评估，已置顶等待评估完成后调度".to_string(),
+                );
+            }
+            PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive
+            | PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive => {
+                action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                fallback_reason = Some(
+                    "当前工作区正在执行独立评审门禁评估，已置顶待评审评估状态稳定后再处理"
+                        .to_string(),
+                );
+            }
+        }
+        let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
+        return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+            workspace_id: ws_id,
+            queue_id,
+            action,
+            queued_turns,
+            dispatched_turn: None,
+            fallback_reason,
+        }));
     } else if active_item.is_none()
         && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
     {
@@ -10322,6 +10366,12 @@ async fn finish_workspace_turn_preflight(
         ))
         .into());
     }
+    if lease.is_review_eval_in_flight(ws_id) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {ws_id} has active review cycle barrier evaluation in progress"
+        ))
+        .into());
+    }
     if lease.has_dispatching_workspace_queued_turn(ws_id).await?
         || (!req.urgent && lease.has_workspace_queued_turns(ws_id, false, true).await?)
     {
@@ -10891,6 +10941,9 @@ pub(crate) async fn submit_workspace_turn_inner(
     {
         return Ok(cached);
     }
+    let _ = lease
+        .wait_review_eval_clear(&ws_id, Duration::from_millis(1500))
+        .await;
     let mut dispatch_guard = Some(lease.acquire_workspace_dispatch_lock(&ws_id).await);
 
     let params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
@@ -10907,7 +10960,8 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .await?
                 .into_iter()
                 .any(|it| it.is_blocking_serial_dispatch());
-        let has_blocking_review = lease.get_blocking_review_cycle(&ws_id).await?.is_some();
+        let has_blocking_review = lease.is_review_eval_in_flight(&ws_id)
+            || lease.get_blocking_review_cycle(&ws_id).await?.is_some();
         let has_existing_queue = has_blocking_review
             || lease.has_dispatching_workspace_queued_turn(&ws_id).await?
             || (!req.urgent

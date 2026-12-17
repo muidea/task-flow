@@ -1,9 +1,13 @@
-use crate::repo::{SessionIdleAutofixPrepareSnapshot, TaskFlowRepo, db_err, now_utc_str};
+use crate::repo::{
+    AutofixItemConfigMode, ReviewCycleChangeNotice, SessionIdleAutofixPrepareSnapshot,
+    TaskFlowRepo, db_err, now_utc_str,
+};
 use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::BTreeMap;
 use taskflow_proto::{
-    ReviewAutoFixMeta, ReviewFinding, ReviewTriggerTier, ReviewVerdict, TaskFlowError,
-    TaskFlowResult, WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    ReviewAutoFixMeta, ReviewFinding, ReviewFindingSeverity, ReviewTriggerTier, ReviewVerdict,
+    TaskFlowError, TaskFlowResult, TaskItemStatus, WorkspaceReviewCycle,
+    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
 };
 
 const REVIEW_CYCLE_SELECT: &str = r#"
@@ -202,6 +206,59 @@ fn is_allowed_review_cycle_transition(
 }
 
 impl TaskFlowRepo {
+    async fn load_review_cycle_notice_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        cycle: WorkspaceReviewCycle,
+    ) -> TaskFlowResult<Option<ReviewCycleChangeNotice>> {
+        let ws_row: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT current_epoch, status, active_task_id, active_item_id FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((epoch, ws_status_raw, active_task_id, active_item_id)) = ws_row else {
+            return Ok(None);
+        };
+        let workspace_status =
+            WorkspaceStatus::parse(&ws_status_raw).unwrap_or(WorkspaceStatus::Idle);
+        let (item_status, progress_pct) = if let Some(ref iid) = active_item_id {
+            let st_row: Option<(String, i32)> = sqlx::query_as(
+                "SELECT status, progress_pct FROM task_items WHERE item_id = ? AND workspace_id = ?",
+            )
+            .bind(iid)
+            .bind(workspace_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            match st_row {
+                Some((s, pct)) => (TaskItemStatus::parse(&s), pct.clamp(0, 100) as u8),
+                None => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+        let timestamp = cycle.updated_at.clone();
+        Ok(Some(ReviewCycleChangeNotice {
+            workspace_id: workspace_id.to_string(),
+            epoch,
+            workspace_status,
+            active_task_id,
+            active_item_id,
+            item_status,
+            progress_pct,
+            cycle,
+            timestamp,
+        }))
+    }
+
+    fn emit_review_cycle_notice(&self, notice: Option<ReviewCycleChangeNotice>) {
+        if let Some(ev) = notice {
+            let _ = self.review_cycle_events.send(ev);
+        }
+    }
+
     async fn get_review_cycle_tx(
         tx: &mut Transaction<'_, Sqlite>,
         workspace_id: &str,
@@ -230,6 +287,11 @@ impl TaskFlowRepo {
         if cycle.status.is_terminal() {
             return Err(TaskFlowError::InvalidRequest(
                 "cannot create review cycle directly in terminal status".into(),
+            ));
+        }
+        if cycle.barrier_released {
+            return Err(TaskFlowError::InvalidRequest(
+                "new active review cycle must start with barrier_released = false".into(),
             ));
         }
         let mut tx = self.begin_write().await?;
@@ -329,7 +391,11 @@ impl TaskFlowRepo {
 
         let created =
             Self::get_review_cycle_tx(&mut tx, &cycle.workspace_id, &cycle.cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, &cycle.workspace_id, created.clone())
+                .await?;
         tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
         Ok(created)
     }
 
@@ -462,6 +528,23 @@ impl TaskFlowRepo {
                 cycle_id
             )));
         }
+        if target_status == WorkspaceReviewCycleStatus::Passed {
+            return Err(TaskFlowError::InvalidRequest(
+                "use complete_review_cycle_passed_and_advance_commits for PASSED transition".into(),
+            ));
+        }
+        if target_status.is_terminal() && patch.barrier_released == Some(false) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "terminal review cycle status {} must have barrier_released = true",
+                target_status.as_str()
+            )));
+        }
+        if target_status.is_in_flight() && patch.barrier_released == Some(true) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "in-flight review cycle status {} cannot have barrier_released = true",
+                target_status.as_str()
+            )));
+        }
 
         let current_review_item_id = patch
             .current_review_item_id
@@ -572,7 +655,10 @@ impl TaskFlowRepo {
             )));
         }
         let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
         tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
         Ok(updated)
     }
 
@@ -590,6 +676,24 @@ impl TaskFlowRepo {
         findings: Vec<ReviewFinding>,
         target_commits: &BTreeMap<String, String>,
     ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        if verdict != ReviewVerdict::Lgtm || p0_count > 0 || p1_count > 0 {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "cannot complete review cycle '{cycle_id}' as PASSED with verdict={} p0={} p1={}",
+                verdict.as_str(),
+                p0_count,
+                p1_count
+            )));
+        }
+        if findings.iter().any(|f| {
+            matches!(
+                f.severity,
+                ReviewFindingSeverity::P0 | ReviewFindingSeverity::P1
+            )
+        }) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "cannot complete review cycle '{cycle_id}' as PASSED while P0/P1 findings remain"
+            )));
+        }
         let mut tx = self.begin_write().await?;
         let current = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
         if !matches!(
@@ -691,7 +795,10 @@ impl TaskFlowRepo {
         })?;
 
         let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
         tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
         Ok(updated)
     }
 
@@ -795,21 +902,16 @@ impl TaskFlowRepo {
         review_auto_fix: ReviewAutoFixMeta,
         next_exec_command: &str,
     ) -> TaskFlowResult<Option<SessionIdleAutofixPrepareSnapshot>> {
-        let item = self.get_task_item(item_id).await?;
-        let mut cfg = item.acp_driver_config().unwrap_or_default();
-        cfg.guard_auto_fix = None;
-        cfg.review_auto_fix = Some(review_auto_fix);
-        cfg.prompt = next_exec_command.to_string();
-        let next_cfg_json = serde_json::to_string(&cfg).map_err(|e| {
-            TaskFlowError::Internal(format!("serialize review remediation driver_config: {e}"))
-        })?;
-        self.prepare_session_idle_item_for_guard_autofix(
+        self.prepare_session_idle_item_for_autofix_inner(
             workspace_id,
             item_id,
             expected_epoch,
             expected_context_revision,
             expected_min_runtime_seq,
-            &next_cfg_json,
+            AutofixItemConfigMode::ReviewRemediation {
+                meta: review_auto_fix,
+                prompt: next_exec_command,
+            },
             next_exec_command,
         )
         .await
@@ -825,30 +927,64 @@ impl TaskFlowRepo {
             .await
     }
 
-    /// Best-effort increments `total_auto_rounds_used` on any active `REMEDIATING` review cycle
-    /// when a v2.7.2 guard auto-fix round is dispatched during review remediation (5A shared budget).
+    /// Atomically increments `total_auto_rounds_used` in SQL on any active `REMEDIATING` review
+    /// cycle when a v2.7.2 guard auto-fix round is dispatched during review remediation (5A shared budget).
     pub async fn record_guard_autofix_round_on_active_review_cycle(
         &self,
         workspace_id: &str,
     ) -> TaskFlowResult<Option<WorkspaceReviewCycle>> {
-        let Some(blocking) = self.get_blocking_review_cycle(workspace_id).await? else {
+        let mut tx = self.begin_write().await?;
+        let row: Option<ReviewCycleRow> = sqlx::query_as(&format!(
+            "{REVIEW_CYCLE_SELECT}
+             WHERE workspace_id = ?
+               AND (
+                 status IN ('PENDING_REVIEW', 'REVIEWING', 'PENDING_REMEDIATE', 'REMEDIATING', 'REVERIFYING')
+                 OR (status = 'AWAITING_HUMAN' AND barrier_released = 0)
+               )
+             LIMIT 1"
+        ))
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
             return Ok(None);
         };
+        let blocking = row.into_model()?;
         if blocking.status != WorkspaceReviewCycleStatus::Remediating {
             return Ok(Some(blocking));
         }
-        let next_used = blocking.total_auto_rounds_used.saturating_add(1);
-        let updated = self
-            .transition_review_cycle_status_checked(
-                workspace_id,
-                &blocking.cycle_id,
-                &[WorkspaceReviewCycleStatus::Remediating],
-                ReviewCycleTransitionPatch {
-                    total_auto_rounds_used: Some(next_used),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE workspace_review_cycles
+            SET total_auto_rounds_used = CASE
+                    WHEN total_auto_rounds_used < 255 THEN total_auto_rounds_used + 1
+                    ELSE 255
+                END,
+                updated_at = ?
+            WHERE workspace_id = ?
+              AND cycle_id = ?
+              AND status = 'REMEDIATING'
+            "#,
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(&blocking.cycle_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() != 1 {
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent update while incrementing auto rounds on review cycle '{}'",
+                blocking.cycle_id
+            )));
+        }
+        let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, &blocking.cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
         Ok(Some(updated))
     }
 }

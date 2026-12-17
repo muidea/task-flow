@@ -1589,6 +1589,11 @@ impl SerialHandler for StateLedgerHandler {
                     let req_epoch = msg.req.epoch;
                     let req_context_revision = msg.req.context_revision;
                     let req_runtime_seq = msg.req.runtime_seq;
+                    let mut eval_gate_guard = self
+                        .repo_handle
+                        .acquire()
+                        .ok()
+                        .map(|l| l.acquire_review_eval_gate(&msg.workspace_id));
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         let was_explicitly_destroyed = req_structured_outcome
                             .as_ref()
@@ -1653,6 +1658,7 @@ impl SerialHandler for StateLedgerHandler {
                         } else {
                             crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
                         };
+                        drop(eval_gate_guard.take());
 
                         // Stage 1.5: Legacy WorkTask draft auto-review fallback (when v2.12 did not handle).
                         let mut triggered_followup = guard_autofix_triggered;
@@ -1758,43 +1764,72 @@ impl SerialHandler for StateLedgerHandler {
                                     .await;
                                 }
                             }
+                        } else if let Some(pref_id) = deferred_pref {
+                            enqueue_deferred_dispatch_map(
+                                &deferred_dispatches,
+                                &ws_id,
+                                pref_id,
+                                true,
+                            );
                         }
                         let commit_reason_eligible = (req_commit_reason
                             == taskflow_proto::CommitReason::TaskOutcome
                             && item_done)
                             || (req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
                                 && item_session_idle);
-                        if !was_explicitly_destroyed
-                            && !triggered_followup
-                            && !is_synthetic_session_close
-                            && commit_reason_eligible
-                            && let Some(ref trigger_item_id) = req_trigger_item_id
-                        {
-                            let _ = crate::subsession_lifecycle::apply_auto_draft_delivery_bindings_in_db(
-                                &repo_handle,
-                                &ws_id,
-                                trigger_item_id,
-                                reclaimed_main_review,
-                                req_data_repo_commit_sha.as_deref(),
-                                &req_data_repos_snapshot,
-                                req_structured_outcome.as_ref(),
+                        let review_holding = review_disposition
+                            == crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding;
+                        if !review_holding {
+                            if !was_explicitly_destroyed
+                                && !triggered_followup
+                                && !is_synthetic_session_close
+                                && commit_reason_eligible
+                                && let Some(ref trigger_item_id) = req_trigger_item_id
+                            {
+                                let _ = Box::pin(
+                                    crate::subsession_lifecycle::apply_auto_draft_delivery_bindings_in_db(
+                                        &repo_handle,
+                                        &ws_id,
+                                        trigger_item_id,
+                                        reclaimed_main_review,
+                                        req_data_repo_commit_sha.as_deref(),
+                                        &req_data_repos_snapshot,
+                                        req_structured_outcome.as_ref(),
+                                    ),
+                                )
+                                .await;
+                            }
+                            let _ = Box::pin(
+                                crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &dispatch_locks,
+                                    &transport,
+                                    advertise_url.as_deref(),
+                                    &ws_id,
+                                    req_trigger_item_id.as_deref().unwrap_or(""),
+                                    req_item_status.unwrap_or(TaskItemStatus::Completed),
+                                    req_structured_outcome.as_ref(),
+                                    req_item_error.as_deref(),
+                                ),
                             )
                             .await;
                         }
-                        let _ =
-                            crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+                        if barrier_released
+                            && let Some(ref rev_item_id) = req_trigger_item_id
+                        {
+                            Box::pin(replay_deferred_draft_handover_on_review_pass(
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &dispatch_locks,
                                 &transport,
                                 advertise_url.as_deref(),
                                 &ws_id,
-                                req_trigger_item_id.as_deref().unwrap_or(""),
-                                req_item_status.unwrap_or(TaskItemStatus::Completed),
-                                req_structured_outcome.as_ref(),
-                                req_item_error.as_deref(),
-                            )
+                                rev_item_id,
+                                reclaimed_main_review,
+                            ))
                             .await;
+                        }
                         let can_flush_delivery_md = if let Ok(lease) = repo_handle.acquire() {
                             let ws_idle = lease
                                 .get_workspace(&ws_id)
@@ -1847,19 +1882,21 @@ impl SerialHandler for StateLedgerHandler {
                             && let (Some(st), Some(trigger_item_id)) =
                                 (req_item_status, req_trigger_item_id.as_ref())
                         {
-                            crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &transport,
-                                advertise_url.as_deref(),
-                                &inflight_reclaims,
-                                &dispatch_locks,
-                                &ws_id,
-                                trigger_item_id,
-                                st,
-                                req_structured_outcome.as_ref(),
-                                req_item_error.as_deref(),
-                                reclaimed_main_review,
+                            Box::pin(
+                                crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &transport,
+                                    advertise_url.as_deref(),
+                                    &inflight_reclaims,
+                                    &dispatch_locks,
+                                    &ws_id,
+                                    trigger_item_id,
+                                    st,
+                                    req_structured_outcome.as_ref(),
+                                    req_item_error.as_deref(),
+                                    reclaimed_main_review,
+                                ),
                             )
                             .await;
                         }
@@ -2581,7 +2618,13 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         if !allowed {
             return Ok(DispatchAttempt::Busy);
         }
+    } else if lease.is_review_eval_in_flight(workspace_id) {
+        return Ok(DispatchAttempt::Busy);
     }
+    let is_dispatching_review_item = blocking_review.as_ref().is_some_and(|c| {
+        only_preferred
+            && preferred_item_id.is_some_and(|pid| c.current_review_item_id.as_deref() == Some(pid))
+    });
     let has_running_or_awaiting = lease
         .list_workspace_items(workspace_id)
         .await
@@ -2590,15 +2633,17 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     if has_running_or_awaiting {
         return Ok(DispatchAttempt::Busy);
     }
-    sync_pending_workspace_edits_if_needed(
-        repo_handle,
-        git_handle,
-        transport,
-        control_advertise_url,
-        &ws,
-        &node.node.endpoint,
-    )
-    .await;
+    if !is_dispatching_review_item {
+        sync_pending_workspace_edits_if_needed(
+            repo_handle,
+            git_handle,
+            transport,
+            control_advertise_url,
+            &ws,
+            &node.node.endpoint,
+        )
+        .await;
+    }
     sync_pending_workspace_resources_if_needed(repo_handle, transport, &ws, &node.node.endpoint)
         .await;
     let Ok(fresh_ws) = lease.get_workspace(workspace_id).await else {
@@ -3481,6 +3526,93 @@ async fn dispatch_next_queued_turn_unlocked(
     Ok(DispatchAttempt::IdleOrSkipped)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn replay_deferred_draft_handover_on_review_pass(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ws_id: &str,
+    rev_item_id: &str,
+    reclaimed_main_review: bool,
+) {
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let Ok(cycles) = lease.list_workspace_review_cycles(ws_id, 5).await else {
+        return;
+    };
+    let Some(passed_cyc) = cycles.into_iter().find(|c| {
+        c.status == taskflow_proto::WorkspaceReviewCycleStatus::Passed
+            && c.current_review_item_id.as_deref() == Some(rev_item_id)
+    }) else {
+        return;
+    };
+    let Ok(src_item) = lease.get_task_item(&passed_cyc.source_item_id).await else {
+        return;
+    };
+    let Ok(fresh_ws) = lease.get_workspace(ws_id).await else {
+        return;
+    };
+    let deferred_anchors: Vec<taskflow_proto::DataRepoAnchor> = fresh_ws
+        .process_data_store
+        .as_ref()
+        .filter(|p| p.enabled)
+        .map(|pds| {
+            pds.effective_repos()
+                .into_iter()
+                .filter(|r| r.enabled)
+                .map(|r| {
+                    let st_opt = fresh_ws
+                        .data_repos_state
+                        .iter()
+                        .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
+                    let sha = st_opt.and_then(|s| s.head_sha.clone());
+                    let branch = st_opt
+                        .and_then(|s| s.branch.clone())
+                        .filter(|b| !b.trim().is_empty())
+                        .unwrap_or_else(|| r.base_ref.clone());
+                    taskflow_proto::DataRepoAnchor {
+                        repo_id: r.repo_id,
+                        mount_path: r.mount_path,
+                        git_repo_url: r.git_repo_url,
+                        branch,
+                        head_sha: sha,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = Box::pin(
+        crate::subsession_lifecycle::apply_auto_draft_delivery_bindings_in_db(
+            repo_handle,
+            ws_id,
+            &src_item.item_id,
+            reclaimed_main_review,
+            fresh_ws.data_repo_head_sha.as_deref(),
+            &deferred_anchors,
+            src_item.structured_outcome.as_ref(),
+        ),
+    )
+    .await;
+    let _ = Box::pin(
+        crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+            repo_handle,
+            git_handle,
+            dispatch_locks,
+            transport,
+            control_advertise_url,
+            ws_id,
+            &src_item.item_id,
+            src_item.status,
+            src_item.structured_outcome.as_ref(),
+            src_item.last_error.as_deref(),
+        ),
+    )
+    .await;
+}
+
 pub(crate) async fn resolve_activation_runnable_item(
     lease: &TaskFlowRepo,
     workspace_id: &str,
@@ -3489,18 +3621,38 @@ pub(crate) async fn resolve_activation_runnable_item(
     Option<taskflow_proto::WorkTask>,
     Option<taskflow_proto::TaskItem>,
 ) {
-    if let Some(pref_id) = preferred_item_id
+    if lease.is_review_eval_in_flight(workspace_id) {
+        return (None, None);
+    }
+    let blocking_review = lease
+        .get_blocking_review_cycle(workspace_id)
+        .await
+        .ok()
+        .flatten();
+    let candidate = if let Some(pref_id) = preferred_item_id
         && let Ok(Some((t, i))) = lease
             .next_runnable_item_preferring(workspace_id, Some(pref_id))
             .await
         && (i.item_id == pref_id || i.is_auto_dispatch_enabled())
     {
-        return (Some(t), Some(i));
+        Some((t, i))
+    } else {
+        match lease.next_auto_dispatchable_item(workspace_id).await {
+            Ok(Some((t, i))) => Some((t, i)),
+            _ => None,
+        }
+    };
+    let Some((t, i)) = candidate else {
+        return (None, None);
+    };
+    if let Some(ref cycle) = blocking_review {
+        let allowed = cycle.current_review_item_id.as_deref() == Some(i.item_id.as_str())
+            || cycle.current_remediate_item_id.as_deref() == Some(i.item_id.as_str());
+        if !allowed {
+            return (None, None);
+        }
     }
-    match lease.next_auto_dispatchable_item(workspace_id).await {
-        Ok(Some((t, i))) => (Some(t), Some(i)),
-        _ => (None, None),
-    }
+    (Some(t), Some(i))
 }
 
 #[allow(clippy::too_many_arguments)]

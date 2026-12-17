@@ -4,7 +4,7 @@ ALTER TABLE workspaces ADD COLUMN auto_review_override_json TEXT;
 
 CREATE TABLE IF NOT EXISTS workspace_review_cycles (
     cycle_id                   TEXT PRIMARY KEY,
-    workspace_id               TEXT NOT NULL,
+    workspace_id               TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
     source_kind                TEXT NOT NULL, -- 'CONSOLE_MULTITURN' | 'WORK_TASK'
     source_task_id             TEXT NOT NULL,
     source_item_id             TEXT NOT NULL,

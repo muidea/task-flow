@@ -441,6 +441,29 @@ async fn spawn_mock_agent_tunnel(
         }
     };
 
+    async fn handle_stream(AxumPath(_ws_id): AxumPath<String>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+        let _ = tx.try_send(Ok(axum::body::Bytes::from_static(b": connected\n\n")));
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tx.closed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+        });
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        (
+            StatusCode::OK,
+            headers,
+            axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        )
+            .into_response()
+    }
+
     let app = Router::new()
         .route("/agent/v1/workspaces/activate", post(handle_activate))
         .route("/agent/v1/workspaces/{ws_id}/action", post(handle_action))
@@ -449,6 +472,7 @@ async fn spawn_mock_agent_tunnel(
             post(handle_execute),
         )
         .route("/agent/v1/workspaces/{ws_id}/input", post(handle_input))
+        .route("/agent/v1/workspaces/{ws_id}/stream", get(handle_stream))
         .route(
             "/agent/v1/workspaces/{ws_id}/git-status",
             post(handle_git_status),
@@ -1887,4 +1911,309 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
     assert!(!recovered.barrier_released);
 
     let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse() {
+    Box::pin(v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner()).await;
+}
+
+async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 5).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-h").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-hardening",
+        AutoReviewMode::Adaptive,
+        vec![],
+    )
+    .await;
+    let sha1 = "e".repeat(40);
+    st.set_git(&sha1, "fp-h-1", None);
+
+    let sub: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "bump Cargo.toml".into(),
+            target_node_id: Some("node-v212-h".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        sub.dispatched_action.as_str(),
+        "START_OR_RESUME" | "SEND_TURN"
+    ));
+
+    let (_, main_it) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    // P1-10: Cargo.toml matches default/policy sensitive glob so must trigger Tier2 review instead of skipping as release bump.
+    st.set_git(
+        &sha1,
+        "fp-h-1",
+        Some(" Cargo.toml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_it.item_id,
+        &main_it.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+
+    let cyc_rev = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let rev_item_id = cyc_rev.current_review_item_id.clone().unwrap();
+    let (_, rev_it) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(rev_it.item_id, rev_item_id);
+
+    // P0-5: POST /input rejecting direct mutation of review-* sessions & rejecting main mutation during active barrier.
+    let detail_during_rev = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    let ep_during_rev = detail_during_rev.workspace.current_epoch;
+    let r_send_rev = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ep_during_rev,
+            idempotency_key: "bad-send-rev-1".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: cyc_rev.current_review_session_key.clone().unwrap(),
+                item_id: Some(rev_item_id.clone()),
+                prompt: "hijack".into(),
+                model: None,
+                thought_level: None,
+                attachments: vec![],
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+                review_auto_fix: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_send_rev.status(), StatusCode::BAD_REQUEST);
+
+    let r_purge_rev = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ep_during_rev,
+            idempotency_key: "bad-purge-rev-1".into(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: cyc_rev.current_review_session_key.clone().unwrap(),
+                purge: true,
+                reclaim_record: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_purge_rev.status(), StatusCode::BAD_REQUEST);
+
+    let r_append_barrier = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ep_during_rev,
+            idempotency_key: "bad-append-barrier-1".into(),
+            payload: WorkspaceInputPayload::AppendTurn {
+                session_key: "main".into(),
+                item_id: Some(main_it.item_id.clone()),
+                prompt: "bypass barrier".into(),
+                attachments: vec![],
+                turn_id: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_append_barrier.status(), StatusCode::CONFLICT);
+
+    // P0-3: NEEDS_FIX with empty findings MUST escalate to AwaitingHuman, NOT mark Passed.
+    let empty_needs_fix = "```taskflow-review\n{\"verdict\":\"NEEDS_FIX\",\"summary\":\"needs manual check\",\"findings\":[]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_it.item_id,
+        &rev_it.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": empty_needs_fix })),
+        vec![],
+    )
+    .await;
+
+    let ah_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah_cyc.cycle_id, cyc_rev.cycle_id);
+    assert!(!ah_cyc.barrier_released);
+
+    // P2-5: /remediate rejects scope=OFF and empty filtered findings with no user_note.
+    let r_off = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RemediateReviewCycleRequest {
+            scope: Some(AutoRemediateMode::Off),
+            user_note: Some("note".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_off.status(), StatusCode::BAD_REQUEST);
+
+    let r_empty = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RemediateReviewCycleRequest {
+            scope: Some(AutoRemediateMode::BlockingOnly),
+            user_note: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+    // P1-13: GET /stream receives multiplexed state_changed SSE frame containing active_review_cycle on transition.
+    let mut sse_resp = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream?since_seq=0",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(5), sse_resp.chunk())
+        .await
+        .expect("initial SSE keepalive timeout")
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(first_text.contains("connected"));
+
+    // P0-6: Release barrier -> start busy main turn -> verify /remediate rejects busy workspace (409).
+    let rel_resp: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/release-queue",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rel_resp.cycle.barrier_released);
+
+    // Consume multiplexed state_changed SSE frame from release-queue transition!
+    let mut sse_collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_secs(2), sse_resp.chunk()).await
+        {
+            sse_collected.push_str(&String::from_utf8_lossy(&chunk));
+            if sse_collected.contains("\"active_review_cycle\"")
+                && sse_collected.contains("\"barrier_released\":true")
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        sse_collected.contains("event: state_changed")
+            && sse_collected.contains("\"active_review_cycle\"")
+            && sse_collected.contains(&ah_cyc.cycle_id),
+        "expected multiplexed state_changed SSE with active_review_cycle, got: {sse_collected}"
+    );
+    drop(sse_resp);
+
+    // Now start a running turn on `main` and confirm /remediate on released AWAITING_HUMAN returns 409 Conflict when workspace is busy!
+    let sub_busy: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "busy work".into(),
+            target_node_id: Some("node-v212-h".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        sub_busy.dispatched_action.as_str(),
+        "START_OR_RESUME" | "SEND_TURN"
+    ));
+    let _ = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+    let r_busy_rem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RemediateReviewCycleRequest {
+            scope: Some(AutoRemediateMode::BlockingOnly),
+            user_note: Some("try while busy".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_busy_rem.status(), StatusCode::CONFLICT);
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

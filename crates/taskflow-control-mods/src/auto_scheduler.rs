@@ -171,6 +171,7 @@ impl Module for AutoSchedulerModule {
             DateTime<Utc>,
         >::new()));
         let last_consistency_audit = Arc::new(std::sync::Mutex::new(Option::<DateTime<Utc>>::None));
+        let last_review_recover_ts = Arc::new(std::sync::atomic::AtomicI64::new(0));
         self.scan_timer = Some(ctx.tasks.interval(
             IntervalSpec {
                 period,
@@ -182,6 +183,7 @@ impl Module for AutoSchedulerModule {
                 let reclaim_cooldowns = subsession_reclaim_cooldowns.clone();
                 let delivery_cooldowns = delivery_flush_cooldowns.clone();
                 let last_audit = last_consistency_audit.clone();
+                let review_recover_ts = last_review_recover_ts.clone();
                 Box::pin(async move {
                     let Ok(lease) = repo_handle.acquire() else {
                         return Ok(());
@@ -337,10 +339,8 @@ impl Module for AutoSchedulerModule {
                         }
                     }
                     {
-                        static LAST_REVIEW_RECOVER_TS: std::sync::atomic::AtomicI64 =
-                            std::sync::atomic::AtomicI64::new(0);
                         let now_ts = Utc::now().timestamp();
-                        let prev_ts = LAST_REVIEW_RECOVER_TS
+                        let prev_ts = review_recover_ts
                             .load(std::sync::atomic::Ordering::Relaxed);
                         if now_ts - prev_ts >= IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS
                             && lease
@@ -348,7 +348,7 @@ impl Module for AutoSchedulerModule {
                                 .await
                                 .is_ok_and(|cycles| !cycles.is_empty())
                         {
-                            LAST_REVIEW_RECOVER_TS
+                            review_recover_ts
                                 .store(now_ts, std::sync::atomic::Ordering::Relaxed);
                             let _ = hub.command(
                                 crate::state_ledger::CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES,

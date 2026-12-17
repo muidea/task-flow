@@ -236,6 +236,7 @@ pub struct AcpProcessClient {
     command: String,
     workspace_dir: PathBuf,
     sandboxed: bool,
+    read_only: bool,
     started_at: Instant,
     last_activity_ms: Arc<AtomicU64>,
     waiting_permissions: Arc<AtomicUsize>,
@@ -284,7 +285,7 @@ impl AcpProcessClient {
         workspace_dir: &Path,
         env: &BTreeMap<String, String>,
     ) -> TaskFlowResult<Self> {
-        Self::spawn_with_sandbox(command, args, workspace_dir, env, false).await
+        Self::spawn_with_mode(command, args, workspace_dir, env, false, false).await
     }
 
     pub async fn spawn_sandboxed(
@@ -293,15 +294,25 @@ impl AcpProcessClient {
         workspace_dir: &Path,
         env: &BTreeMap<String, String>,
     ) -> TaskFlowResult<Self> {
-        Self::spawn_with_sandbox(command, args, workspace_dir, env, true).await
+        Self::spawn_with_mode(command, args, workspace_dir, env, true, true).await
     }
 
-    async fn spawn_with_sandbox(
+    pub async fn spawn_read_only(
+        command: &str,
+        args: &[String],
+        workspace_dir: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<Self> {
+        Self::spawn_with_mode(command, args, workspace_dir, env, false, true).await
+    }
+
+    async fn spawn_with_mode(
         command: &str,
         args: &[String],
         workspace_dir: &Path,
         env: &BTreeMap<String, String>,
         sandboxed: bool,
+        read_only: bool,
     ) -> TaskFlowResult<Self> {
         let resolved_command =
             crate::host_env::resolve_executable_from_env_map(command, env, Some(workspace_dir))
@@ -511,8 +522,9 @@ impl AcpProcessClient {
                                     "tool, filesystem, terminal and permission operations are disabled in triage sandbox".to_string(),
                                 ))
                             } else {
-                                handle_server_request(
+                                handle_server_request_with_mode(
                                     &m_owned, &params, &ws_dir, &env_map, &b_slot, &terms, &red,
+                                    read_only,
                                 )
                                 .await
                             };
@@ -551,6 +563,7 @@ impl AcpProcessClient {
             command: command.to_string(),
             workspace_dir: workspace_dir.to_path_buf(),
             sandboxed,
+            read_only,
             started_at,
             last_activity_ms,
             waiting_permissions,
@@ -678,6 +691,14 @@ impl AcpProcessClient {
             json!({
                 "fs": {
                     "readTextFile": false,
+                    "writeTextFile": false
+                },
+                "terminal": false
+            })
+        } else if self.read_only {
+            json!({
+                "fs": {
+                    "readTextFile": true,
                     "writeTextFile": false
                 },
                 "terminal": false
@@ -1597,6 +1618,7 @@ fn resolve_acp_path_contained(
     }
 }
 
+#[cfg(test)]
 async fn handle_server_request(
     method: &str,
     params: &Value,
@@ -1606,6 +1628,40 @@ async fn handle_server_request(
     terminals: &TerminalMap,
     redactor: &SharedRedactor,
 ) -> Result<Value, (i64, String)> {
+    handle_server_request_with_mode(
+        method,
+        params,
+        ws_dir,
+        ws_env,
+        bridge_slot,
+        terminals,
+        redactor,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_server_request_with_mode(
+    method: &str,
+    params: &Value,
+    ws_dir: &Path,
+    ws_env: &BTreeMap<String, String>,
+    bridge_slot: &BridgeSlot,
+    terminals: &TerminalMap,
+    redactor: &SharedRedactor,
+    read_only: bool,
+) -> Result<Value, (i64, String)> {
+    if read_only && (method == "fs/write_text_file" || method.starts_with("terminal/")) {
+        tracing::warn!(
+            method = %method,
+            "[READ_ONLY_REVIEW_VIOLATION] rejected write/terminal client RPC in read-only session"
+        );
+        return Err((
+            -32003,
+            format!("[READ_ONLY_REVIEW_VIOLATION] read-only session forbids '{method}'"),
+        ));
+    }
     let tmp_dir_opt = ws_env
         .get("TASKFLOW_TMP_DIR")
         .map(|s| s.trim())
@@ -1716,6 +1772,8 @@ async fn handle_server_request(
                     "writing to runtime resource directory is not permitted".to_string(),
                 ));
             }
+            // Authorize write BEFORE creating any parent directories on disk.
+            authorize_client_tool_action(bridge_slot, "edit", &format!("write {clean}")).await?;
             if let Some(parent) = full.parent() {
                 let canon_root = std::fs::canonicalize(&root_dir)
                     .map_err(|e| (-32001, format!("canonicalize root: {e}")))?;
@@ -1742,7 +1800,6 @@ async fn handle_server_request(
                     return Err((-32001, format!("path '{clean}' escapes allowed root")));
                 }
             }
-            authorize_client_tool_action(bridge_slot, "edit", &format!("write {clean}")).await?;
             tokio::fs::write(&full, content.as_bytes())
                 .await
                 .map_err(|e| (-32001, format!("write '{clean}' failed: {e}")))?;
@@ -1982,7 +2039,7 @@ async fn handle_server_request(
             Ok(json!({}))
         }
         "session/request_permission" => {
-            handle_permission_request(params, ws_dir, bridge_slot).await
+            handle_permission_request(params, ws_dir, ws_env, bridge_slot).await
         }
         other => Err((-32601, format!("unsupported ACP client method '{other}'"))),
     }
@@ -2072,6 +2129,7 @@ fn poll_terminal_exit(tg: &mut ManagedTerminal) {
 async fn handle_permission_request(
     params: &Value,
     ws_dir: &Path,
+    ws_env: &BTreeMap<String, String>,
     bridge_slot: &BridgeSlot,
 ) -> Result<Value, (i64, String)> {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
@@ -2084,7 +2142,7 @@ async fn handle_permission_request(
         .and_then(|v| v.as_str())
         .unwrap_or("Tool Execution");
 
-    let mut options: Vec<(String, String, String)> = Vec::new(); // (id, name, kind)
+    let mut options: Vec<(String, String, String)> = Vec::new(); // (id, name, lowercase_kind)
     if let Some(arr) = params.get("options").and_then(|v| v.as_array()) {
         for opt in arr {
             if let Some(id) = opt.get("optionId").and_then(|v| v.as_str()) {
@@ -2097,17 +2155,32 @@ async fn handle_permission_request(
                     .get("kind")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .to_string();
+                    .trim()
+                    .to_ascii_lowercase();
                 options.push((id.to_string(), name, okind));
             }
         }
     }
 
-    // 1) Strictly reject any tool call targeting a path outside workspace_dir or `.git`.
+    let tmp_dir_opt = ws_env
+        .get("TASKFLOW_TMP_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    // 1) Strictly reject any tool call targeting a path outside allowed workspace/data/tmp roots
+    //    or runtime secret files.
     if let Some(locs) = tool_call.get("locations").and_then(|v| v.as_array()) {
         for loc in locs {
             if let Some(path) = loc.get("path").and_then(|v| v.as_str()) {
-                if resolve_workspace_path_contained(ws_dir, path).is_err() {
+                let contained = resolve_acp_path_contained(ws_dir, ws_env, path, true);
+                let blocked_secret = contained.as_ref().is_ok_and(|(_, _, full, _)| {
+                    crate::runtime_resources::is_blocked_runtime_secret_path(
+                        ws_dir,
+                        tmp_dir_opt.as_deref(),
+                        full,
+                    ) || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, full)
+                });
+                if contained.is_err() || blocked_secret {
                     let reject_opt = options
                         .iter()
                         .find(|(_, _, k)| k.starts_with("reject"))
@@ -2124,7 +2197,6 @@ async fn handle_permission_request(
     let allow_once_id = options
         .iter()
         .find(|(_, _, k)| k == "allow_once" || k.starts_with("allow"))
-        .or_else(|| options.first())
         .map(|(id, _, _)| id.clone());
     let allow_always_id = options
         .iter()
@@ -2138,8 +2210,8 @@ async fn handle_permission_request(
     let cache_key = format!("{}:{}", kind_str.to_lowercase(), title);
     let already_allowed_always = bridge.allow_always_keys.lock().await.contains(&cache_key);
     let is_readonly_kind = matches!(
-        kind_str.to_ascii_lowercase().as_str(),
-        "read" | "search" | "think" | "fetch"
+        kind_str.trim().to_ascii_lowercase().as_str(),
+        "read" | "search" | "think"
     );
 
     if bridge.permission_mode == AcpPermissionMode::ReadOnly {
@@ -2243,8 +2315,8 @@ async fn authorize_client_tool_action(
     };
     if bridge.permission_mode == AcpPermissionMode::ReadOnly {
         let is_readonly_kind = matches!(
-            kind.to_ascii_lowercase().as_str(),
-            "read" | "search" | "think" | "fetch"
+            kind.trim().to_ascii_lowercase().as_str(),
+            "read" | "search" | "think"
         );
         if is_readonly_kind {
             return Ok(());
@@ -3319,21 +3391,67 @@ for line in sys.stdin:
         let slot: BridgeSlot = Arc::new(TokioRwLock::new(Some(bridge)));
 
         let options = json!([
-            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
-            { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+            { "optionId": "allow_once", "name": "Allow once", "kind": "ALLOW_ONCE" },
+            { "optionId": "reject_once", "name": "Reject once", "kind": "REJECT_ONCE" }
         ]);
+        let tmp_data = tempfile::tempdir().unwrap();
+        let data_file = tmp_data.path().join("src").join("lib.rs");
+        std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+        std::fs::write(&data_file, "pub fn x() {}").unwrap();
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert(
+            "TASKFLOW_DATA_DIR".to_string(),
+            tmp_data.path().to_string_lossy().to_string(),
+        );
         let read_res = handle_permission_request(
             &json!({
-                "toolCall": { "kind": "read", "title": "read lib.rs" },
+                "toolCall": {
+                    "kind": "read",
+                    "title": "read $DATA/src/lib.rs",
+                    "locations": [{ "path": data_file.to_string_lossy() }]
+                },
                 "options": options.clone()
             }),
             tmp_ws.path(),
+            &ws_env,
             &slot,
         )
         .await
         .unwrap();
         assert_eq!(read_res["outcome"]["outcome"], "selected");
         assert_eq!(read_res["outcome"]["optionId"], "allow_once");
+
+        // Fetch is disallowed in ReadOnly mode; case-insensitive reject option is picked.
+        let fetch_res = handle_permission_request(
+            &json!({
+                "toolCall": { "kind": "fetch", "title": "http://example.com" },
+                "options": options.clone()
+            }),
+            tmp_ws.path(),
+            &ws_env,
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetch_res["outcome"]["outcome"], "selected");
+        assert_eq!(fetch_res["outcome"]["optionId"], "reject_once");
+
+        // Read with ONLY reject options must cancel rather than picking reject_once as allow fallback.
+        let only_reject = json!([
+            { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+        ]);
+        let only_reject_res = handle_permission_request(
+            &json!({
+                "toolCall": { "kind": "read", "title": "read lib.rs" },
+                "options": only_reject
+            }),
+            tmp_ws.path(),
+            &ws_env,
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_reject_res["outcome"]["outcome"], "cancelled");
 
         // Write permission must be auto-rejected immediately without hitting permission_tx,
         // even if allow_always_keys happened to contain a stale entry.
@@ -3343,6 +3461,7 @@ for line in sys.stdin:
                 "options": options
             }),
             tmp_ws.path(),
+            &ws_env,
             &slot,
         )
         .await
@@ -3354,6 +3473,10 @@ for line in sys.stdin:
         authorize_client_tool_action(&slot, "read", "inspect lib.rs")
             .await
             .expect("read action should pass in ReadOnly mode");
+        let err_fetch = authorize_client_tool_action(&slot, "fetch", "curl metadata")
+            .await
+            .unwrap_err();
+        assert_eq!(err_fetch.0, -32003);
         let err_edit = authorize_client_tool_action(&slot, "edit", "write foo.rs")
             .await
             .unwrap_err();
@@ -3364,5 +3487,41 @@ for line in sys.stdin:
             .unwrap_err();
         assert_eq!(err_exec.0, -32003);
         assert!(err_exec.1.contains("READ_ONLY_REVIEW_VIOLATION"));
+
+        // ReadOnly authorization must run BEFORE fs/write_text_file creates parent directories.
+        let terms: super::TerminalMap = Arc::new(TokioMutex::new(HashMap::new()));
+        let red: super::SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::empty(),
+        )));
+        let err_mkdir = super::handle_server_request_with_mode(
+            "fs/write_text_file",
+            &json!({ "path": "nested/newdir/pwn.txt", "content": "nope" }),
+            tmp_ws.path(),
+            &ws_env,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_mkdir.0, -32003);
+        assert!(
+            !tmp_ws.path().join("nested").exists(),
+            "ReadOnly bridge must reject write BEFORE create_dir_all"
+        );
+        let err_ro_term = super::handle_server_request_with_mode(
+            "terminal/create",
+            &json!({ "command": "echo hi" }),
+            tmp_ws.path(),
+            &ws_env,
+            &slot,
+            &terms,
+            &red,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_ro_term.0, -32003);
     }
 }

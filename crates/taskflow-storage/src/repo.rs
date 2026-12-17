@@ -20,18 +20,19 @@ use taskflow_proto::{
     NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse, PatchNodeRequest,
     PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PendingInteraction,
     ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
-    RolloutStrategy, SealedDataRepoRef, SessionMode, SkippedNodeUpdate,
+    ReviewAutoFixMeta, RolloutStrategy, SealedDataRepoRef, SessionMode, SkippedNodeUpdate,
     SubmitWorkspaceTurnResponse, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
     TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, TurnHarvestRecord, UpdateJob,
     UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus, WorkTask, WorkerNode,
     WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
     WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
-    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus, compare_semver_str,
-    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir, normalize_version_str,
-    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
-    validate_repo_id, validate_seed_files_batch, validate_turn_attachments,
+    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceReviewCycle, WorkspaceStatus,
+    compare_semver_str, normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
+    normalize_version_str, sanitize_git_url_for_display, sanitize_session_key,
+    validate_process_data_store_config, validate_repo_id, validate_seed_files_batch,
+    validate_turn_attachments,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast, watch};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -80,6 +81,50 @@ pub struct SessionIdleAutofixPrepareSnapshot {
 }
 
 pub const MAX_QUEUED_TURNS_PER_WORKSPACE: usize = 50;
+
+/// Event broadcast by storage after committing any `workspace_review_cycles` change so Control
+/// SSE proxy streams can multiplex real-time review barrier transitions (`state_changed`).
+#[derive(Debug, Clone)]
+pub struct ReviewCycleChangeNotice {
+    pub workspace_id: String,
+    pub epoch: i64,
+    pub workspace_status: WorkspaceStatus,
+    pub active_task_id: Option<String>,
+    pub active_item_id: Option<String>,
+    pub item_status: Option<TaskItemStatus>,
+    pub progress_pct: u8,
+    pub cycle: WorkspaceReviewCycle,
+    pub timestamp: String,
+}
+
+type ReviewEvalGateMap = Arc<std::sync::Mutex<HashMap<String, Arc<watch::Sender<usize>>>>>;
+
+/// RAII gate held while Control performs async review-trigger evaluation before creating
+/// a blocking `WorkspaceReviewCycle` row, preventing concurrent dispatch from cutting ahead.
+pub struct ReviewEvalGateGuard {
+    workspace_id: String,
+    sender: Arc<watch::Sender<usize>>,
+}
+
+impl ReviewEvalGateGuard {
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+}
+
+impl Drop for ReviewEvalGateGuard {
+    fn drop(&mut self) {
+        self.sender.send_modify(|cnt| *cnt = cnt.saturating_sub(1));
+    }
+}
+
+pub(crate) enum AutofixItemConfigMode<'a> {
+    RawJson(&'a str),
+    ReviewRemediation {
+        meta: ReviewAutoFixMeta,
+        prompt: &'a str,
+    },
+}
 
 /// Only restore `worker_nodes.admin_status` when the upgrade job actually reached a
 /// drain/switchover phase and explicitly recorded a non-`DRAINING` pre-upgrade target state.
@@ -139,6 +184,8 @@ pub struct TaskFlowRepo {
     workspace_dispatch_locks: WorkspaceMutexMap,
     workspace_turn_submit_locks: WorkspaceMutexMap,
     recent_dispatched_turn_idem: RecentTurnIdemMap,
+    review_eval_gates: ReviewEvalGateMap,
+    pub(crate) review_cycle_events: broadcast::Sender<ReviewCycleChangeNotice>,
     pub(crate) master_key: Arc<MasterKey>,
 }
 
@@ -1042,12 +1089,15 @@ impl TaskFlowRepo {
             .await
             .map_err(|e| TaskFlowError::Internal(format!("migration failed: {e}")))?;
 
+        let (review_cycle_events, _) = broadcast::channel(256);
         let repo = Self {
             pool,
             slot_alloc_lock: Arc::new(Mutex::new(())),
             workspace_dispatch_locks: Arc::new(Mutex::new(HashMap::new())),
             workspace_turn_submit_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_dispatched_turn_idem: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            review_eval_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            review_cycle_events,
             master_key: Arc::new(master_key),
         };
         repo.seed_builtin_governance_profiles().await?;
@@ -1066,6 +1116,64 @@ impl TaskFlowRepo {
         workspace_id: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
         acquire_per_workspace_mutex(&self.workspace_turn_submit_locks, workspace_id).await
+    }
+
+    pub fn acquire_review_eval_gate(&self, workspace_id: &str) -> ReviewEvalGateGuard {
+        let sender = {
+            let mut map = self
+                .review_eval_gates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() > 2048 {
+                map.retain(|_, tx| Arc::strong_count(tx) > 1 || *tx.borrow() > 0);
+            }
+            map.entry(workspace_id.to_string())
+                .or_insert_with(|| Arc::new(watch::Sender::new(0)))
+                .clone()
+        };
+        sender.send_modify(|cnt| *cnt = cnt.saturating_add(1));
+        ReviewEvalGateGuard {
+            workspace_id: workspace_id.to_string(),
+            sender,
+        }
+    }
+
+    pub fn is_review_eval_in_flight(&self, workspace_id: &str) -> bool {
+        let map = self
+            .review_eval_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(workspace_id).is_some_and(|tx| *tx.borrow() > 0)
+    }
+
+    pub async fn wait_review_eval_clear(
+        &self,
+        workspace_id: &str,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let mut rx = {
+            let map = self
+                .review_eval_gates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = map.get(workspace_id) else {
+                return true;
+            };
+            if *tx.borrow() == 0 {
+                return true;
+            }
+            tx.subscribe()
+        };
+        if *rx.borrow_and_update() == 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, rx.wait_for(|cnt| *cnt == 0))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
+    pub fn subscribe_review_cycle_changes(&self) -> broadcast::Receiver<ReviewCycleChangeNotice> {
+        self.review_cycle_events.subscribe()
     }
 
     pub fn lookup_recent_dispatched_turn_idem(
@@ -2947,6 +3055,12 @@ impl TaskFlowRepo {
         }
 
         sqlx::query("DELETE FROM workspace_managed_subsessions WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        sqlx::query("DELETE FROM workspace_review_cycles WHERE workspace_id = ?")
             .bind(workspace_id)
             .execute(&mut *tx)
             .await
@@ -5975,7 +6089,8 @@ impl TaskFlowRepo {
 
     /// Atomically verifies workspace `(epoch, context_revision, runtime_seq, status)` and
     /// `SESSION_IDLE` item eligibility, snapshots evidence + config columns, and transitions the
-    /// item into `RUNNING` for a `REQUIRED` guard auto-fix turn.
+    /// Atomically promotes a `SESSION_IDLE` ACP item into `RUNNING` for a `REQUIRED` guard
+    /// auto-fix turn or review remediation turn inside one write transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_session_idle_item_for_guard_autofix(
         &self,
@@ -5985,6 +6100,29 @@ impl TaskFlowRepo {
         expected_context_revision: i64,
         expected_min_runtime_seq: u64,
         next_cfg_json: &str,
+        next_exec_command: &str,
+    ) -> TaskFlowResult<Option<SessionIdleAutofixPrepareSnapshot>> {
+        self.prepare_session_idle_item_for_autofix_inner(
+            workspace_id,
+            item_id,
+            expected_epoch,
+            expected_context_revision,
+            expected_min_runtime_seq,
+            AutofixItemConfigMode::RawJson(next_cfg_json),
+            next_exec_command,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_session_idle_item_for_autofix_inner(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        expected_epoch: i64,
+        expected_context_revision: i64,
+        expected_min_runtime_seq: u64,
+        mode: AutofixItemConfigMode<'_>,
         next_exec_command: &str,
     ) -> TaskFlowResult<Option<SessionIdleAutofixPrepareSnapshot>> {
         #[derive(FromRow)]
@@ -6066,6 +6204,27 @@ impl TaskFlowRepo {
             return Ok(None);
         }
 
+        let next_cfg_json = match mode {
+            AutofixItemConfigMode::RawJson(raw) => raw.to_string(),
+            AutofixItemConfigMode::ReviewRemediation { meta, prompt } => {
+                let mut cfg = prev_driver_config_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<AcpDriverConfig>(raw).ok())
+                    .unwrap_or_default();
+                cfg.guard_auto_fix = None;
+                cfg.review_auto_fix = Some(meta);
+                cfg.prompt = prompt.to_string();
+                cfg.attachments.clear();
+                cfg.system_context = None;
+                cfg.turn_id = None;
+                serde_json::to_string(&cfg).map_err(|e| {
+                    TaskFlowError::Internal(format!(
+                        "serialize review remediation driver_config: {e}"
+                    ))
+                })?
+            }
+        };
+
         let now = now_utc_str();
         let res = sqlx::query(
             r#"
@@ -6082,7 +6241,7 @@ impl TaskFlowRepo {
               AND status = 'SESSION_IDLE'
             "#,
         )
-        .bind(next_cfg_json)
+        .bind(&next_cfg_json)
         .bind(next_exec_command)
         .bind(&now)
         .bind(item_id)

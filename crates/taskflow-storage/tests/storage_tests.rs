@@ -20687,3 +20687,440 @@ async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override
         .await;
     assert!(matches!(revive_err, Err(TaskFlowError::Conflict(_))));
 }
+
+#[tokio::test]
+async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
+    use std::collections::BTreeMap;
+    use taskflow_proto::{
+        AcpPermissionMode, CommitReason, ExecutionDriverMode, GuardAutoFixMeta, HostInfo,
+        MigrateWorkspaceRequest, MigrationMode, PatchTaskItemRequest, ReportWorkspaceStatusRequest,
+        ReviewAutoFixMeta, ReviewFinding, ReviewFindingSeverity, ReviewTriggerTier, ReviewVerdict,
+        SessionMode, TaskItemStatus, TaskPriority, TurnAttachmentRef, WorkspaceReviewCycle,
+        WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    };
+    use taskflow_storage::ReviewCycleTransitionPatch;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-rev-rem".into()),
+        name: "Rev Rem Node".into(),
+        endpoint: "tunnel://n-rev-rem".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-REV-REM".into()),
+                name: "Review Rem Test".into(),
+                owner_group: "default".into(),
+                common_goal: "test review remediation & cascade".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-rev-rem".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-rev-rem"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        taskflow_proto::MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    let (task, item, _) = repo
+        .ensure_session_turn_item_with_context(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "initial user turn",
+            None,
+            None,
+            &[TurnAttachmentRef {
+                attachment_id: "ATT-1".into(),
+                filename: "screenshot.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: 128,
+                rel_path: "chat-attachments/u1/screenshot.png".into(),
+                sha256: sha256_hex('a'),
+            }],
+            Some("stale injected context"),
+            Some("TRN-OLD-1"),
+        )
+        .await
+        .unwrap();
+    // Drive item to SESSION_IDLE via legitimate report_workspace_status + commit_authoritative_state,
+    // plus seed a leftover guard_auto_fix via guard_autofix -> SessionIdle commit.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 4,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let _st = repo
+        .commit_authoritative_state(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_bound.current_epoch,
+                context_revision: ws_bound.context_revision + 1,
+                instance_token: tok,
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_bound.current_epoch),
+                git_commit_sha: sha1_hex('e'),
+                context_digest_sha256: sha256_hex('f'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                committed_by_node: Some("n-rev-rem".into()),
+                commit_reason: CommitReason::IdleSuspend,
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(50),
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 4,
+                item_status_already_reported: true,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let ws_cur = repo.get_workspace(&ws.workspace_id).await.unwrap();
+
+    // Ensure guard_auto_fix metadata exists on driver_config to verify review_remediation clears it
+    // along with attachments, system_context, and turn_id, and restore works on revert.
+    let mut seeded_cfg = repo
+        .get_task_item(&item.item_id)
+        .await
+        .unwrap()
+        .acp_driver_config()
+        .unwrap();
+    seeded_cfg.session_mode = SessionMode::MultiTurn;
+    seeded_cfg.guard_auto_fix = Some(GuardAutoFixMeta {
+        round: 1,
+        max_rounds: 2,
+        failed_rule_ids: vec!["rust-clippy".into()],
+        source_turn_count: Some(2),
+    });
+    assert!(seeded_cfg.attachments.len() == 1);
+    assert_eq!(seeded_cfg.turn_id.as_deref(), Some("TRN-OLD-1"));
+    repo.patch_task_item(
+        &item.item_id,
+        PatchTaskItemRequest {
+            driver_config: Some(serde_json::to_value(&seeded_cfg).unwrap()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let snap = {
+        let mut guard_ev = repo.subscribe_review_cycle_changes();
+
+        // Check ReviewEvalGateGuard refcounting + wake on Drop.
+        assert!(!repo.is_review_eval_in_flight(&ws.workspace_id));
+        let g1 = repo.acquire_review_eval_gate(&ws.workspace_id);
+        let g2 = repo.acquire_review_eval_gate(&ws.workspace_id);
+        assert!(repo.is_review_eval_in_flight(&ws.workspace_id));
+        assert!(
+            !repo
+                .wait_review_eval_clear(&ws.workspace_id, std::time::Duration::from_millis(20))
+                .await
+        );
+        drop(g1);
+        assert!(repo.is_review_eval_in_flight(&ws.workspace_id));
+        drop(g2);
+        assert!(!repo.is_review_eval_in_flight(&ws.workspace_id));
+        assert!(
+            repo.wait_review_eval_clear(&ws.workspace_id, std::time::Duration::from_millis(50))
+                .await
+        );
+
+        // Reject invalid initial barrier_released = true on active cycle.
+        let now = "2026-12-17T01:00:00Z".to_string();
+        let bad_cycle = WorkspaceReviewCycle {
+            cycle_id: "CYC-BAD".into(),
+            workspace_id: ws.workspace_id.clone(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: task.task_id.clone(),
+            source_item_id: item.item_id.clone(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::PendingReview,
+            trigger_tier: ReviewTriggerTier::Tier1,
+            trigger_reasons: vec!["dirty_or_diff".into()],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: None,
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 1,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            barrier_released: true,
+            expected_epoch: ws_cur.current_epoch,
+            context_revision: ws_cur.context_revision,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            finished_at: None,
+        };
+        assert!(matches!(
+            repo.create_review_cycle_if_clear(&bad_cycle).await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+
+        let mut ok_cycle = bad_cycle.clone();
+        ok_cycle.cycle_id = "CYC-REM-1".into();
+        ok_cycle.barrier_released = false;
+        let _c = repo.create_review_cycle_if_clear(&ok_cycle).await.unwrap();
+        let ev1 = guard_ev.recv().await.unwrap();
+        assert_eq!(ev1.cycle.cycle_id, "CYC-REM-1");
+
+        // Assert invariants on barrier_released & direct PASSED transition.
+        assert!(matches!(
+            repo.transition_review_cycle_status_checked(
+                &ws.workspace_id,
+                "CYC-REM-1",
+                &[WorkspaceReviewCycleStatus::PendingReview],
+                ReviewCycleTransitionPatch {
+                    next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                    barrier_released: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+
+        repo.transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-REM-1",
+            &[WorkspaceReviewCycleStatus::PendingReview],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let _ = guard_ev.recv().await.unwrap();
+
+        assert!(matches!(
+            repo.transition_review_cycle_status_checked(
+                &ws.workspace_id,
+                "CYC-REM-1",
+                &[WorkspaceReviewCycleStatus::Reviewing],
+                ReviewCycleTransitionPatch {
+                    next_status: Some(WorkspaceReviewCycleStatus::Passed),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            repo.complete_review_cycle_passed_and_advance_commits(
+                &ws.workspace_id,
+                "CYC-REM-1",
+                ReviewVerdict::NeedsFix,
+                0,
+                0,
+                0,
+                vec![],
+                &BTreeMap::new(),
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+        let p1_finding = ReviewFinding {
+            id: "F-1".into(),
+            severity: ReviewFindingSeverity::P1,
+            category: "BUG".into(),
+            file: "src/main.rs".into(),
+            line_start: Some(1),
+            line_end: Some(2),
+            title: "bug".into(),
+            evidence: "bad".into(),
+            fix_hint: "fix".into(),
+            needs_human_decision: false,
+            blocks_auto_remediate_reason: None,
+        };
+        assert!(matches!(
+            repo.complete_review_cycle_passed_and_advance_commits(
+                &ws.workspace_id,
+                "CYC-REM-1",
+                ReviewVerdict::Lgtm,
+                0,
+                0,
+                0,
+                vec![p1_finding],
+                &BTreeMap::new(),
+            )
+            .await,
+            Err(TaskFlowError::InvalidRequest(_))
+        ));
+
+        // Transition to REMEDIATING & test atomic record_guard_autofix_round_on_active_review_cycle.
+        let c_rem = repo
+            .transition_review_cycle_status_checked(
+                &ws.workspace_id,
+                "CYC-REM-1",
+                &[WorkspaceReviewCycleStatus::Reviewing],
+                ReviewCycleTransitionPatch {
+                    next_status: Some(WorkspaceReviewCycleStatus::Remediating),
+                    remediate_round: Some(1),
+                    total_auto_rounds_used: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_rem.total_auto_rounds_used, 1);
+        let _ = guard_ev.recv().await.unwrap();
+
+        let inc = repo
+            .record_guard_autofix_round_on_active_review_cycle(&ws.workspace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inc.total_auto_rounds_used, 2);
+        let ev_inc = guard_ev.recv().await.unwrap();
+        assert_eq!(ev_inc.cycle.total_auto_rounds_used, 2);
+
+        let _ = ExecutionDriverMode::AcpAgent;
+        repo.prepare_session_idle_item_for_review_remediation(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_cur.current_epoch,
+            ws_cur.context_revision,
+            ws_cur.runtime_seq,
+            ReviewAutoFixMeta {
+                cycle_id: "CYC-REM-1".into(),
+                round: 1,
+                max_rounds: 2,
+                blocking_finding_ids: vec!["F-1".into()],
+                p0_count: 0,
+                p1_count: 1,
+                p2_count: 0,
+                source_turn_count: Some(3),
+            },
+            "Fix F-1",
+        )
+        .await
+        .unwrap()
+    };
+    let snap = snap.expect("SessionIdle item should prepare for review remediation");
+    let updated_item = repo.get_task_item(&item.item_id).await.unwrap();
+    let updated_cfg = updated_item.acp_driver_config().unwrap();
+    assert_eq!(updated_item.status, TaskItemStatus::Running);
+    assert!(updated_cfg.guard_auto_fix.is_none());
+    assert!(updated_cfg.review_auto_fix.is_some());
+    assert!(updated_cfg.attachments.is_empty());
+    assert!(updated_cfg.system_context.is_none());
+    assert!(updated_cfg.turn_id.is_none());
+    assert_eq!(updated_cfg.prompt, "Fix F-1");
+
+    // Revert restores guard_auto_fix, attachments, system_context, turn_id, and SESSION_IDLE status.
+    assert!(
+        repo.revert_review_remediation_item_to_session_idle(&ws.workspace_id, &item.item_id, &snap)
+            .await
+            .unwrap()
+    );
+    let reverted_item = repo.get_task_item(&item.item_id).await.unwrap();
+    let reverted_cfg = reverted_item.acp_driver_config().unwrap();
+    assert_eq!(reverted_item.status, TaskItemStatus::SessionIdle);
+    assert!(reverted_cfg.review_auto_fix.is_none());
+    assert!(reverted_cfg.guard_auto_fix.is_some());
+    assert_eq!(reverted_cfg.attachments.len(), 1);
+    assert_eq!(
+        reverted_cfg.system_context.as_deref(),
+        Some("stale injected context")
+    );
+    assert_eq!(reverted_cfg.turn_id.as_deref(), Some("TRN-OLD-1"));
+
+    // delete_workspace cleanly removes workspace_review_cycles too (both explicit DELETE & CASCADE).
+    repo.delete_workspace(&ws.workspace_id).await.unwrap();
+    assert!(
+        repo.list_workspace_review_cycles(&ws.workspace_id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

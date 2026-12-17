@@ -3100,6 +3100,7 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
     task_id: &str,
     item_id: &str,
     reason: CommitReason,
+    skip_data_archive: bool,
 ) -> DataArchiveCheckpointOutcome {
     let (workspace_id, work_dir, pds_opt, active_data_dir) = {
         let g = rt.lock().await;
@@ -3119,10 +3120,12 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
         return DataArchiveCheckpointOutcome::default();
     }
 
-    if !matches!(
-        reason,
-        CommitReason::TaskOutcome | CommitReason::IdleSuspend
-    ) {
+    if skip_data_archive
+        || !matches!(
+            reason,
+            CommitReason::TaskOutcome | CommitReason::IdleSuspend
+        )
+    {
         let (anchor, anchors) = refresh_live_data_anchor_for_checkpoint(rt, git_lease).await;
         let (dirty_count, dirty_repos) = {
             let g = rt.lock().await;
@@ -3633,6 +3636,7 @@ async fn spawn_item_into_runtime(
             active_item_id: Some(item.item_id.clone()),
             item_status: Some(TaskItemStatus::Running),
             progress_pct: 0,
+            active_review_cycle: None,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
     }
@@ -4070,6 +4074,7 @@ async fn spawn_item_into_runtime(
                     active_item_id: Some(item.item_id.clone()),
                     item_status: Some(item_status),
                     progress_pct: final_pct,
+                    active_review_cycle: None,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
             }
@@ -4086,6 +4091,7 @@ async fn spawn_item_into_runtime(
                     &task.task_id,
                     &item.item_id,
                     CommitReason::TaskOutcome,
+                    false,
                 )
                 .await
             } else {
@@ -4435,6 +4441,7 @@ async fn handle_ipc_inbound(
                     active_item_id: Some(item_id.to_string()),
                     item_status: Some(TaskItemStatus::Running),
                     progress_pct: p,
+                    active_review_cycle: None,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
         }
@@ -5981,6 +5988,7 @@ async fn stop_active_item_keep_hosted(
                 active_item_id: None,
                 item_status: None,
                 progress_pct: 0,
+                active_review_cycle: None,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -6189,6 +6197,7 @@ async fn handle_workspace_action(
                         active_item_id: active_iid,
                         item_status: None,
                         progress_pct: pct,
+                        active_review_cycle: None,
                         timestamp: ts,
                     });
                 (
@@ -7867,6 +7876,13 @@ fn resolve_acp_item_config(item: &TaskItem) -> AcpDriverConfig {
     });
     if cfg.agent_profile.trim().is_empty() {
         cfg.agent_profile = "agy".to_string();
+    }
+    if cfg
+        .session_key
+        .as_deref()
+        .is_some_and(is_review_subsession_key)
+    {
+        cfg.permission_mode = AcpPermissionMode::ReadOnly;
     }
     cfg
 }
@@ -10116,9 +10132,12 @@ async fn ensure_persistent_acp_session(
         .await
         .map_err(|e| TaskFlowError::Internal(format!("create .taskflow/sessions failed: {e}")))?;
 
+    let is_review_session = is_review_subsession_key(session_key);
     let mut env = profile.config.env.clone();
-    for (k, v) in resource_env_vars {
-        env.insert(k, v);
+    if !is_review_session {
+        for (k, v) in resource_env_vars {
+            env.insert(k, v);
+        }
     }
     for (k, v) in item_env {
         env.insert(k.clone(), v.clone());
@@ -10138,6 +10157,10 @@ async fn ensure_persistent_acp_session(
     env.insert("TMPDIR".into(), ws_tmp_str.clone());
     env.insert("TEMP".into(), ws_tmp_str.clone());
     env.insert("TMP".into(), ws_tmp_str);
+    if is_review_session {
+        env.remove("TASKFLOW_RESOURCES_FILE");
+        env.remove("TASKFLOW_SSH_CONFIG");
+    }
     if session_key == "main" {
         let ctrl_url = orchestrator_api_url
             .map(str::trim)
@@ -10198,15 +10221,23 @@ async fn ensure_persistent_acp_session(
         }
     };
 
-    let client = Arc::new(
+    let client = Arc::new(if is_review_session {
+        AcpProcessClient::spawn_read_only(
+            &resolved_acp_path,
+            &profile.config.args,
+            workspace_dir,
+            &env,
+        )
+        .await?
+    } else {
         AcpProcessClient::spawn(
             &resolved_acp_path,
             &profile.config.args,
             workspace_dir,
             &env,
         )
-        .await?,
-    );
+        .await?
+    });
     client.set_redactor(current_redactor);
     let _init_info = match client.initialize().await {
         Ok(info) => info,
@@ -10826,7 +10857,7 @@ fn extract_fenced_review_payload(
     full_fallback_text: &str,
     redactor: &SecretRedactor,
 ) -> (Option<String>, String) {
-    const MAX_REPORT_RAW_BYTES: usize = 24 * 1024;
+    const MAX_REPORT_RAW_BYTES: usize = 48 * 1024;
     const MAX_RESPONSE_TEXT_BYTES: usize = 32 * 1024;
 
     let raw_block = segments
@@ -10835,13 +10866,13 @@ fn extract_fenced_review_payload(
         .find_map(|seg| find_last_fenced_review_block(seg))
         .map(str::to_string)
         .or_else(|| {
-            let joined = if segments.is_empty() {
-                None
-            } else {
-                Some(segments.join("\n\n"))
-            };
-            let source = joined.as_deref().unwrap_or(full_fallback_text);
-            find_last_fenced_review_block(source).map(str::to_string)
+            if segments.len() > 1 {
+                let joined = segments.join("\n\n");
+                if let Some(found) = find_last_fenced_review_block(&joined) {
+                    return Some(found.to_string());
+                }
+            }
+            find_last_fenced_review_block(full_fallback_text).map(str::to_string)
         });
     let redacted_raw = raw_block.map(|raw| {
         let safe = redactor.redact_str(&raw);
@@ -12436,6 +12467,11 @@ async fn spawn_acp_item_into_runtime(
         )));
     }
 
+    let eff_permission_mode = if is_review_subsession_key(&session_key) {
+        AcpPermissionMode::ReadOnly
+    } else {
+        acp_cfg.permission_mode
+    };
     launch_acp_turn(
         rt,
         workspaces,
@@ -12449,7 +12485,7 @@ async fn spawn_acp_item_into_runtime(
         item,
         session_key,
         acp_cfg.agent_profile,
-        acp_cfg.permission_mode,
+        eff_permission_mode,
         acp_cfg.session_mode,
         prompt_text,
     )
@@ -12560,6 +12596,7 @@ async fn launch_acp_turn(
                 active_item_id: Some(item.item_id.clone()),
                 item_status: Some(TaskItemStatus::Running),
                 progress_pct: 0,
+                active_review_cycle: None,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -12828,6 +12865,7 @@ async fn launch_acp_turn(
                         false,
                         None,
                         Vec::new(),
+                        is_review_subsession_key(&session_key),
                     )
                     .await;
                     let _ = finished_tx.send(());
@@ -12888,6 +12926,7 @@ async fn launch_acp_turn(
                                 active_item_id: Some(item.item_id.clone()),
                                 item_status: Some(TaskItemStatus::SessionIdle),
                                 progress_pct: 10,
+                                active_review_cycle: None,
                                 timestamp: activity_now,
                             },
                         );
@@ -14882,11 +14921,17 @@ async fn launch_acp_turn(
                                 })
                                 .map(str::to_string);
                             let review_payload_extract = if is_review_session {
+                                let review_redactor = build_guard_secret_redactor(
+                                    &redactor,
+                                    g.scoped_git_token.as_deref(),
+                                    g.process_data_store.as_ref(),
+                                    Some(config.cluster_token.as_str()),
+                                );
                                 let segs = text_ring.snapshot_segments();
                                 Some(extract_fenced_review_payload(
                                     &segs,
                                     &assistant_chunks,
-                                    &redactor,
+                                    &review_redactor,
                                 ))
                             } else {
                                 None
@@ -15177,6 +15222,7 @@ async fn launch_acp_turn(
                 recorded_t2_delivery,
                 idle_data_archive_guard,
                 acp_changed_files,
+                is_review_session,
             )
             .await;
             rt.lock()
@@ -15327,6 +15373,7 @@ async fn commit_acp_turn_outcome(
     already_recorded_t2: bool,
     mut idle_data_archive_guard: Option<IdleDataArchiveGuard>,
     turn_changed_files: Vec<String>,
+    skip_data_archive: bool,
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
@@ -15374,6 +15421,7 @@ async fn commit_acp_turn_outcome(
             active_item_id: Some(item_id.to_string()),
             item_status: Some(item_status),
             progress_pct: final_pct,
+            active_review_cycle: None,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
         g.checkpoint_commit_lock.clone()
@@ -15389,7 +15437,12 @@ async fn commit_acp_turn_outcome(
         let git_lease_opt = git_handle.acquire().ok();
         let data_archive = if let Some(ref git_lease) = git_lease_opt {
             archive_or_refresh_data_repo_for_task_checkpoint(
-                rt, git_lease, task_id, item_id, reason,
+                rt,
+                git_lease,
+                task_id,
+                item_id,
+                reason,
+                skip_data_archive,
             )
             .await
         } else {
@@ -15972,6 +16025,11 @@ async fn handle_acp_send_turn(
 
     item.driver_config = Some(serde_json::to_value(&acp_cfg).unwrap_or(Value::Null));
 
+    let eff_permission_mode = if is_review_subsession_key(session_key) {
+        AcpPermissionMode::ReadOnly
+    } else {
+        acp_cfg.permission_mode
+    };
     launch_acp_turn(
         rt.clone(),
         workspaces.clone(),
@@ -15985,7 +16043,7 @@ async fn handle_acp_send_turn(
         item,
         session_key.to_string(),
         acp_cfg.agent_profile,
-        acp_cfg.permission_mode,
+        eff_permission_mode,
         SessionMode::MultiTurn,
         prompt.to_string(),
     )
@@ -16426,6 +16484,7 @@ async fn handle_acp_complete_session_turn(
         false,
         None,
         Vec::new(),
+        is_review_subsession_key(&eff_session_key),
     )
     .await;
 
@@ -17259,6 +17318,7 @@ async fn handle_acp_close_session(
             false,
             None,
             Vec::new(),
+            is_review_subsession_key(&clean_sk),
         )
         .await;
     } else if purge
@@ -21478,6 +21538,7 @@ while True:
             false,
             None,
             Vec::new(),
+            false,
         )
         .await;
 
@@ -21534,6 +21595,7 @@ while True:
             false,
             None,
             Vec::new(),
+            false,
         )
         .await;
 
@@ -28869,7 +28931,7 @@ time.sleep(8)
             "got {err_rev:?}"
         );
 
-        // 3. Fenced taskflow-review block extraction + secret redaction.
+        // 3. Fenced taskflow-review block extraction + full redactor + ring eviction fallback + 48 KiB JSON.
         let redactor = crate::runtime_resources::SecretRedactor::from_entries(&[
             taskflow_proto::ResolvedSecretEntry {
                 alias: "REV_SECRET".to_string(),
@@ -28885,6 +28947,54 @@ time.sleep(8)
         assert!(!raw.contains("super_secret_token_999"));
         assert!(raw.contains("\"NEEDS_FIX\""));
         assert!(!resp_text.contains("super_secret_token_999"));
+
+        // Non-empty segments without fence must fall back to full_fallback_text; >24 KiB and <=48 KiB preserved.
+        let big_pad = "x".repeat(28 * 1024);
+        let fallback_full = format!(
+            "earlier text\n```taskflow-review\n{{\"verdict\":\"LGTM\",\"summary\":\"{big_pad}\",\"findings\":[]}}\n```"
+        );
+        let non_empty_segs = vec!["tail without block".to_string()];
+        let (raw_big, _) =
+            super::extract_fenced_review_payload(&non_empty_segs, &fallback_full, &redactor);
+        let raw_big =
+            raw_big.expect("must fall back to full_fallback_text and preserve >24 KiB JSON");
+        assert!(raw_big.len() > 28 * 1024 && raw_big.len() <= 48 * 1024);
+
+        // resolve_acp_item_config forces ReadOnly on review-* sessions even if config stored ApproveAll.
+        let rev_item = TaskItem {
+            item_id: "ITM-REV-RO".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-V212-SUP".into(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "review".into(),
+            exec_type: "ACP_REVIEW".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock",
+                "session_key": "review-cyc1-r1",
+                "permission_mode": "APPROVE_ALL",
+                "prompt": "review"
+            })),
+            exec_command: "review".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: true,
+            status: TaskItemStatus::Ready,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: Vec::new(),
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-17T00:00:00Z".into(),
+            completed_at: None,
+        };
+        assert_eq!(
+            super::resolve_acp_item_config(&rev_item).permission_mode,
+            AcpPermissionMode::ReadOnly
+        );
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }

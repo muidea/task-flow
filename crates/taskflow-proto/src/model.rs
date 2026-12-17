@@ -2320,6 +2320,8 @@ pub enum ConsoleStreamEvent {
         active_item_id: Option<String>,
         item_status: Option<TaskItemStatus>,
         progress_pct: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_review_cycle: Option<Box<WorkspaceReviewCycle>>,
         timestamp: String,
     },
     AwaitingInput {
@@ -3164,6 +3166,27 @@ mod tests {
         assert!(WorkspaceReviewCycleStatus::AwaitingHuman.is_blocking_queue(false));
         assert!(!WorkspaceReviewCycleStatus::AwaitingHuman.is_blocking_queue(true));
         assert!(WorkspaceReviewCycleStatus::Passed.is_terminal());
+
+        // ConsoleStreamEvent::StateChanged backward compatibility & active_review_cycle roundtrip.
+        let legacy_state_json = r#"{
+            "event": "STATE_CHANGED",
+            "workspace_id": "WS-1",
+            "epoch": 2,
+            "workspace_status": "IDLE",
+            "active_task_id": null,
+            "active_item_id": null,
+            "item_status": null,
+            "progress_pct": 0,
+            "timestamp": "2026-12-17T00:00:00Z"
+        }"#;
+        let parsed_legacy: ConsoleStreamEvent = serde_json::from_str(legacy_state_json).unwrap();
+        assert!(matches!(
+            parsed_legacy,
+            ConsoleStreamEvent::StateChanged {
+                active_review_cycle: None,
+                ..
+            }
+        ));
 
         let r_meta = ReviewAutoFixMeta {
             cycle_id: "CYC-1".to_string(),

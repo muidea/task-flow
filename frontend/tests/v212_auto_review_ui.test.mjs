@@ -302,6 +302,8 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     if (!domById.has(id)) createEl('div', id);
   }
 
+  const eventSources = [];
+
   const calls = {
     patchWorkspace: [],
     updateGovernanceProfile: [],
@@ -309,6 +311,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     skipWorkspaceReviewCycle: [],
     remediateWorkspaceReviewCycle: [],
     releaseWorkspaceReviewCycleQueue: [],
+    promoteWorkspaceQueuedTurn: [],
     sendWorkspaceInput: [],
     submitWorkspaceTurn: [],
     getWorkspaceDetail: [],
@@ -361,8 +364,23 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     cancelAnimationFrame: () => {},
     confirm: () => true,
     EventSource: class {
-      addEventListener() {}
-      close() {}
+      constructor(url) {
+        this.url = url;
+        this.listeners = {};
+        this.closed = false;
+        eventSources.push(this);
+      }
+      addEventListener(t, fn) {
+        if (!this.listeners[t]) this.listeners[t] = [];
+        this.listeners[t].push(fn);
+      }
+      emit(t, dataObj) {
+        const ev = { data: JSON.stringify(dataObj) };
+        (this.listeners[t] || []).forEach(fn => fn(ev));
+      }
+      close() {
+        this.closed = true;
+      }
     },
     fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
     document: {
@@ -454,6 +472,16 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
               calls.releaseWorkspaceReviewCycleQueue.push({ wsId, cycleId });
               return { workspace_id: wsId, action: 'RELEASED', dispatched_next: true };
             },
+            promoteWorkspaceQueuedTurn: async (wsId, queueId, payload) => {
+              calls.promoteWorkspaceQueuedTurn.push({ wsId, queueId, payload });
+              return {
+                workspace_id: wsId,
+                queue_id: queueId,
+                action: 'PROMOTED_FALLBACK_QUEUED',
+                queued_turns: [],
+                fallback_reason: '当前存在活跃评审屏障，已置顶待释放后执行',
+              };
+            },
             sendWorkspaceInput: async (wsId, cmd) => {
               calls.sendWorkspaceInput.push({ wsId, cmd });
               return { ok: true };
@@ -464,6 +492,9 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
             },
             getWorkspaceGitStatus: async () => ({ workspace_repo: {}, data_repo: {} }),
             getWorkspaceHarvestAudit: async () => ({ level: 'OK', checks: [] }),
+            issueStreamTicket: async () => ({ ticket: 'tkt-test-1' }),
+            buildStreamUrl: (wsId, ticket, sinceSeq) =>
+              `/api/v1/workspaces/${encodeURIComponent(wsId)}/stream?ticket=${encodeURIComponent(ticket || '')}&since_seq=${Number(sinceSeq || 0)}`,
           },
           apiOverrides
         );
@@ -494,7 +525,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, normalizeAutoReviewOverridePayload, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, drainQueuedAcpPromptIfReady, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -504,6 +535,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     toasts,
     calls,
     timers,
+    eventSources,
     createEl,
     dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
   };
@@ -767,7 +799,7 @@ test('v2.12 renderConsoleReviewBarrierBar states, XSS escaping, details preserva
   const bar = domById.get('wc-review-barrier-bar');
   assert.equal(bar.classList.contains('hidden'), false);
   assert.ok(bar.innerHTML.includes('🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）'));
-  assert.ok(bar.innerHTML.includes('已挂起 1 项待办防插队'));
+  assert.ok(bar.innerHTML.includes('已挂起 2 项待办防插队'));
   assert.ok(bar.innerHTML.includes('data-action="wc-skip-review-cycle"'));
   assert.ok(bar.innerHTML.includes('⏹ 跳过评审并执行下一项'));
 
@@ -1056,4 +1088,198 @@ test('v2.12 modals hydrate and submit review_policy + auto_review_override (incl
     JSON.parse(JSON.stringify(calls.patchWorkspace[1].payload.auto_review_override)),
     {}
   );
+});
+
+test('v2.12 Option A hardening: review-* isolation, SSE state_changed, empty-findings UX, queue barrier submit, glob & modal reset', async () => {
+  const { hooks, domById, calls, toasts, eventSources, createEl, dispatchDocEvent } = createV212Harness();
+  const { state } = hooks;
+  const wsId = 'WS-OPT-A';
+  state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'OptA WS',
+      status: 'ACTIVE',
+      assigned_node_id: 'N1',
+      version: 1,
+      priority: 'NORMAL',
+      common_goal: 'goal',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      default_input_timeout: { policy: 'KEEP_WAITING' },
+      process_data_store: { enabled: false },
+      auto_review_override: { auto_review_mode: 'ON_RISKY' },
+    },
+  ];
+
+  // P0-8: review-* sessions & ACP_REVIEW items isolated everywhere
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main', 'review-cyc1-r1'],
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    detail: {
+      workspace: state.workspaces[0],
+      items: [
+        {
+          item_id: 'ITM-MAIN',
+          driver_mode: 'ACP_AGENT',
+          exec_type: 'ACP',
+          status: 'SESSION_IDLE',
+          driver_config: { session_key: 'main', session_mode: 'MULTI_TURN' },
+        },
+        {
+          item_id: 'ITM-REV-1',
+          driver_mode: 'ACP_AGENT',
+          exec_type: 'ACP_REVIEW',
+          status: 'RUNNING',
+          driver_config: { session_key: 'review-cyc1-r1', session_mode: 'SINGLE_TURN' },
+        },
+        {
+          item_id: 'ITM-REV-Q',
+          driver_mode: 'ACP_AGENT',
+          exec_type: 'ACP_REVIEW',
+          status: 'READY',
+          driver_config: { session_key: 'review-cyc1-r2', session_mode: 'SINGLE_TURN' },
+        },
+      ],
+      queued_turns: [],
+      linked_drafts: [],
+      active_review_cycle: {
+        cycle_id: 'CYC-OPT-1',
+        status: 'REVIEWING',
+        barrier_released: false,
+        findings: [],
+      },
+      review_cycles: [],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [
+        { session_key: 'main', status: 'IDLE' },
+        { session_key: 'review-cyc1-r1', status: 'RUNNING', active_item_id: 'ITM-REV-1' },
+      ],
+      recent_output_tail: [],
+    },
+  });
+
+  hooks.pruneDestroyedEphemeralSubSessions(state.liveConsole);
+  assert.deepEqual(JSON.parse(JSON.stringify(state.liveConsole.sessionKeys)), ['main']);
+  assert.equal(hooks.collectWorkspaceSubSessions().length, 0);
+
+  hooks.renderConsoleQueuedItemsBar();
+  assert.equal(domById.get('wc-queued-items-bar').classList.contains('hidden'), true);
+
+  hooks.renderWorkspaceConsoleControls();
+  const sessSel = domById.get('wc-session-select');
+  assert.ok(!sessSel.innerHTML.includes('review-cyc1-r1'));
+  const execStatus = hooks.deriveAcpExecutionStatus();
+  assert.equal(execStatus.code, 'review_barrier');
+  assert.equal(execStatus.isBusy, true);
+  assert.ok(!(domById.get('wc-acp-status-bar')?.innerHTML || '').includes('wc-switch-running-session'));
+
+  // P1-13 FE: SSE state_changed with active_review_cycle updates barrier bar immediately
+  await hooks.connectConsoleSse();
+  const es = eventSources.at(-1);
+  assert.ok(es);
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 2,
+    workspace_status: 'IDLE',
+    active_review_cycle: {
+      cycle_id: 'CYC-SSE-FE',
+      status: 'AWAITING_HUMAN',
+      barrier_released: false,
+      escalation_reason: 'empty findings check',
+      findings: [],
+      remediate_round: 2,
+      max_remediate_rounds: 1,
+    },
+  });
+  assert.equal(state.liveConsole.detail.active_review_cycle.cycle_id, 'CYC-SSE-FE');
+  const bar = domById.get('wc-review-barrier-bar');
+  assert.equal(bar.classList.contains('hidden'), false);
+  // P1-17: empty findings disables wc-remediate-review-cycle with tooltip
+  assert.ok(bar.innerHTML.includes('无结构化问题清单，无法一键收口'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="CYC-SSE-FE" disabled'));
+
+  // P2-8: maxRem clamps >= rDisp even in REMEDIATING (2/2 instead of 2/1)
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 2,
+    workspace_status: 'ACTIVE',
+    active_review_cycle: {
+      cycle_id: 'CYC-SSE-FE',
+      status: 'REMEDIATING',
+      barrier_released: false,
+      findings: [],
+      remediate_round: 2,
+      max_remediate_rounds: 1,
+    },
+  });
+  assert.ok(bar.innerHTML.includes('2/2'));
+
+  // P1-18: blocking AWAITING_HUMAN routes prompt to queue instead of immediate direct turn
+  state.liveConsole.detail.items = [];
+  state.liveConsole.snapshot.sessions = [{ session_key: 'main', status: 'IDLE' }];
+  state.liveConsole.wsStatus = 'IDLE';
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'CYC-AH-Q',
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    findings: [],
+  };
+  await hooks.submitAcpWorkspaceTurn('queue during awaiting human');
+  assert.equal(calls.submitWorkspaceTurn.length, 1);
+  assert.equal(calls.submitWorkspaceTurn[0].payload.queue_if_busy, true);
+  assert.ok(toasts.some(t => t.msg.includes('评审屏障保护期')));
+
+  // P1-17: released AWAITING_HUMAN card includes wc-skip-review-cycle
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 2,
+    workspace_status: 'IDLE',
+    active_review_cycle: {
+      cycle_id: 'CYC-SSE-FE',
+      status: 'AWAITING_HUMAN',
+      barrier_released: true,
+      findings: [],
+    },
+  });
+  assert.equal(state.liveConsole.detail.active_review_cycle, null);
+  assert.ok(bar.innerHTML.includes('data-action="wc-skip-review-cycle"'));
+
+  // P1-18: wc-promote-queue surfaces fallback_reason on PROMOTED_FALLBACK_QUEUED
+  state.liveConsole.queuedPrompts = [{ queue_id: 'QT-1', id: 'QT-1', text: 'hi', sessionKey: 'main' }];
+  const promBtn = createEl('button');
+  promBtn.setAttribute('data-action', 'wc-promote-queue');
+  promBtn.setAttribute('data-idx', '0');
+  promBtn.setAttribute('data-queue-id', 'QT-1');
+  await dispatchDocEvent({ type: 'click', target: promBtn });
+  assert.equal(calls.promoteWorkspaceQueuedTurn.length, 1);
+  assert.ok(toasts.some(t => t.msg.includes('当前存在活跃评审屏障，已置顶待释放后执行')));
+
+  // P1-15: closeLiveConsole hides & empties #wc-review-barrier-bar and resets _openReviewCycles
+  hooks.closeLiveConsole();
+  assert.equal(bar.classList.contains('hidden'), true);
+  assert.equal(bar.innerHTML, '');
+  assert.deepEqual(JSON.parse(JSON.stringify(state.liveConsole._openReviewCycles)), {});
+
+  // P2-6: brace-aware splitSensitivePathGlobs & u32::MAX / model length checks
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(hooks.splitSensitivePathGlobs('crates/**/*.{rs,toml}, Cargo.toml\nscripts/**'))),
+    ['crates/**/*.{rs,toml}', 'Cargo.toml', 'scripts/**']
+  );
+
+  // P2-7: closeModal('patch-workspace-modal') resets patchInitialAutoReviewOverride
+  await hooks.openPatchWorkspaceModal(wsId);
+  assert.equal(domById.get('pm-ar-mode').value, 'ON_RISKY');
+  hooks.closeModal('patch-workspace-modal');
+  assert.equal(state.patchInitialAutoReviewOverride, null);
+  assert.equal(state.patchInitialAutoReviewOverrideJson, '');
+  assert.equal(domById.get('pm-ar-mode').value, '');
 });

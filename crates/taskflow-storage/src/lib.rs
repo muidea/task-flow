@@ -23,9 +23,9 @@ pub use governance_repo::{DeleteGovernanceProfileOutcome, PromoteGovernanceLesso
 pub use initiator::{StorageFactory, StorageInitiator};
 pub use repo::{
     CompletedMigrationGc, EnqueueWorkspaceQueuedTurnInput, HealthTransition, HeartbeatOutcome,
-    MAX_QUEUED_TURNS_PER_WORKSPACE, QueuedTurnItemPrevState, SessionIdleAutofixPrepareSnapshot,
-    TaskFlowRepo, TaskItemRollbackSnapshot, node_satisfies_process_data_store,
-    validate_context_manifest,
+    MAX_QUEUED_TURNS_PER_WORKSPACE, QueuedTurnItemPrevState, ReviewCycleChangeNotice,
+    ReviewEvalGateGuard, SessionIdleAutofixPrepareSnapshot, TaskFlowRepo, TaskItemRollbackSnapshot,
+    node_satisfies_process_data_store, validate_context_manifest,
 };
 pub use review_cycles_repo::ReviewCycleTransitionPatch;
 pub use subsessions_repo::CreateManagedSubsessionRecord;

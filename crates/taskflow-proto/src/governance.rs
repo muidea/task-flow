@@ -24,6 +24,7 @@ pub const GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD: u32 = 120;
 pub const GOVERNANCE_MIN_DIFF_FILES_THRESHOLD: u32 = 1;
 pub const GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD: u32 = 4;
 pub const GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS: usize = 32;
+pub const GOVERNANCE_MAX_SENSITIVE_PATH_GLOB_CHARS: usize = 256;
 pub const GOVERNANCE_MAX_REVIEW_MODEL_CHARS: usize = 128;
 pub const GOVERNANCE_T0_ANCHOR_MAX_CHARS: usize = 280;
 pub const GOVERNANCE_DEFAULT_ANCHOR_BUDGET: usize = 1600;
@@ -459,8 +460,9 @@ impl GovernanceReviewPolicy {
         }
         if let Some(model) = norm.review_model {
             out.review_model = Some(model);
-        }
-        if let Some(thought) = norm.review_thought_level {
+            // Keep review_model and review_thought_level paired: switching model clears inherited thought_level unless explicitly overridden too.
+            out.review_thought_level = norm.review_thought_level;
+        } else if let Some(thought) = norm.review_thought_level {
             out.review_thought_level = Some(thought);
         }
         if let Some(r) = norm.max_review_fix_rounds {
@@ -479,24 +481,73 @@ impl GovernanceReviewPolicy {
     }
 }
 
+/// Normalizes Windows path separators before stripping leading `./` and `/` prefixes
+/// while preserving dotfiles such as `.env` or `.github/workflows`.
+pub fn normalize_glob_or_rel_path(raw: &str) -> String {
+    let slash = raw.trim().replace('\\', "/");
+    let mut s = slash.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_start_matches('/').to_string()
+}
+
+/// Builds a combined `globset::GlobSet` from configured sensitive-path globs,
+/// skipping empty, over-long (`> 256` chars), or malformed entries defensively.
+pub fn build_sensitive_path_globset(globs: &[String]) -> Option<globset::GlobSet> {
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut added = 0usize;
+    for pattern in globs {
+        let pat = normalize_glob_or_rel_path(pattern);
+        if pat.is_empty() || pat.chars().count() > GOVERNANCE_MAX_SENSITIVE_PATH_GLOB_CHARS {
+            continue;
+        }
+        if let Ok(g) = globset::Glob::new(&pat) {
+            builder.add(g);
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return None;
+    }
+    builder.build().ok()
+}
+
 /// Returns true if `rel_path` matches any configured sensitive-path glob.
 pub fn matches_sensitive_path_globs(globs: &[String], rel_path: &str) -> bool {
-    let clean = rel_path.trim().trim_start_matches("./").replace('\\', "/");
+    let clean = normalize_glob_or_rel_path(rel_path);
     if clean.is_empty() {
         return false;
     }
-    for pattern in globs {
-        let pat = pattern.trim();
-        if pat.is_empty() {
-            continue;
-        }
-        if let Ok(g) = globset::Glob::new(pat) {
-            if g.compile_matcher().is_match(&clean) {
-                return true;
-            }
-        }
-    }
-    false
+    let Some(set) = build_sensitive_path_globset(globs) else {
+        return false;
+    };
+    set.is_match(&clean)
+}
+
+/// Compiles `globs` into one `GlobSet` and collects all matching normalized paths.
+pub fn collect_matching_sensitive_paths(globs: &[String], rel_paths: &[String]) -> Vec<String> {
+    let Some(set) = build_sensitive_path_globset(globs) else {
+        return Vec::new();
+    };
+    rel_paths
+        .iter()
+        .filter_map(|p| {
+            let clean = normalize_glob_or_rel_path(p);
+            (!clean.is_empty() && set.is_match(&clean)).then_some(clean)
+        })
+        .collect()
+}
+
+/// Compiles `globs` once and returns true if any path in `rel_paths` matches.
+pub fn any_sensitive_path_matches(globs: &[String], rel_paths: &[String]) -> bool {
+    let Some(set) = build_sensitive_path_globset(globs) else {
+        return false;
+    };
+    rel_paths.iter().any(|p| {
+        let clean = normalize_glob_or_rel_path(p);
+        !clean.is_empty() && set.is_match(&clean)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1094,7 +1145,7 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
         .review_policy
         .sensitive_path_globs
         .iter()
-        .map(|g| g.trim().to_string())
+        .map(|g| normalize_glob_or_rel_path(g))
         .filter(|g| !g.is_empty() && glob_seen.insert(g.to_string()))
         .take(GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS)
         .collect();
@@ -1346,25 +1397,39 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
             GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS
         ));
     }
+    let mut glob_builder = globset::GlobSetBuilder::new();
     for glob in &spec.review_policy.sensitive_path_globs {
         if has_control_or_newline(glob) {
             return Err(
                 "review_policy.sensitive_path_globs cannot contain control characters".to_string(),
             );
         }
-        let g = glob.trim();
+        let g = normalize_glob_or_rel_path(glob);
         if g.is_empty() {
             return Err(
                 "review_policy.sensitive_path_globs cannot contain empty entries".to_string(),
             );
         }
-        globset::Glob::new(g).map_err(|err| {
+        if g.chars().count() > GOVERNANCE_MAX_SENSITIVE_PATH_GLOB_CHARS {
+            return Err(format!(
+                "review_policy.sensitive_path_globs entry exceeds {} chars",
+                GOVERNANCE_MAX_SENSITIVE_PATH_GLOB_CHARS
+            ));
+        }
+        let compiled = globset::Glob::new(&g).map_err(|err| {
             format!(
                 "review_policy.sensitive_path_globs has invalid glob '{}': {}",
                 g, err
             )
         })?;
+        glob_builder.add(compiled);
     }
+    glob_builder.build().map_err(|err| {
+        format!(
+            "review_policy.sensitive_path_globs failed to compile globset: {}",
+            err
+        )
+    })?;
 
     if spec.guard_rules.len() > GOVERNANCE_MAX_GUARD_RULES {
         return Err(format!(
@@ -1561,6 +1626,7 @@ pub fn compile_effective_governance_policy_pure(
     let mut merged_max_total_auto_rounds = GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT;
     let mut merged_review_model: Option<String> = None;
     let mut merged_review_thought_level: Option<String> = None;
+    let mut fallback_review_thought_level: Option<String> = None;
     let mut merged_diff_lines_threshold: Option<u32> = None;
     let mut merged_diff_files_threshold: Option<u32> = None;
     let mut merged_sensitive_globs: Vec<String> = Vec::new();
@@ -1670,20 +1736,26 @@ pub fn compile_effective_governance_policy_pure(
                 .max_total_auto_rounds
                 .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
         );
-        if merged_review_model.is_none()
-            && let Some(ref m) = spec.review_policy.review_model
-        {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() {
-                merged_review_model = Some(trimmed.to_string());
-            }
-        }
-        if merged_review_thought_level.is_none()
-            && let Some(ref t) = spec.review_policy.review_thought_level
-        {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                merged_review_thought_level = Some(trimmed.to_string());
+        let spec_model = spec
+            .review_policy
+            .review_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let spec_thought = spec
+            .review_policy
+            .review_thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if merged_review_model.is_none() {
+            if let Some(model) = spec_model {
+                merged_review_model = Some(model);
+                merged_review_thought_level = spec_thought;
+            } else if fallback_review_thought_level.is_none() && spec_thought.is_some() {
+                fallback_review_thought_level = spec_thought;
             }
         }
         if spec.review_policy.diff_lines_threshold > 0 {
@@ -1709,12 +1781,12 @@ pub fn compile_effective_governance_policy_pure(
             );
         }
         for glob in &spec.review_policy.sensitive_path_globs {
-            let g = glob.trim();
+            let g = normalize_glob_or_rel_path(glob);
             if !g.is_empty()
                 && merged_sensitive_globs.len() < GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS
-                && sensitive_glob_seen.insert(g.to_string())
+                && sensitive_glob_seen.insert(g.clone())
             {
-                merged_sensitive_globs.push(g.to_string());
+                merged_sensitive_globs.push(g);
             }
         }
     }
@@ -1745,17 +1817,17 @@ pub fn compile_effective_governance_policy_pure(
             .min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT),
         max_total_auto_rounds: merged_max_total_auto_rounds
             .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
-        review_model: merged_review_model,
-        review_thought_level: merged_review_thought_level,
+        review_model: merged_review_model.clone(),
+        review_thought_level: if merged_review_model.is_some() {
+            merged_review_thought_level
+        } else {
+            fallback_review_thought_level
+        },
         diff_lines_threshold: merged_diff_lines_threshold
             .unwrap_or(GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD),
         diff_files_threshold: merged_diff_files_threshold
             .unwrap_or(GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD),
-        sensitive_path_globs: if merged_sensitive_globs.is_empty() {
-            default_sensitive_path_globs()
-        } else {
-            merged_sensitive_globs
-        },
+        sensitive_path_globs: merged_sensitive_globs,
     };
 
     let t0_compiled_anchor = build_t0_compiled_anchor(
@@ -2663,15 +2735,99 @@ mod tests {
         ));
         assert!(matches_sensitive_path_globs(
             &parsed.sensitive_path_globs,
-            "Cargo.toml"
+            r".\Cargo.toml"
         ));
         assert!(matches_sensitive_path_globs(
             &parsed.sensitive_path_globs,
-            "crates/taskflow-control-mods/src/auth_helper.rs"
+            r".\.\crates\taskflow-control-mods\src\auth_helper.rs"
+        ));
+        assert!(matches_sensitive_path_globs(
+            &["./.env".to_string()],
+            r".\.env"
         ));
         assert!(!matches_sensitive_path_globs(
             &parsed.sensitive_path_globs,
             "frontend/src/utils.js"
         ));
+
+        // Paired review_model / review_thought_level: workspace override changing model clears stale inherited thought_level.
+        let ov_model_only = WorkspaceAutoReviewOverride {
+            review_model: Some("gpt-5".to_string()),
+            ..Default::default()
+        };
+        let paired_override = overridden.apply_workspace_auto_review_override(Some(&ov_model_only));
+        assert_eq!(paired_override.review_model.as_deref(), Some("gpt-5"));
+        assert_eq!(paired_override.review_thought_level, None);
+
+        // Glob > 256 chars rejected by validate_governance_profile_spec.
+        let mut long_glob_spec = GovernanceProfileSpec::default();
+        long_glob_spec
+            .review_policy
+            .sensitive_path_globs
+            .push("a".repeat(GOVERNANCE_MAX_SENSITIVE_PATH_GLOB_CHARS + 1));
+        assert!(validate_governance_profile_spec(&long_glob_spec).is_err());
+
+        // Explicit empty sensitive_path_globs: [] is preserved by compile_effective_governance_policy_pure,
+        // while profile omitting it still deserializes defaults.
+        let spec_empty = GovernanceProfileSpec {
+            review_policy: GovernanceReviewPolicy {
+                review_model: None,
+                review_thought_level: Some("xhigh".into()),
+                sensitive_path_globs: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let empty_glob_profile = ResolvedGovernanceBinding {
+            profile: mk_profile(
+                "gov-empty-globs",
+                "empty-globs",
+                "Empty Globs",
+                spec_empty.clone(),
+            ),
+            pinned_revision: None,
+            resolved_revision: 3,
+            resolved_spec: spec_empty,
+            sort_order: 1,
+            version_mode: GovernanceVersionMode::FollowLatest,
+            extra_charter_rules: vec![],
+            disabled_guard_rule_ids: vec![],
+        };
+        let spec_model = GovernanceProfileSpec {
+            review_policy: GovernanceReviewPolicy {
+                review_model: Some("sonnet".into()),
+                review_thought_level: None,
+                sensitive_path_globs: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let model_profile = ResolvedGovernanceBinding {
+            profile: mk_profile(
+                "gov-model-pair",
+                "model-pair",
+                "Model Pair",
+                spec_model.clone(),
+            ),
+            pinned_revision: None,
+            resolved_revision: 3,
+            resolved_spec: spec_model,
+            sort_order: 2,
+            version_mode: GovernanceVersionMode::FollowLatest,
+            extra_charter_rules: vec![],
+            disabled_guard_rule_ids: vec![],
+        };
+        let compiled_empty = compile_effective_governance_policy_pure(
+            "WS-PAIR",
+            1,
+            &[empty_glob_profile, model_profile],
+        )
+        .unwrap();
+        assert!(compiled_empty.review_policy.sensitive_path_globs.is_empty());
+        assert_eq!(
+            compiled_empty.review_policy.review_model.as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(compiled_empty.review_policy.review_thought_level, None);
     }
 }

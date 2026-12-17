@@ -440,7 +440,96 @@ impl HostingProxyService {
             )));
         }
 
-        let body = Body::from_stream(upstream.into_bytes_stream());
+        const MAX_UPSTREAM_SSE_BUF_BYTES: usize = 512 * 1024;
+        const MAX_PENDING_REVIEW_SSE_FRAMES: usize = 32;
+        let mut upstream_stream = upstream.into_bytes_stream();
+        let mut review_rx = repo.subscribe_review_cycle_changes();
+        let ws_id_owned = workspace_id.to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(64);
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut upstream_buf: Vec<u8> = Vec::new();
+            let mut in_partial_frame = false;
+            let mut review_rx_closed = false;
+            let mut pending_injected: std::collections::VecDeque<axum::body::Bytes> =
+                std::collections::VecDeque::new();
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    maybe_chunk = upstream_stream.next() => {
+                        match maybe_chunk {
+                            Some(Ok(chunk)) => {
+                                if !chunk.is_empty() {
+                                    upstream_buf.extend_from_slice(&chunk);
+                                }
+                                if let Some(end) = find_last_sse_frame_end(&upstream_buf) {
+                                    let to_send = upstream_buf.drain(..end).collect::<Vec<u8>>();
+                                    in_partial_frame = false;
+                                    if tx.send(Ok(axum::body::Bytes::from(to_send))).await.is_err() {
+                                        break;
+                                    }
+                                    if upstream_buf.is_empty() {
+                                        while let Some(inj) = pending_injected.pop_front() {
+                                            if tx.send(Ok(inj)).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        in_partial_frame = true;
+                                    }
+                                } else if upstream_buf.len() > MAX_UPSTREAM_SSE_BUF_BYTES {
+                                    let to_send = std::mem::take(&mut upstream_buf);
+                                    in_partial_frame = true;
+                                    if tx.send(Ok(axum::body::Bytes::from(to_send))).await.is_err() {
+                                        break;
+                                    }
+                                } else if !upstream_buf.is_empty() {
+                                    in_partial_frame = true;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                let _ = tx.send(Err(err)).await;
+                                break;
+                            }
+                            None => {
+                                if !upstream_buf.is_empty() {
+                                    let rest = std::mem::take(&mut upstream_buf);
+                                    if tx.send(Ok(axum::body::Bytes::from(rest))).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    rev = review_rx.recv(), if !review_rx_closed => {
+                        match rev {
+                            Ok(notice) => {
+                                if notice.workspace_id == ws_id_owned
+                                    && let Some(frame) = format_review_cycle_sse_frame(notice)
+                                {
+                                    if upstream_buf.is_empty() && !in_partial_frame {
+                                        if tx.send(Ok(frame)).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        if pending_injected.len() >= MAX_PENDING_REVIEW_SSE_FRAMES {
+                                            pending_injected.pop_front();
+                                        }
+                                        pending_injected.push_back(frame);
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                review_rx_closed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
         let mut headers = HeaderMap::new();
         headers.insert(
             header::CONTENT_TYPE,
@@ -492,6 +581,48 @@ impl HostingProxyService {
                 "workspace {workspace_id} is currently {} and has no live hosted session",
                 ws.status.as_str()
             )));
+        }
+
+        let target_review_sk = match &cmd.payload {
+            WorkspaceInputPayload::SendTurn { session_key, .. }
+            | WorkspaceInputPayload::AppendTurn { session_key, .. }
+            | WorkspaceInputPayload::CloseSession { session_key, .. } => {
+                Some(taskflow_proto::sanitize_session_key(session_key))
+            }
+            _ => None,
+        };
+        if target_review_sk
+            .as_deref()
+            .is_some_and(taskflow_proto::is_review_subsession_key)
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "independent read-only review subsession cannot be mutated via /input; use /review-cycles/:cycle_id/skip"
+                    .into(),
+            ));
+        }
+
+        let blocked_by_review_barrier = matches!(
+            cmd.payload,
+            WorkspaceInputPayload::SendTurn { .. }
+                | WorkspaceInputPayload::AppendTurn { .. }
+                | WorkspaceInputPayload::RawStdin { .. }
+                | WorkspaceInputPayload::ApproveProposal { .. }
+                | WorkspaceInputPayload::CloseSession { .. }
+        );
+        if blocked_by_review_barrier {
+            let _ = repo
+                .wait_review_eval_clear(workspace_id, std::time::Duration::from_millis(1500))
+                .await;
+            if repo.is_review_eval_in_flight(workspace_id)
+                || repo
+                    .get_blocking_review_cycle(workspace_id)
+                    .await?
+                    .is_some()
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} has active review cycle barrier"
+                )));
+            }
         }
 
         let mut created_item_ids = Vec::new();
@@ -643,6 +774,50 @@ impl HostingProxyService {
     }
 }
 
+pub(crate) fn find_last_sse_frame_end(buf: &[u8]) -> Option<usize> {
+    let lf = if buf.len() >= 2 {
+        (0..=buf.len() - 2)
+            .rev()
+            .find(|&i| &buf[i..i + 2] == b"\n\n")
+            .map(|i| i + 2)
+    } else {
+        None
+    };
+    let crlf = if buf.len() >= 4 {
+        (0..=buf.len() - 4)
+            .rev()
+            .find(|&i| &buf[i..i + 4] == b"\r\n\r\n")
+            .map(|i| i + 4)
+    } else {
+        None
+    };
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn format_review_cycle_sse_frame(
+    notice: taskflow_storage::ReviewCycleChangeNotice,
+) -> Option<axum::body::Bytes> {
+    let ev = taskflow_proto::ConsoleStreamEvent::StateChanged {
+        workspace_id: notice.workspace_id,
+        epoch: notice.epoch,
+        workspace_status: notice.workspace_status,
+        active_task_id: notice.active_task_id,
+        active_item_id: notice.active_item_id,
+        item_status: notice.item_status,
+        progress_pct: notice.progress_pct,
+        active_review_cycle: Some(Box::new(notice.cycle)),
+        timestamp: notice.timestamp,
+    };
+    let json_data = serde_json::to_string(&ev).ok()?;
+    Some(axum::body::Bytes::from(format!(
+        "event: state_changed\ndata: {json_data}\n\n"
+    )))
+}
+
 pub(crate) fn classify_agent_input_conflict(text: &str) -> TaskFlowError {
     if let Ok(api_err) = serde_json::from_str::<taskflow_proto::ApiErrorBody>(text) {
         let code = api_err.code.trim();
@@ -697,5 +872,75 @@ mod tests {
             classify_agent_input_conflict("raw conflict body"),
             TaskFlowError::EpochFenced(ref m) if m == "raw conflict body"
         ));
+    }
+
+    #[test]
+    fn sse_frame_boundary_and_review_cycle_formatting() {
+        assert_eq!(
+            find_last_sse_frame_end(b"event: output\ndata: {\"a\":1}"),
+            None
+        );
+        assert_eq!(
+            find_last_sse_frame_end(b"event: output\ndata: 1\n\nevent: partial"),
+            Some(23)
+        );
+        let crlf_sample = b"event: output\r\ndata: 1\r\n\r\n";
+        assert_eq!(
+            find_last_sse_frame_end(crlf_sample),
+            Some(crlf_sample.len())
+        );
+
+        let cycle = taskflow_proto::WorkspaceReviewCycle {
+            cycle_id: "RCY-SSE-1".into(),
+            workspace_id: "WS-SSE-1".into(),
+            source_kind: taskflow_proto::WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: "TSK-1".into(),
+            source_item_id: "ITM-1".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: taskflow_proto::WorkspaceReviewCycleStatus::Passed,
+            trigger_tier: taskflow_proto::ReviewTriggerTier::Tier2,
+            trigger_reasons: vec!["sensitive".into()],
+            review_base_commits: std::collections::BTreeMap::new(),
+            review_target_commits: std::collections::BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: None,
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 1,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: Some(taskflow_proto::ReviewVerdict::Lgtm),
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            barrier_released: true,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2026-12-17T00:00:00Z".into(),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+            finished_at: Some("2026-12-17T00:01:00Z".into()),
+        };
+        let frame = format_review_cycle_sse_frame(taskflow_storage::ReviewCycleChangeNotice {
+            workspace_id: "WS-SSE-1".into(),
+            epoch: 2,
+            workspace_status: taskflow_proto::WorkspaceStatus::Idle,
+            active_task_id: None,
+            active_item_id: Some("ITM-1".into()),
+            item_status: Some(taskflow_proto::TaskItemStatus::SessionIdle),
+            progress_pct: 100,
+            cycle,
+            timestamp: "2026-12-17T00:01:00Z".into(),
+        })
+        .expect("formatted SSE frame");
+        let text = String::from_utf8(frame.to_vec()).unwrap();
+        assert!(text.starts_with("event: state_changed\ndata: "));
+        assert!(text.ends_with("\n\n"));
+        assert!(!text.contains("\nid:"));
+        assert!(text.contains("\"active_review_cycle\""));
+        assert!(text.contains("\"RCY-SSE-1\""));
     }
 }

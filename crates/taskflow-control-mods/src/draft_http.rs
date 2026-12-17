@@ -3093,7 +3093,8 @@ async fn trigger_draft(
             PublishPolicy::DropNewest,
         );
         "SCHEDULING".to_string()
-    } else if lease.get_blocking_review_cycle(&ws_id).await?.is_some()
+    } else if (lease.is_review_eval_in_flight(&ws_id)
+        || lease.get_blocking_review_cycle(&ws_id).await?.is_some())
         && matches!(
             latest_ws.status,
             WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput

@@ -5166,7 +5166,7 @@ impl GitWorkspaceService {
 
         // Checkpoint 1: Local uncommitted modifications (porcelain v1 -uall -z, no optional locks).
         let mut untracked_for_diff_stat: Vec<String> = Vec::new();
-        let mut dirty_entries_for_fp: Option<BTreeMap<String, String>> = None;
+        let mut dirty_entries_for_fp: Option<BTreeMap<String, (String, Option<String>)>> = None;
         match self
             .run_git_raw_with_timeout(
                 dir,
@@ -5183,7 +5183,7 @@ impl GitWorkspaceService {
             .await
         {
             Ok(raw_porcelain) => {
-                let mut dirty_entries: BTreeMap<String, String> = BTreeMap::new();
+                let mut dirty_entries: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
                 let mut iter = raw_porcelain.split('\0');
                 while let Some(rec) = iter.next() {
                     if rec.len() < 4
@@ -5195,9 +5195,13 @@ impl GitWorkspaceService {
                     }
                     let status_xy = &rec[..2];
                     let raw_path = &rec[3..];
-                    if status_xy.starts_with('R') || status_xy.starts_with('C') {
-                        let _ = iter.next();
-                    }
+                    let orig_path = if status_xy.starts_with('R') || status_xy.starts_with('C') {
+                        iter.next()
+                            .map(|p| p.trim_end_matches('/').replace('\\', "/"))
+                            .filter(|p| !p.is_empty())
+                    } else {
+                        None
+                    };
                     let normalized = raw_path.trim_end_matches('/').replace('\\', "/");
                     if normalized.is_empty() {
                         continue;
@@ -5228,22 +5232,27 @@ impl GitWorkspaceService {
                     }
                     dirty_entries
                         .entry(normalized)
-                        .or_insert_with(|| status_xy.to_string());
+                        .or_insert_with(|| (status_xy.to_string(), orig_path));
                 }
                 status.dirty_count = dirty_entries.len() as u32;
                 status.has_uncommitted_changes = status.dirty_count > 0;
                 untracked_for_diff_stat = dirty_entries
                     .iter()
-                    .filter(|(p, c)| c.as_str() == "??" && !Self::is_diff_stat_excluded_path(p))
+                    .filter(|(p, (c, _))| {
+                        c.as_str() == "??" && !Self::is_diff_stat_excluded_path(p)
+                    })
                     .map(|(p, _)| p.clone())
                     .take(20)
                     .collect();
                 status.dirty_sample = dirty_entries
                     .iter()
                     .take(DIRTY_SAMPLE_LIMIT)
-                    .map(|(path, code)| GitDirtyFileEntry {
+                    .map(|(path, (code, orig))| GitDirtyFileEntry {
                         code: code.clone(),
-                        path: path.clone(),
+                        path: match orig {
+                            Some(old) => format!("{old} -> {path}"),
+                            None => path.clone(),
+                        },
                     })
                     .collect();
                 dirty_entries_for_fp = Some(dirty_entries);
@@ -5259,11 +5268,41 @@ impl GitWorkspaceService {
         if let Some(ref dirty_entries) = dirty_entries_for_fp {
             let mut hasher = Sha256::new();
             hasher.update(head_sha.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b"\n");
-            for (rel_path, code) in dirty_entries {
+            hasher.update(b"\n--cached-raw--\n");
+            if let Ok(cached_raw) = self
+                .run_git_raw_with_timeout(
+                    dir,
+                    &[],
+                    &["--no-optional-locks", "diff", "--raw", "-z", "--cached"],
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                hasher.update(cached_raw.as_bytes());
+            }
+            if head_sha.is_some() {
+                hasher.update(b"\n--worktree-raw--\n");
+                if let Ok(worktree_raw) = self
+                    .run_git_raw_with_timeout(
+                        dir,
+                        &[],
+                        &["--no-optional-locks", "diff", "--raw", "-z"],
+                        Duration::from_secs(2),
+                    )
+                    .await
+                {
+                    hasher.update(worktree_raw.as_bytes());
+                }
+            }
+            hasher.update(b"\n--entries--\n");
+            for (rel_path, (code, orig_opt)) in dirty_entries {
                 hasher.update(code.as_bytes());
                 hasher.update(b"\t");
                 hasher.update(rel_path.as_bytes());
+                if let Some(orig) = orig_opt {
+                    hasher.update(b"\t<-");
+                    hasher.update(orig.as_bytes());
+                }
                 let abs = dir.join(rel_path);
                 if let Ok(meta) = tokio::fs::symlink_metadata(&abs).await {
                     let mtime_ns = meta
@@ -5903,7 +5942,7 @@ impl GitWorkspaceService {
                 vec![
                     "--no-optional-locks",
                     "diff",
-                    "--stat",
+                    "--stat=1000,900",
                     resolved_base_ref.as_deref().unwrap_or("HEAD"),
                     "--",
                     ".",
@@ -5912,7 +5951,7 @@ impl GitWorkspaceService {
                 vec![
                     "--no-optional-locks",
                     "diff",
-                    "--stat",
+                    "--stat=1000,900",
                     "--cached",
                     "--",
                     ".",
@@ -5955,7 +5994,7 @@ impl GitWorkspaceService {
                         let mut args = vec![
                             "--no-optional-locks",
                             "diff",
-                            "--stat",
+                            "--stat=1000,900",
                             range.as_str(),
                             "--",
                             ".",
@@ -5974,7 +6013,7 @@ impl GitWorkspaceService {
                 let mut args = vec![
                     "--no-optional-locks",
                     "show",
-                    "--stat",
+                    "--stat=1000,900",
                     "--oneline",
                     "-n",
                     "1",
@@ -6300,6 +6339,38 @@ impl GitWorkspaceService {
                     .map(|nr| nr.status.dirty_count)
                     .sum();
                 agg_status.has_uncommitted_changes = agg_status.dirty_count > 0;
+                // Aggregate dirty_fingerprint across ALL writable sub-repos sorted by repo_id;
+                // fail closed (None) if any writable repo failed fingerprint collection.
+                let mut writable_repos: Vec<&NamedRepoGitStatus> = named_statuses
+                    .iter()
+                    .filter(|nr| nr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                    .collect();
+                writable_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+                if writable_repos
+                    .iter()
+                    .any(|nr| nr.status.dirty_fingerprint.is_none())
+                {
+                    agg_status.dirty_fingerprint = None;
+                } else if !writable_repos.is_empty() {
+                    let mut fp_hasher = Sha256::new();
+                    for nr in writable_repos {
+                        fp_hasher.update(nr.repo_id.as_bytes());
+                        fp_hasher.update(b"\t");
+                        fp_hasher.update(nr.status.head_sha.as_deref().unwrap_or("").as_bytes());
+                        fp_hasher.update(b"\t");
+                        fp_hasher.update(
+                            nr.status
+                                .dirty_fingerprint
+                                .as_deref()
+                                .unwrap_or("")
+                                .as_bytes(),
+                        );
+                        fp_hasher.update(b"\n");
+                    }
+                    let digest = fp_hasher.finalize();
+                    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                    agg_status.dirty_fingerprint = Some(format!("sha256:{hex}"));
+                }
                 Ok((agg_status, named_statuses))
             }
         };
@@ -14240,5 +14311,34 @@ mod tests {
         std::fs::remove_file(repo_dir.join("new.rs")).unwrap();
         let st_removed = svc.inspect_repo_git_status(&repo_dir, &opts).await;
         assert_eq!(st_removed.dirty_fingerprint, st_mod.dirty_fingerprint);
+
+        // Staging an edit and changing staged OID while keeping same length + mtime alters fingerprint.
+        std::fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 333 }\n").unwrap();
+        git_exec(&["add", "a.rs"]);
+        let st_staged = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        std::fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 444 }\n").unwrap();
+        git_exec(&["add", "a.rs"]);
+        let st_staged2 = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        assert_ne!(st_staged.dirty_fingerprint, st_staged2.dirty_fingerprint);
+
+        // Long path stays unclipped in --stat=1000,900.
+        let deep = repo_dir.join(
+            "crates/very/deep/nested/subdir/module/auth_token_validator_extra_long_filename.rs",
+        );
+        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        std::fs::write(&deep, "pub fn tok() {}\n").unwrap();
+        let stat_long = svc
+            .collect_repo_diff_stat(
+                "WS-FP",
+                &repo_dir,
+                1,
+                st_clean1.head_sha.as_deref(),
+                None,
+                None,
+                &["crates/very/deep/nested/subdir/module/auth_token_validator_extra_long_filename.rs".to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(stat_long.contains("auth_token_validator_extra_long_filename.rs"));
     }
 }

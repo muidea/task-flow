@@ -835,12 +835,13 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
-    if lease
-        .get_blocking_review_cycle(&msg.workspace_id)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+    if lease.is_review_eval_in_flight(&msg.workspace_id)
+        || lease
+            .get_blocking_review_cycle(&msg.workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
     {
         return Ok(ReclaimWorkspaceSubsessionsResponse {
             workspace_id: msg.workspace_id,
@@ -1160,6 +1161,24 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     let _dispatch_guard = lease
         .acquire_workspace_dispatch_lock(&msg.workspace_id)
         .await;
+
+    if lease.is_review_eval_in_flight(&msg.workspace_id)
+        || lease
+            .get_blocking_review_cycle(&msg.workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
+        return Ok(ReclaimWorkspaceSubsessionsResponse {
+            workspace_id: msg.workspace_id,
+            triggered_main_reclaim_draft_ids: Vec::new(),
+            swept_destroyed_session_keys,
+            main_review_item_id: None,
+            status: "DEFERRED_REVIEW_BARRIER".to_string(),
+        });
+    }
 
     let (task, item, reused_idle) = match lease
         .ensure_session_turn_item_with_context(
@@ -2527,6 +2546,16 @@ async fn trigger_main_review_for_managed_subsessions(
     let Ok(lease) = repo_handle.acquire() else {
         return;
     };
+    if lease.is_review_eval_in_flight(workspace_id)
+        || lease
+            .get_blocking_review_cycle(workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return;
+    }
     let pending = lease
         .list_pending_review_managed_subsessions(workspace_id)
         .await
@@ -2600,6 +2629,16 @@ async fn trigger_main_review_for_managed_subsessions(
         .flatten();
 
     let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
+    if lease.is_review_eval_in_flight(workspace_id)
+        || lease
+            .get_blocking_review_cycle(workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return;
+    }
 
     let Ok((task, item, reused_idle)) = lease
         .ensure_session_turn_item_with_context(
