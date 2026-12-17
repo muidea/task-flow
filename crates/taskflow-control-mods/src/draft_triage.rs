@@ -2708,6 +2708,21 @@ fn find_required_guard_failures(guard_runs: &[GuardRunEvidence]) -> Vec<&GuardRu
         .collect()
 }
 
+pub(crate) fn format_guard_repo_tag(repo_id: Option<&str>) -> String {
+    repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" [repo:{r}]"))
+        .unwrap_or_default()
+}
+
+pub(crate) fn format_guard_rule_ref(rule_id: &str, repo_id: Option<&str>) -> String {
+    match repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(repo) => format!("{rule_id}@{repo}"),
+        None => rule_id.to_string(),
+    }
+}
+
 fn build_guard_failure_details(failures: &[&GuardRunEvidence]) -> (Vec<String>, String, String) {
     let mut missing = Vec::new();
     let mut lines = Vec::new();
@@ -2716,9 +2731,11 @@ fn build_guard_failure_details(failures: &[&GuardRunEvidence]) -> (Vec<String>, 
             .exit_code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "none".to_string());
+        let repo_tag = format_guard_repo_tag(g.repo_id.as_deref());
         missing.push(format!(
-            "REQUIRED 门禁 `{}` ({}) 失败：status={}, exit={}",
+            "REQUIRED 门禁 `{}`{} ({}) 失败：status={}, exit={}",
             g.rule_id,
+            repo_tag,
             g.rule_name,
             g.status.as_str(),
             exit_desc
@@ -2731,16 +2748,18 @@ fn build_guard_failure_details(failures: &[&GuardRunEvidence]) -> (Vec<String>, 
         };
         if tail_preview.trim().is_empty() {
             lines.push(format!(
-                "- `{}` ({}, status={}, exit={}){files_note}",
+                "- `{}`{} ({}, status={}, exit={}){files_note}",
                 g.rule_id,
+                repo_tag,
                 g.rule_name,
                 g.status.as_str(),
                 exit_desc
             ));
         } else {
             lines.push(format!(
-                "- `{}` ({}, status={}, exit={}){files_note}\n  tail: {}",
+                "- `{}`{} ({}, status={}, exit={}){files_note}\n  tail: {}",
                 g.rule_id,
+                repo_tag,
                 g.rule_name,
                 g.status.as_str(),
                 exit_desc,
@@ -2754,7 +2773,7 @@ fn build_guard_failure_details(failures: &[&GuardRunEvidence]) -> (Vec<String>, 
         failures
             .iter()
             .take(3)
-            .map(|g| g.rule_id.as_str())
+            .map(|g| format_guard_rule_ref(&g.rule_id, g.repo_id.as_deref()))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -3323,6 +3342,7 @@ fn build_bounded_review_user_prompt(
         .map(|g| {
             json!({
                 "rule_id": g.rule_id,
+                "repo_id": g.repo_id,
                 "enforcement": g.enforcement.as_str(),
                 "status": g.status.as_str(),
                 "exit_code": g.exit_code,
@@ -3342,6 +3362,7 @@ fn build_bounded_review_user_prompt(
         .map(|g| {
             json!({
                 "rule_id": g.rule_id,
+                "repo_id": g.repo_id,
                 "enforcement": g.enforcement.as_str(),
                 "status": g.status.as_str(),
                 "exit_code": g.exit_code,
@@ -6057,5 +6078,42 @@ mod tests {
         .unwrap();
         assert!(parsed.passed);
         assert!(parsed.missing_points.is_empty());
+    }
+
+    #[test]
+    fn guard_failure_details_include_repo_id_when_present_and_omit_when_absent() {
+        let g_with_repo = GuardRunEvidence {
+            rule_id: "go-fmt-check".into(),
+            rule_name: "Go 代码格式检查".into(),
+            source_profile_slug: "go-web-makefile".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: taskflow_proto::GuardRunStatus::Failed,
+            exit_code: Some(2),
+            duration_ms: 12,
+            matched_files: vec!["cmd/main.go".into()],
+            repo_id: Some("magiclicense".into()),
+            output_tail_redacted: "fail".into(),
+            executed_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let g_without_repo = GuardRunEvidence {
+            rule_id: "rust-fmt".into(),
+            rule_name: "Rust 代码格式检查".into(),
+            source_profile_slug: "rust-workspace".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: taskflow_proto::GuardRunStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 8,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: "".into(),
+            executed_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let (missing, summary, instruction) =
+            build_guard_failure_details(&[&g_with_repo, &g_without_repo]);
+        assert!(missing[0].contains("`go-fmt-check` [repo:magiclicense]"));
+        assert!(!missing[1].contains("[repo:"));
+        assert!(summary.contains("go-fmt-check@magiclicense, rust-fmt"));
+        assert!(instruction.contains("`go-fmt-check` [repo:magiclicense]"));
+        assert!(!instruction.contains("`rust-fmt` [repo:"));
     }
 }

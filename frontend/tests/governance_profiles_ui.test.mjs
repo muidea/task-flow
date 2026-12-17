@@ -827,7 +827,7 @@ function createGovernanceHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal, requestStopActiveConsoleTurn, submitAcpWorkspaceTurn, getConsoleInputHistoryList, recallActiveAcpTurn, sanitizeGuardAutoFixMeta, sanitizeGuardRunsList };\n'
+      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal, requestStopActiveConsoleTurn, submitAcpWorkspaceTurn, getConsoleInputHistoryList, recallActiveAcpTurn, sanitizeGuardAutoFixMeta, sanitizeGuardRunsList, normalizeGuardCwdScope, renderGuardRepoBadgeHtml };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2339,7 +2339,7 @@ test('MULTI_SUBDIR Guard defaults to DATA_REPO and renders escaped repo_id badge
   assert.equal(firstOpt?.[1], 'DATA_REPO', '#gpm-guard-cwd must list DATA_REPO first');
 
   // 2. openGovPromoteModal & gp-add-guard-btn both default cwd_scope to DATA_REPO
-  hooks.openGovPromoteModal('WS-MULTI');
+  await hooks.openGovPromoteModal('WS-MULTI');
   assert.equal(domById.get('gpm-guard-cwd').value, 'DATA_REPO');
   domById.get('gpm-section-select').value = 'guard_rules';
   domById.get('gpm-guard-id').value = 'go-fmt-check';
@@ -2433,4 +2433,236 @@ test('MULTI_SUBDIR Guard defaults to DATA_REPO and renders escaped repo_id badge
   assert.ok(modalHtml.includes('repo: magiclicense'));
   assert.equal(modalHtml.includes('<img src=x'), false);
   assert.ok(modalHtml.includes('repo: &lt;img src=x onerror=alert(2)&gt;'));
+});
+
+test('P1-6/P1-7/P2-4/P2-5/P2-6 regression: render sig repo_id, cwd_scope normalization, promote race guard, and read-only scope display', async () => {
+  let deferProfilesFetch = false;
+  let resolveProfilesSlow = null;
+  const createdPayloads = [];
+  const { hooks, domById } = createGovernanceHarness({
+    listGovernanceProfiles: () =>
+      deferProfilesFetch
+        ? new Promise(resolve => {
+            resolveProfilesSlow = resolve;
+          })
+        : Promise.resolve([{ profile_id: 'gp-1', slug: 's1', name: 'S1', revision: 1, enabled: true }]),
+    createGovernanceProfile: async body => {
+      createdPayloads.push(body);
+      return {
+        profile: {
+          profile_id: 'gp-norm-test',
+          slug: body.slug,
+          name: body.name,
+          category: body.category,
+          owner_group: body.owner_group,
+          tags: body.tags || [],
+          description: body.description || '',
+          enabled: body.enabled,
+          revision: 1,
+          spec: body.spec,
+          is_builtin: false,
+          created_at: '2026-12-17T00:00:00Z',
+          updated_at: '2026-12-17T00:00:00Z',
+        },
+      };
+    },
+  });
+
+  // 1. P1-6: computeAcpTurnRenderSig must vary when repo_id changes or multiple entries share rule_id
+  const turnRepoA = {
+    turnIndex: 7,
+    completed: true,
+    assistantText: 'done',
+    guardRuns: [
+      { rule_id: 'rust-fmt', repo_id: 'repo-a', status: 'PASSED', duration_ms: 10 },
+      { rule_id: 'rust-fmt', repo_id: 'repo-b', status: 'FAILED', duration_ms: 20 },
+    ],
+  };
+  const turnRepoSwapped = {
+    ...turnRepoA,
+    guardRuns: [
+      { rule_id: 'rust-fmt', repo_id: 'repo-c', status: 'PASSED', duration_ms: 10 },
+      { rule_id: 'rust-fmt', repo_id: 'repo-b', status: 'FAILED', duration_ms: 20 },
+    ],
+  };
+  const lcSig = { wsId: 'WS-SIG', sessionKey: 'main', turnsBySession: { main: { turnOrder: [], turns: {} } } };
+  const sigA = hooks.computeAcpTurnRenderSig(turnRepoA, lcSig, {}, new Map());
+  const sigB = hooks.computeAcpTurnRenderSig(turnRepoSwapped, lcSig, {}, new Map());
+  assert.ok(sigA && sigB);
+  assert.notEqual(sigA, sigB, 'render signature must include repo_id to detect multi-repo diffs');
+
+  // 2. P1-7 & edge repo_id badges + wsManualGuardRunsByWs precedence & malformed entry sanitization
+  assert.equal(hooks.renderGuardRepoBadgeHtml({ repo_id: '' }), '');
+  assert.equal(hooks.renderGuardRepoBadgeHtml({ repo_id: '   ' }), '');
+  const longBadge = hooks.renderGuardRepoBadgeHtml({ repo_id: 'services/very-long-subrepo-identifier' });
+  assert.ok(longBadge.includes('title="services/very-long-subrepo-identifier"'));
+  assert.ok(longBadge.includes('shrink-0'));
+
+  hooks.state.wsHarvestAuditModalWsId = 'WS-EDGE';
+  hooks.state.wsHarvestAuditById['WS-EDGE'] = {
+    workspace_id: 'WS-EDGE',
+    level: 'OK',
+    pending_dispatched_drafts: 0,
+    awaiting_review_drafts: 0,
+    checks: [{ key: 'governance_guards', title: '共享规程与托管门禁', status: 'OK', summary: 'ok', details: [] }],
+  };
+  hooks.state.wsGovernanceById['WS-EDGE'] = {
+    workspace_id: 'WS-EDGE',
+    governance_policy_revision: 4,
+    bindings: [
+      {
+        profile_name: 'Rust',
+        profile_slug: 'rust-workspace',
+        effective_revision: 3,
+        version_mode: 'FOLLOW_LATEST',
+        update_available: false,
+        latest_revision: 3,
+        profile_enabled: true,
+        available_guard_rules: [
+          {
+            rule_id: 'rust-fmt',
+            enforcement: 'REQUIRED',
+            cwd_scope: 'DATA_REPO',
+            repo_selector: 'services/api',
+          },
+          {
+            rule_id: 'root-check',
+            enforcement: 'ADVISORY',
+            cwd_scope: 'DATA_ROOT',
+            repo_selector: null,
+          },
+        ],
+      },
+    ],
+    effective_policy: {
+      compiled_hash: 'deadbeef12',
+      t0_compiled_anchor: '[T0]',
+      guard_rules: [
+        {
+          rule_id: 'rust-fmt',
+          enforcement: 'REQUIRED',
+          cwd_scope: 'DATA_REPO',
+          repo_selector: 'services/api',
+        },
+        {
+          rule_id: 'container-check',
+          enforcement: 'ADVISORY',
+          cwd_scope: 'DATA_ROOT',
+          repo_selector: null,
+        },
+      ],
+    },
+    latest_guard_runs: [
+      { rule_id: 'stale-gov', status: 'FAILED', enforcement: 'REQUIRED', repo_id: 'old-repo', duration_ms: 5 },
+    ],
+  };
+  hooks.state.wsManualGuardRunsByWs['WS-EDGE'] = {
+    guard_runs: [
+      null,
+      'invalid-entry',
+      [],
+      {
+        rule_id: 'rust-fmt',
+        rule_name: 'Rust fmt A',
+        enforcement: 'REQUIRED',
+        status: 'PASSED',
+        exit_code: 0,
+        duration_ms: 11,
+        repo_id: 'repo-alpha',
+        matched_files: ['src/lib.rs', 42],
+        output_tail_redacted: '',
+      },
+      {
+        rule_id: 'rust-fmt',
+        rule_name: 'Rust fmt B',
+        enforcement: 'REQUIRED',
+        status: 'FAILED',
+        exit_code: 1,
+        duration_ms: 19,
+        repo_id: '   ',
+        matched_files: [],
+        output_tail_redacted: 'err',
+      },
+    ],
+  };
+  hooks.renderHarvestAuditModal('WS-EDGE');
+  const edgeAuditHtml = domById.get('harvest-audit-modal-body').innerHTML;
+  assert.ok(edgeAuditHtml.includes('repo: repo-alpha'));
+  assert.equal(edgeAuditHtml.includes('stale-gov'), false, 'wsManualGuardRunsByWs must take precedence over latest_guard_runs');
+  assert.equal((edgeAuditHtml.match(/repo: /g) || []).length, 1, 'whitespace-only repo_id must omit badge');
+
+  // 3. P2-6: compact read-only cwd_scope / repo_selector in Context Drawer (zero controls!) & Patch Governance
+  const roHtml = hooks.renderContextDrawerGovernanceReadOnlyHtml('WS-EDGE');
+  assert.ok(roHtml.includes('rust-fmt[REQUIRED · DATA_REPO:services/api]'));
+  assert.ok(roHtml.includes('container-check[ADVISORY · DATA_ROOT]'));
+  assert.equal(/<(button|input|select|textarea)\b/i.test(roHtml), false);
+
+  hooks.state.pwGovBindings = hooks.state.wsGovernanceById['WS-EDGE'].bindings;
+  hooks.renderPwGovernanceSection();
+  const pwHtml = domById.get('pw-gov-bindings-list').innerHTML;
+  assert.ok(pwHtml.includes('rust-fmt (REQUIRED · DATA_REPO:services/api)'));
+  assert.ok(pwHtml.includes('root-check (ADVISORY · DATA_ROOT)'));
+
+  // 4. P2-4: cwd_scope normalization & repo_selector disabled/cleared when switching off DATA_REPO
+  assert.equal(hooks.normalizeGuardCwdScope('invalid'), 'DATA_REPO');
+  assert.equal(hooks.normalizeGuardCwdScope('data_root'), 'DATA_ROOT');
+  await hooks.openGovernanceProfileModal(null);
+  await domById.get('gp-add-guard-btn').click();
+  const listEl = domById.get('gp-guards-list');
+  const selInpBefore = listEl.querySelector('[data-gp-g-field="repo_selector"]');
+  assert.equal(selInpBefore.disabled, false);
+  hooks.state.govEditorState.guards[0].repo_selector = 'services/api';
+  const scopeSel = listEl.querySelector('[data-gp-g-field="cwd_scope"]');
+  scopeSel.value = 'DATA_ROOT';
+  await listEl.dispatchEvent({ type: 'change', target: scopeSel });
+  assert.equal(hooks.state.govEditorState.guards[0].cwd_scope, 'DATA_ROOT');
+  assert.equal(hooks.state.govEditorState.guards[0].repo_selector, null);
+  const selInpDisabled = listEl.querySelector('[data-gp-g-field="repo_selector"]');
+  assert.equal(selInpDisabled.disabled, true);
+
+  domById.get('gp-slug').value = 'norm-scope-prof';
+  domById.get('gp-name').value = 'Normalized Scope Profile';
+  hooks.state.govEditorState.guards[0].command = 'echo ok';
+  hooks.state.govEditorState.guards[0].cwd_scope = 'UNKNOWN_LEGACY';
+  hooks.state.govEditorState.guards[0].repo_selector = 'legacy-repo';
+  await domById.get('gov-profile-form').dispatchEvent({ type: 'submit', target: domById.get('gov-profile-form') });
+  assert.equal(createdPayloads.length, 1);
+  assert.equal(createdPayloads[0].spec.guard_rules[0].cwd_scope, 'DATA_REPO');
+  assert.equal(createdPayloads[0].spec.guard_rules[0].repo_selector, 'legacy-repo');
+
+  // 5. P2-5: closeModal preserves submitting=true and cancels slow openGovPromoteModal race + scrollTop reset after openModal
+  hooks.state.govEditorState.submitting = true;
+  hooks.closeModal('gov-profile-modal');
+  assert.equal(hooks.state.govEditorState.submitting, true, 'closeModal must not reset in-flight editor submitting flag');
+  hooks.state.govEditorState.submitting = false;
+
+  hooks.state.govPromoteState.submitting = true;
+  hooks.closeModal('gov-promote-modal');
+  assert.equal(hooks.state.govPromoteState.submitting, true, 'closeModal must not reset in-flight promote submitting flag');
+  hooks.state.govPromoteState.submitting = false;
+
+  hooks.state.governanceProfiles = [];
+  deferProfilesFetch = true;
+  const promotePromise = hooks.openGovPromoteModal('WS-SLOW');
+  assert.equal(typeof resolveProfilesSlow, 'function');
+  hooks.closeModal('gov-promote-modal');
+  resolveProfilesSlow([{ profile_id: 'gp-1', slug: 's1', name: 'S1', revision: 1, enabled: true }]);
+  await promotePromise;
+  deferProfilesFetch = false;
+  assert.equal(domById.get('gov-promote-modal').classList.contains('hidden'), true, 'cancelled promote open must not resurrect modal');
+
+  // Reopen cleanly with cached profiles -> scrollTop resets, invalidates preview, and gpm-guard-cwd change invalidates preview
+  domById.get('gpm-modal-body').scrollTop = 240;
+  await hooks.openGovPromoteModal('WS-CACHED');
+  assert.equal(domById.get('gov-promote-modal').classList.contains('hidden'), false);
+  assert.equal(domById.get('gpm-modal-body').scrollTop, 0);
+  hooks.state.govPromoteState.preview = { duplicate: false };
+  domById.get('gpm-apply-btn').disabled = false;
+  domById.get('gpm-guard-cwd').value = 'DATA_ROOT';
+  await domById.get('gpm-guard-cwd').dispatchEvent({ type: 'change', target: domById.get('gpm-guard-cwd') });
+  assert.equal(hooks.state.govPromoteState.preview, null);
+  assert.equal(domById.get('gpm-apply-btn').disabled, true);
+  domById.get('gpm-section-select').value = 'guard_rules';
+  domById.get('gpm-guard-cwd').value = 'WEIRD';
+  assert.equal(hooks.buildGovPromotePayload(true).payload.guard_rule.cwd_scope, 'DATA_REPO');
 });

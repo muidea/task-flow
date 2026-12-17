@@ -7705,8 +7705,9 @@ async fn get_workspace_harvest_audit(
                 let mut details = Vec::new();
                 for g in &required_failures {
                     details.push(format!(
-                        "REQUIRED `{}` ({}) 失败：status={}, exit={:?}",
+                        "REQUIRED `{}`{} ({}) 失败：status={}, exit={:?}",
                         g.rule_id,
+                        crate::draft_triage::format_guard_repo_tag(g.repo_id.as_deref()),
                         g.rule_name,
                         g.status.as_str(),
                         g.exit_code
@@ -7742,8 +7743,9 @@ async fn get_workspace_harvest_audit(
                 let mut details = Vec::new();
                 for g in &advisory_failures {
                     details.push(format!(
-                        "ADVISORY `{}` ({}) 非阻塞告警：status={}, exit={:?}",
+                        "ADVISORY `{}`{} ({}) 非阻塞告警：status={}, exit={:?}",
                         g.rule_id,
+                        crate::draft_triage::format_guard_repo_tag(g.repo_id.as_deref()),
                         g.rule_name,
                         g.status.as_str(),
                         g.exit_code

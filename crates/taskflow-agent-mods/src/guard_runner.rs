@@ -263,6 +263,79 @@ struct TargetInvocation {
     extra_env: BTreeMap<String, String>,
 }
 
+fn normalize_repo_selector(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        let trimmed = s.trim();
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+            s = rest;
+        } else {
+            s = trimmed;
+            break;
+        }
+    }
+    let s = s.trim_end_matches('/').trim();
+    if s.is_empty() || s == "*" {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn subrepo_has_file_matching_globset(sub_dir: &Path, globset: &GlobSet) -> bool {
+    use std::collections::VecDeque;
+    const MAX_ENTRIES: usize = 16384;
+    const MAX_DEPTH: usize = 16;
+
+    if !sub_dir.is_dir() {
+        return false;
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back((sub_dir.to_path_buf(), 0usize));
+    let mut visited_entries = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            visited_entries += 1;
+            if visited_entries > MAX_ENTRIES {
+                return false;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let path = entry.path();
+            if ft.is_dir() {
+                if name_str == ".git" || name_str == "target" || name_str == "node_modules" {
+                    continue;
+                }
+                if depth < MAX_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(sub_dir) else {
+                continue;
+            };
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            if globset.is_match(rel_slash.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn validate_data_store_for_guard<'a>(
     ctx: &'a GuardExecutionContext<'_>,
     globset: Option<&GlobSet>,
@@ -461,12 +534,17 @@ fn resolve_rule_targets(
                 if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                     return Err(mk_skip("no single-root data files matched file_globs"));
                 }
+                let mut extra_env = BTreeMap::new();
+                extra_env.insert(
+                    "TASKFLOW_REPO_DIR".to_string(),
+                    ddir.to_string_lossy().to_string(),
+                );
                 return Ok(vec![TargetInvocation {
                     cwd: ddir.to_path_buf(),
                     root: ddir.to_path_buf(),
                     repo_id: None,
                     matched_files: matched,
-                    extra_env: BTreeMap::new(),
+                    extra_env,
                 }]);
             }
 
@@ -474,15 +552,23 @@ fn resolve_rule_targets(
             let selector = rule
                 .repo_selector
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "*");
+                .and_then(normalize_repo_selector);
             let mut invocations = Vec::new();
             for repo in cfg.effective_repos() {
                 if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                     continue;
                 }
-                let mount = repo.effective_mount_path();
-                if let Some(sel) = selector
+                let raw_mount = repo.effective_mount_path();
+                let (mount, sub_dir) =
+                    crate::git_workspace::GitWorkspaceService::resolve_safe_subrepo_dir(
+                        ddir,
+                        &raw_mount,
+                        "process_data_store.repos[].mount_path",
+                    )
+                    .map_err(|err| {
+                        mk_err(format!("invalid sub-repo mount path '{raw_mount}': {err}"))
+                    })?;
+                if let Some(sel) = selector.as_deref()
                     && !repo.repo_id.eq_ignore_ascii_case(sel)
                     && !mount.eq_ignore_ascii_case(sel)
                 {
@@ -514,7 +600,14 @@ fn resolve_rule_targets(
                 if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                     continue;
                 }
-                let sub_dir = ddir.join(&mount);
+                if ctx.manual_run
+                    && selector.is_none()
+                    && let Some(gs) = globset
+                    && matched.is_empty()
+                    && !subrepo_has_file_matching_globset(&sub_dir, gs)
+                {
+                    continue;
+                }
                 let mut extra_env = BTreeMap::new();
                 extra_env.insert("TASKFLOW_REPO_ID".to_string(), repo.repo_id.clone());
                 extra_env.insert("TASKFLOW_REPO_MOUNT_PATH".to_string(), mount.clone());
@@ -1930,6 +2023,326 @@ mod tests {
         assert_eq!(
             results[2].matched_files,
             vec!["magiclicense/web/assets/app.js".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_subdir_selector_normalizes_and_rejects_unsafe_mount_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        let api_dir = data.join("services/api");
+        let web_dir = data.join("services/web");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "api-svc".to_string(),
+                    display_name: None,
+                    mount_path: "services/api".to_string(),
+                    git_repo_url: "file:///tmp/api.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Primary,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "web-svc".to_string(),
+                    display_name: None,
+                    mount_path: "services/web".to_string(),
+                    git_repo_url: "file:///tmp/web.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Component,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut rule = mk_rule(
+            "api-only-go",
+            vec!["**/*.go"],
+            GuardCwdScope::DataRepo,
+            "echo API_OK",
+            GuardEnforcementMode::Required,
+        );
+        rule.repo_selector = Some("./services\\api/".to_string());
+        let policy = mk_policy(vec![rule]);
+        let redactor = SecretRedactor::empty();
+        let changed = vec![
+            (Some("api-svc".to_string()), "cmd/server.go".to_string()),
+            (Some("web-svc".to_string()), "cmd/other.go".to_string()),
+        ];
+
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, GuardRunStatus::Passed);
+        assert_eq!(results[0].repo_id.as_deref(), Some("api-svc"));
+
+        let mut bad_pds = pds.clone();
+        bad_pds.repos[0].mount_path = "../escape".to_string();
+        let bad_res = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&bad_pds),
+            ws_changed_files: &[],
+            data_changed_files: &changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+        assert_eq!(bad_res.len(), 1);
+        assert_eq!(bad_res[0].status, GuardRunStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn multi_subdir_manual_run_skips_unrelated_subrepos_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        let go_dir = data.join("go-svc");
+        let rust_dir = data.join("rust-svc");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&go_dir).unwrap();
+        std::fs::create_dir_all(rust_dir.join("src")).unwrap();
+        std::fs::write(go_dir.join("main.go"), "package main\n").unwrap();
+        std::fs::write(rust_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "go-svc".to_string(),
+                    display_name: None,
+                    mount_path: "go-svc".to_string(),
+                    git_repo_url: "file:///tmp/go.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Primary,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "rust-svc".to_string(),
+                    display_name: None,
+                    mount_path: "rust-svc".to_string(),
+                    git_repo_url: "file:///tmp/rust.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Component,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let policy = mk_policy(vec![
+            mk_rule(
+                "go-check",
+                vec!["**/*.go"],
+                GuardCwdScope::DataRepo,
+                "echo GO_REPO",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "rust-check",
+                vec!["**/*.rs"],
+                GuardCwdScope::DataRepo,
+                "echo RUST_REPO",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "fe-missing",
+                vec!["frontend/**"],
+                GuardCwdScope::DataRepo,
+                "exit 1",
+                GuardEnforcementMode::Required,
+            ),
+        ]);
+        let redactor = SecretRedactor::empty();
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: true,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+
+        assert_eq!(results.len(), 3);
+        let go_runs: Vec<_> = results.iter().filter(|r| r.rule_id == "go-check").collect();
+        let rust_runs: Vec<_> = results
+            .iter()
+            .filter(|r| r.rule_id == "rust-check")
+            .collect();
+        let fe_runs: Vec<_> = results
+            .iter()
+            .filter(|r| r.rule_id == "fe-missing")
+            .collect();
+        assert_eq!(go_runs.len(), 1);
+        assert_eq!(go_runs[0].status, GuardRunStatus::Passed);
+        assert_eq!(go_runs[0].repo_id.as_deref(), Some("go-svc"));
+        assert_eq!(rust_runs.len(), 1);
+        assert_eq!(rust_runs[0].status, GuardRunStatus::Passed);
+        assert_eq!(rust_runs[0].repo_id.as_deref(), Some("rust-svc"));
+        assert_eq!(fe_runs.len(), 1);
+        assert_eq!(fe_runs[0].status, GuardRunStatus::SkippedNoMatch);
+    }
+
+    #[tokio::test]
+    async fn multi_subdir_data_root_empty_globs_and_single_root_data_repo_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(data.join("repo-a")).unwrap();
+
+        let multi_pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "repo-a".to_string(),
+                display_name: None,
+                mount_path: "repo-a".to_string(),
+                git_repo_url: "file:///tmp/repo-a.git".to_string(),
+                base_ref: "master".to_string(),
+                work_branch: None,
+                credential_ref: None,
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                clone_depth: None,
+                role: DataRepoRole::Primary,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+
+        #[cfg(windows)]
+        let root_cmd = "python -c \"import os,pathlib; print('CONTAINER_OK:' + pathlib.Path(os.getcwd()).name)\"";
+        #[cfg(not(windows))]
+        let root_cmd = "python3 -c \"import os,pathlib; print('CONTAINER_OK:' + pathlib.Path(os.getcwd()).name)\"";
+
+        let multi_policy = mk_policy(vec![mk_rule(
+            "root-empty-globs",
+            vec![],
+            GuardCwdScope::DataRoot,
+            root_cmd,
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
+        let multi_res = run_governance_guards(GuardExecutionContext {
+            policy: &multi_policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&multi_pds),
+            ws_changed_files: &[],
+            data_changed_files: &[(Some("repo-a".to_string()), "src/main.rs".to_string())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+        assert_eq!(multi_res.len(), 1);
+        assert_eq!(multi_res[0].status, GuardRunStatus::Passed);
+        assert_eq!(multi_res[0].repo_id, None);
+        assert!(
+            multi_res[0]
+                .output_tail_redacted
+                .contains("CONTAINER_OK:data"),
+            "unexpected output: {}",
+            multi_res[0].output_tail_redacted
+        );
+
+        let single_pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        };
+        #[cfg(windows)]
+        let env_cmd = "python -c \"import os,pathlib; print('REPO_DIR=' + os.environ.get('TASKFLOW_REPO_DIR','') + ';CWD=' + pathlib.Path(os.getcwd()).name)\"";
+        #[cfg(not(windows))]
+        let env_cmd = "python3 -c \"import os,pathlib; print('REPO_DIR=' + os.environ.get('TASKFLOW_REPO_DIR','') + ';CWD=' + pathlib.Path(os.getcwd()).name)\"";
+        let single_policy = mk_policy(vec![mk_rule(
+            "single-repo-env",
+            vec!["**/*.rs"],
+            GuardCwdScope::DataRepo,
+            env_cmd,
+            GuardEnforcementMode::Required,
+        )]);
+        let single_res = run_governance_guards(GuardExecutionContext {
+            policy: &single_policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&single_pds),
+            ws_changed_files: &[],
+            data_changed_files: &[(None, "src/lib.rs".to_string())],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+        assert_eq!(single_res.len(), 1);
+        assert_eq!(single_res[0].status, GuardRunStatus::Passed);
+        assert_eq!(single_res[0].repo_id, None);
+        let canonical_data = std::fs::canonicalize(&data).unwrap();
+        let expected_repo_env = format!("REPO_DIR={};CWD=data", canonical_data.to_string_lossy());
+        assert!(
+            single_res[0]
+                .output_tail_redacted
+                .contains(&expected_repo_env),
+            "expected {}, got {}",
+            expected_repo_env,
+            single_res[0].output_tail_redacted
         );
     }
 }

@@ -9,7 +9,7 @@ use taskflow_proto::{
     GovernanceProfileDetailResponse, GovernanceProfileRevision, GovernanceProfileSpec,
     GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope, GuardEnforcementMode,
     GuardRunEvidence, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
-    PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
+    ProcessDataStoreConfig, PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
     PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult,
     ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGovernanceResponse,
@@ -340,10 +340,15 @@ const BUILTIN_DATA_REPO_RULE_IDS: [&str; 5] = [
 
 fn repair_builtin_profile_spec(
     profile_id: &str,
-    clean_csp_cmd: Option<&str>,
+    seed_spec: &GovernanceProfileSpec,
     raw_spec_json: &str,
 ) -> Option<String> {
     let mut spec = serde_json::from_str::<GovernanceProfileSpec>(raw_spec_json).ok()?;
+    let clean_csp_cmd = seed_spec
+        .guard_rules
+        .iter()
+        .find(|r| r.rule_id == "fe-csp-inline-scan")
+        .map(|r| r.command.as_str());
     let mut changed = false;
     for rule in &mut spec.guard_rules {
         if profile_id == "gov-frontend-web"
@@ -357,6 +362,12 @@ fn repair_builtin_profile_spec(
         if BUILTIN_DATA_REPO_RULE_IDS.contains(&rule.rule_id.as_str())
             && rule.cwd_scope == GuardCwdScope::DataRoot
             && rule.repo_selector.is_none()
+            && let Some(seed_rule) = seed_spec
+                .guard_rules
+                .iter()
+                .find(|sr| sr.rule_id == rule.rule_id)
+            && seed_rule.cwd_scope == GuardCwdScope::DataRepo
+            && rule.file_globs == seed_rule.file_globs
         {
             rule.cwd_scope = GuardCwdScope::DataRepo;
             changed = true;
@@ -374,6 +385,7 @@ impl TaskFlowRepo {
         let seeds = builtin_governance_seeds();
         let now = now_utc_str();
         let mut tx = self.begin_write().await?;
+        let mut workspaces_to_bump: HashSet<String> = HashSet::new();
         for seed in seeds {
             validate_governance_slug(seed.slug).map_err(TaskFlowError::Internal)?;
             validate_governance_profile_spec(&seed.spec).map_err(TaskFlowError::Internal)?;
@@ -386,17 +398,12 @@ impl TaskFlowRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
-            if let Some((existing_rev, existing_spec_json)) = exists {
+            if let Some((_existing_rev, existing_spec_json)) = exists {
                 if matches!(seed.profile_id, "gov-frontend-web" | "gov-rust-workspace") {
-                    let clean_csp_cmd = seed
-                        .spec
-                        .guard_rules
-                        .iter()
-                        .find(|r| r.rule_id == "fe-csp-inline-scan")
-                        .map(|r| r.command.as_str());
+                    let mut profile_repaired = false;
                     if let Some(next_json) = repair_builtin_profile_spec(
                         seed.profile_id,
-                        clean_csp_cmd,
+                        &seed.spec,
                         &existing_spec_json,
                     ) {
                         sqlx::query(
@@ -408,18 +415,19 @@ impl TaskFlowRepo {
                         .execute(&mut *tx)
                         .await
                         .map_err(db_err)?;
+                        profile_repaired = true;
                     }
                     let rev_rows: Vec<(i64, String)> = sqlx::query_as(
-                        "SELECT revision, spec_json FROM governance_profile_revisions WHERE profile_id = ? AND revision IN (1, ?)",
+                        "SELECT revision, spec_json FROM governance_profile_revisions WHERE profile_id = ?",
                     )
                     .bind(seed.profile_id)
-                    .bind(existing_rev)
                     .fetch_all(&mut *tx)
                     .await
-                    .unwrap_or_default();
+                    .map_err(db_err)?;
+                    let mut repaired_revs = HashSet::new();
                     for (rev_num, rev_raw) in rev_rows {
                         if let Some(rev_next) =
-                            repair_builtin_profile_spec(seed.profile_id, clean_csp_cmd, &rev_raw)
+                            repair_builtin_profile_spec(seed.profile_id, &seed.spec, &rev_raw)
                         {
                             sqlx::query(
                                 "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = ? AND revision = ?",
@@ -430,6 +438,31 @@ impl TaskFlowRepo {
                             .execute(&mut *tx)
                             .await
                             .map_err(db_err)?;
+                            repaired_revs.insert(rev_num);
+                        }
+                    }
+                    if profile_repaired || !repaired_revs.is_empty() {
+                        let bound_rows: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+                            r#"
+                            SELECT workspace_id, version_mode, pinned_revision
+                            FROM workspace_governance_bindings
+                            WHERE profile_id = ? AND enabled = 1
+                            "#,
+                        )
+                        .bind(seed.profile_id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        for (ws_id, mode_raw, pinned_rev) in bound_rows {
+                            let is_pinned = mode_raw.eq_ignore_ascii_case("PINNED_REVISION");
+                            let affected = if is_pinned {
+                                pinned_rev.is_some_and(|r| repaired_revs.contains(&r))
+                            } else {
+                                profile_repaired
+                            };
+                            if affected {
+                                workspaces_to_bump.insert(ws_id);
+                            }
                         }
                     }
                 }
@@ -475,6 +508,9 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        }
+        for ws_id in workspaces_to_bump {
+            Self::bump_workspace_governance_rev_tx(&mut tx, &ws_id, &now).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(())
@@ -1163,6 +1199,29 @@ impl TaskFlowRepo {
         Self::bump_bound_workspaces_tx(tx, profile_id, now, true).await
     }
 
+    async fn bump_workspace_governance_rev_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        now: &str,
+    ) -> TaskFlowResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET governance_policy_revision = governance_policy_revision + 1,
+                last_harvest_audit_json = NULL,
+                last_harvest_audited_at = NULL,
+                updated_at = ?
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn bump_bound_workspaces_tx(
         tx: &mut Transaction<'_, Sqlite>,
         profile_id: &str,
@@ -1189,21 +1248,7 @@ impl TaskFlowRepo {
                 pinned_count += 1;
             }
             if include_pinned || !is_pinned {
-                sqlx::query(
-                    r#"
-                    UPDATE workspaces
-                    SET governance_policy_revision = governance_policy_revision + 1,
-                        last_harvest_audit_json = NULL,
-                        last_harvest_audited_at = NULL,
-                        updated_at = ?
-                    WHERE workspace_id = ?
-                    "#,
-                )
-                .bind(now)
-                .bind(&ws_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_err)?;
+                Self::bump_workspace_governance_rev_tx(tx, &ws_id, now).await?;
                 affected_ids.push(ws_id);
             }
         }
@@ -1445,7 +1490,25 @@ impl TaskFlowRepo {
         let mut conn = self.begin_read().await?;
         let (policy_rev, rows) =
             Self::load_workspace_governance_rows_tx(&mut conn, workspace_id).await?;
-        compile_from_join_rows(workspace_id, policy_rev, rows)
+        let pds_row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT process_data_store_json FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        let pds_enabled = pds_row
+            .and_then(|(raw,)| raw)
+            .and_then(|raw| serde_json::from_str::<ProcessDataStoreConfig>(&raw).ok())
+            .is_some_and(|pds| pds.enabled);
+        let mut compiled = compile_from_join_rows(workspace_id, policy_rev, rows)?;
+        if !pds_enabled && let Some(policy) = compiled.as_mut() {
+            for rule in &mut policy.guard_rules {
+                if rule.cwd_scope == GuardCwdScope::DataRepo && !rule.file_globs.is_empty() {
+                    rule.cwd_scope = GuardCwdScope::DataRoot;
+                }
+            }
+        }
+        Ok(compiled)
     }
 
     pub async fn get_workspace_governance(
@@ -1778,16 +1841,15 @@ impl TaskFlowRepo {
             runs.to_vec()
         } else {
             let mut prev = Self::list_latest_workspace_guard_runs_tx(&mut tx, workspace_id).await?;
-            for new_run in runs {
-                if let Some(slot) = prev
-                    .iter_mut()
-                    .find(|r| r.rule_id.eq_ignore_ascii_case(&new_run.rule_id))
-                {
-                    *slot = new_run.clone();
-                } else {
-                    prev.push(new_run.clone());
-                }
-            }
+            prev.retain(|r| {
+                !targeted_rule_ids
+                    .iter()
+                    .any(|tid| tid.trim().eq_ignore_ascii_case(r.rule_id.trim()))
+                    && !runs
+                        .iter()
+                        .any(|nr| nr.rule_id.trim().eq_ignore_ascii_case(r.rule_id.trim()))
+            });
+            prev.extend(runs.iter().cloned());
             prev
         };
         let runs_json = serde_json::to_string(&merged)
@@ -2571,5 +2633,503 @@ mod tests {
             latest_runs[0].status,
             taskflow_proto::GuardRunStatus::Passed
         );
+    }
+
+    #[tokio::test]
+    async fn record_manual_workspace_guard_runs_preserves_multi_repo_entries_for_same_rule() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(dummy_ws_req("WS-GOV-MULTI-RUN", vec![]), None)
+            .await
+            .unwrap();
+
+        let mk_ev = |rule_id: &str,
+                     repo_id: Option<&str>,
+                     status: taskflow_proto::GuardRunStatus,
+                     out: &str| GuardRunEvidence {
+            rule_id: rule_id.to_string(),
+            rule_name: rule_id.to_string(),
+            source_profile_slug: "rust-workspace".to_string(),
+            enforcement: GuardEnforcementMode::Required,
+            status,
+            exit_code: Some(0),
+            duration_ms: 10,
+            matched_files: vec![],
+            repo_id: repo_id.map(str::to_string),
+            output_tail_redacted: out.to_string(),
+            executed_at: "2099-01-01T00:00:00Z".to_string(),
+        };
+
+        repo.record_manual_workspace_guard_runs(
+            &ws.workspace_id,
+            &[
+                mk_ev(
+                    "rust-fmt",
+                    Some("repo-a"),
+                    taskflow_proto::GuardRunStatus::Failed,
+                    "old-a",
+                ),
+                mk_ev(
+                    "rust-fmt",
+                    Some("repo-b"),
+                    taskflow_proto::GuardRunStatus::Failed,
+                    "old-b",
+                ),
+                mk_ev(
+                    "fe-syntax-and-tests",
+                    Some("repo-fe"),
+                    taskflow_proto::GuardRunStatus::Passed,
+                    "fe-ok",
+                ),
+            ],
+            &[],
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        // Targeted re-run for `rust-fmt` producing 2 sub-repo runs must keep both repo-a and repo-b.
+        repo.record_manual_workspace_guard_runs(
+            &ws.workspace_id,
+            &[
+                mk_ev(
+                    "rust-fmt",
+                    Some("repo-a"),
+                    taskflow_proto::GuardRunStatus::Passed,
+                    "new-a",
+                ),
+                mk_ev(
+                    "rust-fmt",
+                    Some("repo-b"),
+                    taskflow_proto::GuardRunStatus::Passed,
+                    "new-b",
+                ),
+            ],
+            &["rust-fmt".to_string()],
+            "2099-01-01T00:01:00Z",
+        )
+        .await
+        .unwrap();
+
+        let runs = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 3);
+        assert!(
+            runs.iter()
+                .any(|r| r.rule_id == "fe-syntax-and-tests" && r.output_tail_redacted == "fe-ok")
+        );
+        assert!(runs.iter().any(|r| r.rule_id == "rust-fmt"
+            && r.repo_id.as_deref() == Some("repo-a")
+            && r.output_tail_redacted == "new-a"));
+        assert!(runs.iter().any(|r| r.rule_id == "rust-fmt"
+            && r.repo_id.as_deref() == Some("repo-b")
+            && r.output_tail_redacted == "new-b"));
+
+        // Subsequent targeted re-run with 1 entry purges old stale repo-b entry while preserving fe-syntax-and-tests.
+        repo.record_manual_workspace_guard_runs(
+            &ws.workspace_id,
+            &[mk_ev(
+                "rust-fmt",
+                Some("repo-a"),
+                taskflow_proto::GuardRunStatus::Passed,
+                "final-a",
+            )],
+            &["rust-fmt".to_string()],
+            "2099-01-01T00:02:00Z",
+        )
+        .await
+        .unwrap();
+
+        let runs_after = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(runs_after.len(), 2);
+        assert!(
+            runs_after
+                .iter()
+                .any(|r| r.rule_id == "fe-syntax-and-tests")
+        );
+        assert!(runs_after.iter().any(|r| r.rule_id == "rust-fmt"
+            && r.repo_id.as_deref() == Some("repo-a")
+            && r.output_tail_redacted == "final-a"));
+    }
+
+    #[tokio::test]
+    async fn seed_builtin_governance_profiles_repairs_intermediate_revs_bumps_bound_ws_and_preserves_custom_globs()
+     {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let rust_prof = repo
+            .get_governance_profile_detail("gov-rust-workspace")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+
+        // Create rev 2 (stock globs, later corrupted to DataRoot) and rev 3 (custom globs on rust-fmt + DataRoot).
+        let (v2_prof, _, _) = repo
+            .update_governance_profile(
+                "gov-rust-workspace",
+                UpdateGovernanceProfileRequest {
+                    name: rust_prof.name.clone(),
+                    category: rust_prof.category,
+                    owner_group: rust_prof.owner_group.clone(),
+                    tags: rust_prof.tags.clone(),
+                    description: rust_prof.description.clone(),
+                    enabled: true,
+                    spec: rust_prof.spec.clone(),
+                    change_note: "rev 2".to_string(),
+                    auto_sync: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2_prof.revision, 2);
+
+        let mut custom_spec = rust_prof.spec.clone();
+        if let Some(fmt_rule) = custom_spec
+            .guard_rules
+            .iter_mut()
+            .find(|r| r.rule_id == "rust-fmt")
+        {
+            fmt_rule.cwd_scope = GuardCwdScope::DataRoot;
+            fmt_rule.file_globs = vec!["custom/**/*.rs".to_string()];
+        }
+        let (v3_prof, _, _) = repo
+            .update_governance_profile(
+                "gov-rust-workspace",
+                UpdateGovernanceProfileRequest {
+                    name: rust_prof.name.clone(),
+                    category: rust_prof.category,
+                    owner_group: rust_prof.owner_group.clone(),
+                    tags: rust_prof.tags.clone(),
+                    description: rust_prof.description.clone(),
+                    enabled: true,
+                    spec: custom_spec.clone(),
+                    change_note: "rev 3 custom globs".to_string(),
+                    auto_sync: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v3_prof.revision, 3);
+
+        // Corrupt rev 2 (intermediate!) with DataRoot on stock rules.
+        let mut legacy_v2_spec = rust_prof.spec.clone();
+        for r in &mut legacy_v2_spec.guard_rules {
+            r.cwd_scope = GuardCwdScope::DataRoot;
+        }
+        let legacy_v2_json = serde_json::to_string(&legacy_v2_spec).unwrap();
+        sqlx::query(
+            "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = 'gov-rust-workspace' AND revision = 2",
+        )
+        .bind(&legacy_v2_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        // Corrupt rust-clippy (stock globs) on rev 3 + profile row, while rust-fmt keeps custom globs + DataRoot.
+        let mut mixed_v3_spec = custom_spec.clone();
+        if let Some(clippy_rule) = mixed_v3_spec
+            .guard_rules
+            .iter_mut()
+            .find(|r| r.rule_id == "rust-clippy")
+        {
+            clippy_rule.cwd_scope = GuardCwdScope::DataRoot;
+        }
+        let mixed_v3_json = serde_json::to_string(&mixed_v3_spec).unwrap();
+        sqlx::query(
+            "UPDATE governance_profiles SET spec_json = ? WHERE profile_id = 'gov-rust-workspace'",
+        )
+        .bind(&mixed_v3_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = 'gov-rust-workspace' AND revision = 3",
+        )
+        .bind(&mixed_v3_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        // Rev 4 (custom globs on every rule) -> must NOT be repaired or trigger pinned workspace bump.
+        let mut v4_spec = custom_spec.clone();
+        for r in &mut v4_spec.guard_rules {
+            r.cwd_scope = GuardCwdScope::DataRoot;
+            r.file_globs = vec!["custom-only/**".to_string()];
+        }
+        let v4_json = serde_json::to_string(&v4_spec).unwrap();
+        sqlx::query(
+            "INSERT INTO governance_profile_revisions (profile_id, revision, spec_json, change_note, source_ws_id, created_at) VALUES ('gov-rust-workspace', 4, ?, 'rev 4 all custom', NULL, '2026-01-01T00:00:00Z')",
+        )
+        .bind(&v4_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let (ws_follow, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-REPAIR-FOLLOW",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".to_string(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let (ws_pin_v2, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-REPAIR-PIN-V2",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".to_string(),
+                        version_mode: GovernanceVersionMode::PinnedRevision,
+                        pinned_revision: Some(2),
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let (ws_pin_v4_unmodified, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-REPAIR-PIN-V4",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".to_string(),
+                        version_mode: GovernanceVersionMode::PinnedRevision,
+                        pinned_revision: Some(4),
+                        enabled: true,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let (ws_disabled, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-REPAIR-DISABLED",
+                    vec![WorkspaceGovernanceBindingInput {
+                        profile_id: "gov-rust-workspace".to_string(),
+                        version_mode: GovernanceVersionMode::PinnedRevision,
+                        pinned_revision: Some(2),
+                        enabled: false,
+                        disabled_guard_rule_ids: vec![],
+                        extra_charter_rules: vec![],
+                        sort_order: 1,
+                    }],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+
+        for ws_id in [
+            &ws_follow.workspace_id,
+            &ws_pin_v2.workspace_id,
+            &ws_pin_v4_unmodified.workspace_id,
+            &ws_disabled.workspace_id,
+        ] {
+            sqlx::query(
+                "UPDATE workspaces SET last_harvest_audit_json = '{\"cached\":true}', last_harvest_audited_at = '2026-01-01T00:00:00Z' WHERE workspace_id = ?",
+            )
+            .bind(ws_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        }
+
+        repo.seed_builtin_governance_profiles().await.unwrap();
+
+        // Intermediate rev 2 was repaired.
+        let (rev2_json,): (String,) = sqlx::query_as(
+            "SELECT spec_json FROM governance_profile_revisions WHERE profile_id = 'gov-rust-workspace' AND revision = 2",
+        )
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
+        let rev2_spec: GovernanceProfileSpec = serde_json::from_str(&rev2_json).unwrap();
+        assert!(
+            rev2_spec
+                .guard_rules
+                .iter()
+                .all(|r| r.cwd_scope == GuardCwdScope::DataRepo)
+        );
+
+        // Rev 3 repaired stock-glob rust-clippy -> DataRepo, preserved custom-glob rust-fmt -> DataRoot.
+        let detail_after = repo
+            .get_governance_profile_detail("gov-rust-workspace")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        let fmt_after = detail_after
+            .spec
+            .guard_rules
+            .iter()
+            .find(|r| r.rule_id == "rust-fmt")
+            .unwrap();
+        let clippy_after = detail_after
+            .spec
+            .guard_rules
+            .iter()
+            .find(|r| r.rule_id == "rust-clippy")
+            .unwrap();
+        assert_eq!(fmt_after.cwd_scope, GuardCwdScope::DataRoot);
+        assert_eq!(clippy_after.cwd_scope, GuardCwdScope::DataRepo);
+
+        // Bound workspaces affected by repair had rev bumped and harvest cache cleared; others stayed untouched.
+        let fetch_rev_and_cache = |ws_id: String| async {
+            sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
+                "SELECT governance_policy_revision, last_harvest_audit_json, last_harvest_audited_at FROM workspaces WHERE workspace_id = ?",
+            )
+            .bind(ws_id)
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap()
+        };
+        let (rev_f, audit_f, at_f) = fetch_rev_and_cache(ws_follow.workspace_id.clone()).await;
+        assert_eq!(rev_f, ws_follow.governance_policy_revision + 1);
+        assert!(audit_f.is_none() && at_f.is_none());
+
+        let (rev_p2, audit_p2, at_p2) = fetch_rev_and_cache(ws_pin_v2.workspace_id.clone()).await;
+        assert_eq!(rev_p2, ws_pin_v2.governance_policy_revision + 1);
+        assert!(audit_p2.is_none() && at_p2.is_none());
+
+        let (rev_p4, audit_p4, at_p4) =
+            fetch_rev_and_cache(ws_pin_v4_unmodified.workspace_id.clone()).await;
+        assert_eq!(rev_p4, ws_pin_v4_unmodified.governance_policy_revision);
+        assert!(audit_p4.is_some() && at_p4.is_some());
+
+        let (rev_dis, audit_dis, at_dis) =
+            fetch_rev_and_cache(ws_disabled.workspace_id.clone()).await;
+        assert_eq!(rev_dis, ws_disabled.governance_policy_revision);
+        assert!(audit_dis.is_some() && at_dis.is_some());
+    }
+
+    #[tokio::test]
+    async fn compile_effective_governance_policy_downgrades_glob_rules_when_pds_disabled() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let custom = repo
+            .create_governance_profile(CreateGovernanceProfileRequest {
+                slug: "repo-no-globs".to_string(),
+                name: "Repo Without Globs".to_string(),
+                category: GovernanceProfileCategory::Stack,
+                owner_group: "default".to_string(),
+                tags: vec![],
+                description: "empty globs data_repo rule".to_string(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    guard_rules: vec![GovernanceGuardRule {
+                        rule_id: "empty-repo-rule".to_string(),
+                        name: "Empty Repo Rule".to_string(),
+                        file_globs: vec![],
+                        cwd_scope: GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        command: "echo ok".to_string(),
+                        enforcement: GuardEnforcementMode::Advisory,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                    }],
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let (ws, _) = repo
+            .create_workspace(
+                dummy_ws_req(
+                    "WS-PDS-DOWNGRADE",
+                    vec![
+                        WorkspaceGovernanceBindingInput {
+                            profile_id: "gov-frontend-web".to_string(),
+                            version_mode: GovernanceVersionMode::FollowLatest,
+                            pinned_revision: None,
+                            enabled: true,
+                            disabled_guard_rule_ids: vec![],
+                            extra_charter_rules: vec![],
+                            sort_order: 1,
+                        },
+                        WorkspaceGovernanceBindingInput {
+                            profile_id: custom.profile_id.clone(),
+                            version_mode: GovernanceVersionMode::FollowLatest,
+                            pinned_revision: None,
+                            enabled: true,
+                            disabled_guard_rule_ids: vec![],
+                            extra_charter_rules: vec![],
+                            sort_order: 2,
+                        },
+                    ],
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // With PDS absent/disabled: rules with non-empty file_globs downgrade to DataRoot; empty-globs rule keeps DataRepo.
+        let compiled_disabled = repo
+            .compile_effective_governance_policy(&ws.workspace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let fe_rule = compiled_disabled
+            .guard_rules
+            .iter()
+            .find(|r| r.rule_id == "fe-syntax-and-tests")
+            .unwrap();
+        let empty_rule = compiled_disabled
+            .guard_rules
+            .iter()
+            .find(|r| r.rule_id == "empty-repo-rule")
+            .unwrap();
+        assert_eq!(fe_rule.cwd_scope, GuardCwdScope::DataRoot);
+        assert_eq!(empty_rule.cwd_scope, GuardCwdScope::DataRepo);
+
+        // Enable PDS -> DataRepo rules with globs stay DataRepo.
+        let enabled_pds = ProcessDataStoreConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let pds_json = serde_json::to_string(&enabled_pds).unwrap();
+        sqlx::query("UPDATE workspaces SET process_data_store_json = ? WHERE workspace_id = ?")
+            .bind(&pds_json)
+            .bind(&ws.workspace_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+
+        let compiled_enabled = repo
+            .compile_effective_governance_policy(&ws.workspace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let fe_rule_enabled = compiled_enabled
+            .guard_rules
+            .iter()
+            .find(|r| r.rule_id == "fe-syntax-and-tests")
+            .unwrap();
+        assert_eq!(fe_rule_enabled.cwd_scope, GuardCwdScope::DataRepo);
     }
 }

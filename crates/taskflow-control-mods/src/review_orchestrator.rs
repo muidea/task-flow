@@ -2781,7 +2781,12 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
                 if !failed_req.is_empty() {
                     let ids = failed_req
                         .iter()
-                        .map(|g| g.rule_id.as_str())
+                        .map(|g| {
+                            crate::draft_triage::format_guard_rule_ref(
+                                &g.rule_id,
+                                g.repo_id.as_deref(),
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _dispatch_guard =

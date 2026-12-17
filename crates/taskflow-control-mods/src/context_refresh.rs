@@ -502,10 +502,118 @@ fn compute_conflicting_primary_owners(entries: &[FeatureContextEntry]) -> HashMa
     primary
 }
 
+fn normalize_gov_repo_selector(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        let trimmed = s.trim();
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+            s = rest;
+        } else {
+            s = trimmed;
+            break;
+        }
+    }
+    let s = s.trim_end_matches('/').trim();
+    if s.is_empty() || s == "*" {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn repo_matches_selector(entry_rid: &str, sel: &str, repo_mounts: &[(String, String)]) -> bool {
+    let rid = entry_rid.trim();
+    if rid.is_empty() {
+        return false;
+    }
+    if rid.eq_ignore_ascii_case(sel) {
+        return true;
+    }
+    repo_mounts.iter().any(|(id, mp)| {
+        (id.eq_ignore_ascii_case(rid) || mp.eq_ignore_ascii_case(rid))
+            && (id.eq_ignore_ascii_case(sel) || mp.eq_ignore_ascii_case(sel))
+    })
+}
+
+fn pref_matches_data_repo_lit(
+    pref: &str,
+    lit: &str,
+    entry: &FeatureContextEntry,
+    sel: Option<&str>,
+    repo_mounts: &[(String, String)],
+) -> bool {
+    let pref_clean = normalize_scan_rel_path(pref);
+    if taskflow_proto::path_matches_prefix(&pref_clean, lit)
+        || taskflow_proto::path_matches_prefix(lit, &pref_clean)
+    {
+        return true;
+    }
+    let mut candidate_prefixes: Vec<String> = Vec::new();
+    for (id, mp) in repo_mounts {
+        if let Some(s) = sel
+            && !id.eq_ignore_ascii_case(s)
+            && !mp.eq_ignore_ascii_case(s)
+        {
+            continue;
+        }
+        if !entry.repo_ids.is_empty()
+            && !entry
+                .repo_ids
+                .iter()
+                .any(|er| er.trim().eq_ignore_ascii_case(id) || er.trim().eq_ignore_ascii_case(mp))
+        {
+            continue;
+        }
+        let clean_mp = normalize_scan_rel_path(mp);
+        if !clean_mp.is_empty() {
+            candidate_prefixes.push(clean_mp);
+        }
+        let clean_id = normalize_scan_rel_path(id);
+        if !clean_id.is_empty() {
+            candidate_prefixes.push(clean_id);
+        }
+    }
+    if repo_mounts.is_empty() {
+        for er in &entry.repo_ids {
+            let clean_er = normalize_scan_rel_path(er);
+            if clean_er.is_empty() {
+                continue;
+            }
+            if let Some(s) = sel
+                && !clean_er.eq_ignore_ascii_case(s)
+            {
+                continue;
+            }
+            candidate_prefixes.push(clean_er);
+        }
+    }
+    for p in candidate_prefixes {
+        if pref_clean.eq_ignore_ascii_case(&p) {
+            return true;
+        }
+        if let Some(prefix_slice) = pref_clean.get(..p.len())
+            && prefix_slice.eq_ignore_ascii_case(&p)
+            && pref_clean.as_bytes().get(p.len()) == Some(&b'/')
+        {
+            let sub = &pref_clean[p.len() + 1..];
+            if taskflow_proto::path_matches_prefix(sub, lit)
+                || taskflow_proto::path_matches_prefix(lit, sub)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_cmd_covered_by_gov_rules(
     cmd: &str,
     entry: &FeatureContextEntry,
     gov_rules: &[taskflow_proto::EffectiveGuardRule],
+    repo_mounts: &[(String, String)],
 ) -> bool {
     let norm_cmd = taskflow_proto::normalize_shell_cmd_whitespace(cmd);
     if norm_cmd.is_empty() {
@@ -514,19 +622,18 @@ fn is_cmd_covered_by_gov_rules(
     let matching_rules: Vec<&taskflow_proto::EffectiveGuardRule> = gov_rules
         .iter()
         .filter(|r| {
-            let selector_ok = match r
+            let selector = r
                 .repo_selector
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .and_then(normalize_gov_repo_selector);
+            let selector_ok = match selector.as_deref() {
                 None => true,
                 Some(sel) => {
                     !entry.repo_ids.is_empty()
                         && entry
                             .repo_ids
                             .iter()
-                            .all(|rid| rid.trim().eq_ignore_ascii_case(sel))
+                            .all(|rid| repo_matches_selector(rid, sel, repo_mounts))
                 }
             };
             if !selector_ok {
@@ -544,8 +651,18 @@ fn is_cmd_covered_by_gov_rules(
                         .trim_end_matches('/');
                     lit.is_empty()
                         || entry.path_prefixes.iter().any(|pref| {
-                            taskflow_proto::path_matches_prefix(pref, lit)
-                                || taskflow_proto::path_matches_prefix(lit, pref)
+                            if r.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo {
+                                pref_matches_data_repo_lit(
+                                    pref,
+                                    lit,
+                                    entry,
+                                    selector.as_deref(),
+                                    repo_mounts,
+                                )
+                            } else {
+                                taskflow_proto::path_matches_prefix(pref, lit)
+                                    || taskflow_proto::path_matches_prefix(lit, pref)
+                            }
                         })
                 })
             }
@@ -575,6 +692,7 @@ fn infer_suggested_test_commands(
     gov_rules: &[taskflow_proto::EffectiveGuardRule],
     ws_files: &BTreeMap<String, u64>,
     data_files: &BTreeMap<String, u64>,
+    repo_mounts: &[(String, String)],
 ) -> Vec<String> {
     if entry.locked || !entry.test_commands.is_empty() {
         return Vec::new();
@@ -621,7 +739,7 @@ fn infer_suggested_test_commands(
             None
         };
         if let Some(cmd) = candidate
-            && !is_cmd_covered_by_gov_rules(&cmd, entry, gov_rules)
+            && !is_cmd_covered_by_gov_rules(&cmd, entry, gov_rules, repo_mounts)
             && seen.insert(cmd.to_ascii_lowercase())
         {
             out.push(cmd);
@@ -2667,6 +2785,19 @@ pub(crate) async fn preview_workspace_context_refresh(
                 .collect()
         })
         .unwrap_or_default();
+    let repo_mounts: Vec<(String, String)> = pds_ref
+        .map(|p| {
+            p.effective_repos()
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.repo_id.clone(),
+                        normalize_scan_rel_path(&r.effective_mount_path()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let conflicting_kws_map =
         compute_conflicting_keywords_map(&proposed_manifest.feature_context_map);
@@ -2872,6 +3003,7 @@ pub(crate) async fn preview_workspace_context_refresh(
             &active_required_gov_rules,
             &ws_files,
             &data_files,
+            &repo_mounts,
         );
         let redundant_test_commands: Vec<String> = if entry.locked {
             Vec::new()
@@ -2879,7 +3011,14 @@ pub(crate) async fn preview_workspace_context_refresh(
             entry
                 .test_commands
                 .iter()
-                .filter(|cmd| is_cmd_covered_by_gov_rules(cmd, entry, &active_required_gov_rules))
+                .filter(|cmd| {
+                    is_cmd_covered_by_gov_rules(
+                        cmd,
+                        entry,
+                        &active_required_gov_rules,
+                        &repo_mounts,
+                    )
+                })
                 .cloned()
                 .collect()
         };
@@ -2887,8 +3026,8 @@ pub(crate) async fn preview_workspace_context_refresh(
             match r
                 .repo_selector
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .and_then(normalize_gov_repo_selector)
+                .as_deref()
             {
                 None => true,
                 Some(sel) => {
@@ -2896,7 +3035,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                         || entry
                             .repo_ids
                             .iter()
-                            .any(|rid| rid.trim().eq_ignore_ascii_case(sel))
+                            .any(|rid| repo_matches_selector(rid, sel, &repo_mounts))
                 }
             }
         });
@@ -3331,6 +3470,7 @@ pub(crate) async fn preview_workspace_context_refresh(
                         &data_files,
                         &locked_set,
                         &active_required_gov_rules,
+                        &repo_mounts,
                         &mut proposed_manifest,
                         &mut feature_suggestions,
                         &mut tier2_signals,
@@ -3507,6 +3647,7 @@ fn is_safe_llm_test_command(
     cmd: &str,
     feat: Option<&FeatureContextEntry>,
     active_required_gov_rules: &[taskflow_proto::EffectiveGuardRule],
+    repo_mounts: &[(String, String)],
 ) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty()
@@ -3533,7 +3674,7 @@ fn is_safe_llm_test_command(
         }
     }
     if let Some(entry) = feat
-        && is_cmd_covered_by_gov_rules(trimmed, entry, active_required_gov_rules)
+        && is_cmd_covered_by_gov_rules(trimmed, entry, active_required_gov_rules, repo_mounts)
     {
         return false;
     }
@@ -3547,6 +3688,7 @@ fn apply_validated_llm_refinement(
     data_files: &BTreeMap<String, u64>,
     locked_set: &HashSet<String>,
     active_required_gov_rules: &[taskflow_proto::EffectiveGuardRule],
+    repo_mounts: &[(String, String)],
     manifest: &mut WorkspaceContextManifest,
     feature_suggestions: &mut Vec<ContextRefreshFeatureSuggestion>,
     tier2_signals: &mut [ContextRefreshFileSignal],
@@ -3672,7 +3814,12 @@ fn apply_validated_llm_refinement(
                             break;
                         }
                         if let Some(cmd) = raw_c.as_str().map(str::trim).filter(|s| !s.is_empty())
-                            && is_safe_llm_test_command(cmd, Some(feat), active_required_gov_rules)
+                            && is_safe_llm_test_command(
+                                cmd,
+                                Some(feat),
+                                active_required_gov_rules,
+                                repo_mounts,
+                            )
                             && !feat
                                 .test_commands
                                 .iter()
@@ -3805,7 +3952,9 @@ fn apply_validated_llm_refinement(
                 .into_iter()
                 .flatten()
                 .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|c| is_safe_llm_test_command(c, None, active_required_gov_rules))
+                .filter(|c| {
+                    is_safe_llm_test_command(c, None, active_required_gov_rules, repo_mounts)
+                })
                 .map(str::to_string)
                 .take(16)
                 .collect();
@@ -6139,6 +6288,7 @@ mod tests {
             &data_files,
             &locked_set,
             &[],
+            &[],
             &mut manifest,
             &mut feature_suggestions,
             &mut [],
@@ -6361,6 +6511,7 @@ mod tests {
             &data_files_llm,
             &HashSet::new(),
             &[],
+            &[],
             &mut manifest,
             &mut feat_sugs,
             &mut t2_signals,
@@ -6392,6 +6543,7 @@ mod tests {
             &ws_docs,
             &data_files,
             &HashSet::new(),
+            &[],
             &[],
             &mut manifest,
             &mut feat_sugs,
@@ -6803,6 +6955,7 @@ mod tests {
             &ws_docs,
             &BTreeMap::new(),
             &HashSet::new(),
+            &[],
             &[],
             &mut manifest,
             &mut feat_sugs,
@@ -7231,6 +7384,7 @@ mod tests {
             &BTreeMap::new(),
             &HashSet::new(),
             &[],
+            &[],
             &mut m_p19,
             &mut sugs_p19,
             &mut [],
@@ -7306,7 +7460,8 @@ mod tests {
         assert!(is_cmd_covered_by_gov_rules(
             "node frontend/tests/run.mjs",
             &f_b,
-            &gov_rules
+            &gov_rules,
+            &[]
         ));
         // Prefix collision and partial compound commands must NOT be marked redundant
         let prefix_rule = vec![taskflow_proto::EffectiveGuardRule {
@@ -7333,7 +7488,8 @@ mod tests {
         assert!(!is_cmd_covered_by_gov_rules(
             "cargo test -p foo-bar",
             &f_a,
-            &prefix_rule
+            &prefix_rule,
+            &[]
         ));
         assert!(!is_cmd_covered_by_gov_rules(
             "cargo test -p foo && cargo test -p billing",
@@ -7342,19 +7498,93 @@ mod tests {
                 path_prefixes: vec!["crates/foo".into()],
                 ..Default::default()
             },
-            &prefix_rule
+            &prefix_rule,
+            &[]
         ));
         assert!(!is_cmd_covered_by_gov_rules(
             "cargo test -p foo",
             &multi_repo_feat,
-            &prefix_rule
+            &prefix_rule,
+            &[]
+        ));
+
+        // P2-1: MultiSubdir DataRepo strips <mount>/<repo_id> prefix, normalizes `./mount/` & wildcard `*`
+        let multi_mounts = vec![
+            ("magiclicense".to_string(), "magiclicense".to_string()),
+            ("api-svc".to_string(), "services/api".to_string()),
+        ];
+        let wildcard_web_rule = vec![taskflow_proto::EffectiveGuardRule {
+            rule_id: "web-check".into(),
+            name: "Web check".into(),
+            source_profile_id: "GP-WEB".into(),
+            source_profile_slug: "frontend-web".into(),
+            file_globs: vec!["web/**".into()],
+            cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+            repo_selector: Some("*".into()),
+            command: "node web/tests/run.mjs".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: vec![],
+            required_tools: vec![],
+        }];
+        let magic_web_feat = FeatureContextEntry {
+            feature_key: "magic-web".into(),
+            repo_ids: vec!["magiclicense".into()],
+            path_prefixes: vec!["magiclicense/web".into()],
+            ..Default::default()
+        };
+        assert!(is_cmd_covered_by_gov_rules(
+            "node web/tests/run.mjs",
+            &magic_web_feat,
+            &wildcard_web_rule,
+            &multi_mounts
+        ));
+        let magic_docs_feat = FeatureContextEntry {
+            feature_key: "magic-docs".into(),
+            repo_ids: vec!["magiclicense".into()],
+            path_prefixes: vec!["magiclicense/docs".into()],
+            ..Default::default()
+        };
+        assert!(!is_cmd_covered_by_gov_rules(
+            "node web/tests/run.mjs",
+            &magic_docs_feat,
+            &wildcard_web_rule,
+            &multi_mounts
+        ));
+        let api_rule = vec![taskflow_proto::EffectiveGuardRule {
+            rule_id: "api-rust".into(),
+            name: "API Rust".into(),
+            source_profile_id: "GP-RUST".into(),
+            source_profile_slug: "rust-workspace".into(),
+            file_globs: vec!["crates/**".into()],
+            cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+            repo_selector: Some("./services\\api/".into()),
+            command: "cargo test -p auth".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: vec![],
+            required_tools: vec![],
+        }];
+        let api_feat = FeatureContextEntry {
+            feature_key: "api-auth".into(),
+            repo_ids: vec!["api-svc".into()],
+            path_prefixes: vec!["services/api/crates/auth".into()],
+            ..Default::default()
+        };
+        assert!(is_cmd_covered_by_gov_rules(
+            "cargo test -p auth",
+            &api_feat,
+            &api_rule,
+            &multi_mounts
         ));
 
         let fe_ws_files: BTreeMap<String, u64> = [("frontend/tests/run.mjs".into(), 200)]
             .into_iter()
             .collect();
         let inferred_a =
-            infer_suggested_test_commands(&f_b, &gov_rules, &fe_ws_files, &BTreeMap::new());
+            infer_suggested_test_commands(&f_b, &gov_rules, &fe_ws_files, &BTreeMap::new(), &[]);
         assert!(inferred_a.is_empty(), "covered by auto_run gov rule");
         let inferred_crate = infer_suggested_test_commands(
             &FeatureContextEntry {
@@ -7364,6 +7594,7 @@ mod tests {
             &gov_rules,
             &fe_ws_files,
             &BTreeMap::new(),
+            &[],
         );
         assert_eq!(
             inferred_crate,
@@ -7487,16 +7718,19 @@ mod tests {
         assert!(!is_safe_llm_test_command(
             "cargo test && rm -rf /",
             Some(&f_a),
+            &[],
             &[]
         ));
         assert!(!is_safe_llm_test_command(
             "cargo test | cat",
             Some(&f_a),
+            &[],
             &[]
         ));
         assert!(!is_safe_llm_test_command(
             "TOKEN=ghp_123456789012345678901234567890abcd",
             Some(&f_a),
+            &[],
             &[]
         ));
 
@@ -7523,6 +7757,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashSet::new(),
+            &[],
             &[],
             &mut llm_manifest,
             &mut llm_sugs,
