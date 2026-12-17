@@ -125,13 +125,16 @@ pub struct WorkspaceReclaimSubsessionsMsg {
     pub wait_if_inflight: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DeliveryStateMutation {
     pub commit_sha: Option<String>,
     pub commit_shas: std::collections::BTreeMap<String, String>,
     pub release_tag: Option<String>,
     pub note: Option<String>,
     pub only_if_unbound: bool,
+    pub expected_item_id: Option<String>,
+    pub expected_followup_count: Option<u32>,
+    pub expected_reopen_count: Option<u32>,
 }
 
 #[derive(Debug, Clone)]

@@ -3078,18 +3078,24 @@ async fn refresh_live_data_anchor_for_checkpoint(
     (primary_anchor, anchors)
 }
 
+#[derive(Debug, Clone, Default)]
+struct DataArchiveCheckpointOutcome {
+    anchor: Option<ProcessDataAnchor>,
+    repo_anchors: Vec<DataRepoAnchor>,
+    dirty_repos: BTreeMap<String, u32>,
+    dirty_count: u32,
+    warning: Option<String>,
+    auto_committed: bool,
+    has_pds: bool,
+}
+
 async fn archive_or_refresh_data_repo_for_task_checkpoint(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     git_lease: &GitWorkspaceService,
     task_id: &str,
     item_id: &str,
     reason: CommitReason,
-) -> (
-    Option<ProcessDataAnchor>,
-    Vec<DataRepoAnchor>,
-    Option<String>,
-    bool,
-) {
+) -> DataArchiveCheckpointOutcome {
     let (workspace_id, work_dir, pds_opt, active_data_dir) = {
         let g = rt.lock().await;
         (
@@ -3102,10 +3108,10 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
     let Some(pds) =
         pds_opt.filter(|c| c.enabled && (!c.git_repo_url.trim().is_empty() || c.is_multi_repo()))
     else {
-        return (None, Vec::new(), None, false);
+        return DataArchiveCheckpointOutcome::default();
     };
     if active_data_dir.is_none() {
-        return (None, Vec::new(), None, false);
+        return DataArchiveCheckpointOutcome::default();
     }
 
     if !matches!(
@@ -3113,7 +3119,27 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
         CommitReason::TaskOutcome | CommitReason::IdleSuspend
     ) {
         let (anchor, anchors) = refresh_live_data_anchor_for_checkpoint(rt, git_lease).await;
-        return (anchor, anchors, None, false);
+        let (dirty_count, dirty_repos) = {
+            let g = rt.lock().await;
+            let map = if pds.is_multi_repo() {
+                g.data_repos_state
+                    .iter()
+                    .map(|s| (s.repo_id.clone(), s.dirty_count))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            (g.data_repo_dirty_count, map)
+        };
+        return DataArchiveCheckpointOutcome {
+            anchor,
+            repo_anchors: anchors,
+            dirty_repos,
+            dirty_count,
+            warning: None,
+            auto_committed: false,
+            has_pds: true,
+        };
     }
 
     let commit_msg =
@@ -3134,6 +3160,11 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
             } else {
                 0
             };
+            let dirty_repos: BTreeMap<String, u32> = res
+                .repo_states
+                .iter()
+                .map(|s| (s.repo_id.clone(), s.dirty_count))
+                .collect();
             let mut g = rt.lock().await;
             g.data_repo_branch = Some(res.anchor.data_repo_branch.clone());
             g.data_repo_head_sha = res.anchor.data_repo_head_sha.clone();
@@ -3152,12 +3183,15 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
                     res.anchor.data_repo_branch, res.pushed
                 ));
             }
-            (
-                Some(res.anchor),
-                res.repo_anchors,
-                res.warning,
-                res.auto_committed,
-            )
+            DataArchiveCheckpointOutcome {
+                anchor: Some(res.anchor),
+                repo_anchors: res.repo_anchors,
+                dirty_repos,
+                dirty_count: res.dirty_count,
+                warning: res.warning,
+                auto_committed: res.auto_committed,
+                has_pds: true,
+            }
         }
         Err(err) => {
             let warn = format!("data repo archive skipped: {err}");
@@ -3173,21 +3207,39 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
                 g.ring.lock().unwrap().push_system_note(&warn);
             }
             let (anchor, anchors) = refresh_live_data_anchor_for_checkpoint(rt, git_lease).await;
-            (anchor, anchors, Some(warn), false)
+            let (dirty_count, dirty_repos) = {
+                let g = rt.lock().await;
+                let map = if pds.is_multi_repo() {
+                    g.data_repos_state
+                        .iter()
+                        .map(|s| (s.repo_id.clone(), s.dirty_count))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
+                (g.data_repo_dirty_count, map)
+            };
+            DataArchiveCheckpointOutcome {
+                anchor,
+                repo_anchors: anchors,
+                dirty_repos,
+                dirty_count,
+                warning: Some(warn),
+                auto_committed: false,
+                has_pds: true,
+            }
         }
     }
 }
 
 fn attach_data_archive_metadata_to_outcome(
     outcome_val: &mut Option<Value>,
-    anchor: Option<&ProcessDataAnchor>,
-    repo_anchors: &[DataRepoAnchor],
-    warning: Option<&str>,
+    archive: &DataArchiveCheckpointOutcome,
 ) {
     let Some(Value::Object(map)) = outcome_val.as_mut() else {
         return;
     };
-    if let Some(a) = anchor {
+    if let Some(a) = archive.anchor.as_ref() {
         map.insert(
             "data_repo_branch".to_string(),
             Value::String(a.data_repo_branch.clone()),
@@ -3196,12 +3248,23 @@ fn attach_data_archive_metadata_to_outcome(
             map.insert("data_repo_head_sha".to_string(), Value::String(sha.clone()));
         }
     }
-    if !repo_anchors.is_empty()
-        && let Ok(val) = serde_json::to_value(repo_anchors)
+    if !archive.repo_anchors.is_empty()
+        && let Ok(val) = serde_json::to_value(&archive.repo_anchors)
     {
         map.insert("data_repos_snapshot".to_string(), val);
     }
-    if let Some(w) = warning {
+    if archive.has_pds {
+        map.insert(
+            "data_repo_dirty_count".to_string(),
+            Value::Number(serde_json::Number::from(archive.dirty_count)),
+        );
+        if !archive.dirty_repos.is_empty()
+            && let Ok(val) = serde_json::to_value(&archive.dirty_repos)
+        {
+            map.insert("data_repo_dirty_repos".to_string(), val);
+        }
+    }
+    if let Some(w) = archive.warning.as_deref() {
         map.insert(
             "data_repo_archive_warning".to_string(),
             Value::String(w.to_string()),
@@ -4011,25 +4074,21 @@ async fn spawn_item_into_runtime(
         {
             let _ckpt_guard = ckpt_lock.lock_owned().await;
             let git_lease_opt = git_handle.acquire().ok();
-            let (anchor_for_ckpt, repo_anchors_for_ckpt, data_archive_warn, _) =
-                if let Some(ref git_lease) = git_lease_opt {
-                    archive_or_refresh_data_repo_for_task_checkpoint(
-                        &rt_clone,
-                        git_lease,
-                        &task.task_id,
-                        &item.item_id,
-                        CommitReason::TaskOutcome,
-                    )
-                    .await
-                } else {
-                    (None, Vec::new(), None, false)
-                };
-            attach_data_archive_metadata_to_outcome(
-                &mut outcome_val,
-                anchor_for_ckpt.as_ref(),
-                &repo_anchors_for_ckpt,
-                data_archive_warn.as_deref(),
-            );
+            let data_archive = if let Some(ref git_lease) = git_lease_opt {
+                archive_or_refresh_data_repo_for_task_checkpoint(
+                    &rt_clone,
+                    git_lease,
+                    &task.task_id,
+                    &item.item_id,
+                    CommitReason::TaskOutcome,
+                )
+                .await
+            } else {
+                DataArchiveCheckpointOutcome::default()
+            };
+            attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
+            let anchor_for_ckpt = data_archive.anchor;
+            let repo_anchors_for_ckpt = data_archive.repo_anchors;
             let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
                 GitWorkspaceService::write_task_outcome_atomic(
                     &workspace_dir,
@@ -14987,21 +15046,19 @@ async fn commit_acp_turn_outcome(
             CommitReason::TaskOutcome
         };
         let git_lease_opt = git_handle.acquire().ok();
-        let (anchor_for_ckpt, repo_anchors_for_ckpt, data_archive_warn, data_auto_committed) =
-            if let Some(ref git_lease) = git_lease_opt {
-                archive_or_refresh_data_repo_for_task_checkpoint(
-                    rt, git_lease, task_id, item_id, reason,
-                )
-                .await
-            } else {
-                (None, Vec::new(), None, false)
-            };
-        attach_data_archive_metadata_to_outcome(
-            &mut outcome_val,
-            anchor_for_ckpt.as_ref(),
-            &repo_anchors_for_ckpt,
-            data_archive_warn.as_deref(),
-        );
+        let data_archive = if let Some(ref git_lease) = git_lease_opt {
+            archive_or_refresh_data_repo_for_task_checkpoint(
+                rt, git_lease, task_id, item_id, reason,
+            )
+            .await
+        } else {
+            DataArchiveCheckpointOutcome::default()
+        };
+        attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
+        let anchor_for_ckpt = data_archive.anchor;
+        let repo_anchors_for_ckpt = data_archive.repo_anchors;
+        let data_archive_warn = data_archive.warning;
+        let data_auto_committed = data_archive.auto_committed;
         if outcome_val.is_none()
             && let Some(ref warn) = data_archive_warn
         {

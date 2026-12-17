@@ -19524,3 +19524,256 @@ async fn mark_session_idle_item_running_seq_updates_workspace_active_item_id() {
         Some(task.task_id.as_str())
     );
 }
+
+#[tokio::test]
+async fn record_drafts_delivery_state_with_cas_enforces_unbound_and_item_guards() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "CAS Delivery Test".into(),
+                owner_group: "dev".into(),
+                common_goal: "test cas".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let wt = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-CAS-1".into()),
+                seq_order: None,
+                name: "CAS Task".into(),
+                goal_description: "test cas".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it1 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-CAS-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "step 1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "prompt": "cas step 1" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let d1 = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "cas draft 1".into(),
+            source: DraftSource::WebQuick,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d1.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: Some(wt.task_id.clone()),
+        item_id: Some(it1.item_id.clone()),
+        session_key: None,
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+
+    // 1. Wrong expected_item_id / followup_count / reopen_count must update 0 rows.
+    for bad_guard in [
+        taskflow_storage::DeliveryStateCasGuard {
+            only_if_unbound: true,
+            expected_item_id: Some("ITM-OTHER".into()),
+            expected_followup_count: Some(0),
+            expected_reopen_count: Some(0),
+        },
+        taskflow_storage::DeliveryStateCasGuard {
+            only_if_unbound: true,
+            expected_item_id: Some(it1.item_id.clone()),
+            expected_followup_count: Some(1),
+            expected_reopen_count: Some(0),
+        },
+        taskflow_storage::DeliveryStateCasGuard {
+            only_if_unbound: true,
+            expected_item_id: Some(it1.item_id.clone()),
+            expected_followup_count: Some(0),
+            expected_reopen_count: Some(1),
+        },
+    ] {
+        let updated = repo
+            .record_drafts_delivery_state_with_cas(
+                &ws.workspace_id,
+                std::slice::from_ref(&d1.draft_id),
+                Some("aaaa1111"),
+                None,
+                None,
+                Some("should fail"),
+                Some(&bad_guard),
+            )
+            .await
+            .unwrap();
+        assert!(updated.is_empty(), "stale CAS guard must reject update");
+    }
+
+    // 2. Matching CAS binds atomically; second only_if_unbound write must reject overwrite.
+    let valid_guard = taskflow_storage::DeliveryStateCasGuard {
+        only_if_unbound: true,
+        expected_item_id: Some(it1.item_id.clone()),
+        expected_followup_count: Some(0),
+        expected_reopen_count: Some(0),
+    };
+    let bound = repo
+        .record_drafts_delivery_state_with_cas(
+            &ws.workspace_id,
+            std::slice::from_ref(&d1.draft_id),
+            Some("aaaa1111"),
+            None,
+            None,
+            Some("auto bind"),
+            Some(&valid_guard),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0].delivered_commit_sha.as_deref(), Some("aaaa1111"));
+    assert!(bound[0].delivery_md_pending);
+
+    let second = repo
+        .record_drafts_delivery_state_with_cas(
+            &ws.workspace_id,
+            std::slice::from_ref(&d1.draft_id),
+            Some("bbbb2222"),
+            None,
+            None,
+            Some("must not overwrite"),
+            Some(&valid_guard),
+        )
+        .await
+        .unwrap();
+    assert!(
+        second.is_empty(),
+        "only_if_unbound must reject overwriting already-bound commit"
+    );
+
+    // 3. only_if_unbound must also reject drafts with release_tag-only, commits_json-only, or COMPLETED status.
+    let d2 = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "tag-only draft".into(),
+            source: DraftSource::WebQuick,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d2.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: Some(wt.task_id.clone()),
+        item_id: Some(it1.item_id.clone()),
+        session_key: None,
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.record_drafts_delivery_state_ex(
+        &ws.workspace_id,
+        std::slice::from_ref(&d2.draft_id),
+        None,
+        None,
+        Some("v0.2.0-rc.1"),
+        None,
+    )
+    .await
+    .unwrap();
+    let tag_blocked = repo
+        .record_drafts_delivery_state_with_cas(
+            &ws.workspace_id,
+            std::slice::from_ref(&d2.draft_id),
+            Some("cccc3333"),
+            None,
+            None,
+            None,
+            Some(&valid_guard),
+        )
+        .await
+        .unwrap();
+    assert!(
+        tag_blocked.is_empty(),
+        "only_if_unbound must reject drafts with bound release_tag"
+    );
+
+    // Manual override (None guard) succeeds on COMPLETED draft too.
+    repo.complete_draft(&d2.draft_id, Some("done".into()), "admin")
+        .await
+        .unwrap();
+    let blocked_completed = repo
+        .record_drafts_delivery_state_with_cas(
+            &ws.workspace_id,
+            std::slice::from_ref(&d2.draft_id),
+            Some("dddd4444"),
+            None,
+            None,
+            None,
+            Some(&valid_guard),
+        )
+        .await
+        .unwrap();
+    assert!(
+        blocked_completed.is_empty(),
+        "only_if_unbound must never touch COMPLETED draft"
+    );
+    let manual_override = repo
+        .record_drafts_delivery_state_ex(
+            &ws.workspace_id,
+            std::slice::from_ref(&d2.draft_id),
+            Some("dddd4444"),
+            None,
+            None,
+            Some("manual sync"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual_override.len(), 1);
+    assert_eq!(
+        manual_override[0].delivered_commit_sha.as_deref(),
+        Some("dddd4444")
+    );
+}

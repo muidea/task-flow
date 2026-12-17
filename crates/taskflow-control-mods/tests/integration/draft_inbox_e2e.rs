@@ -12630,6 +12630,14 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         bound_draft.delivered_commit_sha.as_deref(),
         Some(new_data_head.as_str())
     );
+    assert!(
+        bound_draft
+            .delivery_sync_note
+            .as_deref()
+            .is_some_and(|n| n.contains("自动归档提交绑定")),
+        "auto-bound draft must carry binding note while remaining DISPATCHED: {:?}",
+        bound_draft.delivery_sync_note
+    );
     let md_rel_path = format!("drafts/{}/DRAFT.md", draft_b.draft_id);
     let md_file: taskflow_proto::WorkspaceFileContentResponse = client
         .get(format!(

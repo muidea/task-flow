@@ -1628,6 +1628,32 @@ impl SerialHandler for StateLedgerHandler {
                             )
                             .await;
                         }
+                        let is_synthetic_session_close =
+                            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                                req_structured_outcome.as_ref(),
+                            );
+                        let commit_reason_eligible = (req_commit_reason
+                            == taskflow_proto::CommitReason::TaskOutcome
+                            && item_done)
+                            || (req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
+                                && item_session_idle);
+                        if !was_explicitly_destroyed
+                            && !triggered_followup
+                            && !is_synthetic_session_close
+                            && commit_reason_eligible
+                            && let Some(ref trigger_item_id) = req_trigger_item_id
+                        {
+                            let _ = crate::subsession_lifecycle::apply_auto_draft_delivery_bindings_in_db(
+                                &repo_handle,
+                                &ws_id,
+                                trigger_item_id,
+                                reclaimed_main_review,
+                                req_data_repo_commit_sha.as_deref(),
+                                &req_data_repos_snapshot,
+                                req_structured_outcome.as_ref(),
+                            )
+                            .await;
+                        }
                         let _ =
                             crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
                                 &repo_handle,
@@ -1670,50 +1696,11 @@ impl SerialHandler for StateLedgerHandler {
                         } else {
                             false
                         };
-                        let is_synthetic_session_close = crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
-                            req_structured_outcome.as_ref(),
-                        );
                         let should_trigger_turn_completed = req_trigger_item_id.is_some()
                             && !is_synthetic_session_close
-                            && ((req_commit_reason == taskflow_proto::CommitReason::TaskOutcome
-                                && item_done)
-                                || (req_commit_reason
-                                    == taskflow_proto::CommitReason::IdleSuspend
-                                    && item_session_idle));
+                            && commit_reason_eligible;
                         let should_trigger_idle_milestone =
                             can_flush_delivery_md && (item_done || item_session_idle);
-                        if !was_explicitly_destroyed
-                            && !triggered_followup
-                            && !is_synthetic_session_close
-                            && (item_done || item_session_idle)
-                            && let Some(ref trigger_item_id) = req_trigger_item_id
-                        {
-                            let auto_bindings =
-                                crate::subsession_lifecycle::collect_auto_draft_delivery_bindings(
-                                    &repo_handle,
-                                    &ws_id,
-                                    trigger_item_id,
-                                    req_data_repo_commit_sha.as_deref(),
-                                    &req_data_repos_snapshot,
-                                    req_structured_outcome.as_ref(),
-                                )
-                                .await;
-                            for (draft_id, mutation) in auto_bindings {
-                                let _ = event_hub.command(
-                                    CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
-                                    Destination::Component(ComponentRef::module("state-ledger")),
-                                    WorkspaceFlushDeliveryMdMsg {
-                                        workspace_id: ws_id.clone(),
-                                        draft_ids: Some(vec![draft_id]),
-                                        mutation: Some(mutation),
-                                    },
-                                    MessageOptions {
-                                        lane_key: Some(format!("delivery-flush:{ws_id}")),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
                         if can_flush_delivery_md {
                             let _ = event_hub.command(
                                 CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
@@ -2772,12 +2759,15 @@ async fn dispatch_next_queued_turn_unlocked(
                 }
             };
 
-            if let Some(ref data_sha) = fresh_ws.data_repo_head_sha {
+            let (primary_sha, heads_map) =
+                crate::control_http::writable_data_repo_heads_from_workspace(fresh_ws, None);
+            if primary_sha.is_some() || !heads_map.is_empty() {
                 let _ = lease
-                    .backfill_draft_dispatched_data_sha_if_missing(
+                    .backfill_draft_dispatched_data_heads_if_missing(
                         workspace_id,
                         &updated_item.item_id,
-                        data_sha,
+                        primary_sha,
+                        &heads_map,
                     )
                     .await;
             }
@@ -3427,33 +3417,16 @@ async fn persist_activate_workspace_response(
             .await;
     }
     if let Some(iid) = active_item_id {
+        let (ws_primary, heads_map) = crate::control_http::writable_data_repo_heads_from_workspace(
+            ws,
+            Some(&act_resp.data_repos_state),
+        );
         let primary_sha = act_resp
             .checked_out_data_sha
             .as_deref()
-            .or(ws.data_repo_head_sha.as_deref());
-        let mut heads_map = std::collections::BTreeMap::new();
-        let source_states = if !act_resp.data_repos_state.is_empty() {
-            &act_resp.data_repos_state
-        } else {
-            &ws.data_repos_state
-        };
-        for st in source_states {
-            let is_ro = ws
-                .process_data_store
-                .as_ref()
-                .and_then(|p| {
-                    p.effective_repos()
-                        .into_iter()
-                        .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
-                })
-                .is_some_and(|r| r.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull);
-            if !is_ro
-                && let Some(ref sha) = st.head_sha
-                && !sha.trim().is_empty()
-            {
-                heads_map.insert(st.repo_id.clone(), sha.clone());
-            }
-        }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(ws_primary);
         if primary_sha.is_some() || !heads_map.is_empty() {
             let _ = lease
                 .backfill_draft_dispatched_data_heads_if_missing(

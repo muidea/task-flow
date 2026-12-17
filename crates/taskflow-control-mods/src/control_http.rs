@@ -5707,19 +5707,24 @@ fn normalize_validated_commit_sha(raw: Option<&str>) -> Result<Option<String>, A
     Ok(Some(val.to_ascii_lowercase()))
 }
 
+pub(crate) fn is_valid_release_tag_token(val: &str) -> bool {
+    let val = val.trim();
+    !val.is_empty()
+        && val.len() <= 64
+        && !val.starts_with('-')
+        && !val.starts_with('/')
+        && !val.ends_with('/')
+        && !val.contains("..")
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '+' | '@'))
+}
+
 fn normalize_validated_release_tag(raw: Option<&str>) -> Result<Option<String>, AppHttpError> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if val.len() > 64
-        || val.starts_with('-')
-        || val.starts_with('/')
-        || val.ends_with('/')
-        || val.contains("..")
-        || !val
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '+' | '@'))
-    {
+    if !is_valid_release_tag_token(val) {
         return Err(TaskFlowError::InvalidRequest(
             "release_tag contains unsupported or unsafe characters".into(),
         )
@@ -5971,6 +5976,9 @@ async fn post_sync_workspace_delivery_state(
                     release_tag: release_tag.clone(),
                     note: note_checked,
                     only_if_unbound: false,
+                    expected_item_id: None,
+                    expected_followup_count: None,
+                    expected_reopen_count: None,
                 }),
             },
             MessageOptions {
@@ -6114,7 +6122,7 @@ fn draft_has_unsynced_data_delivery(
                 .map(|(_, v)| v.trim())
                 .filter(|s| !s.is_empty())
             {
-                Some(base_sha) => !base_sha.eq_ignore_ascii_case(cur_sha.trim()),
+                Some(base_sha) => !same_git_commit_sha(base_sha, cur_sha),
                 None => true,
             }
         });
@@ -6131,12 +6139,27 @@ fn draft_has_unsynced_data_delivery(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return !base_sha.eq_ignore_ascii_case(cur_head);
+        return !same_git_commit_sha(base_sha, cur_head);
     }
     true
 }
 
-fn is_non_placeholder_delivery_token(val: &str) -> bool {
+pub(crate) fn same_git_commit_sha(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    a.len().min(b.len()) >= 7
+        && a.chars().all(|c| c.is_ascii_hexdigit())
+        && b.chars().all(|c| c.is_ascii_hexdigit())
+        && (a.starts_with(&b) || b.starts_with(&a))
+}
+
+pub(crate) fn is_non_placeholder_delivery_token(val: &str) -> bool {
     let low = val.trim().to_ascii_lowercase();
     !low.is_empty()
         && !matches!(
@@ -6145,7 +6168,19 @@ fn is_non_placeholder_delivery_token(val: &str) -> bool {
         )
 }
 
-fn readonly_data_repo_ids(ws: &Workspace) -> std::collections::HashSet<String> {
+pub(crate) fn is_non_placeholder_release_tag(val: &str) -> bool {
+    let val = val.trim();
+    if !is_non_placeholder_delivery_token(val) || !is_valid_release_tag_token(val) {
+        return false;
+    }
+    let low = val.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "unreleased" | "no-release" | "not-released" | "no_release" | "not_released" | "tbd" | "na"
+    )
+}
+
+pub(crate) fn readonly_data_repo_ids(ws: &Workspace) -> std::collections::HashSet<String> {
     ws.process_data_store
         .as_ref()
         .filter(|p| p.enabled && p.is_multi_repo())
@@ -6159,10 +6194,63 @@ fn readonly_data_repo_ids(ws: &Workspace) -> std::collections::HashSet<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn writable_data_repo_heads_from_workspace<'a>(
+    ws: &'a Workspace,
+    override_states: Option<&'a [taskflow_proto::DataRepoRuntimeState]>,
+) -> (Option<&'a str>, BTreeMap<String, String>) {
+    let primary_sha = ws
+        .data_repo_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut heads_map = BTreeMap::new();
+    let is_multi = ws
+        .process_data_store
+        .as_ref()
+        .is_some_and(|p| p.enabled && p.is_multi_repo());
+    if !is_multi {
+        return (primary_sha, heads_map);
+    }
+    let readonly_ids = readonly_data_repo_ids(ws);
+    let states = override_states
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ws.data_repos_state);
+    for st in states {
+        let rid_low = st.repo_id.trim().to_ascii_lowercase();
+        if rid_low.is_empty() || readonly_ids.contains(&rid_low) {
+            continue;
+        }
+        if let Some(sha) = st
+            .head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            heads_map.insert(st.repo_id.clone(), sha.to_string());
+        }
+    }
+    (primary_sha, heads_map)
+}
+
 fn completed_draft_has_unsynced_own_data_delivery(
     d: &taskflow_proto::DraftEntry,
     items: &[taskflow_proto::TaskItem],
     readonly_repo_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let empty_tags = std::collections::HashSet::new();
+    completed_draft_has_unsynced_own_data_delivery_with_prior_tags(
+        d,
+        items,
+        readonly_repo_ids,
+        &empty_tags,
+    )
+}
+
+fn completed_draft_has_unsynced_own_data_delivery_with_prior_tags(
+    d: &taskflow_proto::DraftEntry,
+    items: &[taskflow_proto::TaskItem],
+    readonly_repo_ids: &std::collections::HashSet<String>,
+    prior_released_tags: &std::collections::HashSet<String>,
 ) -> bool {
     if d.status != taskflow_proto::DraftStatus::Completed {
         return false;
@@ -6186,10 +6274,14 @@ fn completed_draft_has_unsynced_own_data_delivery(
         return false;
     }
     let matches_draft = |it: &taskflow_proto::TaskItem| -> bool {
-        d.dispatched_item_id
+        if d.dispatched_item_id
             .as_deref()
             .is_some_and(|iid| !iid.is_empty() && iid == it.item_id)
-            || d.dispatched_task_id
+        {
+            return true;
+        }
+        d.dispatched_mode != Some(taskflow_proto::DraftDispatchMode::AcpTurn)
+            && d.dispatched_task_id
                 .as_deref()
                 .is_some_and(|tid| !tid.is_empty() && tid == it.task_id)
     };
@@ -6197,11 +6289,19 @@ fn completed_draft_has_unsynced_own_data_delivery(
         if readonly_repo_ids.contains(&rid.trim().to_ascii_lowercase()) {
             return false;
         }
-        d.dispatched_data_repo_heads
+        if let Some((_, b)) = d
+            .dispatched_data_repo_heads
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(rid))
-            .map(|(_, b)| !b.trim().eq_ignore_ascii_case(sha))
-            .unwrap_or(true)
+        {
+            return !same_git_commit_sha(b, sha);
+        }
+        if d.dispatched_data_repo_heads.is_empty()
+            && let Some(base_sha) = base_sha_opt
+        {
+            return !same_git_commit_sha(base_sha, sha);
+        }
+        true
     };
     items.iter().filter(|it| matches_draft(it)).any(|it| {
         let outcome_advanced = base_sha_opt.is_some_and(|base_sha| {
@@ -6211,7 +6311,7 @@ fn completed_draft_has_unsynced_own_data_delivery(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
+                .is_some_and(|sha| !same_git_commit_sha(sha, base_sha))
         });
         let snapshot_array_advanced = it
             .structured_outcome
@@ -6256,7 +6356,7 @@ fn completed_draft_has_unsynced_own_data_delivery(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| is_non_placeholder_delivery_token(s))
-                    .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
+                    .is_some_and(|sha| !same_git_commit_sha(sha, base_sha))
             });
             let multi_commit_advanced =
                 th.deliverables.data_repo_commits.iter().any(|(rid, sha)| {
@@ -6269,7 +6369,10 @@ fn completed_draft_has_unsynced_own_data_delivery(
                     .release_tag
                     .as_deref()
                     .map(str::trim)
-                    .is_some_and(is_non_placeholder_delivery_token);
+                    .is_some_and(|tag| {
+                        is_non_placeholder_release_tag(tag)
+                            && !prior_released_tags.contains(&tag.to_ascii_lowercase())
+                    });
             single_commit_advanced || multi_commit_advanced || tag_delivery
         });
         outcome_advanced || multi_outcome_advanced || harvest_delivery
@@ -6296,10 +6399,9 @@ fn evaluate_outcome_integrity_check(
         {
             continue;
         }
-        let eligible_done_or_idle = it.status == TaskItemStatus::Completed
-            || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
-                && it.status == TaskItemStatus::SessionIdle
-                && it.is_multiturn_acp());
+        let eligible_done_or_idle = it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+            && (it.status == TaskItemStatus::Completed
+                || (it.status == TaskItemStatus::SessionIdle && it.is_multiturn_acp()));
         if eligible_done_or_idle {
             latest_by_task
                 .entry(it.task_id.as_str())
@@ -6316,17 +6418,11 @@ fn evaluate_outcome_integrity_check(
                 })
                 .or_insert(it);
         }
-        let eligible_successor = (it.status == TaskItemStatus::Completed
-            || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
-                && it.is_multiturn_acp()
-                && matches!(
-                    it.status,
-                    TaskItemStatus::SessionIdle
-                        | TaskItemStatus::Running
-                        | TaskItemStatus::AwaitingInput
-                )))
-            && (it.turn_harvest.is_some()
-                || it.structured_outcome.is_some()
+        let eligible_successor = it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+            && ((it.status == TaskItemStatus::Completed && it.turn_harvest.is_some())
+                || (it.is_multiturn_acp()
+                    && it.status == TaskItemStatus::SessionIdle
+                    && it.turn_harvest.is_some())
                 || matches!(
                     it.status,
                     TaskItemStatus::Running | TaskItemStatus::AwaitingInput
@@ -6538,10 +6634,37 @@ fn evaluate_draft_action_sync_check_with_readonly(
     for d in ws_drafts {
         if d.delivery_md_pending {
             pending_md_flush.push(d.draft_id.clone());
-        } else if (effective_data_head.is_some() || !effective_data_heads.is_empty())
-            && completed_draft_has_unsynced_own_data_delivery(d, items, readonly_repo_ids)
-        {
-            completed_unsynced_delivery.push(d.draft_id.clone());
+        } else if effective_data_head.is_some() || !effective_data_heads.is_empty() {
+            let prior_tags: std::collections::HashSet<String> = d
+                .dispatched_at
+                .as_deref()
+                .map(|cur_disp| {
+                    ws_drafts
+                        .iter()
+                        .filter(|other| other.draft_id != d.draft_id)
+                        .filter_map(|other| {
+                            let tag = other
+                                .delivered_release_tag
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?;
+                            let bound_at = other
+                                .completed_at
+                                .as_deref()
+                                .unwrap_or(other.updated_at.as_str());
+                            (bound_at <= cur_disp).then(|| tag.to_ascii_lowercase())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if completed_draft_has_unsynced_own_data_delivery_with_prior_tags(
+                d,
+                items,
+                readonly_repo_ids,
+                &prior_tags,
+            ) {
+                completed_unsynced_delivery.push(d.draft_id.clone());
+            }
         }
     }
 
@@ -10167,12 +10290,14 @@ pub(crate) async fn execute_prepared_workspace_turn(
             }
         }
 
-        if let Some(ref data_sha) = ws.data_repo_head_sha {
+        let (primary_sha, heads_map) = writable_data_repo_heads_from_workspace(ws, None);
+        if primary_sha.is_some() || !heads_map.is_empty() {
             let _ = lease
-                .backfill_draft_dispatched_data_sha_if_missing(
+                .backfill_draft_dispatched_data_heads_if_missing(
                     &ws.workspace_id,
                     &item.item_id,
-                    data_sha,
+                    primary_sha,
+                    &heads_map,
                 )
                 .await;
         }
@@ -10893,12 +11018,14 @@ async fn fallback_execute_acp_turn(
         ))
         .into());
     };
-    if let Some(ref data_sha) = ws.data_repo_head_sha {
+    let (primary_sha, heads_map) = writable_data_repo_heads_from_workspace(ws, None);
+    if primary_sha.is_some() || !heads_map.is_empty() {
         let _ = lease
-            .backfill_draft_dispatched_data_sha_if_missing(
+            .backfill_draft_dispatched_data_heads_if_missing(
                 &ws.workspace_id,
                 &updated_item.item_id,
-                data_sha,
+                primary_sha,
+                &heads_map,
             )
             .await;
     }
@@ -13381,6 +13508,100 @@ mod tests {
             &[research_it],
             &empty_ro,
         ));
+
+        // Option A hardening: short SHA prefix matching 40-char baseline, Command/no-harvest
+        // non-superseding, placeholder/prior-echo release tags, and AcpTurn item isolation.
+        let mut short_prefix_it = mk_item("ITM-PREF", "TSK-PREF", TaskItemStatus::Completed);
+        short_prefix_it.structured_outcome = Some(serde_json::json!({
+            "data_repo_head_sha": "abcdef1",
+            "data_repos_snapshot": [{"repo_id": "default", "head_sha": "abcdef1234567890abcdef1234567890abcdef12"}]
+        }));
+        let mut short_prefix_draft = mk_draft(
+            "DRF-PREF",
+            Some("ITM-PREF"),
+            Some("TSK-PREF"),
+            Some("abcdef1234567890abcdef1234567890abcdef12"),
+            None,
+            None,
+        );
+        short_prefix_draft.status = taskflow_proto::DraftStatus::Completed;
+        assert!(
+            !super::completed_draft_has_unsynced_own_data_delivery(
+                &short_prefix_draft,
+                &[short_prefix_it],
+                &empty_ro,
+            ),
+            "7-char short SHA matching 40-char baseline and empty-heads snapshot must NOT trigger false unsynced delivery"
+        );
+
+        let mut placeholder_tag_it = mk_item("ITM-PL", "TSK-PL", TaskItemStatus::Completed);
+        placeholder_tag_it.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-PL".into()),
+            goal_alignment: Some("PASS".into()),
+            change_kind: Some(taskflow_proto::TurnChangeKind::Feature),
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                release_tag: Some("unreleased (no tag)".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut placeholder_tag_draft = mk_draft(
+            "DRF-PL",
+            Some("ITM-PL"),
+            Some("TSK-PL"),
+            Some("11112222"),
+            None,
+            None,
+        );
+        placeholder_tag_draft.status = taskflow_proto::DraftStatus::Completed;
+        assert!(!super::completed_draft_has_unsynced_own_data_delivery(
+            &placeholder_tag_draft,
+            &[placeholder_tag_it],
+            &empty_ro,
+        ));
+
+        // Command successor OR AcpAgent successor missing turn_harvest must NOT supersede legacy item.
+        let mut legacy2 = mk_item("ITM-LEG-2", "TSK-SUP", TaskItemStatus::Completed);
+        legacy2.step_index = 1;
+        legacy2.updated_at = "2026-12-14T01:00:00Z".into();
+        let mut cmd_succ = mk_item("ITM-CMD-2", "TSK-SUP", TaskItemStatus::Completed);
+        cmd_succ.driver_mode = taskflow_proto::ExecutionDriverMode::PtyConsole;
+        cmd_succ.step_index = 2;
+        cmd_succ.updated_at = "2026-12-16T01:00:00Z".into();
+        cmd_succ.turn_harvest = Some(TurnHarvestRecord {
+            goal_alignment: Some("PASS".into()),
+            ..Default::default()
+        });
+        let mut lvl_cmd = HarvestAuditLevel::Healthy;
+        let chk_cmd = super::evaluate_outcome_integrity_check(
+            &[legacy2.clone(), cmd_succ],
+            false,
+            &mut lvl_cmd,
+        );
+        assert_eq!(lvl_cmd, HarvestAuditLevel::Drift);
+        assert!(chk_cmd.details.iter().any(|d| d.contains("ITM-LEG-2")));
+
+        let mut acp_no_harvest_succ = mk_item("ITM-ACP-NH", "TSK-SUP", TaskItemStatus::Completed);
+        acp_no_harvest_succ.step_index = 2;
+        acp_no_harvest_succ.structured_outcome = Some(serde_json::json!({"ok": true}));
+        acp_no_harvest_succ.updated_at = "2026-12-16T02:00:00Z".into();
+        let mut lvl_nh = HarvestAuditLevel::Healthy;
+        let chk_nh = super::evaluate_outcome_integrity_check(
+            &[legacy2, acp_no_harvest_succ.clone()],
+            false,
+            &mut lvl_nh,
+        );
+        assert_eq!(lvl_nh, HarvestAuditLevel::Drift);
+        assert!(chk_nh.details.iter().any(|d| d.contains("ITM-LEG-2")));
+        let mut lvl_nh_only = HarvestAuditLevel::Healthy;
+        let chk_nh_only = super::evaluate_outcome_integrity_check(
+            &[acp_no_harvest_succ],
+            false,
+            &mut lvl_nh_only,
+        );
+        assert_eq!(lvl_nh_only, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_nh_only.status, "INFO");
+        assert!(chk_nh_only.details.iter().any(|d| d.contains("ITM-ACP-NH")));
     }
 
     #[test]

@@ -162,7 +162,31 @@ fn is_legacy_v1_design_doc(path: &str) -> bool {
     let lower = normalize_scan_rel_path(path).to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     (lower.ends_with(".md") || lower.ends_with(".markdown"))
-        && (file_name.starts_with("design_v1.") || file_name.starts_with("design_v1_"))
+        && (file_name.starts_with("design_v1.")
+            || file_name.starts_with("design_v1_")
+            || file_name.starts_with("design-v1.")
+            || file_name.starts_with("design-v1-"))
+}
+
+fn is_active_design_doc_path(path: &str) -> bool {
+    let norm = normalize_scan_rel_path(path);
+    let low = norm.to_lowercase();
+    if !(low.ends_with(".md") || low.ends_with(".markdown")) {
+        return false;
+    }
+    if is_legacy_v1_design_doc(&norm) {
+        return false;
+    }
+    let Some(fname) = low
+        .strip_prefix("artifacts/")
+        .or_else(|| low.strip_prefix("docs/"))
+    else {
+        return false;
+    };
+    if fname.contains('/') {
+        return false;
+    }
+    fname.starts_with("design_") || fname.starts_with("design-")
 }
 
 fn detect_existing_t2_demotion_reason(
@@ -1228,14 +1252,13 @@ fn build_turn_feature_proposal(
             .flatten(),
     ) {
         let norm = normalize_scan_rel_path(p);
-        let low = norm.to_ascii_lowercase();
         let key = normalize_manifest_rel_key(&norm);
-        if (low.starts_with("artifacts/design_") || low.starts_with("docs/design_"))
-            && (low.ends_with(".md") || low.ends_with(".markdown"))
-            && !is_legacy_v1_design_doc(&low)
+        if is_active_design_doc_path(&norm)
             && is_valid_safe_manifest_path(&norm)
             && !is_locked_or_dir_locked(&norm, locked_set)
             && !is_path_tracked(&norm, &excluded_paths, &excluded_prefixes)
+            && match_unique_feature_idx_by_doc_slug(&norm, &next_manifest.feature_context_map)
+                .is_none()
             && seen_design.insert(key)
         {
             candidate_design_docs.push(norm);
@@ -1345,18 +1368,22 @@ fn guess_best_feature_for_doc<'a>(
 ) -> Option<&'a FeatureContextEntry> {
     let lower = doc_path.to_lowercase();
     let lower_dashed = lower.replace('_', "-");
+    let lower_underscored = lower.replace('-', "_");
+    let text_matches = |kw: &str| -> bool {
+        taskflow_proto::keyword_matches_text(&lower, kw)
+            || taskflow_proto::keyword_matches_text(&lower_dashed, kw)
+            || taskflow_proto::keyword_matches_text(&lower_underscored, kw)
+    };
     let unique_slug_idx = match_unique_feature_idx_by_doc_slug(doc_path, features);
     let mut best: Option<(usize, &FeatureContextEntry)> = None;
+    let mut tied = false;
     for (idx, f) in features.iter().enumerate() {
         let mut score = 0usize;
         let fk = f.feature_key.trim();
         if unique_slug_idx == Some(idx) {
             score += 6;
         }
-        if !fk.is_empty()
-            && (taskflow_proto::keyword_matches_text(&lower, fk)
-                || taskflow_proto::keyword_matches_text(&lower_dashed, fk))
-        {
+        if !fk.is_empty() && text_matches(fk) {
             score += 5;
         }
         if f.path_prefixes
@@ -1369,8 +1396,7 @@ fn guess_best_feature_for_doc<'a>(
             let trimmed = kw.trim();
             if trimmed.chars().count() >= 2
                 && !taskflow_proto::is_noisy_generic_feature_keyword(trimmed)
-                && (taskflow_proto::keyword_matches_text(&lower, trimmed)
-                    || taskflow_proto::keyword_matches_text(&lower_dashed, trimmed))
+                && text_matches(trimmed)
             {
                 score += 2;
             }
@@ -1386,11 +1412,24 @@ fn guess_best_feature_for_doc<'a>(
                 score += 4;
             }
         }
-        if score > 0 && best.is_none_or(|(b, _)| score > b) {
-            best = Some((score, f));
+        if score > 0 {
+            match best {
+                None => {
+                    best = Some((score, f));
+                    tied = false;
+                }
+                Some((b, _)) if score > b => {
+                    best = Some((score, f));
+                    tied = false;
+                }
+                Some((b, _)) if score == b => {
+                    tied = true;
+                }
+                _ => {}
+            }
         }
     }
-    best.map(|(_, f)| f)
+    if tied { None } else { best.map(|(_, f)| f) }
 }
 
 fn looks_like_inline_secret_token(raw: &str) -> bool {
@@ -1679,21 +1718,24 @@ fn is_standalone_new_design_doc(doc: &ContextRefreshFileSignal) -> bool {
     {
         return false;
     }
-    let norm = normalize_scan_rel_path(&doc.path).to_ascii_lowercase();
+    if is_active_design_doc_path(&doc.path) {
+        return true;
+    }
+    let norm = normalize_scan_rel_path(&doc.path).to_lowercase();
     if is_legacy_v1_design_doc(&norm) || !(norm.ends_with(".md") || norm.ends_with(".markdown")) {
         return false;
     }
-    norm.starts_with("artifacts/design_")
-        || norm.starts_with("docs/design_")
-        || norm.contains("/docs/design_")
+    norm.contains("/docs/design_") || norm.contains("/docs/design-")
 }
 
 fn normalize_feature_slug_token(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
@@ -1703,25 +1745,39 @@ fn normalize_feature_slug_token(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+fn is_valid_version_token(ver_part: &str) -> bool {
+    !ver_part.is_empty()
+        && ver_part
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn derive_full_doc_slug(doc_path: &str) -> Option<String> {
-    let norm = normalize_scan_rel_path(doc_path).to_ascii_lowercase();
-    let stem = norm
-        .rsplit('/')
-        .next()
-        .unwrap_or(&norm)
-        .trim_end_matches(".markdown")
-        .trim_end_matches(".md");
-    let mut rest = stem.strip_prefix("design_").unwrap_or(stem);
+    let norm = normalize_scan_rel_path(doc_path);
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    let fname_low = fname.to_lowercase();
+    let stem = fname_low
+        .strip_suffix(".markdown")
+        .or_else(|| fname_low.strip_suffix(".md"))
+        .unwrap_or(&fname_low);
+    let mut rest = stem
+        .strip_prefix("design_")
+        .or_else(|| stem.strip_prefix("design-"))
+        .unwrap_or(stem);
     if let Some(after_ver) = rest.strip_prefix('v')
-        && let Some(idx) = after_ver.find('_')
+        && let Some(sep_idx) = after_ver.find(['_', '-'])
     {
-        let ver_part = &after_ver[..idx];
-        if !ver_part.is_empty() && ver_part.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            rest = &after_ver[idx + 1..];
-            if let Some(idx2) = rest.find('_') {
-                let minor_part = &rest[..idx2];
-                if !minor_part.is_empty() && minor_part.bytes().all(|b| b.is_ascii_digit()) {
-                    rest = &rest[idx2 + 1..];
+        let ver_part = &after_ver[..sep_idx];
+        if is_valid_version_token(ver_part) {
+            rest = &after_ver[sep_idx + 1..];
+            if !ver_part.contains('.')
+                && let Some(sep2_idx) = rest.find(['_', '-'])
+            {
+                let minor_part = &rest[..sep2_idx];
+                if (1..=2).contains(&minor_part.len())
+                    && minor_part.bytes().all(|b| b.is_ascii_digit())
+                {
+                    rest = &rest[sep2_idx + 1..];
                 }
             }
         }
@@ -1735,7 +1791,7 @@ fn match_unique_feature_idx_by_doc_slug(
     features: &[FeatureContextEntry],
 ) -> Option<usize> {
     let slug = derive_full_doc_slug(doc_path)?;
-    let mut best_len = 0usize;
+    let mut best_chars = 0usize;
     let mut best_idx: Option<usize> = None;
     let mut tied = false;
     for (idx, f) in features.iter().enumerate() {
@@ -1743,19 +1799,21 @@ fn match_unique_feature_idx_by_doc_slug(
         if fk.is_empty() {
             continue;
         }
+        let fk_chars = fk.chars().count();
+        let min_prefix_chars = if fk.is_ascii() { 3 } else { 2 };
         let matches = slug == fk
-            || (fk.len() >= 3
-                && slug.len() > fk.len()
-                && slug.starts_with(&fk)
-                && slug.as_bytes().get(fk.len()) == Some(&b'-'));
+            || (fk_chars >= min_prefix_chars
+                && slug
+                    .strip_prefix(&fk)
+                    .is_some_and(|tail| tail.starts_with('-')));
         if !matches {
             continue;
         }
-        if fk.len() > best_len {
-            best_len = fk.len();
+        if fk_chars > best_chars {
+            best_chars = fk_chars;
             best_idx = Some(idx);
             tied = false;
-        } else if fk.len() == best_len {
+        } else if fk_chars == best_chars {
             tied = true;
         }
     }
@@ -1763,38 +1821,22 @@ fn match_unique_feature_idx_by_doc_slug(
 }
 
 fn derive_feature_slug_from_doc_path(doc_path: &str) -> Option<String> {
-    let norm = normalize_scan_rel_path(doc_path).to_ascii_lowercase();
-    let stem = norm
-        .rsplit('/')
-        .next()
-        .unwrap_or(&norm)
-        .trim_end_matches(".markdown")
-        .trim_end_matches(".md");
-    let mut rest = stem.strip_prefix("design_").unwrap_or(stem);
-    if let Some(after_ver) = rest.strip_prefix('v')
-        && let Some(idx) = after_ver.find('_')
-    {
-        rest = &after_ver[idx + 1..];
-    }
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in rest.chars() {
-        let mapped = if ch.is_ascii_alphanumeric() {
-            prev_dash = false;
-            ch.to_ascii_lowercase()
-        } else if !prev_dash && !slug.is_empty() {
-            prev_dash = true;
-            '-'
+    let full = derive_full_doc_slug(doc_path)?;
+    let truncated: String = if full.chars().count() <= 32 {
+        full
+    } else {
+        let prefix: String = full.chars().take(32).collect();
+        let next_is_dash = full.chars().nth(32) == Some('-');
+        let cut = if next_is_dash {
+            prefix
+        } else if let Some(last_dash_byte) = prefix.rfind('-') {
+            prefix[..last_dash_byte].to_string()
         } else {
-            continue;
+            prefix
         };
-        slug.push(mapped);
-        if slug.len() >= 32 {
-            break;
-        }
-    }
-    let clean = slug.trim_matches('-').to_string();
-    (!clean.is_empty()).then_some(clean)
+        cut.trim_matches('-').to_string()
+    };
+    (!truncated.is_empty()).then_some(truncated)
 }
 
 fn extract_keywords_from_doc_and_excerpt(
@@ -4838,11 +4880,7 @@ fn reconcile_idle_workspace_design_docs_and_hints(
         if is_path_tracked(path, &tracked_paths, &tracked_prefixes) {
             continue;
         }
-        let low = path.to_ascii_lowercase();
-        let is_design = (low.starts_with("artifacts/design_") || low.starts_with("docs/design_"))
-            && (low.ends_with(".md") || low.ends_with(".markdown"))
-            && !is_legacy_v1_design_doc(&low);
-        if is_design
+        if is_active_design_doc_path(path)
             && is_valid_safe_manifest_path(path)
             && !is_locked_or_dir_locked(path, locked_set)
             && let Some(target_idx) =
@@ -4867,12 +4905,7 @@ fn reconcile_idle_workspace_design_docs_and_hints(
         if is_path_tracked(path, &tracked_paths, &tracked_prefixes) {
             continue;
         }
-        let low = path.to_ascii_lowercase();
-        if (low.starts_with("artifacts/design_") || low.starts_with("docs/design_"))
-            && (low.ends_with(".md") || low.ends_with(".markdown"))
-            && !is_legacy_v1_design_doc(&low)
-            && guess_best_feature_for_doc(path, &next_manifest.feature_context_map).is_none()
-        {
+        if is_active_design_doc_path(path) {
             push_bounded_drift_hint(
                 next_hints,
                 format!("发现未分级设计文档 {path}，建议通过「强制刷新上下文」归类或建特性"),
@@ -4882,6 +4915,124 @@ fn reconcile_idle_workspace_design_docs_and_hints(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_turn_design_docs(
+    next_manifest: &mut WorkspaceContextManifest,
+    all_paths: &[String],
+    slug_targets: &HashMap<String, usize>,
+    matched_indices: &[usize],
+    allow_single_match_fallback: bool,
+    locked_set: &HashSet<String>,
+    summary: &mut AutoCalibrateSummary,
+) {
+    let mut tracked_paths = HashSet::new();
+    let mut tracked_prefixes = Vec::new();
+    for p in next_manifest
+        .tier0_charter_files
+        .iter()
+        .chain(next_manifest.tier2_index_files.iter())
+        .chain(next_manifest.tier3_archive_files.iter())
+        .chain(
+            next_manifest
+                .feature_context_map
+                .iter()
+                .flat_map(|f| f.spec_files.iter()),
+        )
+    {
+        track_manifest_entry(p, &mut tracked_paths, &mut tracked_prefixes);
+    }
+
+    let matched_count = matched_indices.len();
+    let matched_set: HashSet<usize> = matched_indices.iter().copied().collect();
+    let mut target_indices: Vec<usize> = matched_indices.to_vec();
+    for &idx in slug_targets.values() {
+        if !target_indices.contains(&idx) {
+            target_indices.push(idx);
+        }
+    }
+
+    let mut attached_design_keys = HashSet::new();
+    for idx in target_indices {
+        let entry = &mut next_manifest.feature_context_map[idx];
+        if entry.locked {
+            continue;
+        }
+        for doc in all_paths {
+            if entry.spec_files.len() >= 16 {
+                break;
+            }
+            let clean_doc = normalize_scan_rel_path(doc);
+            if !is_active_design_doc_path(&clean_doc)
+                || !is_valid_safe_manifest_path(&clean_doc)
+                || is_locked_or_dir_locked(&clean_doc, locked_set)
+                || is_path_tracked(&clean_doc, &tracked_paths, &tracked_prefixes)
+            {
+                continue;
+            }
+            let dkey = normalize_manifest_rel_key(&clean_doc);
+            let targets_this_entry = match slug_targets.get(&clean_doc).copied() {
+                Some(target_idx) => target_idx == idx,
+                None => {
+                    allow_single_match_fallback && matched_count == 1 && matched_set.contains(&idx)
+                }
+            };
+            if targets_this_entry
+                && !entry
+                    .spec_files
+                    .iter()
+                    .any(|e| normalize_manifest_rel_key(e) == dkey)
+            {
+                entry.spec_files.push(clean_doc.clone());
+                summary.attached_specs_count += 1;
+                attached_design_keys.insert(dkey);
+                track_manifest_entry(&clean_doc, &mut tracked_paths, &mut tracked_prefixes);
+            }
+        }
+    }
+
+    if !attached_design_keys.is_empty() {
+        let attached_prefixes_16: Vec<&str> = attached_design_keys
+            .iter()
+            .filter(|k| k.len() >= 16)
+            .map(String::as_str)
+            .collect();
+        next_manifest.drift_hints.retain(|h| {
+            let Some(rest) = h.strip_prefix("发现未分级设计文档 ") else {
+                return true;
+            };
+            let doc_part = rest.split('，').next().unwrap_or(rest).trim();
+            let trimmed = doc_part.trim_end_matches('…').trim();
+            let norm_hint = normalize_manifest_rel_key(trimmed);
+            if attached_design_keys.contains(&norm_hint) {
+                return false;
+            }
+            if doc_part.ends_with('…') && norm_hint.len() >= 16 {
+                return !attached_prefixes_16
+                    .iter()
+                    .any(|k| k.starts_with(&norm_hint));
+            }
+            true
+        });
+    }
+}
+
+fn collect_turn_design_slug_targets(
+    all_paths: &[String],
+    features: &[FeatureContextEntry],
+) -> HashMap<String, usize> {
+    let mut slug_targets: HashMap<String, usize> = HashMap::new();
+    for doc in all_paths {
+        let clean_doc = normalize_scan_rel_path(doc);
+        if is_active_design_doc_path(&clean_doc)
+            && !slug_targets.contains_key(&clean_doc)
+            && let Some(target_idx) = match_unique_feature_idx_by_doc_slug(&clean_doc, features)
+        {
+            slug_targets.insert(clean_doc, target_idx);
+        }
+    }
+    slug_targets
 }
 
 fn apply_turn_completed_delta_to_manifest(
@@ -4913,34 +5064,63 @@ fn apply_turn_completed_delta_to_manifest(
                 .then_some(idx)
         })
         .collect();
+    let slug_targets =
+        collect_turn_design_slug_targets(ctx.all_paths, &next_manifest.feature_context_map);
     let t0_w = next_manifest.tier_weights.t0;
     let matched_count = matched_indices.len();
+
+    let adjust_matched_weights = |features: &mut [FeatureContextEntry],
+                                  indices: &[usize],
+                                  sum: &mut AutoCalibrateSummary| {
+        for &idx in indices {
+            let entry = &mut features[idx];
+            if entry.locked {
+                continue;
+            }
+            let (code_hits, text_hits) =
+                count_turn_feature_hits(entry, ctx.text_lower, ctx.all_paths);
+            let eff_text = if code_hits == 0 {
+                text_hits.max(1)
+            } else {
+                text_hits
+            };
+            let prev = entry.weight;
+            let (next_w, _) =
+                compute_smooth_feature_weight(prev, code_hits, eff_text, true, false, t0_w);
+            if next_w != prev {
+                entry.weight = next_w;
+                sum.adjusted_weights_count += 1;
+            }
+        }
+    };
 
     match ctx.kind {
         TurnChangeKind::ResearchQa => {}
         TurnChangeKind::RefactorOps => {
-            for idx in matched_indices {
-                let entry = &mut next_manifest.feature_context_map[idx];
-                if entry.locked {
-                    continue;
+            adjust_matched_weights(
+                &mut next_manifest.feature_context_map,
+                &matched_indices,
+                &mut summary,
+            );
+            if matched_count == 1 {
+                let idx = matched_indices[0];
+                if !next_manifest.feature_context_map[idx].locked {
+                    attach_single_match_dir_prefixes(
+                        &mut next_manifest.feature_context_map[idx],
+                        ctx.norm_changed,
+                    );
                 }
-                let (code_hits, text_hits) =
-                    count_turn_feature_hits(entry, ctx.text_lower, ctx.all_paths);
-                let eff_text = if code_hits == 0 {
-                    text_hits.max(1)
-                } else {
-                    text_hits
-                };
-                let prev = entry.weight;
-                let (next_w, _) =
-                    compute_smooth_feature_weight(prev, code_hits, eff_text, true, false, t0_w);
-                if next_w != prev {
-                    entry.weight = next_w;
-                    summary.adjusted_weights_count += 1;
-                }
-                if matched_count == 1 {
-                    attach_single_match_dir_prefixes(entry, ctx.norm_changed);
-                }
+            }
+            if !slug_targets.is_empty() {
+                attach_turn_design_docs(
+                    next_manifest,
+                    ctx.all_paths,
+                    &slug_targets,
+                    &matched_indices,
+                    false,
+                    &locked_set,
+                    &mut summary,
+                );
             }
         }
         TurnChangeKind::Bugfix => {
@@ -4997,119 +5177,47 @@ fn apply_turn_completed_delta_to_manifest(
                     }
                 }
             }
-            for idx in matched_indices {
-                let entry = &mut next_manifest.feature_context_map[idx];
-                if entry.locked {
-                    continue;
-                }
-                let (code_hits, text_hits) =
-                    count_turn_feature_hits(entry, ctx.text_lower, ctx.all_paths);
-                let eff_text = if code_hits == 0 {
-                    text_hits.max(1)
-                } else {
-                    text_hits
-                };
-                let prev = entry.weight;
-                let (next_w, _) =
-                    compute_smooth_feature_weight(prev, code_hits, eff_text, true, false, t0_w);
-                if next_w != prev {
-                    entry.weight = next_w;
-                    summary.adjusted_weights_count += 1;
-                }
+            adjust_matched_weights(
+                &mut next_manifest.feature_context_map,
+                &matched_indices,
+                &mut summary,
+            );
+            if !slug_targets.is_empty() {
+                attach_turn_design_docs(
+                    next_manifest,
+                    ctx.all_paths,
+                    &slug_targets,
+                    &matched_indices,
+                    false,
+                    &locked_set,
+                    &mut summary,
+                );
             }
         }
         TurnChangeKind::Feature => {
-            if !matched_indices.is_empty() {
-                let mut higher_t3_paths = HashSet::new();
-                let mut higher_t3_prefixes = Vec::new();
-                for p in next_manifest
-                    .tier0_charter_files
-                    .iter()
-                    .chain(next_manifest.tier2_index_files.iter())
-                    .chain(next_manifest.tier3_archive_files.iter())
-                {
-                    track_manifest_entry(p, &mut higher_t3_paths, &mut higher_t3_prefixes);
-                }
-                let mut slug_targets: HashMap<String, usize> = HashMap::new();
-                for doc in ctx.all_paths {
-                    let clean_doc = normalize_scan_rel_path(doc);
-                    let low = clean_doc.to_ascii_lowercase();
-                    let is_design = (low.starts_with("artifacts/design_")
-                        || low.starts_with("docs/design_"))
-                        && (low.ends_with(".md") || low.ends_with(".markdown"))
-                        && !is_legacy_v1_design_doc(&low);
-                    if is_design
-                        && !slug_targets.contains_key(&clean_doc)
-                        && let Some(target_idx) = match_unique_feature_idx_by_doc_slug(
-                            &clean_doc,
-                            &next_manifest.feature_context_map,
-                        )
-                    {
-                        slug_targets.insert(clean_doc, target_idx);
+            if !matched_indices.is_empty() || !slug_targets.is_empty() {
+                adjust_matched_weights(
+                    &mut next_manifest.feature_context_map,
+                    &matched_indices,
+                    &mut summary,
+                );
+                attach_turn_design_docs(
+                    next_manifest,
+                    ctx.all_paths,
+                    &slug_targets,
+                    &matched_indices,
+                    true,
+                    &locked_set,
+                    &mut summary,
+                );
+                if matched_count == 1 {
+                    let idx = matched_indices[0];
+                    if !next_manifest.feature_context_map[idx].locked {
+                        attach_single_match_dir_prefixes(
+                            &mut next_manifest.feature_context_map[idx],
+                            ctx.norm_changed,
+                        );
                     }
-                }
-                let mut attached_design_keys = HashSet::new();
-                for idx in matched_indices {
-                    let entry = &mut next_manifest.feature_context_map[idx];
-                    if entry.locked {
-                        continue;
-                    }
-                    let (code_hits, text_hits) =
-                        count_turn_feature_hits(entry, ctx.text_lower, ctx.all_paths);
-                    let eff_text = if code_hits == 0 {
-                        text_hits.max(1)
-                    } else {
-                        text_hits
-                    };
-                    let prev = entry.weight;
-                    let (next_w, _) =
-                        compute_smooth_feature_weight(prev, code_hits, eff_text, true, false, t0_w);
-                    if next_w != prev {
-                        entry.weight = next_w;
-                        summary.adjusted_weights_count += 1;
-                    }
-                    for doc in ctx.all_paths {
-                        if entry.spec_files.len() >= 16 {
-                            break;
-                        }
-                        let clean_doc = normalize_scan_rel_path(doc);
-                        let low = clean_doc.to_ascii_lowercase();
-                        let is_design = (low.starts_with("artifacts/design_")
-                            || low.starts_with("docs/design_"))
-                            && (low.ends_with(".md") || low.ends_with(".markdown"))
-                            && !is_legacy_v1_design_doc(&low);
-                        let dkey = normalize_manifest_rel_key(&clean_doc);
-                        let targets_this_entry = match slug_targets.get(&clean_doc).copied() {
-                            Some(target_idx) => target_idx == idx,
-                            None => matched_count == 1,
-                        };
-                        if is_design
-                            && is_valid_safe_manifest_path(&clean_doc)
-                            && !is_locked_or_dir_locked(&clean_doc, &locked_set)
-                            && !is_path_tracked(&clean_doc, &higher_t3_paths, &higher_t3_prefixes)
-                            && !entry
-                                .spec_files
-                                .iter()
-                                .any(|e| normalize_manifest_rel_key(e) == dkey)
-                            && targets_this_entry
-                        {
-                            entry.spec_files.push(clean_doc);
-                            summary.attached_specs_count += 1;
-                            attached_design_keys.insert(dkey);
-                        }
-                    }
-                    if matched_count == 1 {
-                        attach_single_match_dir_prefixes(entry, ctx.norm_changed);
-                    }
-                }
-                if !attached_design_keys.is_empty() {
-                    next_manifest.drift_hints.retain(|h| {
-                        let Some(rest) = h.strip_prefix("发现未分级设计文档 ") else {
-                            return true;
-                        };
-                        let doc_part = rest.split('，').next().unwrap_or(rest).trim();
-                        !attached_design_keys.contains(&normalize_manifest_rel_key(doc_part))
-                    });
                 }
             } else if let Some(prop) = ctx.pending_proposal_opt
                 && next_manifest.pending_feature_proposals.len() < 6
@@ -5130,6 +5238,7 @@ fn apply_turn_completed_delta_to_manifest(
             }
         }
     }
+    summary.drift_hints_count = next_manifest.drift_hints.len();
     summary
 }
 
@@ -5201,9 +5310,264 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
         proposal_opt: Option<PendingFeatureProposal>,
     }
 
+    struct IdleMilestoneData {
+        has_tasks: bool,
+        completed_acp: Vec<taskflow_proto::TaskItem>,
+        recent_haystack_lower: String,
+        harvest_docs_all: Vec<String>,
+        recent_changed_files_all: Vec<String>,
+        completed_draft_handovers: Vec<(String, bool)>,
+        scan_opt: Option<(BTreeMap<String, u64>, bool)>,
+    }
+
+    fn apply_idle_milestone_to_manifest(
+        ws: &taskflow_proto::Workspace,
+        orig_manifest: &WorkspaceContextManifest,
+        next_manifest: &mut WorkspaceContextManifest,
+        locked_set: &HashSet<String>,
+        data: &IdleMilestoneData,
+    ) -> AutoCalibrateSummary {
+        let mut summary = AutoCalibrateSummary::default();
+        let idle_t0_w = next_manifest.tier_weights.t0;
+
+        for entry in &mut next_manifest.feature_context_map {
+            if entry.locked {
+                continue;
+            }
+            let prev_w = entry.weight.clamp(1, 100);
+            let mut text_hits = 0usize;
+            if !entry.feature_key.trim().is_empty()
+                && taskflow_proto::keyword_matches_text(
+                    &data.recent_haystack_lower,
+                    &entry.feature_key,
+                )
+            {
+                text_hits += 1;
+            }
+            text_hits += entry
+                .match_keywords
+                .iter()
+                .filter(|kw| {
+                    let t = kw.trim();
+                    !t.is_empty()
+                        && !taskflow_proto::is_noisy_generic_feature_keyword(t)
+                        && taskflow_proto::keyword_matches_text(&data.recent_haystack_lower, t)
+                })
+                .count();
+            text_hits += entry
+                .repo_ids
+                .iter()
+                .filter(|rid| {
+                    let t = rid.trim();
+                    !t.is_empty()
+                        && taskflow_proto::keyword_matches_text(&data.recent_haystack_lower, t)
+                })
+                .count();
+            let code_hits = data
+                .harvest_docs_all
+                .iter()
+                .chain(data.recent_changed_files_all.iter())
+                .filter(|doc| {
+                    entry
+                        .path_prefixes
+                        .iter()
+                        .any(|pref| taskflow_proto::path_matches_prefix(doc, pref))
+                        || entry
+                            .spec_files
+                            .iter()
+                            .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
+                        || entry.repo_ids.iter().any(|rid| {
+                            let clean = rid.trim();
+                            !clean.is_empty() && taskflow_proto::path_matches_prefix(doc, clean)
+                        })
+                })
+                .count();
+            let (next_w, _) = compute_smooth_feature_weight(
+                prev_w,
+                code_hits,
+                text_hits,
+                data.has_tasks,
+                false,
+                idle_t0_w,
+            );
+            if next_w != prev_w {
+                entry.weight = next_w;
+                summary.adjusted_weights_count += 1;
+            }
+        }
+
+        let is_builtin_ws = matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. });
+        for (draft_id, has_handover) in &data.completed_draft_handovers {
+            let upper = draft_id.trim().to_ascii_uppercase();
+            let draft_dir_prefix = format!("drafts/{}/", upper.to_ascii_lowercase());
+            let scan_saw_dir = data.scan_opt.as_ref().is_some_and(|(ws_files, _)| {
+                ws_files
+                    .keys()
+                    .any(|k| k.to_ascii_lowercase().starts_with(&draft_dir_prefix))
+            });
+            if !(is_builtin_ws || scan_saw_dir) {
+                continue;
+            }
+            let (_, added) = archive_completed_draft_into_manifest(
+                next_manifest,
+                draft_id,
+                *has_handover,
+                locked_set,
+            );
+            if added {
+                summary.archived_t3_count += 1;
+            }
+        }
+
+        let empty_data = BTreeMap::new();
+        let empty_mounts = HashSet::new();
+        let pds_enabled = ws.process_data_store.as_ref().is_some_and(|c| c.enabled);
+        if let Some((ref ws_files, true)) = data.scan_opt {
+            for entry in &mut next_manifest.feature_context_map {
+                if entry.locked {
+                    continue;
+                }
+                let mut kept = Vec::new();
+                for sp in &entry.spec_files {
+                    let (exists, _, unverified) = check_path_exists_with_data(
+                        sp,
+                        ws_files,
+                        &empty_data,
+                        true,
+                        false,
+                        &empty_mounts,
+                        pds_enabled,
+                    );
+                    if exists || unverified || is_locked_or_dir_locked(sp, locked_set) {
+                        kept.push(sp.clone());
+                    } else {
+                        summary.pruned_specs_count += 1;
+                    }
+                }
+                entry.spec_files = kept;
+            }
+        }
+
+        let mut next_hints = Vec::new();
+        if let Some((ref ws_files, true)) = data.scan_opt {
+            reconcile_idle_workspace_design_docs_and_hints(
+                next_manifest,
+                ws_files,
+                locked_set,
+                &mut summary,
+                &mut next_hints,
+            );
+        } else {
+            for prev_hint in &orig_manifest.drift_hints {
+                if prev_hint.starts_with("发现未分级设计文档 ") {
+                    push_bounded_drift_hint(&mut next_hints, prev_hint.clone());
+                }
+            }
+        }
+        if let Some(ref pds) = ws.process_data_store
+            && pds.enabled
+            && pds.is_multi_repo()
+        {
+            let covered_repos: HashSet<String> = next_manifest
+                .feature_context_map
+                .iter()
+                .flat_map(|f| f.repo_ids.iter())
+                .map(|r| r.trim().to_ascii_lowercase())
+                .collect();
+            for r in pds.effective_repos() {
+                if r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                    && !covered_repos.contains(&r.repo_id.trim().to_ascii_lowercase())
+                {
+                    push_bounded_drift_hint(
+                        &mut next_hints,
+                        format!(
+                            "子仓库 {} 尚未关联任何 T1 特性，建议新建对应特性规则",
+                            r.repo_id
+                        ),
+                    );
+                }
+            }
+        }
+        if !next_manifest.feature_context_map.is_empty() {
+            let mut unmatched_streak = 0usize;
+            for it in data.completed_acp.iter().take(6) {
+                let Some(ref th) = it.turn_harvest else {
+                    break;
+                };
+                let real_docs: Vec<&String> = th
+                    .deliverables
+                    .workspace_docs
+                    .iter()
+                    .filter(|d| {
+                        let low = d.trim().to_ascii_lowercase();
+                        !low.is_empty() && !matches!(low.as_str(), "none" | "n/a" | "无" | "-")
+                    })
+                    .collect();
+                let active_commit_repos: Vec<&String> = th
+                    .deliverables
+                    .data_repo_commits
+                    .iter()
+                    .filter_map(|(rid, val)| is_substantive_commit_hint(val).then_some(rid))
+                    .collect();
+                let has_commit = th
+                    .deliverables
+                    .data_repo_commit
+                    .as_deref()
+                    .is_some_and(is_substantive_commit_hint)
+                    || !active_commit_repos.is_empty();
+                if real_docs.is_empty() && !has_commit {
+                    continue;
+                }
+                let item_text = format!("{}\n{}", it.name, th.summary).to_lowercase();
+                let matched_any = next_manifest.feature_context_map.iter().any(|f| {
+                    let kw_hit = (!f.feature_key.trim().is_empty()
+                        && taskflow_proto::keyword_matches_text(&item_text, &f.feature_key))
+                        || f.match_keywords.iter().any(|kw| {
+                            !kw.trim().is_empty()
+                                && !taskflow_proto::is_noisy_generic_feature_keyword(kw)
+                                && taskflow_proto::keyword_matches_text(&item_text, kw)
+                        });
+                    let doc_hit = real_docs.iter().any(|doc| {
+                        f.path_prefixes
+                            .iter()
+                            .any(|pref| taskflow_proto::path_matches_prefix(doc, pref))
+                            || f.spec_files
+                                .iter()
+                                .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
+                    });
+                    let repo_hit = f.repo_ids.iter().any(|rid| {
+                        let clean = rid.trim();
+                        !clean.is_empty()
+                            && (active_commit_repos
+                                .iter()
+                                .any(|cr| cr.trim().eq_ignore_ascii_case(clean))
+                                || taskflow_proto::keyword_matches_text(&item_text, clean))
+                    });
+                    kw_hit || doc_hit || repo_hit
+                });
+                if matched_any {
+                    break;
+                }
+                unmatched_streak += 1;
+            }
+            if unmatched_streak >= 3 {
+                push_bounded_drift_hint(
+                    &mut next_hints,
+                    format!(
+                        "近期连续 {unmatched_streak} 轮实操交付未命中任何 T1 特性，建议补充关键词或新建特性"
+                    ),
+                );
+            }
+        }
+        next_manifest.drift_hints = next_hints;
+        summary.drift_hints_count = next_manifest.drift_hints.len();
+        summary
+    }
+
     let mut summary = AutoCalibrateSummary::default();
 
     let mut turn_retry_bundle: Option<TurnCompletedRetryBundle> = None;
+    let mut idle_retry_bundle: Option<IdleMilestoneData> = None;
 
     match trigger {
         AutoCalibrateTrigger::DraftCompleted {
@@ -5283,10 +5647,20 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 }
             }
 
+            let matched_any_slug = all_paths.iter().any(|p| {
+                let norm = normalize_scan_rel_path(p);
+                is_active_design_doc_path(&norm)
+                    && match_unique_feature_idx_by_doc_slug(
+                        &norm,
+                        &next_manifest.feature_context_map,
+                    )
+                    .is_some()
+            });
             let matched_any_initial = next_manifest
                 .feature_context_map
                 .iter()
-                .any(|f| !feature_matches_text_or_paths(f, &text_lower, &all_paths).is_empty());
+                .any(|f| !feature_matches_text_or_paths(f, &text_lower, &all_paths).is_empty())
+                || matched_any_slug;
             let mut refined_proposal_opt =
                 if kind == TurnChangeKind::Feature && !matched_any_initial {
                     build_turn_feature_proposal(
@@ -5455,13 +5829,6 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 return None;
             }
 
-            if let Ok(mut map) = AUTO_CAL_LAST_ATTEMPT
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-            {
-                map.insert(ws_id.to_string(), Instant::now());
-            }
-
             let tasks = repo.list_work_tasks(ws_id).await.unwrap_or_default();
             let linked_drafts = repo
                 .list_workspace_linked_drafts(ws_id)
@@ -5500,75 +5867,8 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 }
             }
             let recent_haystack_lower = recent_haystack.to_lowercase();
-            let idle_t0_w = next_manifest.tier_weights.t0;
-
-            for entry in &mut next_manifest.feature_context_map {
-                if entry.locked {
-                    continue;
-                }
-                let prev_w = entry.weight.clamp(1, 100);
-                let mut text_hits = 0usize;
-                if !entry.feature_key.trim().is_empty()
-                    && taskflow_proto::keyword_matches_text(
-                        &recent_haystack_lower,
-                        &entry.feature_key,
-                    )
-                {
-                    text_hits += 1;
-                }
-                text_hits += entry
-                    .match_keywords
-                    .iter()
-                    .filter(|kw| {
-                        let t = kw.trim();
-                        !t.is_empty()
-                            && !taskflow_proto::is_noisy_generic_feature_keyword(t)
-                            && taskflow_proto::keyword_matches_text(&recent_haystack_lower, t)
-                    })
-                    .count();
-                text_hits += entry
-                    .repo_ids
-                    .iter()
-                    .filter(|rid| {
-                        let t = rid.trim();
-                        !t.is_empty()
-                            && taskflow_proto::keyword_matches_text(&recent_haystack_lower, t)
-                    })
-                    .count();
-                let code_hits = harvest_docs_all
-                    .iter()
-                    .chain(recent_changed_files_all.iter())
-                    .filter(|doc| {
-                        entry
-                            .path_prefixes
-                            .iter()
-                            .any(|pref| taskflow_proto::path_matches_prefix(doc, pref))
-                            || entry
-                                .spec_files
-                                .iter()
-                                .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
-                            || entry.repo_ids.iter().any(|rid| {
-                                let clean = rid.trim();
-                                !clean.is_empty() && taskflow_proto::path_matches_prefix(doc, clean)
-                            })
-                    })
-                    .count();
-                let (next_w, _) = compute_smooth_feature_weight(
-                    prev_w,
-                    code_hits,
-                    text_hits,
-                    !tasks.is_empty(),
-                    false,
-                    idle_t0_w,
-                );
-                if next_w != prev_w {
-                    entry.weight = next_w;
-                    summary.adjusted_weights_count += 1;
-                }
-            }
-
             let scan_opt = scan_ws_files_for_auto_calibration(&ws, git_handle, transport).await;
-            let is_builtin_ws = matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. });
+            let mut completed_draft_handovers = Vec::new();
             for d in &linked_drafts {
                 if d.status != DraftStatus::Completed {
                     continue;
@@ -5584,179 +5884,42 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                         .attachments
                         .iter()
                         .any(|a| a.handover_status == AttachmentHandoverStatus::HandedOver);
-                if !has_handover {
-                    continue;
-                }
-                let upper = d.draft_id.trim().to_ascii_uppercase();
-                let draft_dir_prefix = format!("drafts/{}/", upper.to_ascii_lowercase());
-                let scan_saw_dir = scan_opt.as_ref().is_some_and(|(ws_files, _)| {
-                    ws_files
-                        .keys()
-                        .any(|k| k.to_ascii_lowercase().starts_with(&draft_dir_prefix))
-                });
-                if !(is_builtin_ws || scan_saw_dir) {
-                    continue;
-                }
-                let (_, added) = archive_completed_draft_into_manifest(
-                    &mut next_manifest,
-                    &d.draft_id,
-                    has_handover,
-                    &locked_set,
-                );
-                if added {
-                    summary.archived_t3_count += 1;
+                if has_handover {
+                    completed_draft_handovers.push((d.draft_id.clone(), has_handover));
                 }
             }
-
-            let empty_data = BTreeMap::new();
-            let empty_mounts = HashSet::new();
-            let pds_enabled = ws.process_data_store.as_ref().is_some_and(|c| c.enabled);
-            if let Some((ref ws_files, true)) = scan_opt {
-                for entry in &mut next_manifest.feature_context_map {
-                    if entry.locked {
-                        continue;
-                    }
-                    let mut kept = Vec::new();
-                    for sp in &entry.spec_files {
-                        let (exists, _, unverified) = check_path_exists_with_data(
-                            sp,
-                            ws_files,
-                            &empty_data,
-                            true,
-                            false,
-                            &empty_mounts,
-                            pds_enabled,
-                        );
-                        if exists || unverified || is_locked_or_dir_locked(sp, &locked_set) {
-                            kept.push(sp.clone());
-                        } else {
-                            summary.pruned_specs_count += 1;
-                        }
-                    }
-                    entry.spec_files = kept;
-                }
-            }
-
-            // Layer 2A/2B: Safely auto-attach untracked non-legacy design docs that uniquely match
-            // an existing unlocked feature by slug word-boundary prefix, then emit non-destructive
-            // drift hints for remaining untracked docs.
-            let mut next_hints = Vec::new();
-            if let Some((ref ws_files, true)) = scan_opt {
-                reconcile_idle_workspace_design_docs_and_hints(
-                    &mut next_manifest,
-                    ws_files,
-                    &locked_set,
-                    &mut summary,
-                    &mut next_hints,
-                );
-            } else {
-                for prev_hint in &orig_manifest.drift_hints {
-                    if prev_hint.starts_with("发现未分级设计文档 ") {
-                        push_bounded_drift_hint(&mut next_hints, prev_hint.clone());
-                    }
-                }
-            }
-            if let Some(ref pds) = ws.process_data_store
-                && pds.enabled
-                && pds.is_multi_repo()
-            {
-                let covered_repos: HashSet<String> = next_manifest
-                    .feature_context_map
-                    .iter()
-                    .flat_map(|f| f.repo_ids.iter())
-                    .map(|r| r.trim().to_ascii_lowercase())
-                    .collect();
-                for r in pds.effective_repos() {
-                    if r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
-                        && !covered_repos.contains(&r.repo_id.trim().to_ascii_lowercase())
-                    {
-                        push_bounded_drift_hint(
-                            &mut next_hints,
-                            format!(
-                                "子仓库 {} 尚未关联任何 T1 特性，建议新建对应特性规则",
-                                r.repo_id
-                            ),
-                        );
-                    }
-                }
-            }
-            if !next_manifest.feature_context_map.is_empty() {
-                let mut unmatched_streak = 0usize;
-                for it in completed_acp.iter().take(6) {
-                    let Some(ref th) = it.turn_harvest else {
-                        break;
-                    };
-                    let real_docs: Vec<&String> = th
-                        .deliverables
-                        .workspace_docs
-                        .iter()
-                        .filter(|d| {
-                            let low = d.trim().to_ascii_lowercase();
-                            !low.is_empty() && !matches!(low.as_str(), "none" | "n/a" | "无" | "-")
-                        })
-                        .collect();
-                    let active_commit_repos: Vec<&String> = th
-                        .deliverables
-                        .data_repo_commits
-                        .iter()
-                        .filter_map(|(rid, val)| is_substantive_commit_hint(val).then_some(rid))
-                        .collect();
-                    let has_commit = th
-                        .deliverables
-                        .data_repo_commit
-                        .as_deref()
-                        .is_some_and(is_substantive_commit_hint)
-                        || !active_commit_repos.is_empty();
-                    if real_docs.is_empty() && !has_commit {
-                        continue;
-                    }
-                    let item_text = format!("{}\n{}", it.name, th.summary).to_lowercase();
-                    let matched_any = next_manifest.feature_context_map.iter().any(|f| {
-                        let kw_hit = (!f.feature_key.trim().is_empty()
-                            && taskflow_proto::keyword_matches_text(&item_text, &f.feature_key))
-                            || f.match_keywords.iter().any(|kw| {
-                                !kw.trim().is_empty()
-                                    && !taskflow_proto::is_noisy_generic_feature_keyword(kw)
-                                    && taskflow_proto::keyword_matches_text(&item_text, kw)
-                            });
-                        let doc_hit = real_docs.iter().any(|doc| {
-                            f.path_prefixes
-                                .iter()
-                                .any(|pref| taskflow_proto::path_matches_prefix(doc, pref))
-                                || f.spec_files
-                                    .iter()
-                                    .any(|sp| taskflow_proto::path_matches_prefix(doc, sp))
-                        });
-                        let repo_hit = f.repo_ids.iter().any(|rid| {
-                            let clean = rid.trim();
-                            !clean.is_empty()
-                                && (active_commit_repos
-                                    .iter()
-                                    .any(|cr| cr.trim().eq_ignore_ascii_case(clean))
-                                    || taskflow_proto::keyword_matches_text(&item_text, clean))
-                        });
-                        kw_hit || doc_hit || repo_hit
-                    });
-                    if matched_any {
-                        break;
-                    }
-                    unmatched_streak += 1;
-                }
-                if unmatched_streak >= 3 {
-                    push_bounded_drift_hint(
-                        &mut next_hints,
-                        format!(
-                            "近期连续 {unmatched_streak} 轮实操交付未命中任何 T1 特性，建议补充关键词或新建特性"
-                        ),
-                    );
-                }
-            }
-            next_manifest.drift_hints = next_hints;
-            summary.drift_hints_count = next_manifest.drift_hints.len();
+            let idle_data = IdleMilestoneData {
+                has_tasks: !tasks.is_empty(),
+                completed_acp: completed_acp.into_iter().take(20).cloned().collect(),
+                recent_haystack_lower,
+                harvest_docs_all,
+                recent_changed_files_all,
+                completed_draft_handovers,
+                scan_opt,
+            };
+            summary = apply_idle_milestone_to_manifest(
+                &ws,
+                &orig_manifest,
+                &mut next_manifest,
+                &locked_set,
+                &idle_data,
+            );
+            idle_retry_bundle = Some(idle_data);
         }
     }
 
+    let stamp_idle_cooldown = || {
+        if is_idle_milestone
+            && let Ok(mut map) = AUTO_CAL_LAST_ATTEMPT
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+        {
+            map.insert(ws_id.to_string(), Instant::now());
+        }
+    };
+
     if next_manifest == orig_manifest {
+        stamp_idle_cooldown();
         return None;
     }
 
@@ -5779,7 +5942,9 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
         )
         .await
     {
-        Ok(_) => {}
+        Ok(_) => {
+            stamp_idle_cooldown();
+        }
         Err(TaskFlowError::Conflict(_)) if is_turn_completed => {
             let retry_bundle = turn_retry_bundle?;
             let fresh_ws = repo.get_workspace(ws_id).await.ok()?;
@@ -5814,6 +5979,61 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
             )
             .await
             .ok()?;
+        }
+        Err(TaskFlowError::Conflict(_)) if is_idle_milestone => {
+            let retry_data = idle_retry_bundle?;
+            let fresh_ws = repo.get_workspace(ws_id).await.ok()?;
+            if matches!(
+                fresh_ws.status,
+                WorkspaceStatus::Active
+                    | WorkspaceStatus::AwaitingInput
+                    | WorkspaceStatus::Migrating
+            ) {
+                return None;
+            }
+            let fresh_orig = fresh_ws.context_manifest.clone()?;
+            if fresh_orig.auto_refresh_policy == ContextAutoRefreshPolicy::Off {
+                return None;
+            }
+            let fresh_locked_set: HashSet<String> = fresh_orig
+                .locked_paths
+                .iter()
+                .map(|p| {
+                    p.trim()
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut fresh_next = fresh_orig.clone();
+            summary = apply_idle_milestone_to_manifest(
+                &fresh_ws,
+                &fresh_orig,
+                &mut fresh_next,
+                &fresh_locked_set,
+                &retry_data,
+            );
+            if fresh_next == fresh_orig {
+                stamp_idle_cooldown();
+                return None;
+            }
+            fresh_next.last_auto_calibrated_at =
+                Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+            if taskflow_storage::validate_context_manifest(&fresh_next).is_err() {
+                return None;
+            }
+            repo.patch_workspace_with_expected_metadata_version(
+                ws_id,
+                Some(fresh_ws.metadata_version),
+                PatchWorkspaceRequest {
+                    context_manifest: Some(fresh_next),
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()?;
+            stamp_idle_cooldown();
         }
         Err(_) => return None,
     }
@@ -7712,8 +7932,8 @@ mod tests {
         assert!(off_res.is_none());
     }
 
-    #[tokio::test]
-    async fn design_doc_slug_prefix_auto_attaches_in_multi_match_turn_and_idle_milestone() {
+    #[test]
+    fn design_doc_slug_prefix_auto_attaches_in_multi_match_turn_and_idle_milestone() {
         let feat_online = FeatureContextEntry {
             feature_key: "online".into(),
             ..Default::default()
@@ -7739,6 +7959,48 @@ mod tests {
             super::derive_full_doc_slug("artifacts/design_video_player.md").as_deref(),
             Some("video-player")
         );
+        assert_eq!(
+            super::derive_feature_slug_from_doc_path(doc_resilience).as_deref(),
+            Some("online-update-resilience-and")
+        );
+        assert_eq!(
+            super::derive_full_doc_slug("docs/design_v2.11_2026_roadmap.md").as_deref(),
+            Some("2026-roadmap")
+        );
+        assert_eq!(
+            super::derive_full_doc_slug("docs/design_v2_0_workspace_task_management.md").as_deref(),
+            Some("workspace-task-management")
+        );
+        assert_eq!(
+            super::derive_full_doc_slug("docs/design-v2.11-online-update.md").as_deref(),
+            Some("online-update")
+        );
+        assert!(super::is_active_design_doc_path(
+            "docs/design-v2.11-online-update.md"
+        ));
+        assert!(!super::is_active_design_doc_path(
+            "docs/design-v1.0-legacy.md"
+        ));
+        assert!(!super::is_active_design_doc_path(
+            "docs/releases/design_v2_release.md"
+        ));
+
+        let cjk_feats = vec![
+            FeatureContextEntry {
+                feature_key: "网关".into(),
+                ..Default::default()
+            },
+            FeatureContextEntry {
+                feature_key: "网关api".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            super::match_unique_feature_idx_by_doc_slug("docs/design_网关api_扩展.md", &cjk_feats),
+            Some(1),
+            "Unicode CJK+ASCII slug matching must keep non-ASCII tokens intact"
+        );
+
         let feats = vec![
             feat_online,
             feat_online_update.clone(),
@@ -7754,18 +8016,36 @@ mod tests {
                 .map(|f| f.feature_key.as_str()),
             Some("online-update")
         );
+        let tied_feats = vec![
+            FeatureContextEntry {
+                feature_key: "alpha-one".into(),
+                match_keywords: vec!["shared".into()],
+                ..Default::default()
+            },
+            FeatureContextEntry {
+                feature_key: "beta-two".into(),
+                match_keywords: vec!["shared".into()],
+                ..Default::default()
+            },
+        ];
+        assert!(
+            super::guess_best_feature_for_doc("docs/shared.md", &tied_feats).is_none(),
+            "equal-score ties in guess_best_feature_for_doc must return None"
+        );
 
-        // 1. Multi-match TurnCompleted attaches doc_resilience ONLY to `online-update` and clears stale hint.
+        // 1. Multi-match TurnCompleted attaches doc_resilience ONLY to `online-update` and clears stale hint,
+        //    including >146-char ellipsized hint and RefactorOps/Bugfix turns.
         let mut manifest_turn = WorkspaceContextManifest {
             feature_context_map: vec![feat_online_update.clone(), feat_console.clone()],
             drift_hints: vec![format!(
-                "发现未分级设计文档 {doc_resilience}，建议通过「强制刷新上下文」归类或建特性"
+                "发现未分级设计文档 {}…，建议通过「强制刷新上下文」归类或建特性",
+                &doc_resilience[..36]
             )],
             ..Default::default()
         };
         let all_paths = vec![doc_resilience.to_string()];
         let ctx = super::TurnCompletedApplyCtx {
-            kind: TurnChangeKind::Feature,
+            kind: TurnChangeKind::RefactorOps,
             text_lower: "improved updater and console flows",
             norm_changed: &all_paths,
             all_paths: &all_paths,
@@ -7773,6 +8053,7 @@ mod tests {
         };
         let delta = super::apply_turn_completed_delta_to_manifest(&mut manifest_turn, &ctx);
         assert_eq!(delta.attached_specs_count, 1);
+        assert_eq!(delta.drift_hints_count, 0);
         assert_eq!(
             manifest_turn.feature_context_map[0].spec_files,
             vec![doc_resilience.to_string()]
@@ -7783,11 +8064,11 @@ mod tests {
         );
         assert!(
             manifest_turn.drift_hints.is_empty(),
-            "stale drift hint must be pruned once auto-attached"
+            "stale ellipsized drift hint must be pruned once auto-attached"
         );
 
         // 2. WorkspaceIdleMilestone scan reconciliation attaches doc_resilience to unlocked `online-update`,
-        // keeps genuinely unrelated doc as a drift hint, and respects locked features.
+        //    keeps genuinely unrelated doc as a drift hint, and STILL emits drift hint when matched feature is locked.
         let ws_files = BTreeMap::from([
             ("README.md".to_string(), 10u64),
             (doc_resilience.to_string(), 200u64),
@@ -7828,7 +8109,6 @@ mod tests {
             "unrelated untracked doc must still emit drift hint: {hints_idle:?}"
         );
 
-        // Locked feature must NOT auto-attach
         let mut locked_manifest = WorkspaceContextManifest {
             auto_refresh_policy: ContextAutoRefreshPolicy::Deterministic,
             feature_context_map: vec![FeatureContextEntry {
@@ -7848,5 +8128,202 @@ mod tests {
         );
         assert_eq!(summary_locked.attached_specs_count, 0);
         assert!(locked_manifest.feature_context_map[0].spec_files.is_empty());
+        assert!(
+            hints_locked.iter().any(|h| h.contains(doc_resilience)),
+            "untracked doc whose matching feature is locked must still emit a drift hint"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_milestone_stamps_cooldown_only_after_commit_and_handles_noop() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.upsert_node(taskflow_proto::CreateNodeRequest {
+            node_id: Some("node-idle-cd-1".into()),
+            name: "Idle CD Node".into(),
+            endpoint: "sim://node-idle-cd-1".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["acp:agy".into()],
+            max_slots: 4,
+            disk_total_mb: 10000,
+            disk_used_mb: 100,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "IdleMilestone Cooldown".into(),
+                    owner_group: "dev".into(),
+                    common_goal: "test idle milestone cooldown".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: taskflow_proto::TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: Some(WorkspaceContextManifest {
+                        auto_refresh_policy: ContextAutoRefreshPolicy::Deterministic,
+                        feature_context_map: vec![FeatureContextEntry {
+                            feature_key: "alpha".into(),
+                            match_keywords: vec!["alpha".into()],
+                            weight: 80,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ord = repo
+            .create_migration_order(
+                &ws.workspace_id,
+                &taskflow_proto::MigrateWorkspaceRequest {
+                    target_node_id: Some("node-idle-cd-1".into()),
+                    mode: taskflow_proto::MigrationMode::LiveCheckpoint,
+                    operator: "test".into(),
+                    reason: "bind".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (ws, _) = repo
+            .atomic_handover_epoch(
+                &ws.workspace_id,
+                &ord.order_id,
+                Some("node-idle-cd-1"),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+        let tok = ws.instance_token.clone().unwrap();
+        let wt = repo
+            .create_work_task(
+                &ws.workspace_id,
+                taskflow_proto::CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: "alpha work".into(),
+                    goal_description: "alpha work".into(),
+                    priority: taskflow_proto::TaskPriority::P2,
+                    task_params: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let it = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &wt.task_id,
+                taskflow_proto::CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "alpha item".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(
+                        json!({"session_key": "main", "session_mode": "MULTI_TURN", "prompt": "alpha turn"}),
+                    ),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        repo.commit_authoritative_state(
+            &ws.workspace_id,
+            taskflow_proto::CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: 1,
+                instance_token: tok,
+                git_branch: "ws/idle-cd/epoch-1".into(),
+                git_commit_sha: "a".repeat(40),
+                context_digest_sha256: "a".repeat(64),
+                trigger_task_id: Some(wt.task_id.clone()),
+                trigger_item_id: Some(it.item_id.clone()),
+                active_item_cursor: Default::default(),
+                purged_ephemeral_count: 0,
+                committed_by_node: Some("node-idle-cd-1".into()),
+                commit_reason: taskflow_proto::CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({
+                    "turn_harvest": {
+                        "scope": wt.task_id,
+                        "goal_alignment": "PASS",
+                        "summary": "alpha finished cleanly",
+                        "change_kind": "FEATURE",
+                        "deliverables": {},
+                        "verification": [],
+                        "open_items": [],
+                        "source_kind": "STRUCTURED_BLOCK"
+                    }
+                })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 1,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        let cal = maybe_auto_calibrate_workspace_context_with_repo(
+            &repo,
+            None,
+            None,
+            &ws.workspace_id,
+            AutoCalibrateTrigger::WorkspaceIdleMilestone,
+            1,
+            300,
+        )
+        .await
+        .expect("idle milestone should commit first update");
+        assert!(cal.adjusted_weights_count >= 1);
+        let ws_after = repo.get_workspace(&ws.workspace_id).await.unwrap();
+        assert!(
+            ws_after
+                .context_manifest
+                .unwrap()
+                .last_auto_calibrated_at
+                .is_some()
+        );
+        // Immediate second call within 300s cooldown returns None.
+        let throttled = maybe_auto_calibrate_workspace_context_with_repo(
+            &repo,
+            None,
+            None,
+            &ws.workspace_id,
+            AutoCalibrateTrigger::WorkspaceIdleMilestone,
+            1,
+            300,
+        )
+        .await;
+        assert!(throttled.is_none());
     }
 }

@@ -206,6 +206,15 @@ pub struct DeliveryMdClearTargetEx {
     pub delivered_commits_json: Option<String>,
 }
 
+/// Optional SQL CAS guards for [`TaskFlowRepo::record_drafts_delivery_state_with_cas`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeliveryStateCasGuard {
+    pub only_if_unbound: bool,
+    pub expected_item_id: Option<String>,
+    pub expected_followup_count: Option<u32>,
+    pub expected_reopen_count: Option<u32>,
+}
+
 #[derive(FromRow)]
 struct DraftEntryRow {
     draft_id: String,
@@ -5188,6 +5197,29 @@ impl TaskFlowRepo {
         release_tag: Option<&str>,
         note: Option<&str>,
     ) -> TaskFlowResult<Vec<DraftEntry>> {
+        self.record_drafts_delivery_state_with_cas(
+            workspace_id,
+            draft_ids,
+            commit_sha,
+            commit_shas,
+            release_tag,
+            note,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_drafts_delivery_state_with_cas(
+        &self,
+        workspace_id: &str,
+        draft_ids: &[String],
+        commit_sha: Option<&str>,
+        commit_shas: Option<&BTreeMap<String, String>>,
+        release_tag: Option<&str>,
+        note: Option<&str>,
+        cas_guard: Option<&DeliveryStateCasGuard>,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
         let clean_sha = commit_sha.map(str::trim).filter(|s| !s.is_empty());
         let clean_shas_map: BTreeMap<String, String> = commit_shas
             .map(|m| {
@@ -5238,30 +5270,53 @@ impl TaskFlowRepo {
                 }
                 serde_json::to_string(&merged).ok()
             };
-            let res = sqlx::query(
-                r#"
-                UPDATE draft_entries
-                SET delivered_commit_sha = COALESCE(?, delivered_commit_sha),
-                    delivered_commits_json = COALESCE(?, delivered_commits_json),
-                    delivered_release_tag = COALESCE(?, delivered_release_tag),
-                    delivery_sync_note = COALESCE(?, delivery_sync_note),
-                    delivery_md_pending = 1,
-                    updated_at = ?
-                WHERE draft_id = ?
-                  AND dispatched_workspace_id = ?
-                  AND status IN ('DISPATCHED', 'COMPLETED')
-                "#,
-            )
-            .bind(clean_sha)
-            .bind(&merged_shas_json)
-            .bind(clean_tag)
-            .bind(&clean_note)
-            .bind(&now)
-            .bind(&draft_id)
-            .bind(workspace_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let mut qb: QueryBuilder<'_, Sqlite> =
+                QueryBuilder::new("UPDATE draft_entries SET delivered_commit_sha = COALESCE(");
+            qb.push_bind(clean_sha);
+            qb.push(", delivered_commit_sha), delivered_commits_json = COALESCE(");
+            qb.push_bind(&merged_shas_json);
+            qb.push(", delivered_commits_json), delivered_release_tag = COALESCE(");
+            qb.push_bind(clean_tag);
+            qb.push(", delivered_release_tag), delivery_sync_note = COALESCE(");
+            qb.push_bind(&clean_note);
+            qb.push(", delivery_sync_note), delivery_md_pending = 1, updated_at = ");
+            qb.push_bind(&now);
+            qb.push(" WHERE draft_id = ");
+            qb.push_bind(&draft_id);
+            qb.push(" AND dispatched_workspace_id = ");
+            qb.push_bind(workspace_id);
+            if let Some(guard) = cas_guard {
+                if guard.only_if_unbound {
+                    qb.push(
+                        " AND status = 'DISPATCHED' \
+                          AND (delivered_commit_sha IS NULL OR TRIM(delivered_commit_sha) = '') \
+                          AND (delivered_commits_json IS NULL OR TRIM(delivered_commits_json) IN ('', '{}')) \
+                          AND (delivered_release_tag IS NULL OR TRIM(delivered_release_tag) = '')",
+                    );
+                } else {
+                    qb.push(" AND status IN ('DISPATCHED', 'COMPLETED')");
+                }
+                if let Some(expected_item_id) = guard
+                    .expected_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    qb.push(" AND dispatched_item_id = ");
+                    qb.push_bind(expected_item_id);
+                }
+                if let Some(expected_followup) = guard.expected_followup_count {
+                    qb.push(" AND followup_count = ");
+                    qb.push_bind(i64::from(expected_followup));
+                }
+                if let Some(expected_reopen) = guard.expected_reopen_count {
+                    qb.push(" AND reopen_count = ");
+                    qb.push_bind(i64::from(expected_reopen));
+                }
+            } else {
+                qb.push(" AND status IN ('DISPATCHED', 'COMPLETED')");
+            }
+            let res = qb.build().execute(&mut *tx).await.map_err(db_err)?;
             if res.rows_affected() == 1 {
                 updated.push(get_draft_conn(&mut tx, &draft_id).await?);
             }

@@ -93,9 +93,23 @@ pub(crate) fn is_session_lifecycle_close_outcome(val: Option<&Value>) -> bool {
         .is_some_and(|st| {
             matches!(
                 st,
-                "closed_session" | "completed_session" | "destroyed_session"
+                "closed_session" | "completed_session" | "destroyed_session" | "reclaimed_session"
             )
         })
+}
+
+fn make_clear_target_ex(d: &DraftEntry) -> taskflow_storage::DeliveryMdClearTargetEx {
+    taskflow_storage::DeliveryMdClearTargetEx {
+        base: taskflow_storage::DeliveryMdClearTarget {
+            draft_id: d.draft_id.clone(),
+            delivered_commit_sha: d.delivered_commit_sha.clone(),
+            delivered_release_tag: d.delivered_release_tag.clone(),
+            delivery_sync_note: d.delivery_sync_note.clone(),
+        },
+        delivered_commits_json: (!d.delivered_commits.is_empty())
+            .then(|| serde_json::to_string(&d.delivered_commits).ok())
+            .flatten(),
+    }
 }
 
 fn reclaim_status_label(status: Option<SubsessionReclaimStatus>) -> &'static str {
@@ -2052,6 +2066,9 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
         })
         .unwrap_or_default();
     let turn_harvest = extract_turn_harvest_record(item_opt.as_ref(), structured_outcome);
+    let clear_target = draft
+        .delivery_md_pending
+        .then(|| make_clear_target_ex(&draft));
     let status_block = build_draft_execution_status_block(
         &ws,
         &draft,
@@ -2063,10 +2080,15 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     );
     let updated = upsert_draft_status_block(&existing, &status_block);
     if strip_status_timestamp_line(&updated) == strip_status_timestamp_line(&existing) {
+        if let Some(ct) = clear_target {
+            let _ = lease
+                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &[ct])
+                .await;
+        }
         return;
     }
 
-    if let Err(err) = commit_and_sync_workspace_ops_best_effort(
+    match commit_and_sync_workspace_ops_best_effort(
         repo_handle,
         git_handle,
         transport,
@@ -2081,12 +2103,22 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     )
     .await
     {
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            draft_id = %draft.draft_id,
-            error = %err,
-            "best-effort DRAFT.md post-task refresh failed"
-        );
+        Ok(BestEffortCommitOutcome::Committed | BestEffortCommitOutcome::NoChanges) => {
+            if let Some(ct) = clear_target {
+                let _ = lease
+                    .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &[ct])
+                    .await;
+            }
+        }
+        Ok(BestEffortCommitOutcome::Deferred) => {}
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                draft_id = %draft.draft_id,
+                error = %err,
+                "best-effort DRAFT.md post-task refresh failed"
+            );
+        }
     }
 }
 
@@ -2120,46 +2152,28 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
 
     let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
     if let Some(mut_req) = mutation {
-        let filtered_ids_opt: Option<Vec<String>> = if mut_req.only_if_unbound {
-            let current_drafts = lease
-                .list_workspace_drafts_for_delivery_sync(workspace_id, draft_ids)
-                .await?;
-            let kept: Vec<String> = current_drafts
-                .into_iter()
-                .filter(|d| {
-                    d.status == DraftStatus::Dispatched
-                        && d.delivered_commit_sha
-                            .as_deref()
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .is_empty()
-                        && d.delivered_commits.is_empty()
-                        && d.delivered_release_tag
-                            .as_deref()
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .is_empty()
-                })
-                .map(|d| d.draft_id)
-                .collect();
-            if kept.is_empty() {
-                return Ok((Vec::new(), Vec::new(), false));
-            }
-            Some(kept)
-        } else {
-            None
+        let Some(target_ids_slice) = draft_ids.filter(|ids| !ids.is_empty()) else {
+            return Ok((Vec::new(), Vec::new(), false));
         };
-        let target_ids_slice = filtered_ids_opt
-            .as_deref()
-            .unwrap_or_else(|| draft_ids.unwrap_or(&[]));
+        let cas_guard = (mut_req.only_if_unbound
+            || mut_req.expected_item_id.is_some()
+            || mut_req.expected_followup_count.is_some()
+            || mut_req.expected_reopen_count.is_some())
+        .then(|| taskflow_storage::DeliveryStateCasGuard {
+            only_if_unbound: mut_req.only_if_unbound,
+            expected_item_id: mut_req.expected_item_id.clone(),
+            expected_followup_count: mut_req.expected_followup_count,
+            expected_reopen_count: mut_req.expected_reopen_count,
+        });
         let updated_drafts = lease
-            .record_drafts_delivery_state_ex(
+            .record_drafts_delivery_state_with_cas(
                 workspace_id,
                 target_ids_slice,
                 mut_req.commit_sha.as_deref(),
                 (!mut_req.commit_shas.is_empty()).then_some(&mut_req.commit_shas),
                 mut_req.release_tag.as_deref(),
                 mut_req.note.as_deref(),
+                cas_guard.as_ref(),
             )
             .await?;
         let updated_ids: Vec<String> = updated_drafts.into_iter().map(|d| d.draft_id).collect();
@@ -2238,17 +2252,6 @@ async fn flush_pending_delivery_markdown_locked(
         return Ok((Vec::new(), false));
     }
 
-    let make_clear_target_ex = |d: &DraftEntry| taskflow_storage::DeliveryMdClearTargetEx {
-        base: taskflow_storage::DeliveryMdClearTarget {
-            draft_id: d.draft_id.clone(),
-            delivered_commit_sha: d.delivered_commit_sha.clone(),
-            delivered_release_tag: d.delivered_release_tag.clone(),
-            delivery_sync_note: d.delivery_sync_note.clone(),
-        },
-        delivered_commits_json: (!d.delivered_commits.is_empty())
-            .then(|| serde_json::to_string(&d.delivered_commits).ok())
-            .flatten(),
-    };
     let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
         let clear_targets: Vec<taskflow_storage::DeliveryMdClearTargetEx> =
             candidates.iter().map(make_clear_target_ex).collect();
@@ -2353,16 +2356,56 @@ async fn flush_pending_delivery_markdown_locked(
         return Ok((Vec::new(), false));
     }
 
+    // Re-verify DB draft rows right before committing DRAFT.md so concurrent reopen/rebind
+    // cannot publish stale delivery markdown or clear a newer pending update.
+    let target_ids: Vec<String> = processed_targets
+        .iter()
+        .map(|t| t.base.draft_id.clone())
+        .collect();
+    let fresh_map: HashMap<String, DraftEntry> = lease
+        .list_workspace_drafts_for_delivery_sync(workspace_id, Some(&target_ids))
+        .await?
+        .into_iter()
+        .map(|d| (d.draft_id.clone(), d))
+        .collect();
+    let mut verified_targets = Vec::with_capacity(processed_targets.len());
+    let mut verified_ids_set = HashSet::new();
+    for target in processed_targets {
+        if let Some(fresh) = fresh_map.get(&target.base.draft_id)
+            && fresh.delivery_md_pending
+            && make_clear_target_ex(fresh) == target
+        {
+            verified_ids_set.insert(target.base.draft_id.clone());
+            verified_targets.push(target);
+        }
+    }
+    let mut verified_ops = Vec::with_capacity(ops.len());
+    let mut verified_flushed_ids = Vec::with_capacity(flushed_ids.len());
+    for (did, op) in flushed_ids.into_iter().zip(ops) {
+        if verified_ids_set.contains(&did) {
+            verified_flushed_ids.push(did);
+            verified_ops.push(op);
+        }
+    }
+    if verified_ops.is_empty() {
+        if !verified_targets.is_empty() {
+            let _ = lease
+                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &verified_targets)
+                .await;
+        }
+        return Ok((Vec::new(), false));
+    }
+
     let commit_outcome = commit_and_sync_workspace_ops_best_effort(
         repo_handle,
         git_handle,
         transport,
         control_advertise_url,
         workspace_id,
-        ops,
+        verified_ops,
         &format!(
             "chore(taskflow): sync delivery status for {} drafts",
-            flushed_ids.len()
+            verified_flushed_ids.len()
         ),
         true,
     )
@@ -2371,15 +2414,15 @@ async fn flush_pending_delivery_markdown_locked(
         BestEffortCommitOutcome::Deferred => Ok((Vec::new(), true)),
         BestEffortCommitOutcome::NoChanges => {
             let _ = lease
-                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &processed_targets)
+                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &verified_targets)
                 .await;
             Ok((Vec::new(), false))
         }
         BestEffortCommitOutcome::Committed => {
             let _ = lease
-                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &processed_targets)
+                .clear_drafts_delivery_md_pending_cas_ex(workspace_id, &verified_targets)
                 .await;
-            Ok((flushed_ids, false))
+            Ok((verified_flushed_ids, false))
         }
     }
 }
@@ -2927,7 +2970,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
 fn sanitize_delivery_sha(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(trimmed.to_string())
+        Some(trimmed.to_ascii_lowercase())
     } else {
         None
     }
@@ -2943,8 +2986,14 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
     req_data_repo_commit_sha: Option<&str>,
     req_data_repos_snapshot: &[taskflow_proto::DataRepoAnchor],
     req_structured_outcome: Option<&Value>,
+    p2_as_info: bool,
 ) -> Option<crate::messages::DeliveryStateMutation> {
     if draft.status != DraftStatus::Dispatched {
+        return None;
+    }
+    let item_terminal = item.status == TaskItemStatus::Completed
+        || (item.status == TaskItemStatus::SessionIdle && item.is_multiturn_acp());
+    if !item_terminal {
         return None;
     }
     let has_bound_commit = draft
@@ -2963,16 +3012,67 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
     if draft.last_review_status.as_deref() == Some("GAPS_FOUND") {
         return None;
     }
+    if item.guard_runs.iter().any(|g| {
+        g.enforcement == taskflow_proto::GuardEnforcementMode::Required
+            && matches!(
+                g.status,
+                taskflow_proto::GuardRunStatus::Failed
+                    | taskflow_proto::GuardRunStatus::TimedOut
+                    | taskflow_proto::GuardRunStatus::Error
+            )
+    }) {
+        return None;
+    }
     if let Some(ref th) = item.turn_harvest {
         let ga = taskflow_proto::reconcile_harvest_goal_alignment(
             th.goal_alignment.as_deref(),
             th.review_verdict.as_deref(),
             th.severity_counts,
         );
-        if ga.as_deref() == Some("BLOCKED") {
+        if matches!(ga.as_deref(), Some("BLOCKED" | "PARTIAL")) {
+            return None;
+        }
+        if th
+            .review_verdict
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v.eq_ignore_ascii_case("BLOCKED") || v.eq_ignore_ascii_case("NEEDS_FIX")
+            })
+        {
+            return None;
+        }
+        if th.severity_counts.is_some_and(|sc| sc.p0 > 0 || sc.p1 > 0) {
+            return None;
+        }
+        let non_empty_open: Vec<String> = th
+            .open_items
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !taskflow_proto::filter_p2_info_open_items(non_empty_open, p2_as_info).is_empty() {
             return None;
         }
     }
+    let has_archive_warning = [req_structured_outcome, item.structured_outcome.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|v| {
+            v.get("data_repo_archive_warning")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        });
+    if has_archive_warning {
+        return None;
+    }
+    let dirty_source = [req_structured_outcome, item.structured_outcome.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|v| {
+            v.get("data_repo_dirty_repos").is_some() || v.get("data_repo_dirty_count").is_some()
+        });
     let pds = ws.process_data_store.as_ref().filter(|p| p.enabled)?;
 
     if pds.is_multi_repo() {
@@ -2984,6 +3084,23 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
             .collect();
         if writable_repos.is_empty() {
             return None;
+        }
+        if let Some(ds) = dirty_source {
+            if let Some(dirty_map) = ds.get("data_repo_dirty_repos").and_then(Value::as_object) {
+                let writable_dirty = dirty_map.iter().any(|(rid, val)| {
+                    writable_repos.contains_key(&rid.trim().to_ascii_lowercase())
+                        && val.as_u64().unwrap_or(0) > 0
+                });
+                if writable_dirty {
+                    return None;
+                }
+            } else if ds
+                .get("data_repo_dirty_count")
+                .and_then(Value::as_u64)
+                .is_some_and(|c| c > 0)
+            {
+                return None;
+            }
         }
         let mut observed_heads: HashMap<String, String> = HashMap::new();
         let mut record_head = |rid: &str, sha_opt: Option<&str>| {
@@ -3034,7 +3151,7 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
             else {
                 continue;
             };
-            if !base_sha.eq_ignore_ascii_case(&cur_sha) {
+            if !crate::control_http::same_git_commit_sha(&base_sha, &cur_sha) {
                 advanced_commits.insert(canonical_rid, cur_sha);
             }
         }
@@ -3060,10 +3177,20 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
             release_tag: None,
             note: Some("自动归档提交绑定（保持 DISPATCHED 待人工终验）".into()),
             only_if_unbound: true,
+            expected_item_id: Some(item.item_id.clone()),
+            expected_followup_count: Some(draft.followup_count),
+            expected_reopen_count: Some(draft.reopen_count),
         });
     }
 
     if pds.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
+        return None;
+    }
+    if dirty_source
+        .and_then(|ds| ds.get("data_repo_dirty_count"))
+        .and_then(Value::as_u64)
+        .is_some_and(|c| c > 0)
+    {
         return None;
     }
     let base_sha = sanitize_delivery_sha(draft.dispatched_data_repo_head_sha.as_deref())?;
@@ -3083,7 +3210,7 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
                     .and_then(Value::as_str),
             )
         })?;
-    if cur_sha.eq_ignore_ascii_case(&base_sha) {
+    if crate::control_http::same_git_commit_sha(&base_sha, &cur_sha) {
         return None;
     }
     Some(crate::messages::DeliveryStateMutation {
@@ -3092,26 +3219,33 @@ pub(crate) fn compute_auto_draft_delivery_mutation(
         release_tag: None,
         note: Some("自动归档提交绑定（保持 DISPATCHED 待人工终验）".into()),
         only_if_unbound: true,
+        expected_item_id: Some(item.item_id.clone()),
+        expected_followup_count: Some(draft.followup_count),
+        expected_reopen_count: Some(draft.reopen_count),
     })
 }
 
-pub(crate) async fn collect_auto_draft_delivery_bindings(
-    repo_handle: &ServiceHandle<TaskFlowRepo>,
+pub(crate) async fn collect_auto_draft_delivery_bindings_with_repo(
+    lease: &TaskFlowRepo,
     workspace_id: &str,
     trigger_item_id: &str,
+    reclaimed_main_review: bool,
     req_data_repo_commit_sha: Option<&str>,
     req_data_repos_snapshot: &[taskflow_proto::DataRepoAnchor],
     req_structured_outcome: Option<&Value>,
 ) -> Vec<(String, crate::messages::DeliveryStateMutation)> {
-    let Ok(lease) = repo_handle.acquire() else {
-        return Vec::new();
-    };
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
         return Vec::new();
     };
     let Ok(item) = lease.get_task_item(trigger_item_id).await else {
         return Vec::new();
     };
+    let p2_as_info = lease
+        .compile_effective_governance_policy(workspace_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.review_policy.p2_as_info);
     let drafts = lease
         .list_workspace_drafts_for_delivery_sync(workspace_id, None)
         .await
@@ -3121,11 +3255,33 @@ pub(crate) async fn collect_auto_draft_delivery_bindings(
         if d.status != DraftStatus::Dispatched {
             continue;
         }
-        let linked = d.dispatched_item_id.as_deref() == Some(trigger_item_id)
-            || (d.dispatched_mode == Some(DraftDispatchMode::WorkTask)
-                && d.dispatched_task_id.as_deref() == Some(item.task_id.as_str()));
-        if !linked {
+        if d.dispatched_item_id.as_deref() != Some(trigger_item_id) {
             continue;
+        }
+        if d.dispatched_mode != Some(DraftDispatchMode::AcpTurn)
+            && draft_task_has_remaining_work(lease, &d).await
+        {
+            continue;
+        }
+        if d.dispatched_mode == Some(DraftDispatchMode::AcpTurn) {
+            let is_ephemeral = d.subsession_reclaim_status.is_some()
+                || d.dispatched_session_key
+                    .as_deref()
+                    .is_some_and(is_ephemeral_subsession_key);
+            if !is_ephemeral {
+                if reclaimed_main_review {
+                    continue;
+                }
+                let did_low = d.draft_id.trim().to_ascii_lowercase();
+                let in_scope = item
+                    .turn_harvest
+                    .as_ref()
+                    .and_then(|th| th.scope.as_deref())
+                    .is_some_and(|sc| sc.to_ascii_lowercase().contains(&did_low));
+                if !in_scope {
+                    continue;
+                }
+            }
         }
         if let Some(mutation) = compute_auto_draft_delivery_mutation(
             &ws,
@@ -3134,11 +3290,85 @@ pub(crate) async fn collect_auto_draft_delivery_bindings(
             req_data_repo_commit_sha,
             req_data_repos_snapshot,
             req_structured_outcome,
+            p2_as_info,
         ) {
             bindings.push((d.draft_id, mutation));
         }
     }
     bindings
+}
+
+pub(crate) async fn apply_auto_draft_delivery_bindings_in_db(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    workspace_id: &str,
+    trigger_item_id: &str,
+    reclaimed_main_review: bool,
+    req_data_repo_commit_sha: Option<&str>,
+    req_data_repos_snapshot: &[taskflow_proto::DataRepoAnchor],
+    req_structured_outcome: Option<&Value>,
+) -> Vec<String> {
+    let Ok(lease) = repo_handle.acquire() else {
+        return Vec::new();
+    };
+    apply_auto_draft_delivery_bindings_in_db_with_repo(
+        &lease,
+        workspace_id,
+        trigger_item_id,
+        reclaimed_main_review,
+        req_data_repo_commit_sha,
+        req_data_repos_snapshot,
+        req_structured_outcome,
+    )
+    .await
+}
+
+pub(crate) async fn apply_auto_draft_delivery_bindings_in_db_with_repo(
+    lease: &TaskFlowRepo,
+    workspace_id: &str,
+    trigger_item_id: &str,
+    reclaimed_main_review: bool,
+    req_data_repo_commit_sha: Option<&str>,
+    req_data_repos_snapshot: &[taskflow_proto::DataRepoAnchor],
+    req_structured_outcome: Option<&Value>,
+) -> Vec<String> {
+    let bindings = collect_auto_draft_delivery_bindings_with_repo(
+        lease,
+        workspace_id,
+        trigger_item_id,
+        reclaimed_main_review,
+        req_data_repo_commit_sha,
+        req_data_repos_snapshot,
+        req_structured_outcome,
+    )
+    .await;
+    if bindings.is_empty() {
+        return Vec::new();
+    }
+    let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
+    let mut updated_ids = Vec::new();
+    for (draft_id, mutation) in bindings {
+        let cas_guard = taskflow_storage::DeliveryStateCasGuard {
+            only_if_unbound: mutation.only_if_unbound,
+            expected_item_id: mutation.expected_item_id.clone(),
+            expected_followup_count: mutation.expected_followup_count,
+            expected_reopen_count: mutation.expected_reopen_count,
+        };
+        if let Ok(rows) = lease
+            .record_drafts_delivery_state_with_cas(
+                workspace_id,
+                std::slice::from_ref(&draft_id),
+                mutation.commit_sha.as_deref(),
+                (!mutation.commit_shas.is_empty()).then_some(&mutation.commit_shas),
+                mutation.release_tag.as_deref(),
+                mutation.note.as_deref(),
+                Some(&cas_guard),
+            )
+            .await
+        {
+            updated_ids.extend(rows.into_iter().map(|d| d.draft_id));
+        }
+    }
+    updated_ids
 }
 
 #[cfg(test)]
@@ -3322,6 +3552,7 @@ mod tests {
             Some("bbbb2222"),
             &[],
             None,
+            false,
         )
         .expect("single-root SHA advance must bind");
         assert_eq!(m1.commit_sha.as_deref(), Some("bbbb2222"));
@@ -3338,6 +3569,7 @@ mod tests {
                 Some("AAAA1111"),
                 &[],
                 None,
+                false,
             )
             .is_none()
         );
@@ -3353,6 +3585,7 @@ mod tests {
                 Some("bbbb2222"),
                 &[],
                 None,
+                false,
             )
             .is_none()
         );
@@ -3368,6 +3601,7 @@ mod tests {
                 Some("bbbb2222"),
                 &[],
                 None,
+                false,
             )
             .is_none()
         );
@@ -3381,6 +3615,7 @@ mod tests {
                 Some("bbbb2222"),
                 &[],
                 None,
+                false,
             )
             .is_none()
         );
@@ -3397,6 +3632,7 @@ mod tests {
                 Some("bbbb2222"),
                 &[],
                 None,
+                false,
             )
             .is_none()
         );
@@ -3416,6 +3652,7 @@ mod tests {
                 Some("bbbb2222"),
                 &[],
                 None,
+                false,
             )
             .is_none()
         );
@@ -3487,6 +3724,7 @@ mod tests {
             None,
             &anchors,
             Some(&outcome),
+            false,
         )
         .expect("multi-repo writable advance must bind");
         assert_eq!(m_multi.commit_sha.as_deref(), Some("9999ffff"));
@@ -3497,5 +3735,732 @@ mod tests {
         assert!(!m_multi.commit_shas.contains_key("ro-dep"));
         assert!(!m_multi.commit_shas.contains_key("app-main"));
         assert!(m_multi.only_if_unbound);
+    }
+
+    #[test]
+    fn compute_auto_draft_delivery_mutation_enforces_dirty_guard_and_harvest_gates() {
+        let ws_single = mk_ws(Some(ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+            ..Default::default()
+        }));
+        let draft = mk_draft();
+        let base_item = mk_item();
+
+        // 1. Clean ManualPushOnly commit binds with CAS fields and lowercase SHA
+        let clean_outcome = json!({
+            "data_repo_head_sha": "BBBB2222",
+            "data_repo_dirty_count": 0
+        });
+        let bound = compute_auto_draft_delivery_mutation(
+            &ws_single,
+            &draft,
+            &base_item,
+            None,
+            &[],
+            Some(&clean_outcome),
+            false,
+        )
+        .expect("clean ManualPushOnly commit must auto-bind");
+        assert_eq!(bound.commit_sha.as_deref(), Some("bbbb2222"));
+        assert_eq!(bound.expected_item_id.as_deref(), Some("ITM-1"));
+        assert_eq!(bound.expected_followup_count, Some(0));
+        assert_eq!(bound.expected_reopen_count, Some(0));
+
+        // 2. Dirty single-root or archive_warning must block auto-bind
+        let dirty_outcome = json!({
+            "data_repo_head_sha": "bbbb2222",
+            "data_repo_dirty_count": 2
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &base_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&dirty_outcome),
+                false,
+            )
+            .is_none()
+        );
+        let warn_outcome = json!({
+            "data_repo_head_sha": "bbbb2222",
+            "data_repo_dirty_count": 0,
+            "data_repo_archive_warning": "push rejected"
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &base_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&warn_outcome),
+                false,
+            )
+            .is_none()
+        );
+
+        // 3. Running item, REQUIRED guard fail, PARTIAL, NEEDS_FIX, p0/p1, blocking open_items all block
+        let mut running_item = base_item.clone();
+        running_item.status = TaskItemStatus::Running;
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &running_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                false,
+            )
+            .is_none()
+        );
+        let mut guard_fail_item = base_item.clone();
+        guard_fail_item.guard_runs = vec![taskflow_proto::GuardRunEvidence {
+            rule_id: "rust-clippy".into(),
+            rule_name: "clippy".into(),
+            source_profile_slug: "rust".into(),
+            enforcement: taskflow_proto::GuardEnforcementMode::Required,
+            status: taskflow_proto::GuardRunStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 10,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: String::new(),
+            executed_at: String::new(),
+        }];
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &guard_fail_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                false,
+            )
+            .is_none()
+        );
+        let mut partial_item = base_item.clone();
+        partial_item.turn_harvest = Some(TurnHarvestRecord {
+            goal_alignment: Some("PARTIAL".into()),
+            ..Default::default()
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &partial_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                false,
+            )
+            .is_none()
+        );
+        let mut needs_fix_item = base_item.clone();
+        needs_fix_item.turn_harvest = Some(TurnHarvestRecord {
+            goal_alignment: Some("PASS".into()),
+            review_verdict: Some("NEEDS_FIX".into()),
+            ..Default::default()
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &needs_fix_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                false,
+            )
+            .is_none()
+        );
+        let mut p1_item = base_item.clone();
+        p1_item.turn_harvest = Some(TurnHarvestRecord {
+            goal_alignment: Some("PASS".into()),
+            severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+                p0: 0,
+                p1: 1,
+                p2: 0,
+            }),
+            ..Default::default()
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &p1_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                false,
+            )
+            .is_none()
+        );
+        let mut p2_open_item = base_item.clone();
+        p2_open_item.turn_harvest = Some(TurnHarvestRecord {
+            goal_alignment: Some("PASS".into()),
+            open_items: vec!["[P2] minor polish".into()],
+            ..Default::default()
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &p2_open_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &p2_open_item,
+                Some("bbbb2222"),
+                &[],
+                Some(&clean_outcome),
+                true,
+            )
+            .is_some(),
+            "P2 open_items must not block when p2_as_info=true"
+        );
+
+        // 4. Short prefix matching 40-char baseline must NOT count as advance
+        let mut full_base_draft = draft.clone();
+        full_base_draft.dispatched_data_repo_head_sha =
+            Some("abcdef1234567890abcdef1234567890abcdef12".into());
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &full_base_draft,
+                &base_item,
+                Some("abcdef1"),
+                &[],
+                None,
+                false,
+            )
+            .is_none()
+        );
+
+        // 5. Multi-repo ignores ReadOnlyPull dirty count while blocking dirty writable repo
+        let ws_multi = mk_ws(Some(ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "app-main".into(),
+                    mount_path: "app-main".into(),
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "ro-dep".into(),
+                    mount_path: "deps/ro".into(),
+                    role: DataRepoRole::Dependency,
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+        let mut multi_draft = mk_draft();
+        multi_draft.dispatched_data_repo_head_sha = None;
+        multi_draft.dispatched_data_repo_heads =
+            BTreeMap::from([("app-main".into(), "1111aaaa".into())]);
+        let anchors = vec![DataRepoAnchor {
+            repo_id: "app-main".into(),
+            mount_path: "app-main".into(),
+            git_repo_url: String::new(),
+            branch: "master".into(),
+            head_sha: Some("2222bbbb".into()),
+        }];
+        let ro_only_dirty = json!({
+            "data_repo_dirty_count": 3,
+            "data_repo_dirty_repos": {"app-main": 0, "ro-dep": 3}
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_multi,
+                &multi_draft,
+                &base_item,
+                None,
+                &anchors,
+                Some(&ro_only_dirty),
+                false,
+            )
+            .is_some(),
+            "dirty ReadOnlyPull repo must not block clean writable auto-bind"
+        );
+        let writable_dirty = json!({
+            "data_repo_dirty_count": 1,
+            "data_repo_dirty_repos": {"app-main": 1, "ro-dep": 0}
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_multi,
+                &multi_draft,
+                &base_item,
+                None,
+                &anchors,
+                Some(&writable_dirty),
+                false,
+            )
+            .is_none(),
+            "dirty writable repo must block auto-bind"
+        );
+
+        // 6. reclaimed_session is recognized as a lifecycle close outcome
+        assert!(super::is_session_lifecycle_close_outcome(Some(&json!({
+            "status": "reclaimed_session"
+        }))));
+    }
+
+    #[tokio::test]
+    async fn collect_and_apply_auto_draft_delivery_bindings_enforce_isolation_and_cas() {
+        let repo = taskflow_storage::TaskFlowRepo::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        repo.upsert_node(taskflow_proto::CreateNodeRequest {
+            node_id: Some("node-autobind-1".into()),
+            name: "AutoBind Node".into(),
+            endpoint: "sim://node-autobind-1".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec!["acp:agy".into()],
+            max_slots: 4,
+            disk_total_mb: 10000,
+            disk_used_mb: 100,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            git_repo_url: "https://example.invalid/data.git".into(),
+            work_branch: Some("master".into()),
+            ..Default::default()
+        };
+        let (ws, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "AutoBind Isolation".into(),
+                    owner_group: "dev".into(),
+                    common_goal: "verify isolation".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: taskflow_proto::TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: Some(pds),
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ord = repo
+            .create_migration_order(
+                &ws.workspace_id,
+                &taskflow_proto::MigrateWorkspaceRequest {
+                    target_node_id: Some("node-autobind-1".into()),
+                    mode: taskflow_proto::MigrationMode::LiveCheckpoint,
+                    operator: "test".into(),
+                    reason: "bind".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (ws, _) = repo
+            .atomic_handover_epoch(
+                &ws.workspace_id,
+                &ord.order_id,
+                Some("node-autobind-1"),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+        let tok = ws.instance_token.clone().unwrap();
+
+        #[allow(clippy::too_many_arguments)]
+        async fn commit_item(
+            repo: &taskflow_storage::TaskFlowRepo,
+            ws_id: &str,
+            epoch: i64,
+            tok: &str,
+            rev: i64,
+            seq: u64,
+            tid: &str,
+            iid: &str,
+            status: TaskItemStatus,
+            outcome: serde_json::Value,
+        ) {
+            repo.commit_authoritative_state(
+                ws_id,
+                taskflow_proto::CommitWorkspaceStateRequest {
+                    epoch,
+                    context_revision: rev,
+                    instance_token: tok.to_string(),
+                    git_branch: "ws/autobind/epoch-1".into(),
+                    git_commit_sha: format!("{rev:040x}"),
+                    context_digest_sha256: format!("{rev:064x}"),
+                    trigger_task_id: Some(tid.to_string()),
+                    trigger_item_id: Some(iid.to_string()),
+                    active_item_cursor: Default::default(),
+                    purged_ephemeral_count: 0,
+                    committed_by_node: Some("node-autobind-1".into()),
+                    commit_reason: if status == TaskItemStatus::SessionIdle {
+                        taskflow_proto::CommitReason::IdleSuspend
+                    } else {
+                        taskflow_proto::CommitReason::TaskOutcome
+                    },
+                    item_status: Some(status),
+                    item_progress_pct: Some(100),
+                    structured_outcome: Some(outcome),
+                    guard_runs: vec![],
+                    item_error: None,
+                    data_repo_branch: None,
+                    data_repo_commit_sha: None,
+                    data_repos_snapshot: vec![],
+                    runtime_seq: seq,
+                    item_status_already_reported: false,
+                    turn_changed_files: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // Case 1: Multi-step WorkTask blocks auto-bind until remaining steps finish & requires exact dispatched_item_id.
+        let wt = repo
+            .create_work_task(
+                &ws.workspace_id,
+                taskflow_proto::CreateWorkTaskRequest {
+                    task_id: Some("TSK-WT-AUTO".into()),
+                    seq_order: None,
+                    name: "Multi-step WT".into(),
+                    goal_description: "test".into(),
+                    priority: taskflow_proto::TaskPriority::P2,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let it1 = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &wt.task_id,
+                taskflow_proto::CreateTaskItemRequest {
+                    item_id: Some("ITM-WT-1".into()),
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "step1".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({"prompt": "step 1"})),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let it2 = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &wt.task_id,
+                taskflow_proto::CreateTaskItemRequest {
+                    item_id: Some("ITM-WT-2".into()),
+                    step_index: Some(2),
+                    depends_on: vec![it1.item_id.clone()],
+                    name: "step2".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({"prompt": "step 2"})),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let d_wt = repo
+            .create_draft(taskflow_storage::CreateDraftRecord {
+                raw_content: "wt draft".into(),
+                source: taskflow_proto::DraftSource::WebQuick,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        repo.mark_draft_dispatched(taskflow_storage::DraftDispatchRecord {
+            draft_id: d_wt.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(wt.task_id.clone()),
+            item_id: Some(it1.item_id.clone()),
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+        repo.backfill_draft_dispatched_data_sha_if_missing(
+            &ws.workspace_id,
+            &it1.item_id,
+            "1111aaaa",
+        )
+        .await
+        .unwrap();
+        commit_item(
+            &repo,
+            &ws.workspace_id,
+            ws.current_epoch,
+            &tok,
+            1,
+            1,
+            &wt.task_id,
+            &it1.item_id,
+            TaskItemStatus::Completed,
+            json!({"ok": true}),
+        )
+        .await;
+        assert!(
+            super::collect_auto_draft_delivery_bindings_with_repo(
+                &repo,
+                &ws.workspace_id,
+                &it1.item_id,
+                false,
+                Some("2222bbbb"),
+                &[],
+                None,
+            )
+            .await
+            .is_empty(),
+            "WorkTask with remaining Pending step2 must not auto-bind on step1 completion"
+        );
+        commit_item(
+            &repo,
+            &ws.workspace_id,
+            ws.current_epoch,
+            &tok,
+            2,
+            2,
+            &wt.task_id,
+            &it2.item_id,
+            TaskItemStatus::Completed,
+            json!({"ok": true}),
+        )
+        .await;
+        assert!(
+            super::collect_auto_draft_delivery_bindings_with_repo(
+                &repo,
+                &ws.workspace_id,
+                &it2.item_id,
+                false,
+                Some("2222bbbb"),
+                &[],
+                None,
+            )
+            .await
+            .is_empty(),
+            "item2 that is not draft.dispatched_item_id must not bind via task_id fallback"
+        );
+        let bound_wt = super::apply_auto_draft_delivery_bindings_in_db_with_repo(
+            &repo,
+            &ws.workspace_id,
+            &it1.item_id,
+            false,
+            Some("2222bbbb"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(bound_wt, vec![d_wt.draft_id.clone()]);
+
+        // Case 2: Shared main AcpTurn requires !reclaimed_main_review and draft_id in harvest.scope.
+        let wt_main = repo
+            .create_work_task(
+                &ws.workspace_id,
+                taskflow_proto::CreateWorkTaskRequest {
+                    task_id: Some("TSK-MAIN-AUTO".into()),
+                    seq_order: None,
+                    name: "Main ACP".into(),
+                    goal_description: "test".into(),
+                    priority: taskflow_proto::TaskPriority::P2,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let it_main = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &wt_main.task_id,
+                taskflow_proto::CreateTaskItemRequest {
+                    item_id: Some("ITM-MAIN-1".into()),
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "main turn".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(
+                        json!({"session_key": "main", "session_mode": "MULTI_TURN", "prompt": "main turn"}),
+                    ),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let d_main = repo
+            .create_draft(taskflow_storage::CreateDraftRecord {
+                raw_content: "main acp draft".into(),
+                source: taskflow_proto::DraftSource::WebQuick,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        repo.mark_draft_dispatched(taskflow_storage::DraftDispatchRecord {
+            draft_id: d_main.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::AcpTurn,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(wt_main.task_id.clone()),
+            item_id: Some(it_main.item_id.clone()),
+            session_key: Some("main".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+        repo.backfill_draft_dispatched_data_sha_if_missing(
+            &ws.workspace_id,
+            &it_main.item_id,
+            "1111aaaa",
+        )
+        .await
+        .unwrap();
+        commit_item(
+            &repo,
+            &ws.workspace_id,
+            ws.current_epoch,
+            &tok,
+            3,
+            3,
+            &wt_main.task_id,
+            &it_main.item_id,
+            TaskItemStatus::SessionIdle,
+            json!({
+                "turn_harvest": {
+                    "scope": "unrelated chat turn",
+                    "goal_alignment": "PASS",
+                    "summary": "unrelated",
+                    "deliverables": {},
+                    "verification": [],
+                    "open_items": [],
+                    "source_kind": "STRUCTURED_BLOCK"
+                }
+            }),
+        )
+        .await;
+        assert!(
+            super::collect_auto_draft_delivery_bindings_with_repo(
+                &repo,
+                &ws.workspace_id,
+                &it_main.item_id,
+                false,
+                Some("3333cccc"),
+                &[],
+                None,
+            )
+            .await
+            .is_empty(),
+            "shared main turn whose harvest.scope omits draft_id must not bind"
+        );
+        commit_item(
+            &repo,
+            &ws.workspace_id,
+            ws.current_epoch,
+            &tok,
+            4,
+            4,
+            &wt_main.task_id,
+            &it_main.item_id,
+            TaskItemStatus::SessionIdle,
+            json!({
+                "turn_harvest": {
+                    "scope": format!("completed {}", d_main.draft_id),
+                    "goal_alignment": "PASS",
+                    "summary": "delivered",
+                    "deliverables": {},
+                    "verification": [],
+                    "open_items": [],
+                    "source_kind": "STRUCTURED_BLOCK"
+                }
+            }),
+        )
+        .await;
+        assert!(
+            super::collect_auto_draft_delivery_bindings_with_repo(
+                &repo,
+                &ws.workspace_id,
+                &it_main.item_id,
+                true,
+                Some("3333cccc"),
+                &[],
+                None,
+            )
+            .await
+            .is_empty(),
+            "reclaimed_main_review turn must not auto-bind unrelated main draft"
+        );
+        let bound_main = super::apply_auto_draft_delivery_bindings_in_db_with_repo(
+            &repo,
+            &ws.workspace_id,
+            &it_main.item_id,
+            false,
+            Some("3333cccc"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(bound_main, vec![d_main.draft_id.clone()]);
+        let fetched_main = repo.get_draft(&d_main.draft_id).await.unwrap();
+        assert_eq!(fetched_main.status, DraftStatus::Dispatched);
+        assert_eq!(
+            fetched_main.delivered_commit_sha.as_deref(),
+            Some("3333cccc")
+        );
+        assert!(fetched_main.delivery_md_pending);
     }
 }
