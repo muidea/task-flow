@@ -5127,6 +5127,7 @@ impl GitWorkspaceService {
             remote_checked_live: false,
             remote_checked_at: None,
             diff_stat_summary: None,
+            dirty_fingerprint: None,
             error: None,
         };
 
@@ -5165,6 +5166,7 @@ impl GitWorkspaceService {
 
         // Checkpoint 1: Local uncommitted modifications (porcelain v1 -uall -z, no optional locks).
         let mut untracked_for_diff_stat: Vec<String> = Vec::new();
+        let mut dirty_entries_for_fp: Option<BTreeMap<String, String>> = None;
         match self
             .run_git_raw_with_timeout(
                 dir,
@@ -5237,10 +5239,14 @@ impl GitWorkspaceService {
                     .take(20)
                     .collect();
                 status.dirty_sample = dirty_entries
-                    .into_iter()
+                    .iter()
                     .take(DIRTY_SAMPLE_LIMIT)
-                    .map(|(path, code)| GitDirtyFileEntry { code, path })
+                    .map(|(path, code)| GitDirtyFileEntry {
+                        code: code.clone(),
+                        path: path.clone(),
+                    })
                     .collect();
+                dirty_entries_for_fp = Some(dirty_entries);
             }
             Err(e) => {
                 status.error = Some(sanitize_git_error_summary(&e.to_string(), 240));
@@ -5250,6 +5256,31 @@ impl GitWorkspaceService {
         // Branch / HEAD state.
         let head_sha = self.read_head_sha(dir).await;
         status.head_sha = head_sha.clone();
+        if let Some(ref dirty_entries) = dirty_entries_for_fp {
+            let mut hasher = Sha256::new();
+            hasher.update(head_sha.as_deref().unwrap_or("").as_bytes());
+            hasher.update(b"\n");
+            for (rel_path, code) in dirty_entries {
+                hasher.update(code.as_bytes());
+                hasher.update(b"\t");
+                hasher.update(rel_path.as_bytes());
+                let abs = dir.join(rel_path);
+                if let Ok(meta) = tokio::fs::symlink_metadata(&abs).await {
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    hasher.update(format!("\t{}\t{}\n", meta.len(), mtime_ns).as_bytes());
+                } else {
+                    hasher.update(b"\tMISSING\n");
+                }
+            }
+            let digest = hasher.finalize();
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            status.dirty_fingerprint = Some(format!("sha256:{hex}"));
+        }
         if opts.include_diff_stat {
             status.diff_stat_summary = self
                 .collect_repo_diff_stat(
@@ -6084,6 +6115,7 @@ impl GitWorkspaceService {
                             remote_checked_live: false,
                             remote_checked_at: None,
                             diff_stat_summary: None,
+                            dirty_fingerprint: None,
                             error: Some("中间数据目录尚未在节点检出".to_string()),
                         },
                     };
@@ -6220,6 +6252,7 @@ impl GitWorkspaceService {
                             remote_checked_live: false,
                             remote_checked_at: None,
                             diff_stat_summary: None,
+                            dirty_fingerprint: None,
                             error: Some("子仓库尚未在节点检出".to_string()),
                         },
                     };
@@ -14149,5 +14182,63 @@ mod tests {
                 .join("libs/r5/.git/index.lock")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn dirty_fingerprint_detects_modifications_untracked_and_deletions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_exec = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_exec(&["init", "-b", "master"]);
+        git_exec(&["config", "user.email", "t@example.com"]);
+        git_exec(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git_exec(&["add", "."]);
+        git_exec(&["commit", "-m", "init"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            git_user_name: "Test".into(),
+            git_user_email: "t@example.com".into(),
+            ..Default::default()
+        });
+        let opts = InspectRepoGitStatusOpts {
+            workspace_id: "WS-FP".into(),
+            scope: GitRepoScope::Data,
+            refresh_remote: false,
+            force_refresh: true,
+            expected_branch: Some("master".into()),
+            fallback_base_ref: Some("master".into()),
+            git_repo_url_for_auth: None,
+            scoped_git_token: None,
+            include_diff_stat: false,
+            base_sha: None,
+        };
+
+        let st_clean1 = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        let st_clean2 = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        assert!(st_clean1.dirty_fingerprint.is_some());
+        assert_eq!(st_clean1.dirty_fingerprint, st_clean2.dirty_fingerprint);
+
+        std::fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 222 }\n").unwrap();
+        let st_mod = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        assert_ne!(st_mod.dirty_fingerprint, st_clean1.dirty_fingerprint);
+
+        std::fs::write(repo_dir.join("new.rs"), "pub fn b() {}\n").unwrap();
+        let st_untracked = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        assert_ne!(st_untracked.dirty_fingerprint, st_mod.dirty_fingerprint);
+
+        std::fs::remove_file(repo_dir.join("new.rs")).unwrap();
+        let st_removed = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        assert_eq!(st_removed.dirty_fingerprint, st_mod.dirty_fingerprint);
     }
 }

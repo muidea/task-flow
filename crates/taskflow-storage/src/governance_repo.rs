@@ -1976,6 +1976,7 @@ mod tests {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         }
     }
 

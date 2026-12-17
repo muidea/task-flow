@@ -7,6 +7,7 @@ pub mod governance_repo;
 pub mod initiator;
 pub mod repo;
 pub mod resources_repo;
+pub mod review_cycles_repo;
 pub mod subsessions_repo;
 
 pub use crypto::MasterKey;
@@ -26,4 +27,5 @@ pub use repo::{
     TaskFlowRepo, TaskItemRollbackSnapshot, node_satisfies_process_data_store,
     validate_context_manifest,
 };
+pub use review_cycles_repo::ReviewCycleTransitionPatch;
 pub use subsessions_repo::CreateManagedSubsessionRecord;

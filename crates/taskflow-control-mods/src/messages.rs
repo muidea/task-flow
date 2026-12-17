@@ -155,6 +155,28 @@ pub struct WorkspaceFlushDeliveryMdResult {
 #[derive(Debug, Clone)]
 pub struct MigrationGcMsg(pub CompletedMigrationGc);
 
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceRecoverReviewCyclesMsg;
+
+#[derive(Debug, Clone)]
+pub enum WorkspaceReviewCycleActionKind {
+    Skip {
+        reason: Option<String>,
+    },
+    Remediate {
+        scope: Option<taskflow_proto::AutoRemediateMode>,
+        user_note: Option<String>,
+    },
+    ReleaseQueue,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceReviewCycleActionMsg {
+    pub workspace_id: String,
+    pub cycle_id: String,
+    pub kind: WorkspaceReviewCycleActionKind,
+}
+
 #[derive(Clone, Default)]
 pub struct RuntimeHealthSlot {
     app_name: Arc<RwLock<String>>,

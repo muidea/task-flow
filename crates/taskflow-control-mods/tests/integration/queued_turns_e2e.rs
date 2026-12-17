@@ -726,6 +726,7 @@ async fn queued_turns_persist_and_auto_drain_fifo_after_turn_completes() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -937,6 +938,7 @@ async fn queued_turns_promote_delete_legacy_409_and_paused_guard() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -1181,6 +1183,7 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
         default_acp_thought_level: None,
         context_manifest: None,
         governance_bindings: vec![],
+        auto_review_override: None,
     };
 
     // --- Part A: P1-3 Promote default interrupt_active=false + explicit interrupt_active=true + P0-1 deduplicated + P1-8 permanent 400 poison ---
@@ -1700,6 +1703,7 @@ async fn queued_turns_e2e_append_active_delivery_and_graceful_fallback_without_i
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -1977,6 +1981,7 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
             default_acp_thought_level: Some("high".into()),
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -2281,6 +2286,7 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await

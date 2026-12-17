@@ -15,6 +15,16 @@ pub const GOVERNANCE_MAX_PLAYBOOK_BYTES: usize = 16 * 1024;
 pub const GOVERNANCE_MIN_TIMEOUT_SECS: u64 = 10;
 pub const GOVERNANCE_MAX_TIMEOUT_SECS: u64 = 600;
 pub const GOVERNANCE_MAX_FIX_ROUNDS_LIMIT: u8 = 3;
+pub const GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT: u8 = 2;
+pub const GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT: u8 = 4;
+pub const GOVERNANCE_DEFAULT_REVIEW_FIX_ROUNDS: u8 = 1;
+pub const GOVERNANCE_DEFAULT_TOTAL_AUTO_ROUNDS: u8 = 3;
+pub const GOVERNANCE_MIN_DIFF_LINES_THRESHOLD: u32 = 10;
+pub const GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD: u32 = 120;
+pub const GOVERNANCE_MIN_DIFF_FILES_THRESHOLD: u32 = 1;
+pub const GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD: u32 = 4;
+pub const GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS: usize = 32;
+pub const GOVERNANCE_MAX_REVIEW_MODEL_CHARS: usize = 128;
 pub const GOVERNANCE_T0_ANCHOR_MAX_CHARS: usize = 280;
 pub const GOVERNANCE_DEFAULT_ANCHOR_BUDGET: usize = 1600;
 pub const GOVERNANCE_EXPANDED_ANCHOR_BUDGET: usize = 1920;
@@ -33,6 +43,35 @@ fn default_blocking_severities() -> Vec<String> {
 
 fn default_max_fix_rounds() -> u8 {
     1
+}
+
+fn default_max_review_fix_rounds() -> u8 {
+    GOVERNANCE_DEFAULT_REVIEW_FIX_ROUNDS
+}
+
+fn default_max_total_auto_rounds() -> u8 {
+    GOVERNANCE_DEFAULT_TOTAL_AUTO_ROUNDS
+}
+
+fn default_diff_lines_threshold() -> u32 {
+    GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD
+}
+
+fn default_diff_files_threshold() -> u32 {
+    GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD
+}
+
+pub fn default_sensitive_path_globs() -> Vec<String> {
+    vec![
+        "crates/taskflow-storage/migrations/**".to_string(),
+        "Cargo.toml".to_string(),
+        "Cargo.lock".to_string(),
+        "scripts/**".to_string(),
+        "**/auth*".to_string(),
+        "**/crypto*".to_string(),
+        "**/secret*".to_string(),
+        "**/redact*".to_string(),
+    ]
 }
 
 fn default_guard_cwd() -> GuardCwdScope {
@@ -164,6 +203,191 @@ impl GuardRunStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AutoReviewMode {
+    #[default]
+    Off,
+    OnRisky,
+    Adaptive,
+}
+
+impl AutoReviewMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::OnRisky => "ON_RISKY",
+            Self::Adaptive => "ADAPTIVE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "OFF" => Some(Self::Off),
+            "ON_RISKY" => Some(Self::OnRisky),
+            "ADAPTIVE" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
+
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::OnRisky => 1,
+            Self::Adaptive => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AutoRemediateMode {
+    Off,
+    #[default]
+    BlockingOnly,
+    AllFindings,
+}
+
+impl AutoRemediateMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::BlockingOnly => "BLOCKING_ONLY",
+            Self::AllFindings => "ALL_FINDINGS",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "OFF" => Some(Self::Off),
+            "BLOCKING_ONLY" => Some(Self::BlockingOnly),
+            "ALL_FINDINGS" => Some(Self::AllFindings),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkspaceAutoReviewOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_mode: Option<AutoReviewMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_remediate_mode: Option<AutoRemediateMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_review_fix_rounds: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_auto_rounds: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_lines_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_files_threshold: Option<u32>,
+}
+
+impl WorkspaceAutoReviewOverride {
+    pub fn normalized(&self) -> Self {
+        Self {
+            auto_review_mode: self.auto_review_mode,
+            auto_remediate_mode: self.auto_remediate_mode,
+            review_model: self
+                .review_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            review_thought_level: self
+                .review_thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            max_review_fix_rounds: self.max_review_fix_rounds,
+            max_total_auto_rounds: self.max_total_auto_rounds,
+            diff_lines_threshold: self.diff_lines_threshold,
+            diff_files_threshold: self.diff_files_threshold,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let norm = self.normalized();
+        norm.auto_review_mode.is_none()
+            && norm.auto_remediate_mode.is_none()
+            && norm.review_model.is_none()
+            && norm.review_thought_level.is_none()
+            && norm.max_review_fix_rounds.is_none()
+            && norm.max_total_auto_rounds.is_none()
+            && norm.diff_lines_threshold.is_none()
+            && norm.diff_files_threshold.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref model) = self.review_model {
+            if has_control_or_newline(model) {
+                return Err(
+                    "auto_review_override.review_model cannot contain control characters"
+                        .to_string(),
+                );
+            }
+            if model.trim().chars().count() > GOVERNANCE_MAX_REVIEW_MODEL_CHARS {
+                return Err(format!(
+                    "auto_review_override.review_model exceeds {} chars",
+                    GOVERNANCE_MAX_REVIEW_MODEL_CHARS
+                ));
+            }
+        }
+        if let Some(ref thought) = self.review_thought_level {
+            if has_control_or_newline(thought) {
+                return Err(
+                    "auto_review_override.review_thought_level cannot contain control characters"
+                        .to_string(),
+                );
+            }
+            if thought.trim().chars().count() > GOVERNANCE_MAX_REVIEW_MODEL_CHARS {
+                return Err(format!(
+                    "auto_review_override.review_thought_level exceeds {} chars",
+                    GOVERNANCE_MAX_REVIEW_MODEL_CHARS
+                ));
+            }
+        }
+        if let Some(r) = self.max_review_fix_rounds
+            && r > GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT
+        {
+            return Err(format!(
+                "auto_review_override.max_review_fix_rounds {} exceeds limit of {}",
+                r, GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT
+            ));
+        }
+        if let Some(t) = self.max_total_auto_rounds
+            && t > GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT
+        {
+            return Err(format!(
+                "auto_review_override.max_total_auto_rounds {} exceeds limit of {}",
+                t, GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT
+            ));
+        }
+        if let Some(lines) = self.diff_lines_threshold
+            && lines < GOVERNANCE_MIN_DIFF_LINES_THRESHOLD
+        {
+            return Err(format!(
+                "auto_review_override.diff_lines_threshold {} must be >= {}",
+                lines, GOVERNANCE_MIN_DIFF_LINES_THRESHOLD
+            ));
+        }
+        if let Some(files) = self.diff_files_threshold
+            && files < GOVERNANCE_MIN_DIFF_FILES_THRESHOLD
+        {
+            return Err(format!(
+                "auto_review_override.diff_files_threshold {} must be >= {}",
+                files, GOVERNANCE_MIN_DIFF_FILES_THRESHOLD
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceReviewPolicy {
     #[serde(default = "default_blocking_severities")]
@@ -176,6 +400,24 @@ pub struct GovernanceReviewPolicy {
     pub max_fix_rounds: u8,
     #[serde(default = "default_true")]
     pub recheck_scope_freeze: bool,
+    #[serde(default)]
+    pub auto_review_mode: AutoReviewMode,
+    #[serde(default)]
+    pub auto_remediate_mode: AutoRemediateMode,
+    #[serde(default = "default_max_review_fix_rounds")]
+    pub max_review_fix_rounds: u8,
+    #[serde(default = "default_max_total_auto_rounds")]
+    pub max_total_auto_rounds: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_thought_level: Option<String>,
+    #[serde(default = "default_diff_lines_threshold")]
+    pub diff_lines_threshold: u32,
+    #[serde(default = "default_diff_files_threshold")]
+    pub diff_files_threshold: u32,
+    #[serde(default = "default_sensitive_path_globs")]
+    pub sensitive_path_globs: Vec<String>,
 }
 
 impl Default for GovernanceReviewPolicy {
@@ -186,8 +428,75 @@ impl Default for GovernanceReviewPolicy {
             allow_lgtm: true,
             max_fix_rounds: default_max_fix_rounds(),
             recheck_scope_freeze: true,
+            auto_review_mode: AutoReviewMode::Off,
+            auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+            max_review_fix_rounds: default_max_review_fix_rounds(),
+            max_total_auto_rounds: default_max_total_auto_rounds(),
+            review_model: None,
+            review_thought_level: None,
+            diff_lines_threshold: default_diff_lines_threshold(),
+            diff_files_threshold: default_diff_files_threshold(),
+            sensitive_path_globs: default_sensitive_path_globs(),
         }
     }
+}
+
+impl GovernanceReviewPolicy {
+    pub fn apply_workspace_auto_review_override(
+        &self,
+        ov: Option<&WorkspaceAutoReviewOverride>,
+    ) -> Self {
+        let mut out = self.clone();
+        let Some(ov) = ov else {
+            return out;
+        };
+        let norm = ov.normalized();
+        if let Some(m) = norm.auto_review_mode {
+            out.auto_review_mode = m;
+        }
+        if let Some(rm) = norm.auto_remediate_mode {
+            out.auto_remediate_mode = rm;
+        }
+        if let Some(model) = norm.review_model {
+            out.review_model = Some(model);
+        }
+        if let Some(thought) = norm.review_thought_level {
+            out.review_thought_level = Some(thought);
+        }
+        if let Some(r) = norm.max_review_fix_rounds {
+            out.max_review_fix_rounds = r.min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT);
+        }
+        if let Some(t) = norm.max_total_auto_rounds {
+            out.max_total_auto_rounds = t.min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT);
+        }
+        if let Some(lines) = norm.diff_lines_threshold {
+            out.diff_lines_threshold = lines.max(GOVERNANCE_MIN_DIFF_LINES_THRESHOLD);
+        }
+        if let Some(files) = norm.diff_files_threshold {
+            out.diff_files_threshold = files.max(GOVERNANCE_MIN_DIFF_FILES_THRESHOLD);
+        }
+        out
+    }
+}
+
+/// Returns true if `rel_path` matches any configured sensitive-path glob.
+pub fn matches_sensitive_path_globs(globs: &[String], rel_path: &str) -> bool {
+    let clean = rel_path.trim().trim_start_matches("./").replace('\\', "/");
+    if clean.is_empty() {
+        return false;
+    }
+    for pattern in globs {
+        let pat = pattern.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Ok(g) = globset::Glob::new(pat) {
+            if g.compile_matcher().is_match(&clean) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -768,6 +1077,33 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .collect();
+    spec.review_policy.review_model = spec
+        .review_policy
+        .review_model
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    spec.review_policy.review_thought_level = spec
+        .review_policy
+        .review_thought_level
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut glob_seen = HashSet::new();
+    spec.review_policy.sensitive_path_globs = spec
+        .review_policy
+        .sensitive_path_globs
+        .iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty() && glob_seen.insert(g.to_string()))
+        .take(GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS)
+        .collect();
+    if spec.review_policy.diff_lines_threshold < GOVERNANCE_MIN_DIFF_LINES_THRESHOLD {
+        spec.review_policy.diff_lines_threshold = GOVERNANCE_MIN_DIFF_LINES_THRESHOLD;
+    }
+    if spec.review_policy.diff_files_threshold < GOVERNANCE_MIN_DIFF_FILES_THRESHOLD {
+        spec.review_policy.diff_files_threshold = GOVERNANCE_MIN_DIFF_FILES_THRESHOLD;
+    }
     for rule in &mut spec.guard_rules {
         rule.rule_id = rule.rule_id.trim().to_ascii_lowercase();
         rule.name = rule.name.trim().to_string();
@@ -954,6 +1290,80 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
             "review_policy.max_fix_rounds {} exceeds limit of {}",
             spec.review_policy.max_fix_rounds, GOVERNANCE_MAX_FIX_ROUNDS_LIMIT
         ));
+    }
+    if spec.review_policy.max_review_fix_rounds > GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT {
+        return Err(format!(
+            "review_policy.max_review_fix_rounds {} exceeds limit of {}",
+            spec.review_policy.max_review_fix_rounds, GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT
+        ));
+    }
+    if spec.review_policy.max_total_auto_rounds > GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT {
+        return Err(format!(
+            "review_policy.max_total_auto_rounds {} exceeds limit of {}",
+            spec.review_policy.max_total_auto_rounds, GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT
+        ));
+    }
+    if let Some(ref model) = spec.review_policy.review_model {
+        if has_control_or_newline(model) {
+            return Err("review_policy.review_model cannot contain control characters".to_string());
+        }
+        if model.trim().chars().count() > GOVERNANCE_MAX_REVIEW_MODEL_CHARS {
+            return Err(format!(
+                "review_policy.review_model exceeds {} chars",
+                GOVERNANCE_MAX_REVIEW_MODEL_CHARS
+            ));
+        }
+    }
+    if let Some(ref thought) = spec.review_policy.review_thought_level {
+        if has_control_or_newline(thought) {
+            return Err(
+                "review_policy.review_thought_level cannot contain control characters".to_string(),
+            );
+        }
+        if thought.trim().chars().count() > GOVERNANCE_MAX_REVIEW_MODEL_CHARS {
+            return Err(format!(
+                "review_policy.review_thought_level exceeds {} chars",
+                GOVERNANCE_MAX_REVIEW_MODEL_CHARS
+            ));
+        }
+    }
+    if spec.review_policy.diff_lines_threshold < GOVERNANCE_MIN_DIFF_LINES_THRESHOLD {
+        return Err(format!(
+            "review_policy.diff_lines_threshold {} must be >= {}",
+            spec.review_policy.diff_lines_threshold, GOVERNANCE_MIN_DIFF_LINES_THRESHOLD
+        ));
+    }
+    if spec.review_policy.diff_files_threshold < GOVERNANCE_MIN_DIFF_FILES_THRESHOLD {
+        return Err(format!(
+            "review_policy.diff_files_threshold {} must be >= {}",
+            spec.review_policy.diff_files_threshold, GOVERNANCE_MIN_DIFF_FILES_THRESHOLD
+        ));
+    }
+    if spec.review_policy.sensitive_path_globs.len() > GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS {
+        return Err(format!(
+            "review_policy.sensitive_path_globs count {} exceeds limit of {}",
+            spec.review_policy.sensitive_path_globs.len(),
+            GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS
+        ));
+    }
+    for glob in &spec.review_policy.sensitive_path_globs {
+        if has_control_or_newline(glob) {
+            return Err(
+                "review_policy.sensitive_path_globs cannot contain control characters".to_string(),
+            );
+        }
+        let g = glob.trim();
+        if g.is_empty() {
+            return Err(
+                "review_policy.sensitive_path_globs cannot contain empty entries".to_string(),
+            );
+        }
+        globset::Glob::new(g).map_err(|err| {
+            format!(
+                "review_policy.sensitive_path_globs has invalid glob '{}': {}",
+                g, err
+            )
+        })?;
     }
 
     if spec.guard_rules.len() > GOVERNANCE_MAX_GUARD_RULES {
@@ -1143,6 +1553,18 @@ pub fn compile_effective_governance_policy_pure(
     let mut merged_allow_lgtm = true;
     let mut merged_recheck_freeze = true;
     let mut merged_max_fix_rounds = GOVERNANCE_MAX_FIX_ROUNDS_LIMIT;
+    let mut merged_auto_review_mode = AutoReviewMode::Off;
+    let mut merged_auto_remediate_mode = AutoRemediateMode::BlockingOnly;
+    let mut saw_explicit_remediate_off = false;
+    let mut saw_explicit_all_findings = false;
+    let mut merged_max_review_fix_rounds = GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT;
+    let mut merged_max_total_auto_rounds = GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT;
+    let mut merged_review_model: Option<String> = None;
+    let mut merged_review_thought_level: Option<String> = None;
+    let mut merged_diff_lines_threshold: Option<u32> = None;
+    let mut merged_diff_files_threshold: Option<u32> = None;
+    let mut merged_sensitive_globs: Vec<String> = Vec::new();
+    let mut sensitive_glob_seen = HashSet::new();
 
     for binding in &ordered {
         let spec = &binding.resolved_spec;
@@ -1228,6 +1650,79 @@ pub fn compile_effective_governance_policy_pure(
         merged_allow_lgtm &= spec.review_policy.allow_lgtm;
         merged_recheck_freeze &= spec.review_policy.recheck_scope_freeze;
         merged_max_fix_rounds = merged_max_fix_rounds.min(spec.review_policy.max_fix_rounds);
+        if spec.review_policy.auto_review_mode.strictness_rank()
+            > merged_auto_review_mode.strictness_rank()
+        {
+            merged_auto_review_mode = spec.review_policy.auto_review_mode;
+        }
+        match spec.review_policy.auto_remediate_mode {
+            AutoRemediateMode::Off => saw_explicit_remediate_off = true,
+            AutoRemediateMode::AllFindings => saw_explicit_all_findings = true,
+            AutoRemediateMode::BlockingOnly => {}
+        }
+        merged_max_review_fix_rounds = merged_max_review_fix_rounds.min(
+            spec.review_policy
+                .max_review_fix_rounds
+                .min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT),
+        );
+        merged_max_total_auto_rounds = merged_max_total_auto_rounds.min(
+            spec.review_policy
+                .max_total_auto_rounds
+                .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
+        );
+        if merged_review_model.is_none()
+            && let Some(ref m) = spec.review_policy.review_model
+        {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                merged_review_model = Some(trimmed.to_string());
+            }
+        }
+        if merged_review_thought_level.is_none()
+            && let Some(ref t) = spec.review_policy.review_thought_level
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                merged_review_thought_level = Some(trimmed.to_string());
+            }
+        }
+        if spec.review_policy.diff_lines_threshold > 0 {
+            let clamped = spec
+                .review_policy
+                .diff_lines_threshold
+                .max(GOVERNANCE_MIN_DIFF_LINES_THRESHOLD);
+            merged_diff_lines_threshold = Some(
+                merged_diff_lines_threshold
+                    .map(|cur| cur.min(clamped))
+                    .unwrap_or(clamped),
+            );
+        }
+        if spec.review_policy.diff_files_threshold > 0 {
+            let clamped = spec
+                .review_policy
+                .diff_files_threshold
+                .max(GOVERNANCE_MIN_DIFF_FILES_THRESHOLD);
+            merged_diff_files_threshold = Some(
+                merged_diff_files_threshold
+                    .map(|cur| cur.min(clamped))
+                    .unwrap_or(clamped),
+            );
+        }
+        for glob in &spec.review_policy.sensitive_path_globs {
+            let g = glob.trim();
+            if !g.is_empty()
+                && merged_sensitive_globs.len() < GOVERNANCE_MAX_SENSITIVE_PATH_GLOBS
+                && sensitive_glob_seen.insert(g.to_string())
+            {
+                merged_sensitive_globs.push(g.to_string());
+            }
+        }
+    }
+
+    if saw_explicit_remediate_off {
+        merged_auto_remediate_mode = AutoRemediateMode::Off;
+    } else if saw_explicit_all_findings {
+        merged_auto_remediate_mode = AutoRemediateMode::AllFindings;
     }
 
     let mut blocking_severities = Vec::new();
@@ -1244,6 +1739,23 @@ pub fn compile_effective_governance_policy_pure(
         allow_lgtm: merged_allow_lgtm,
         max_fix_rounds: merged_max_fix_rounds.min(GOVERNANCE_MAX_FIX_ROUNDS_LIMIT),
         recheck_scope_freeze: merged_recheck_freeze,
+        auto_review_mode: merged_auto_review_mode,
+        auto_remediate_mode: merged_auto_remediate_mode,
+        max_review_fix_rounds: merged_max_review_fix_rounds
+            .min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT),
+        max_total_auto_rounds: merged_max_total_auto_rounds
+            .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
+        review_model: merged_review_model,
+        review_thought_level: merged_review_thought_level,
+        diff_lines_threshold: merged_diff_lines_threshold
+            .unwrap_or(GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD),
+        diff_files_threshold: merged_diff_files_threshold
+            .unwrap_or(GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD),
+        sensitive_path_globs: if merged_sensitive_globs.is_empty() {
+            default_sensitive_path_globs()
+        } else {
+            merged_sensitive_globs
+        },
     };
 
     let t0_compiled_anchor = build_t0_compiled_anchor(
@@ -1427,12 +1939,19 @@ fn build_runtime_materializations(
     }
     effective_md.push_str("\n## Effective Stop Policy\n");
     effective_md.push_str(&format!(
-        "- Blocking severities: {}\n- P2 treated as INFO (excluded from open_items): {}\n- Allow direct LGTM close: {}\n- Max auto fix rounds: {}\n- Recheck scope freeze: {}\n",
+        "- Blocking severities: {}\n- P2 treated as INFO (excluded from open_items): {}\n- Allow direct LGTM close: {}\n- Max auto fix rounds (Guard): {}\n- Recheck scope freeze: {}\n- Auto independent review mode: {}\n- Auto review remediate mode: {}\n- Max review auto-remediate rounds: {}\n- Shared max total auto rounds (Guard+Review): {}\n- Review model override: {}\n- Risky trigger thresholds: lines >= {}, files >= {}\n",
         review_policy.blocking_severities.join(", "),
         review_policy.p2_as_info,
         review_policy.allow_lgtm,
         review_policy.max_fix_rounds,
-        review_policy.recheck_scope_freeze
+        review_policy.recheck_scope_freeze,
+        review_policy.auto_review_mode.as_str(),
+        review_policy.auto_remediate_mode.as_str(),
+        review_policy.max_review_fix_rounds,
+        review_policy.max_total_auto_rounds,
+        review_policy.review_model.as_deref().unwrap_or("(follow workspace)"),
+        review_policy.diff_lines_threshold,
+        review_policy.diff_files_threshold
     ));
     if !guard_rules.is_empty() {
         effective_md.push_str("\n## Guard Rules\n");
@@ -1721,6 +2240,7 @@ mod tests {
                     allow_lgtm: true,
                     max_fix_rounds: 2,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![
                     GovernanceGuardRule {
@@ -2087,5 +2607,71 @@ mod tests {
             compact_many.contains("(+2)"),
             "expected (+2) for 6 rules: {compact_many}"
         );
+    }
+
+    #[test]
+    fn v212_auto_review_policy_defaults_merge_override_and_glob_matching() {
+        let legacy_json = r#"{
+            "blocking_severities": ["P0", "P1"],
+            "p2_as_info": true,
+            "allow_lgtm": true,
+            "max_fix_rounds": 1,
+            "recheck_scope_freeze": true
+        }"#;
+        let parsed: GovernanceReviewPolicy = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.auto_review_mode, AutoReviewMode::Off);
+        assert_eq!(parsed.auto_remediate_mode, AutoRemediateMode::BlockingOnly);
+        assert_eq!(parsed.max_review_fix_rounds, 1);
+        assert_eq!(parsed.max_total_auto_rounds, 3);
+        assert_eq!(parsed.diff_lines_threshold, 120);
+        assert_eq!(parsed.diff_files_threshold, 4);
+        assert!(!parsed.sensitive_path_globs.is_empty());
+
+        let ov = WorkspaceAutoReviewOverride {
+            auto_review_mode: Some(AutoReviewMode::Adaptive),
+            auto_remediate_mode: Some(AutoRemediateMode::AllFindings),
+            review_model: Some("claude-sonnet-4".to_string()),
+            review_thought_level: Some("high".to_string()),
+            max_review_fix_rounds: Some(2),
+            max_total_auto_rounds: Some(4),
+            diff_lines_threshold: Some(80),
+            diff_files_threshold: Some(2),
+        };
+        assert!(ov.validate().is_ok());
+        assert!(!ov.is_empty());
+        let overridden = parsed.apply_workspace_auto_review_override(Some(&ov));
+        assert_eq!(overridden.auto_review_mode, AutoReviewMode::Adaptive);
+        assert_eq!(
+            overridden.auto_remediate_mode,
+            AutoRemediateMode::AllFindings
+        );
+        assert_eq!(overridden.review_model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(overridden.max_review_fix_rounds, 2);
+        assert_eq!(overridden.max_total_auto_rounds, 4);
+        assert_eq!(overridden.diff_lines_threshold, 80);
+        assert_eq!(overridden.diff_files_threshold, 2);
+
+        let empty_ov = WorkspaceAutoReviewOverride {
+            review_model: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(empty_ov.is_empty());
+
+        assert!(matches_sensitive_path_globs(
+            &parsed.sensitive_path_globs,
+            "crates/taskflow-storage/migrations/0026_workspace_review_cycles.sql"
+        ));
+        assert!(matches_sensitive_path_globs(
+            &parsed.sensitive_path_globs,
+            "Cargo.toml"
+        ));
+        assert!(matches_sensitive_path_globs(
+            &parsed.sensitive_path_globs,
+            "crates/taskflow-control-mods/src/auth_helper.rs"
+        ));
+        assert!(!matches_sensitive_path_globs(
+            &parsed.sensitive_path_globs,
+            "frontend/src/utils.js"
+        ));
     }
 }

@@ -1,0 +1,1059 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, '..');
+const indexHtmlRaw = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+const apiCodeRaw = fs.readFileSync(path.join(frontendDir, 'src/api.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(frontendDir, 'src/drafts.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(frontendDir, 'src/app.js'), 'utf8');
+
+function unescapeHtml(str) {
+  return String(str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
+  const domById = new Map();
+  const staticElements = [];
+  const toasts = [];
+  const docListeners = new Map();
+  const timers = [];
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '')
+          .split(/\s+/)
+          .filter(c => c && !rm.has(c))
+          .join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) {
+          this.add(c);
+          return true;
+        }
+        this.remove(c);
+        return false;
+      },
+    };
+  }
+
+  function matchesSingleSelector(el, rawSel) {
+    if (!el) return false;
+    let s = String(rawSel || '').trim();
+    if (!s) return false;
+    if (s.includes(' ')) {
+      const parts = s.split(/\s+/).filter(Boolean);
+      return matchesSingleSelector(el, parts[parts.length - 1]);
+    }
+    const tagMatch = /^([a-zA-Z0-9_-]+)/.exec(s);
+    if (tagMatch && !s.startsWith('#') && !s.startsWith('.') && !s.startsWith('[')) {
+      if (String(el.tagName || '').toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      s = s.slice(tagMatch[1].length);
+    }
+    const idRe = /#([a-zA-Z0-9_-]+)/g;
+    let im;
+    while ((im = idRe.exec(s)) !== null) {
+      if (el.id !== im[1]) return false;
+    }
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    let cm;
+    while ((cm = clsRe.exec(s)) !== null) {
+      if (!el.classList.contains(cm[1])) return false;
+    }
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+    let am;
+    while ((am = attrRe.exec(s)) !== null) {
+      const actual = el.getAttribute(am[1]);
+      if (am[2] === undefined) {
+        if (actual === null) return false;
+      } else if (actual !== am[2]) {
+        return false;
+      }
+    }
+    if (!s && tagMatch) return true;
+    return Boolean(tagMatch || /[#.\[]/.test(rawSel));
+  }
+
+  function matchesSelector(el, sel) {
+    return String(sel || '')
+      .split(',')
+      .some(part => matchesSingleSelector(el, part.trim()));
+  }
+
+  function applyAttrs(el, attrsStr) {
+    const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+    let am;
+    while ((am = attrRe.exec(attrsStr || '')) !== null) {
+      const k = am[1];
+      const v = unescapeHtml(am[2]);
+      el.setAttribute(k, v);
+      if (k === 'value') el.value = v;
+      if (k === 'class') el.className = v;
+      if (k === 'type') el.type = v;
+    }
+    const attrsNoQuotes = (attrsStr || '').replace(/"[^"]*"/g, '""');
+    if (/(?:^|\s)disabled(?=\s|$)/i.test(attrsNoQuotes)) el.disabled = true;
+    if (/(?:^|\s)checked(?=\s|$)/i.test(attrsNoQuotes)) el.checked = true;
+    if (/(?:^|\s)open(?=\s|$)/i.test(attrsNoQuotes)) el.open = true;
+  }
+
+  function parseHtmlElements(html) {
+    const out = [];
+    const src = String(html || '');
+    const tagRe = /<(input|button|select|textarea|span|div|details|summary|pre|label|h3|h4|p|strong|ul|li|option|a)\b([^>]*)>/gi;
+    let m;
+    while ((m = tagRe.exec(src)) !== null) {
+      const tag = m[1];
+      const attrsStr = m[2] || '';
+      const idMatch = /\bid="([^"]+)"/.exec(attrsStr);
+      const child = createEl(tag, idMatch ? idMatch[1] : '');
+      applyAttrs(child, attrsStr);
+      if (idMatch) domById.set(idMatch[1], child);
+      out.push(child);
+    }
+    return out;
+  }
+
+  function createEl(tagName = 'div', id = '') {
+    const el = {
+      tagName: String(tagName).toUpperCase(),
+      id,
+      type: '',
+      className: '',
+      attributes: {},
+      dataset: {},
+      style: {},
+      _listeners: {},
+      value: '',
+      checked: false,
+      disabled: false,
+      open: false,
+      scrollTop: 0,
+      options: [],
+      parentNode: null,
+      children: [],
+      _parsed: [],
+      _innerHTML: '',
+      _textContent: '',
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        this.children = [];
+        this._textContent = unescapeHtml(
+          this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+        );
+        this._parsed = parseHtmlElements(this._innerHTML);
+        if (this.tagName === 'SELECT') {
+          const opts = [];
+          const optRe = /<option\b([^>]*)>/gi;
+          let om;
+          while ((om = optRe.exec(this._innerHTML)) !== null) {
+            const vm = /\bvalue="([^"]*)"/.exec(om[1]);
+            const val = vm ? unescapeHtml(vm[1]) : '';
+            const sel = /(?:^|\s)selected(?=\s|$)/i.test(om[1].replace(/"[^"]*"/g, '""'));
+            opts.push({ value: val, selected: sel });
+          }
+          this.options = opts;
+          const picked = opts.find(o => o.selected) || opts[0];
+          if (picked) this.value = picked.value;
+        }
+      },
+      get textContent() {
+        return this._textContent;
+      },
+      set textContent(v) {
+        this._textContent = String(v ?? '');
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        if (id === 'toast-box') {
+          toasts.push({
+            msg: child.textContent,
+            isError: String(child.className || '').includes('bg-rose-700'),
+          });
+        }
+        return child;
+      },
+      insertBefore(newNode, refNode) {
+        if (!refNode) return this.appendChild(newNode);
+        newNode.parentNode = this;
+        const idx = this.children.indexOf(refNode);
+        if (idx >= 0) this.children.splice(idx, 0, newNode);
+        else this.children.push(newNode);
+        return newNode;
+      },
+      contains(other) {
+        if (!other) return false;
+        if (other === this) return true;
+        return this.children.some(c => c.contains?.(other)) || this._parsed.some(c => c.contains?.(other));
+      },
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(x => x !== this);
+          this.parentNode = null;
+        }
+      },
+      focus() {},
+      reset() {},
+      click() {
+        return this.dispatchEvent({ type: 'click', target: this });
+      },
+      setSelectionRange() {},
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+        if (k === 'id') {
+          this.id = String(v);
+          domById.set(this.id, el);
+        }
+        if (k === 'class') this.className = String(v);
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          this.dataset[camel] = String(v);
+        }
+      },
+      closest(sel) {
+        return matchesSelector(this, sel) ? this : null;
+      },
+      querySelector(sel) {
+        const all = this.querySelectorAll(sel);
+        return all.length ? all[0] : null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const ch of this.children) {
+          if (matchesSelector(ch, sel)) out.push(ch);
+          if (typeof ch.querySelectorAll === 'function') out.push(...ch.querySelectorAll(sel));
+        }
+        for (const ch of this._parsed) {
+          if (matchesSelector(ch, sel)) out.push(ch);
+        }
+        return out;
+      },
+      addEventListener(type, fn) {
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
+      async dispatchEvent(ev = {}) {
+        const evt = { preventDefault() {}, target: this, currentTarget: this, ...ev };
+        const res = [];
+        for (const fn of this._listeners[evt.type] || []) {
+          res.push(fn(evt));
+        }
+        await Promise.all(res);
+      },
+    };
+    el.classList = makeClassList(el);
+    if (id) domById.set(id, el);
+    return el;
+  }
+
+  const htmlTagRe = /<(div|form|button|input|select|textarea|span|p|h3|h4|section|tbody|table|ul|li|details|summary|pre|a|label)\b([^>]*)>/gi;
+  let tm;
+  while ((tm = htmlTagRe.exec(indexHtmlRaw)) !== null) {
+    const tag = tm[1];
+    const attrsStr = tm[2] || '';
+    const idMatch = /\bid="([^"]+)"/.exec(attrsStr);
+    const clsMatch = /\bclass="([^"]+)"/.exec(attrsStr);
+    if (!idMatch && !(clsMatch && /\b(nav-btn|tab-panel)\b/.test(clsMatch[1]))) continue;
+    const el = createEl(tag, idMatch ? idMatch[1] : '');
+    applyAttrs(el, attrsStr);
+    if (tag.toLowerCase() === 'select') {
+      const endIdx = indexHtmlRaw.indexOf('</select>', tm.index);
+      if (endIdx > tm.index) {
+        el.innerHTML = indexHtmlRaw.slice(tm.index + tm[0].length, endIdx);
+      }
+    }
+    staticElements.push(el);
+  }
+  for (const id of ['toast-box', 'wc-git-popover']) {
+    if (!domById.has(id)) createEl('div', id);
+  }
+
+  const calls = {
+    patchWorkspace: [],
+    updateGovernanceProfile: [],
+    createGovernanceProfile: [],
+    skipWorkspaceReviewCycle: [],
+    remediateWorkspaceReviewCycle: [],
+    releaseWorkspaceReviewCycleQueue: [],
+    sendWorkspaceInput: [],
+    submitWorkspaceTurn: [],
+    getWorkspaceDetail: [],
+    getWorkspaceQueuedTurns: [],
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    URLSearchParams,
+    Uint8Array,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: {
+      _m: {},
+      getItem(k) {
+        return this._m[k] || null;
+      },
+      setItem(k, v) {
+        this._m[k] = String(v);
+      },
+      removeItem(k) {
+        delete this._m[k];
+      },
+    },
+    setTimeout: useRealTimers
+      ? (fn, ms) => {
+          const id = timers.length + 1;
+          timers.push({ id, fn, ms });
+          return id;
+        }
+      : () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    confirm: () => true,
+    EventSource: class {
+      addEventListener() {}
+      close() {}
+    },
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    document: {
+      body: createEl('body', ''),
+      hidden: false,
+      activeElement: null,
+      createElement: t => createEl(t, ''),
+      getElementById: id => domById.get(id) || null,
+      querySelector: sel => {
+        if (sel.startsWith('#')) return domById.get(sel.slice(1)) || null;
+        return staticElements.find(el => matchesSelector(el, sel)) || null;
+      },
+      querySelectorAll: sel => staticElements.filter(el => matchesSelector(el, sel)),
+      addEventListener(type, fn) {
+        const arr = docListeners.get(type) || [];
+        arr.push(fn);
+        docListeners.set(type, arr);
+      },
+      async dispatchEvent(ev = {}) {
+        const evt = { preventDefault() {}, ...ev };
+        const res = [];
+        for (const fn of docListeners.get(evt.type) || []) res.push(fn(evt));
+        await Promise.all(res);
+      },
+    },
+    window: null,
+    Event: class Event {
+      constructor(t) {
+        this.type = t;
+      }
+    },
+    TaskFlowApiClient: class MockApi {
+      constructor() {
+        Object.assign(
+          this,
+          {
+            setAdminToken() {},
+            getAdminToken() {
+              return '';
+            },
+            getOverview: async () => ({}),
+            getNodes: async () => [],
+            getWorkspaces: async () => [],
+            getMigrations: async () => [],
+            getUpdateStatus: async () => null,
+            getClusterAgentProfiles: async () => ({ profiles: [] }),
+            getResources: async () => [],
+            getCredentials: async () => [],
+            getAdminAuthStatus: async () => ({ required: false, authenticated: true }),
+            getDrafts: async () => [],
+            getWorkspace: async wsId => ({ workspace: { workspace_id: wsId, work_dir: wsId } }),
+            getWorkspaceDetail: async wsId => {
+              calls.getWorkspaceDetail.push(wsId);
+              return { workspace: { workspace_id: wsId, status: 'IDLE', work_dir: wsId }, items: [] };
+            },
+            getWorkspaceRuntime: async () => ({ sessions: [], recent_output_tail: [] }),
+            getWorkspaceResources: async () => null,
+            getWorkspaceSessionHistory: async () => ({ events: [] }),
+            getWorkspaceGovernance: async wsId => ({
+              workspace_id: wsId,
+              bindings: [],
+              latest_guard_runs: [],
+            }),
+            getWorkspaceQueuedTurns: async wsId => {
+              calls.getWorkspaceQueuedTurns.push(wsId);
+              return { queued_turns: [] };
+            },
+            patchWorkspace: async (wsId, payload) => {
+              calls.patchWorkspace.push({ wsId, payload });
+              return { workspace_id: wsId, ...payload };
+            },
+            updateGovernanceProfile: async (pid, payload) => {
+              calls.updateGovernanceProfile.push({ pid, payload });
+              return { profile: { profile_id: pid, revision: 2, ...payload }, synced_workspaces: [] };
+            },
+            createGovernanceProfile: async payload => {
+              calls.createGovernanceProfile.push(payload);
+              return { profile_id: 'gov-new', revision: 1, ...payload };
+            },
+            skipWorkspaceReviewCycle: async (wsId, cycleId) => {
+              calls.skipWorkspaceReviewCycle.push({ wsId, cycleId });
+              return { workspace_id: wsId, action: 'SKIPPED', dispatched_next: false };
+            },
+            remediateWorkspaceReviewCycle: async (wsId, cycleId, payload) => {
+              calls.remediateWorkspaceReviewCycle.push({ wsId, cycleId, payload });
+              return { workspace_id: wsId, action: 'REMEDIATING', dispatched_next: true };
+            },
+            releaseWorkspaceReviewCycleQueue: async (wsId, cycleId) => {
+              calls.releaseWorkspaceReviewCycleQueue.push({ wsId, cycleId });
+              return { workspace_id: wsId, action: 'RELEASED', dispatched_next: true };
+            },
+            sendWorkspaceInput: async (wsId, cmd) => {
+              calls.sendWorkspaceInput.push({ wsId, cmd });
+              return { ok: true };
+            },
+            submitWorkspaceTurn: async (wsId, payload) => {
+              calls.submitWorkspaceTurn.push({ wsId, payload });
+              return { turn_id: 'T1', item_id: 'ITM-1', dispatch_state: 'RUNNING' };
+            },
+            getWorkspaceGitStatus: async () => ({ workspace_repo: {}, data_repo: {} }),
+            getWorkspaceHarvestAudit: async () => ({ level: 'OK', checks: [] }),
+          },
+          apiOverrides
+        );
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.location = { hash: '' };
+  sandbox.history = {
+    replaceState(_s, _t, h) {
+      if (typeof h === 'string') sandbox.location.hash = h;
+    },
+    pushState(_s, _t, h) {
+      if (typeof h === 'string') sandbox.location.hash = h;
+    },
+  };
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.scrollTo = () => {};
+  sandbox.window.addEventListener = () => {};
+
+  vm.createContext(sandbox);
+  vm.runInContext(
+    draftsCodeRaw.replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule'),
+    sandbox,
+    { filename: 'drafts.js' }
+  );
+  const strippedApp = appCodeRaw
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .concat(
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, normalizeAutoReviewOverridePayload, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, drainQueuedAcpPromptIfReady, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+    );
+  vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
+
+  return {
+    hooks: sandbox.__v212Hooks,
+    domById,
+    toasts,
+    calls,
+    timers,
+    createEl,
+    dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
+  };
+}
+
+test('v2.12 ApiClient review-cycle routes, CSP zero inline handlers, 5 nav items, and preserved queue button labels', async () => {
+  const reqs = [];
+  const apiSandbox = {
+    URLSearchParams,
+    encodeURIComponent,
+    JSON,
+    window: { location: { origin: 'http://127.0.0.1:19080' } },
+    localStorage: { getItem: () => '', setItem() {}, removeItem() {} },
+    fetch: async (url, opts) => {
+      reqs.push({ url, method: opts?.method || 'GET', body: opts?.body || null });
+      return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+    },
+  };
+  vm.createContext(apiSandbox);
+  vm.runInContext(
+    apiCodeRaw.replace(/^export\s+/gm, '') + '\n;globalThis.__ApiCls = TaskFlowApiClient;',
+    apiSandbox,
+    { filename: 'api.js' }
+  );
+  const client = new apiSandbox.__ApiCls('/api/v1');
+  await client.listWorkspaceReviewCycles('WS/1');
+  await client.skipWorkspaceReviewCycle('WS/1', 'CYC-1');
+  await client.remediateWorkspaceReviewCycle('WS/1', 'CYC-1', { scope: 'ALL_FINDINGS' });
+  await client.releaseWorkspaceReviewCycleQueue('WS/1', 'CYC-1');
+
+  assert.deepEqual(reqs[0], {
+    url: '/api/v1/workspaces/WS%2F1/review-cycles',
+    method: 'GET',
+    body: null,
+  });
+  assert.deepEqual(reqs[1], {
+    url: '/api/v1/workspaces/WS%2F1/review-cycles/CYC-1/skip',
+    method: 'POST',
+    body: null,
+  });
+  assert.deepEqual(reqs[2], {
+    url: '/api/v1/workspaces/WS%2F1/review-cycles/CYC-1/remediate',
+    method: 'POST',
+    body: '{"scope":"ALL_FINDINGS"}',
+  });
+  assert.deepEqual(reqs[3], {
+    url: '/api/v1/workspaces/WS%2F1/review-cycles/CYC-1/release-queue',
+    method: 'POST',
+    body: null,
+  });
+
+  // Zero inline event handlers across index.html and new v2.12 helpers
+  assert.deepEqual(indexHtmlRaw.match(/\son[a-z]+\s*=/gi) || [], []);
+  assert.ok(indexHtmlRaw.includes('id="wc-review-barrier-bar"'));
+  const navTabs = [...indexHtmlRaw.matchAll(/<button\s+data-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(navTabs, ['overview', 'drafts', 'workspaces', 'topology', 'resources']);
+
+  // Existing queue button labels remain intact
+  assert.ok(appCodeRaw.includes('立即提交'));
+  assert.ok(appCodeRaw.includes('⚡ 立即提交所选 (#${selDisplayPos + 1})'));
+  assert.ok(appCodeRaw.includes('置顶'));
+  assert.ok(appCodeRaw.includes('重试置顶'));
+});
+
+test('v2.12 sanitizeReviewAutoFixMeta and reviewAutoFix turn card rendering + interaction isolation', async () => {
+  const { hooks, calls } = createV212Harness();
+  const { state } = hooks;
+
+  // 1. Invalid inputs return null; valid input sanitizes and coerces defaults
+  assert.equal(hooks.sanitizeReviewAutoFixMeta(null), null);
+  assert.equal(hooks.sanitizeReviewAutoFixMeta([]), null);
+  assert.equal(hooks.sanitizeReviewAutoFixMeta({ cycle_id: '', round: 1, max_rounds: 1 }), null);
+  assert.equal(hooks.sanitizeReviewAutoFixMeta({ cycle_id: 'C1', round: 0, max_rounds: 1 }), null);
+  assert.equal(hooks.sanitizeReviewAutoFixMeta({ cycle_id: 'C1', round: 1, max_rounds: '2' }), null);
+
+  const valid = hooks.sanitizeReviewAutoFixMeta({
+    cycle_id: ' CYC-42 ',
+    round: 2,
+    max_rounds: 1,
+    blocking_finding_ids: [' F-01 ', '', 99, 'F-02'],
+    p0_count: 1,
+    p1_count: 3,
+    p2_count: -1,
+    source_turn_count: 7,
+  });
+  assert.equal(valid.cycleId, 'CYC-42');
+  assert.equal(valid.round, 2);
+  assert.equal(valid.maxRounds, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(valid.blockingFindingIds)), ['F-01', 'F-02']);
+  assert.equal(valid.p0Count, 1);
+  assert.equal(valid.p1Count, 3);
+  assert.equal(valid.p2Count, 0);
+  assert.equal(valid.sourceTurnCount, 7);
+
+  // 2. Setup liveConsole ACP session
+  const wsId = 'WS-REV-1';
+  state.workspaces = [
+    { workspace_id: wsId, work_dir: 'w1', status: 'ACTIVE', assigned_node_id: 'N1' },
+  ];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    activeItemId: 'ITM-REM',
+    turnsBySession: {},
+    detail: { workspace: state.workspaces[0], items: [{ item_id: 'ITM-REM', status: 'RUNNING', driver_mode: 'ACP_AGENT' }] },
+  });
+
+  hooks.ingestSessionUpdate({
+    seq: 1,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'user feature prompt' },
+    timestamp: '2026-12-17T08:00:00Z',
+  });
+  hooks.ingestSessionUpdate({
+    seq: 2,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'TURN_COMPLETED',
+    payload: { stop_reason: 'end_turn', turn_count: 1 },
+    timestamp: '2026-12-17T08:00:02Z',
+  });
+
+  // Auto review remediation turn with >3 findings & XSS attempt in ID
+  hooks.ingestSessionUpdate({
+    seq: 3,
+    workspace_id: wsId,
+    item_id: 'ITM-REM',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'USER_PROMPT',
+    payload: {
+      prompt: '[自动评审收口] 请修复 P0/P1 问题',
+      review_auto_fix: {
+        cycle_id: 'CYC-1',
+        round: 1,
+        max_rounds: 2,
+        blocking_finding_ids: ['F-1<img src=x>', 'F-2', 'F-3', 'F-4', 'F-5'],
+        p0_count: 1,
+        p1_count: 2,
+        p2_count: 1,
+      },
+    },
+    timestamp: '2026-12-17T08:00:03Z',
+  });
+
+  const bucket = hooks.ensureSessionBucket('main');
+  const t2 = bucket.turns[2];
+  assert.ok(t2.reviewAutoFix);
+  const sigActive = hooks.computeAcpTurnRenderSig(t2, state.liveConsole, state.workspaces[0], {});
+  assert.equal(sigActive, null);
+
+  const activeHtml = hooks.renderAcpTurnCard(t2);
+  assert.ok(activeHtml.includes('🔧 自动评审收口 1/2'));
+  assert.ok(activeHtml.includes('P0:1'));
+  assert.ok(activeHtml.includes('P1:2'));
+  assert.ok(activeHtml.includes('P2:1'));
+  assert.ok(activeHtml.includes('F-1&lt;img src=x&gt;'));
+  assert.ok(!activeHtml.includes('<img src=x>'));
+  assert.ok(activeHtml.includes('+2'));
+  assert.ok(activeHtml.includes('⏹ 中止收口'));
+  assert.ok(activeHtml.includes('data-action="wc-stop-autofix-turn"'));
+  assert.ok(activeHtml.includes('bg-indigo-50 border border-indigo-200 text-indigo-950'));
+  assert.ok(!activeHtml.includes('data-action="wc-recall-turn"'));
+  assert.ok(activeHtml.includes('自动评审收口 1/2'));
+
+  // Completed turn signature changes when reviewAutoFix changes
+  t2.completed = true;
+  const sig1 = hooks.computeAcpTurnRenderSig(t2, state.liveConsole, state.workspaces[0], {});
+  t2.reviewAutoFix.round = 2;
+  const sig2 = hooks.computeAcpTurnRenderSig(t2, state.liveConsole, state.workspaces[0], {});
+  assert.notEqual(sig1, sig2);
+  t2.reviewAutoFix.round = 1;
+  t2.completed = false;
+
+  // recallActiveAcpTurn must ignore reviewAutoFix turn
+  await hooks.recallActiveAcpTurn(2);
+  assert.equal(calls.sendWorkspaceInput.length, 0);
+
+  // getConsoleInputHistoryList must exclude reviewAutoFix turns
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(hooks.getConsoleInputHistoryList(wsId))),
+    ['user feature prompt']
+  );
+
+  // optimisticFailed reviewAutoFix hides retry and never reuses slot in submitAcpWorkspaceTurn
+  t2.optimisticFailed = true;
+  assert.equal(hooks.renderAcpTurnCard(t2).includes('data-action="wc-retry-turn"'), false);
+  t2.completed = true;
+  state.liveConsole.turnStreaming = false;
+  state.liveConsole.detail.items[0].status = 'SESSION_IDLE';
+  await hooks.submitAcpWorkspaceTurn('next user turn');
+  assert.equal(calls.submitWorkspaceTurn.length, 1);
+  assert.equal(bucket.turnOrder.at(-1), 3);
+  assert.equal(bucket.turns[3].reviewAutoFix, null);
+});
+
+test('v2.12 renderConsoleReviewBarrierBar states, XSS escaping, details preservation, queue drain pause & escape hatch clicks', async () => {
+  const { hooks, domById, calls, toasts, timers, dispatchDocEvent, createEl } = createV212Harness({
+    useRealTimers: true,
+    apiOverrides: {
+      getWorkspaceDetail: async wsId => {
+        calls.getWorkspaceDetail.push(wsId);
+        return {
+          workspace: { workspace_id: wsId, status: 'IDLE', assigned_node_id: 'N1' },
+          items: [],
+          active_review_cycle: null,
+          review_cycles: [],
+        };
+      },
+    },
+  });
+  const { state } = hooks;
+  const wsId = 'WS-BAR-1';
+  state.workspaces = [{ workspace_id: wsId, status: 'ACTIVE', assigned_node_id: 'N1' }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'IDLE',
+    turnStreaming: false,
+    queuedPrompts: [{ id: 'L1', text: 'queued user task', attachments: [], sessionKey: 'main' }],
+    _openReviewCycles: {},
+    _reviewCycleActionInFlight: new Set(),
+    detail: {
+      workspace: state.workspaces[0],
+      items: [{ item_id: 'ITM-Q1', status: 'READY', name: '待办1' }],
+      queued_turns: [],
+      active_review_cycle: {
+        cycle_id: 'CYC-REV-1',
+        status: 'REVIEWING',
+        barrier_released: false,
+        trigger_tier: 'TIER1',
+        trigger_reasons: ['敏感路径 migrations'],
+        review_base_commits: { data: '111122223333' },
+        review_target_commits: { data: '444455556666' },
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        findings: [],
+      },
+      review_cycles: [],
+    },
+  });
+
+  // 1. REVIEWING barrier renders and blocks drainQueuedAcpPromptIfReady()
+  hooks.renderConsoleReviewBarrierBar();
+  const bar = domById.get('wc-review-barrier-bar');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）'));
+  assert.ok(bar.innerHTML.includes('已挂起 1 项待办防插队'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-skip-review-cycle"'));
+  assert.ok(bar.innerHTML.includes('⏹ 跳过评审并执行下一项'));
+
+  hooks.drainQueuedAcpPromptIfReady();
+  assert.equal(timers.filter(t => t.ms === 120 || t.ms === 80).length, 0);
+  assert.equal(state.liveConsole.queuedPrompts.length, 1);
+
+  // 2. Preserve manually opened <details data-review-cycle="CYC-REV-1"> across re-renders
+  const detailsEl = bar.querySelectorAll('details[data-review-cycle]')[0];
+  assert.ok(detailsEl);
+  detailsEl.open = true;
+
+  // Transition to REMEDIATING -> keeps details open
+  state.liveConsole.detail.active_review_cycle.status = 'REMEDIATING';
+  state.liveConsole.detail.active_review_cycle.remediate_round = 1;
+  state.liveConsole.detail.active_review_cycle.max_remediate_rounds = 2;
+  hooks.renderConsoleReviewBarrierBar();
+  assert.ok(bar.innerHTML.includes('🔧 正在按评审意见自动收口阻断问题 1/2'));
+  assert.ok(bar.innerHTML.includes('⏹ 跳过收口并执行下一项'));
+  assert.equal(state.liveConsole._openReviewCycles['CYC-REV-1'], true);
+  assert.ok(bar.innerHTML.includes('<details data-review-cycle="CYC-REV-1" open'));
+
+  // 3. AWAITING_HUMAN renders escalation + XSS-escaped findings + both escape actions
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'CYC-HUM-<svg>',
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    trigger_tier: 'TIER1',
+    trigger_reasons: ['敏感路径 <script>'],
+    last_verdict: 'BLOCKED',
+    last_p0_count: 1,
+    last_p1_count: 1,
+    last_p2_count: 0,
+    total_auto_rounds_used: 3,
+    max_total_auto_rounds: 3,
+    escalation_reason: '需要确认 <img onerror=alert(1)>',
+    findings: [
+      {
+        id: 'F-01',
+        severity: 'P0',
+        category: 'SECURITY',
+        file: 'crates/x.rs',
+        line_start: 10,
+        line_end: 20,
+        title: 'XSS <b onerror=x>title</b>',
+        evidence: 'raw <script>bad()</script>',
+        fix_hint: 'escape <tag>',
+        needs_human_decision: true,
+        blocks_auto_remediate_reason: 'manual confirm <a>',
+      },
+    ],
+  };
+  hooks.renderConsoleReviewBarrierBar();
+  assert.ok(bar.innerHTML.includes('⚠ 自动评审发现待人工决策项，队列已暂停保护工作树'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle"'));
+  assert.ok(bar.innerHTML.includes('🔧 一键按评审收口'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-release-review-queue"'));
+  assert.ok(bar.innerHTML.includes('⏭ 暂缓并释放队列'));
+  assert.ok(!bar.innerHTML.includes('<script>'));
+  assert.ok(!bar.innerHTML.includes('<img '));
+  assert.ok(bar.innerHTML.includes('&lt;script&gt;bad()&lt;/script&gt;'));
+
+  // 4. Clicking wc-release-review-queue calls API, prevents double-click while in flight & clears barrier
+  const releaseBtn = createEl('button');
+  releaseBtn.setAttribute('data-action', 'wc-release-review-queue');
+  releaseBtn.setAttribute('data-cycle-id', 'CYC-HUM-<svg>');
+  await dispatchDocEvent({ type: 'click', target: releaseBtn });
+  assert.equal(calls.releaseWorkspaceReviewCycleQueue.length, 1);
+  assert.deepEqual(calls.releaseWorkspaceReviewCycleQueue[0], { wsId, cycleId: 'CYC-HUM-<svg>' });
+  assert.equal(state.liveConsole.detail.active_review_cycle, null);
+  assert.equal(bar.classList.contains('hidden'), true);
+  assert.ok(toasts.some(t => !t.isError && t.msg.includes('释放待办队列')));
+
+  // Once barrier is released, drainQueuedAcpPromptIfReady() schedules the 120ms timer;
+  // if a new blocking cycle appears before the timer fires, the inner guard safely unshifts nextPrompt back.
+  state.liveConsole.queuedPrompts = [
+    { id: 'L1', text: 'queued user task', attachments: [], sessionKey: 'main' },
+  ];
+  state.liveConsole.wsStatus = 'IDLE';
+  hooks.drainQueuedAcpPromptIfReady();
+  const drainTimer = timers.find(t => t.ms === 120);
+  assert.ok(drainTimer, 'drainQueuedAcpPromptIfReady must schedule 120ms timer once barrier released');
+  assert.equal(state.liveConsole.queuedPrompts.length, 0);
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'CYC-LATE',
+    status: 'PENDING_REVIEW',
+    barrier_released: false,
+  };
+  drainTimer.fn();
+  assert.equal(state.liveConsole.queuedPrompts.length, 1, 'timer inner guard must restore prompt if barrier re-engages');
+  assert.equal(calls.submitWorkspaceTurn.length, 0);
+
+  // 5. Cross-workspace guard drops stale in-flight review cycle response
+  let resolveSkip;
+  const harness2 = createV212Harness({
+    apiOverrides: {
+      skipWorkspaceReviewCycle: (w, c) => {
+        calls.skipWorkspaceReviewCycle.push({ wsId: w, cycleId: c });
+        return new Promise(r => {
+          resolveSkip = r;
+        });
+      },
+    },
+  });
+  Object.assign(harness2.hooks.state.liveConsole, {
+    open: true,
+    wsId: 'WS-A',
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    _openReviewCycles: {},
+    _reviewCycleActionInFlight: new Set(),
+    detail: { workspace: { workspace_id: 'WS-A', status: 'ACTIVE' }, items: [], active_review_cycle: { cycle_id: 'CYC-A', status: 'REVIEWING', barrier_released: false } },
+  });
+  const skipBtn = harness2.createEl('button');
+  skipBtn.setAttribute('data-action', 'wc-skip-review-cycle');
+  skipBtn.setAttribute('data-cycle-id', 'CYC-A');
+  const pClick1 = harness2.dispatchDocEvent({ type: 'click', target: skipBtn });
+  // Second click while in-flight must be dropped
+  const pClick2 = harness2.dispatchDocEvent({ type: 'click', target: skipBtn });
+  assert.equal(calls.skipWorkspaceReviewCycle.length, 1);
+  // Switch workspace before API settles
+  harness2.hooks.state.liveConsole.wsId = 'WS-B';
+  resolveSkip({ workspace_id: 'WS-A', action: 'SKIPPED', cycle: { cycle_id: 'CYC-A', status: 'CANCELLED_BY_USER', barrier_released: true } });
+  await Promise.all([pClick1, pClick2]);
+  assert.equal(harness2.toasts.length, 0, 'stale WS-A response must not toast inside WS-B');
+
+  // 6. Released AWAITING_HUMAN diagnostic card stays accessible
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [
+    {
+      cycle_id: 'CYC-REL',
+      status: 'AWAITING_HUMAN',
+      barrier_released: true,
+      escalation_reason: 'user deferred',
+      findings: [],
+    },
+  ];
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('已暂缓（队列已释放，待人工处理）'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle"'));
+});
+
+test('v2.12 modals hydrate and submit review_policy + auto_review_override (including {} clear)', async () => {
+  const wsId = 'WS-MOD-1';
+  const storedWorkspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Mod WS',
+      priority: 'NORMAL',
+      common_goal: 'goal',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      default_input_timeout: { policy: 'KEEP_WAITING' },
+      process_data_store: { enabled: false },
+      auto_review_override: {
+        auto_review_mode: 'ON_RISKY',
+        auto_remediate_mode: 'ALL_FINDINGS',
+        review_model: 'gemini-3-pro',
+        review_thought_level: 'medium',
+      },
+    },
+  ];
+  const { hooks, domById, calls, toasts } = createV212Harness({
+    apiOverrides: {
+      getWorkspaces: async () => [...storedWorkspaces],
+      patchWorkspace: async (id, payload) => {
+        calls.patchWorkspace.push({ wsId: id, payload });
+        const idx = storedWorkspaces.findIndex(w => w.workspace_id === id);
+        if (idx >= 0) storedWorkspaces[idx] = { ...storedWorkspaces[idx], ...payload };
+        return storedWorkspaces[idx] || { workspace_id: id, ...payload };
+      },
+    },
+  });
+  const { state } = hooks;
+
+  // 1. #gov-profile-modal open + validation + submit
+  state.governanceProfiles = [
+    {
+      profile_id: 'gov-test',
+      slug: 'test-prof',
+      name: 'Test Prof',
+      category: 'CORE',
+      owner_group: 'default',
+      tags: ['rust'],
+      enabled: true,
+      revision: 1,
+      description: 'desc',
+      spec: {
+        charter_rules: ['Rule 1'],
+        preflight_checklist: [],
+        guard_rules: [],
+        review_policy: {
+          blocking_severities: ['P0', 'P1'],
+          p2_as_info: true,
+          allow_lgtm: true,
+          max_fix_rounds: 1,
+          recheck_scope_freeze: true,
+          auto_review_mode: 'ON_RISKY',
+          auto_remediate_mode: 'BLOCKING_ONLY',
+          max_review_fix_rounds: 2,
+          max_total_auto_rounds: 4,
+          review_model: 'gemini-3-pro',
+          review_thought_level: 'high',
+          diff_lines_threshold: 180,
+          diff_files_threshold: 6,
+          sensitive_path_globs: ['migrations/**', '**/auth*'],
+        },
+      },
+    },
+  ];
+
+  await hooks.openGovernanceProfileModal(null);
+  assert.equal(domById.get('gp-rp-auto-review-mode').value, 'OFF');
+  assert.equal(domById.get('gp-rp-auto-remediate-mode').value, 'BLOCKING_ONLY');
+  assert.equal(domById.get('gp-rp-max-review-fix').value, '1');
+  assert.equal(domById.get('gp-rp-max-total-auto').value, '3');
+  assert.equal(domById.get('gp-rp-diff-lines').value, '120');
+  assert.equal(domById.get('gp-rp-diff-files').value, '4');
+
+  // Create with blank globs -> omits sensitive_path_globs so backend applies defaults
+  domById.get('gp-slug').value = 'new-prof';
+  domById.get('gp-name').value = 'New Prof';
+  domById.get('gp-rp-auto-review-mode').value = 'ADAPTIVE';
+  domById.get('gp-rp-review-model').value = 'gemini-pro-orchestrator-neon';
+  domById.get('gp-rp-review-thought').value = 'high'; // orchestrator clears thought level
+  domById.get('gp-rp-sensitive-globs').value = '';
+  const gpForm = domById.get('gov-profile-form');
+  await gpForm.dispatchEvent({ type: 'submit' });
+  assert.equal(calls.createGovernanceProfile.length, 1);
+  const createdRp = calls.createGovernanceProfile[0].spec.review_policy;
+  assert.equal(createdRp.auto_review_mode, 'ADAPTIVE');
+  assert.equal(createdRp.review_model, 'gemini-pro-orchestrator-neon');
+  assert.equal(Object.prototype.hasOwnProperty.call(createdRp, 'review_thought_level'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(createdRp, 'sensitive_path_globs'), false);
+
+  // Invalid diff_lines_threshold < 10 rejected with toast
+  await hooks.openGovernanceProfileModal('gov-test');
+  assert.equal(domById.get('gp-rp-auto-review-mode').value, 'ON_RISKY');
+  assert.equal(domById.get('gp-rp-review-model').value, 'gemini-3-pro');
+  assert.equal(domById.get('gp-rp-review-thought').value, 'high');
+  assert.ok(domById.get('gp-rp-sensitive-globs').value.includes('migrations/**'));
+
+  domById.get('gp-rp-diff-lines').value = '5';
+  await gpForm.dispatchEvent({ type: 'submit' });
+  assert.equal(calls.updateGovernanceProfile.length, 0);
+  assert.ok(toasts.at(-1).isError);
+
+  domById.get('gp-rp-diff-lines').value = '200';
+  domById.get('gp-rp-sensitive-globs').value = 'scripts/**, **/crypto*';
+  await gpForm.dispatchEvent({ type: 'submit' });
+  assert.equal(calls.updateGovernanceProfile.length, 1);
+  const updatedRp = calls.updateGovernanceProfile[0].payload.spec.review_policy;
+  assert.equal(updatedRp.diff_lines_threshold, 200);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(updatedRp.sensitive_path_globs)),
+    ['scripts/**', '**/crypto*']
+  );
+
+  // 2. #patch-workspace-modal hydrates, sends override, and clears via {} when emptied
+  state.workspaces = [...storedWorkspaces];
+  await hooks.openPatchWorkspaceModal(wsId);
+  assert.equal(domById.get('pm-ar-mode').value, 'ON_RISKY');
+  assert.equal(domById.get('pm-ar-remediate').value, 'ALL_FINDINGS');
+  assert.equal(domById.get('pm-ar-model').value, 'gemini-3-pro');
+  assert.equal(domById.get('pm-ar-thought').value, 'medium');
+
+  // Unchanged submit omits auto_review_override
+  const pmForm = domById.get('patch-workspace-form');
+  await pmForm.dispatchEvent({ type: 'submit' });
+  assert.equal(calls.patchWorkspace.length, 1);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(calls.patchWorkspace[0].payload, 'auto_review_override'),
+    false
+  );
+
+  // Re-open modal and clear all 4 UI override fields -> sends auto_review_override: {}
+  await hooks.openPatchWorkspaceModal(wsId);
+  domById.get('pm-ar-mode').value = '';
+  domById.get('pm-ar-remediate').value = '';
+  domById.get('pm-ar-model').value = '';
+  domById.get('pm-ar-thought').value = '';
+  await pmForm.dispatchEvent({ type: 'submit' });
+  assert.equal(calls.patchWorkspace.length, 2);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(calls.patchWorkspace[1].payload.auto_review_override)),
+    {}
+  );
+});

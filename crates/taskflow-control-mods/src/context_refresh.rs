@@ -1589,7 +1589,7 @@ fn mask_sensitive_kv_segments(line: &str) -> String {
     out
 }
 
-fn sanitize_excerpt_inline_secrets(text: &str, extra_secrets: &[String]) -> String {
+pub(crate) fn sanitize_excerpt_inline_secrets(text: &str, extra_secrets: &[String]) -> String {
     let mut s = redact_pem_blocks(text);
     for secret in extra_secrets {
         let trim_s = secret.trim();
@@ -6598,6 +6598,8 @@ mod tests {
             created_at: "2026-12-13T00:00:00Z".into(),
             updated_at: "2026-12-13T00:00:00Z".into(),
             governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
         };
         let manifest = WorkspaceContextManifest {
             tier2_index_files: vec![
@@ -6702,6 +6704,8 @@ mod tests {
             created_at: "2026-12-15T00:00:00Z".into(),
             updated_at: "2026-12-15T00:00:00Z".into(),
             governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
         };
 
         // 1. Excerpt extraction strips frontmatter/HTML comments, redacts secret tokens/URLs/headers/KV/PEM/AEAD secrets, caps cleanly
@@ -6886,6 +6890,7 @@ mod tests {
                         ],
                         ..Default::default()
                     }),
+                    auto_review_override: None,
                 },
                 None,
             )
@@ -7592,6 +7597,7 @@ mod tests {
                         }],
                         ..Default::default()
                     }),
+                    auto_review_override: None,
                 },
                 None,
             )
@@ -8186,6 +8192,7 @@ mod tests {
                         }],
                         ..Default::default()
                     }),
+                    auto_review_override: None,
                 },
                 None,
             )

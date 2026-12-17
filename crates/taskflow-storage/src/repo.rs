@@ -24,8 +24,8 @@ use taskflow_proto::{
     SubmitWorkspaceTurnResponse, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
     TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, TurnHarvestRecord, UpdateJob,
     UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus, WorkTask, WorkerNode,
-    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceContextManifest,
-    WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
+    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
+    WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
     WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus, compare_semver_str,
     normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir, normalize_version_str,
     sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
@@ -226,6 +226,8 @@ struct WorkspaceRow {
     governance_policy_revision: i64,
     last_harvest_audit_json: Option<String>,
     last_harvest_audited_at: Option<String>,
+    last_reviewed_commits_json: Option<String>,
+    auto_review_override_json: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
@@ -683,6 +685,15 @@ impl WorkspaceRow {
             .last_harvest_audit_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let last_reviewed_commits: BTreeMap<String, String> = self
+            .last_reviewed_commits_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let auto_review_override: Option<WorkspaceAutoReviewOverride> = self
+            .auto_review_override_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
         Ok(Workspace {
             workspace_id: self.workspace_id,
             name: self.name,
@@ -728,6 +739,8 @@ impl WorkspaceRow {
             governance_policy_revision: self.governance_policy_revision.max(0),
             last_harvest_audit,
             last_harvest_audited_at: self.last_harvest_audited_at,
+            last_reviewed_commits,
+            auto_review_override,
             version: self.version,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -914,6 +927,7 @@ const WORKSPACE_SELECT: &str = r#"
            last_error, runtime_seq, metadata_version, context_manifest_json,
            governance_policy_revision,
            last_harvest_audit_json, last_harvest_audited_at,
+           last_reviewed_commits_json, auto_review_override_json,
            version, created_at, updated_at
     FROM workspaces
 "#;
@@ -2071,6 +2085,17 @@ impl TaskFlowRepo {
         if let Some(ref manifest) = req.context_manifest {
             validate_context_manifest(manifest)?;
         }
+        let normalized_auto_review_override = match req.auto_review_override {
+            Some(ov) => {
+                ov.validate().map_err(TaskFlowError::InvalidRequest)?;
+                let norm = ov.normalized();
+                if norm.is_empty() { None } else { Some(norm) }
+            }
+            None => None,
+        };
+        let auto_review_override_json = normalized_auto_review_override
+            .as_ref()
+            .and_then(|ov| serde_json::to_string(ov).ok());
 
         if let Some(key) = idempotency_key {
             let existing: Option<(String,)> =
@@ -2172,10 +2197,10 @@ impl TaskFlowRepo {
                 priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json,
                 process_data_store_json, data_repo_branch,
                 default_acp_model, default_acp_thought_level,
-                context_manifest_json, metadata_version,
+                context_manifest_json, auto_review_override_json, metadata_version,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -2197,6 +2222,7 @@ impl TaskFlowRepo {
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
         .bind(&context_manifest_json)
+        .bind(&auto_review_override_json)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -2255,6 +2281,18 @@ impl TaskFlowRepo {
         if let Some(ref manifest) = req.context_manifest {
             validate_context_manifest(manifest)?;
         }
+        let next_auto_review_override_opt: Option<Option<String>> = match req.auto_review_override {
+            Some(ov) => {
+                ov.validate().map_err(TaskFlowError::InvalidRequest)?;
+                let norm = ov.normalized();
+                if norm.is_empty() {
+                    Some(None)
+                } else {
+                    Some(serde_json::to_string(&norm).ok())
+                }
+            }
+            None => None,
+        };
         let mut tx = self.begin_write().await?;
         let ws = sqlx::query_as::<_, WorkspaceRow>(&format!(
             "{WORKSPACE_SELECT} WHERE workspace_id = ?"
@@ -2327,6 +2365,13 @@ impl TaskFlowRepo {
             || req.common_goal.is_some()
             || req.retention_policy.is_some()
             || req.context_manifest.is_some();
+        let next_auto_review_override_json = match next_auto_review_override_opt {
+            Some(v) => v,
+            None => ws
+                .auto_review_override
+                .as_ref()
+                .and_then(|ov| serde_json::to_string(ov).ok()),
+        };
         let next_metadata_version = if metadata_bumped {
             ws.metadata_version.max(1).saturating_add(1)
         } else {
@@ -2674,6 +2719,7 @@ impl TaskFlowRepo {
                 data_repo_dirty_count = ?, data_disk_used_mb = ?, data_repos_state_json = ?,
                 default_acp_model = ?, default_acp_thought_level = ?,
                 metadata_version = ?, context_manifest_json = ?,
+                auto_review_override_json = ?,
                 last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
                 last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                 updated_at = ?, version = version + 1
@@ -2701,6 +2747,7 @@ impl TaskFlowRepo {
         .bind(&default_acp_thought_level)
         .bind(next_metadata_version)
         .bind(&context_manifest_json)
+        .bind(&next_auto_review_override_json)
         .bind(metadata_bumped || pds_patched)
         .bind(metadata_bumped || pds_patched)
         .bind(&now)
@@ -5182,6 +5229,7 @@ impl TaskFlowRepo {
             cfg.system_context = system_context.map(str::to_string);
             cfg.turn_id = turn_id.map(str::to_string);
             cfg.guard_auto_fix = None;
+            cfg.review_auto_fix = None;
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
                 if m.to_ascii_lowercase().contains("orchestrator")
@@ -5308,6 +5356,7 @@ impl TaskFlowRepo {
             system_context: system_context.map(str::to_string),
             turn_id: turn_id.map(str::to_string),
             guard_auto_fix: None,
+            review_auto_fix: None,
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
@@ -6190,6 +6239,30 @@ impl TaskFlowRepo {
         item_id: Option<&str>,
         session_key: &str,
     ) -> TaskFlowResult<u64> {
+        self.clear_session_item_autofix_flags_inner(workspace_id, item_id, session_key, true, false)
+            .await
+    }
+
+    /// Clears persisted `review_auto_fix` metadata on matching `ACP_AGENT` item(s) when a normal
+    /// user or direct `SendTurn` (`review_auto_fix: None`) is accepted by Agent.
+    pub async fn clear_session_item_review_auto_fix(
+        &self,
+        workspace_id: &str,
+        item_id: Option<&str>,
+        session_key: &str,
+    ) -> TaskFlowResult<u64> {
+        self.clear_session_item_autofix_flags_inner(workspace_id, item_id, session_key, false, true)
+            .await
+    }
+
+    async fn clear_session_item_autofix_flags_inner(
+        &self,
+        workspace_id: &str,
+        item_id: Option<&str>,
+        session_key: &str,
+        clear_guard: bool,
+        clear_review: bool,
+    ) -> TaskFlowResult<u64> {
         let clean_sk = sanitize_session_key(session_key);
         let mut tx = self.begin_write().await?;
         let rows: Vec<(String, Option<String>)> = if let Some(iid) = item_id {
@@ -6235,7 +6308,9 @@ impl TaskFlowRepo {
             if item_id.is_none() && row_sk != clean_sk {
                 continue;
             }
-            if cfg.guard_auto_fix.take().is_some()
+            let cleared_guard = clear_guard && cfg.guard_auto_fix.take().is_some();
+            let cleared_review = clear_review && cfg.review_auto_fix.take().is_some();
+            if (cleared_guard || cleared_review)
                 && let Ok(next_json) = serde_json::to_string(&cfg)
             {
                 let res = sqlx::query(

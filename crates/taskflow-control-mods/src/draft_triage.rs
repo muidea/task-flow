@@ -3945,6 +3945,8 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
         }
     }
 
@@ -4077,6 +4079,7 @@ mod tests {
                     default_acp_thought_level: None,
                     context_manifest: None,
                     governance_bindings: vec![],
+                    auto_review_override: None,
                 },
                 None,
             )
@@ -6014,6 +6017,7 @@ mod tests {
             allow_lgtm: true,
             max_fix_rounds: 1,
             recheck_scope_freeze: true,
+            ..Default::default()
         };
         let ev = AutoReviewEvidence {
             turn_harvest: Some(harvest.clone()),

@@ -1131,4 +1131,36 @@ export class TaskFlowApiClient {
       }
     );
   }
+
+  listWorkspaceReviewCycles(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/review-cycles`);
+  }
+
+  skipWorkspaceReviewCycle(wsId, cycleId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/skip`,
+      {
+        method: 'POST',
+      }
+    );
+  }
+
+  remediateWorkspaceReviewCycle(wsId, cycleId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/remediate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  releaseWorkspaceReviewCycleQueue(wsId, cycleId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/release-queue`,
+      {
+        method: 'POST',
+      }
+    );
+  }
 }

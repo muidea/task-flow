@@ -1,0 +1,1890 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State as AxumState},
+    http::StatusCode,
+    routing::{get, post},
+};
+use modorch::{
+    ApplicationBuilder, ApplicationHandle, DependencyResolution, ShutdownOptions,
+    config::CompositionConfig,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use taskflow_agent_mods::agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop};
+use taskflow_control_mods::{
+    AgentTunnelFactory, AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory,
+    HostingProxyFactory, MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot,
+    StateLedgerFactory,
+};
+use taskflow_proto::{
+    AcpPermissionMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse,
+    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AutoRemediateMode, AutoReviewMode,
+    CommitReason, CommitWorkspaceStateRequest, CreateGovernanceProfileRequest,
+    CreateWorkspaceRequest, ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRemoteSyncState,
+    GitRepoScope, GitRepoSource, GitStatusSource, GovernanceGuardRule, GovernanceProfile,
+    GovernanceProfileCategory, GovernanceProfileSpec, GovernanceReviewPolicy, GuardCwdScope,
+    GuardEnforcementMode, GuardRunEvidence, GuardRunStatus, HostedWorkspaceSnapshot,
+    ListWorkspaceQueuedTurnsResponse, ListWorkspaceReviewCyclesResponse, NodeConnectionMode,
+    NodeHealthStatus, NodeHeartbeatRequest, PromoteWorkspaceQueuedTurnDeliveryMode,
+    PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse,
+    RemediateReviewCycleRequest, RepoGitStatus, ReviewCycleActionResponse, ReviewTriggerTier,
+    ReviewVerdict, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemStatus,
+    TaskPriority, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
+    WorkspaceDetailResponse, WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
+    WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+};
+use taskflow_storage::{StorageFactory, TaskFlowRepo};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+fn toml_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap()
+}
+
+async fn start_control(root: &Path, scan_secs: u64) -> (ApplicationHandle, String, String) {
+    let db_path = root.join("control.db");
+    let git_dir = root.join("git-repos");
+    let upd_cache = root.join("updates/cache");
+    let upd_backup = root.join("updates/backup");
+    let upd_state = root.join("updates/state");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&upd_cache).unwrap();
+    std::fs::create_dir_all(&upd_backup).unwrap();
+    std::fs::create_dir_all(&upd_state).unwrap();
+
+    let db_url = format!("sqlite://{}", toml_path(&db_path));
+    let toml_text = format!(
+        r#"
+[application]
+name = "taskflow-control-v212-e2e"
+
+[initiators.storage]
+enabled = true
+[initiators.storage.config]
+database_url = "{}"
+
+[initiators.builtin-git]
+enabled = true
+[initiators.builtin-git.config]
+repos_dir = "{}"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
+[initiators.agent-tunnel]
+enabled = true
+
+[modules.node-registry]
+enabled = true
+[modules.node-registry.config]
+health_sweep_interval_secs = 2
+suspect_after_secs = 15
+unreachable_after_secs = 45
+
+[modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
+enabled = true
+
+[modules.migration-orchestrator]
+enabled = true
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 10
+gc_retain_secs = 0
+wait_for_heartbeat = false
+
+[modules.auto-scheduler]
+enabled = true
+[modules.auto-scheduler.config]
+scan_interval_secs = {}
+
+[modules.control-http]
+enabled = true
+[modules.control-http.config]
+listen_addr = "127.0.0.1:0"
+enable_ui = false
+update_cache_dir = "{}"
+update_backup_dir = "{}"
+update_state_dir = "{}"
+update_check_interval_secs = 0
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 15
+"#,
+        db_url,
+        toml_path(&git_dir),
+        scan_secs,
+        toml_path(&upd_cache),
+        toml_path(&upd_backup),
+        toml_path(&upd_state),
+    );
+
+    let mut comp = CompositionConfig::parse(&toml_text).unwrap();
+    taskflow_control_mods::propagate_shared_control_config(&mut comp);
+    let runtime_health = RuntimeHealthSlot::new("taskflow-control-v212-e2e");
+    let http_factory = ControlHttpFactory::new(runtime_health.clone());
+    let bound = http_factory.bound_addr.clone();
+
+    let mut builder = ApplicationBuilder::new("taskflow-control-v212-e2e");
+    builder
+        .register_initiator(StorageFactory)
+        .unwrap()
+        .register_initiator(BuiltinGitFactory)
+        .unwrap()
+        .register_initiator(AgentTunnelFactory)
+        .unwrap()
+        .register_module(NodeRegistryFactory)
+        .unwrap()
+        .register_module(StateLedgerFactory)
+        .unwrap()
+        .register_module(HostingProxyFactory)
+        .unwrap()
+        .register_module(MigrationOrchestratorFactory)
+        .unwrap()
+        .register_module(AutoSchedulerFactory)
+        .unwrap()
+        .register_module(http_factory)
+        .unwrap();
+
+    let handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    runtime_health.attach(handle.clone());
+    let addr = bound.lock().unwrap().unwrap();
+    (handle, format!("http://{addr}"), db_url)
+}
+
+#[derive(Clone)]
+struct MockGitSnapshot {
+    head_sha: String,
+    dirty_fingerprint: String,
+    diff_stat_summary: Option<String>,
+}
+
+impl Default for MockGitSnapshot {
+    fn default() -> Self {
+        Self {
+            head_sha: "a".repeat(40),
+            dirty_fingerprint: "fp-initial".to_string(),
+            diff_stat_summary: None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockAgentState {
+    executed_items: Arc<Mutex<Vec<ExecuteWorkspaceItemRequest>>>,
+    send_turns: Arc<Mutex<Vec<Value>>>,
+    close_sessions: Arc<Mutex<Vec<(String, bool)>>>,
+    interrupts: Arc<Mutex<Vec<Option<String>>>>,
+    git_snapshot: Arc<Mutex<MockGitSnapshot>>,
+}
+
+impl MockAgentState {
+    fn set_git(&self, head_sha: &str, fp: &str, diff_stat: Option<&str>) {
+        let mut g = self.git_snapshot.lock().unwrap();
+        g.head_sha = head_sha.to_string();
+        g.dirty_fingerprint = fp.to_string();
+        g.diff_stat_summary = diff_stat.map(str::to_string);
+    }
+
+    fn executed_review_items(&self) -> Vec<ExecuteWorkspaceItemRequest> {
+        self.executed_items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.item.exec_type == "ACP_REVIEW")
+            .cloned()
+            .collect()
+    }
+
+    fn send_turn_prompts(&self) -> Vec<String> {
+        self.send_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    }
+}
+
+struct MockTunnelGuard {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MockTunnelGuard {
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+}
+
+impl Drop for MockTunnelGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn spawn_mock_agent_tunnel(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    node_id: &str,
+) -> (MockAgentState, MockTunnelGuard) {
+    let state = MockAgentState::default();
+    let rt_node_id = node_id.to_string();
+
+    async fn handle_activate(
+        Json(req): Json<ActivateWorkspaceRequest>,
+    ) -> Json<ActivateWorkspaceResponse> {
+        let initial_status = if req.runtime_spec.active_item.is_some() {
+            WorkspaceStatus::Active
+        } else {
+            WorkspaceStatus::Idle
+        };
+        Json(ActivateWorkspaceResponse {
+            workspace_id: req.workspace_id,
+            epoch: req.new_epoch,
+            git_branch: req.source_branch.unwrap_or_else(|| "master".into()),
+            checked_out_sha: req.checkout_sha.unwrap_or_else(|| "a".repeat(40)),
+            context_digest_sha256: req
+                .expected_context_digest
+                .unwrap_or_else(|| "b".repeat(64)),
+            context_revision: req.expected_context_revision.unwrap_or(1),
+            status: initial_status,
+            pid: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            checked_out_data_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
+        })
+    }
+
+    async fn handle_action(
+        AxumPath(ws_id): AxumPath<String>,
+        Json(req): Json<AgentWorkspaceActionRequest>,
+    ) -> Json<AgentWorkspaceActionResponse> {
+        let target_status = if req.action == WorkspaceAction::Pause {
+            WorkspaceStatus::Paused
+        } else {
+            WorkspaceStatus::Idle
+        };
+        Json(AgentWorkspaceActionResponse {
+            workspace_id: ws_id,
+            status: target_status,
+            commit_sha: Some("deadbeef".into()),
+            context_digest_sha256: None,
+        })
+    }
+
+    async fn handle_execute(
+        AxumState(st): AxumState<MockAgentState>,
+        AxumPath(_ws_id): AxumPath<String>,
+        Json(req): Json<ExecuteWorkspaceItemRequest>,
+    ) -> (StatusCode, Json<Value>) {
+        st.executed_items.lock().unwrap().push(req);
+        (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
+    }
+
+    async fn handle_input(
+        AxumState(st): AxumState<MockAgentState>,
+        AxumPath(_ws_id): AxumPath<String>,
+        Json(cmd): Json<WorkspaceInputCommand>,
+    ) -> (StatusCode, Json<Value>) {
+        match cmd.payload {
+            WorkspaceInputPayload::SendTurn {
+                session_key,
+                item_id,
+                prompt,
+                guard_auto_fix,
+                review_auto_fix,
+                ..
+            } => {
+                st.send_turns.lock().unwrap().push(json!({
+                    "session_key": session_key,
+                    "item_id": item_id,
+                    "prompt": prompt,
+                    "guard_auto_fix": guard_auto_fix,
+                    "review_auto_fix": review_auto_fix,
+                }));
+            }
+            WorkspaceInputPayload::CloseSession {
+                session_key, purge, ..
+            } => {
+                st.close_sessions.lock().unwrap().push((session_key, purge));
+            }
+            WorkspaceInputPayload::Interrupt { item_id } => {
+                st.interrupts.lock().unwrap().push(item_id);
+            }
+            _ => {}
+        }
+        (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(WorkspaceInputAck {
+                    accepted: true,
+                    deduplicated: false,
+                    epoch: cmd.expected_epoch,
+                    created_item_ids: Vec::new(),
+                })
+                .unwrap(),
+            ),
+        )
+    }
+
+    async fn handle_git_status(
+        AxumState(st): AxumState<MockAgentState>,
+        AxumPath(ws_id): AxumPath<String>,
+        _body: Json<Value>,
+    ) -> Json<WorkspaceGitStatusResponse> {
+        let g = st.git_snapshot.lock().unwrap().clone();
+        let ws_repo = RepoGitStatus {
+            scope: GitRepoScope::Workspace,
+            enabled: true,
+            is_git_repo: true,
+            source: GitStatusSource::AgentLive,
+            local_path: Some(format!("/tmp/{ws_id}")),
+            branch: Some("master".into()),
+            detached_head: false,
+            head_sha: Some(g.head_sha),
+            has_uncommitted_changes: false,
+            dirty_count: 0,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflicted_count: 0,
+            filtered_runtime_count: 0,
+            dirty_sample: vec![],
+            has_remote: false,
+            remote_name: None,
+            remote_url: None,
+            remote_ref: None,
+            remote_sha: None,
+            sync_state: GitRemoteSyncState::InSync,
+            ahead_count: Some(0),
+            behind_count: Some(0),
+            remote_checked_live: false,
+            remote_checked_at: None,
+            diff_stat_summary: g.diff_stat_summary,
+            dirty_fingerprint: Some(g.dirty_fingerprint),
+            error: None,
+        };
+        Json(WorkspaceGitStatusResponse {
+            workspace_id: ws_id,
+            node_id: Some("mock-node".into()),
+            checked_at: "2026-12-17T00:00:00Z".into(),
+            workspace_repo: ws_repo,
+            data_repo: RepoGitStatus::disabled(GitRepoScope::Data),
+            layout_mode: Default::default(),
+            data_repos: vec![],
+        })
+    }
+
+    let handle_runtime = move |AxumPath(ws_id): AxumPath<String>| {
+        let nid = rt_node_id.clone();
+        async move {
+            Json(HostedWorkspaceSnapshot {
+                workspace_id: ws_id,
+                node_id: nid,
+                epoch: 1,
+                workspace_status: WorkspaceStatus::Idle,
+                local_context_revision: 1,
+                active_task_id: None,
+                active_item_id: None,
+                active_stage_name: None,
+                live_progress_pct: 0,
+                driver_mode: Some(ExecutionDriverMode::AcpAgent),
+                child_pid: None,
+                oldest_buffered_seq: 0,
+                latest_output_seq: 0,
+                recent_output_tail: Vec::new(),
+                pending_interaction: None,
+                items_runtime_summary: Default::default(),
+                sessions: Vec::new(),
+                shared_facts_pending: None,
+                last_activity_at: "2026-12-17T00:00:00Z".to_string(),
+            })
+        }
+    };
+
+    let app = Router::new()
+        .route("/agent/v1/workspaces/activate", post(handle_activate))
+        .route("/agent/v1/workspaces/{ws_id}/action", post(handle_action))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/items/execute",
+            post(handle_execute),
+        )
+        .route("/agent/v1/workspaces/{ws_id}/input", post(handle_input))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/git-status",
+            post(handle_git_status),
+        )
+        .route("/agent/v1/workspaces/{ws_id}/runtime", get(handle_runtime))
+        .with_state(state.clone());
+
+    client
+        .post(format!("{ctrl_url}/api/v1/nodes"))
+        .json(&json!({
+            "node_id": node_id,
+            "name": "Mock v2.12 Agent",
+            "endpoint": format!("tunnel://{node_id}"),
+            "zone": "AZ-1",
+            "capability_tags": ["Process", "acp:agy"],
+            "max_slots": 8,
+            "disk_total_mb": 50000,
+            "disk_used_mb": 1000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes/{node_id}/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let cfg = AgentTunnelClientConfig {
+        control_url: ctrl_url.to_string(),
+        node_id: node_id.to_string(),
+        cluster_token: String::new(),
+        agent_version: "0.2.0-test".to_string(),
+    };
+    let cancel_child = cancel.clone();
+    let task = tokio::spawn(async move {
+        run_tunnel_client_loop(cfg, app, cancel_child).await;
+    });
+
+    for _ in 0..80 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.iter().any(|n| {
+            n.node.node_id == node_id
+                && n.connection_mode == NodeConnectionMode::Tunnel
+                && n.tunnel_connected
+                && n.node.health_status == NodeHealthStatus::Healthy
+        }) {
+            return (
+                state,
+                MockTunnelGuard {
+                    cancel,
+                    task: Some(task),
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("mock tunnel agent {node_id} did not connect");
+}
+
+async fn get_detail(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+) -> WorkspaceDetailResponse {
+    client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn wait_for_running_item(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    exec_type_filter: Option<&str>,
+) -> (WorkspaceDetailResponse, taskflow_proto::TaskItem) {
+    for _ in 0..100 {
+        let detail = get_detail(client, ctrl_url, ws_id).await;
+        if let Some(it) = detail.items.iter().find(|it| {
+            it.status == TaskItemStatus::Running
+                && exec_type_filter.is_none_or(|et| it.exec_type == et)
+        }) {
+            let item = it.clone();
+            return (detail, item);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for Running item in {ws_id} (filter={exec_type_filter:?})");
+}
+
+async fn wait_for_cycle_status(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    expected: WorkspaceReviewCycleStatus,
+) -> WorkspaceReviewCycle {
+    for _ in 0..100 {
+        let resp: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{ws_id}/review-cycles"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(c) = resp
+            .review_cycles
+            .into_iter()
+            .find(|c| c.status == expected)
+        {
+            return c;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for review cycle status {expected:?} in {ws_id}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_item_state(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    item_id: &str,
+    task_id: &str,
+    commit_reason: CommitReason,
+    item_status: TaskItemStatus,
+    git_commit_sha: &str,
+    structured_outcome: Option<Value>,
+    guard_runs: Vec<GuardRunEvidence>,
+) {
+    let detail = get_detail(client, ctrl_url, ws_id).await;
+    let ws = detail.workspace;
+    client
+        .post(format!("{ctrl_url}/internal/v1/workspaces/{ws_id}/states"))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: ws.context_revision + 1,
+            instance_token: ws.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: git_commit_sha.to_string(),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(task_id.to_string()),
+            trigger_item_id: Some(item_id.to_string()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: ws.assigned_node_id.clone(),
+            commit_reason,
+            item_status: Some(item_status),
+            item_progress_pct: Some(100),
+            structured_outcome,
+            guard_runs,
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: ws.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+async fn create_ws_with_override(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    name: &str,
+    mode: AutoReviewMode,
+    gov_bindings: Vec<WorkspaceGovernanceBindingInput>,
+) -> Workspace {
+    client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: name.into(),
+            owner_group: "qa".into(),
+            common_goal: "verify v2.12 auto review barrier".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: gov_bindings,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: Some(WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(mode),
+                auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+                review_model: None,
+                review_thought_level: None,
+                max_review_fix_rounds: None,
+                max_total_auto_rounds: None,
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm() {
+    Box::pin(v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm_inner()).await;
+}
+
+async fn v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-1").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Barrier LGTM",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "1".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-turn1",
+        Some(" crates/core/src/engine.rs | 150 ++++++++++\n 1 file changed, 150 insertions(+)"),
+    );
+
+    // 1. Start main turn 1
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement core feature".into(),
+            target_node_id: Some("node-v212-1".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main_item) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+    // 2. Enqueue a waiting user prompt BEFORE turn 1 finishes (to verify barrier anti-queue-cutting)
+    let q_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SECRET_QUEUED_PROMPT_NEVER_LEAK".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.dispatched_action, "QUEUED");
+    let queue_id = q_resp.queued_turn.unwrap().queue_id;
+
+    // 3. Commit main turn 1 -> Stage 1 Trigger Gate locks REVIEWING before Stage 2 queue drain!
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+
+    let cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Verify ReadOnly isolation & zero queued prompt leakage
+    let rev_execs = st.executed_review_items();
+    assert_eq!(rev_execs.len(), 1);
+    let rev_cfg = rev_execs[0].item.acp_driver_config().unwrap();
+    assert_eq!(rev_cfg.permission_mode, AcpPermissionMode::ReadOnly);
+    assert!(
+        rev_cfg
+            .session_key
+            .as_deref()
+            .unwrap()
+            .starts_with("review-")
+    );
+    assert!(!rev_cfg.prompt.contains("SECRET_QUEUED_PROMPT_NEVER_LEAK"));
+
+    // Queued turn must STILL be queued while review holds barrier
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !st.send_turn_prompts()
+            .iter()
+            .any(|p| p.contains("SECRET_QUEUED_PROMPT_NEVER_LEAK"))
+    );
+    let q_list: ListWorkspaceQueuedTurnsResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_list.queued_turns.len(), 1);
+
+    // Promote AppendActive must be rejected cleanly with PROMOTED_FALLBACK_QUEUED
+    let prom: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{queue_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: false,
+            delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive),
+            cancel_review_cycle: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom.action, "PROMOTED_FALLBACK_QUEUED");
+
+    // 4. Complete review-* item with LGTM -> PASSED -> last_reviewed_commits advances -> queued turn dispatches!
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_item.item_id,
+        &rev_item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+
+    let passed = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    assert_eq!(passed.cycle_id, cyc.cycle_id);
+    assert_eq!(passed.last_verdict, Some(ReviewVerdict::Lgtm));
+
+    for _ in 0..80 {
+        if st
+            .send_turn_prompts()
+            .iter()
+            .any(|p| p == "SECRET_QUEUED_PROMPT_NEVER_LEAK")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        st.send_turn_prompts()
+            .iter()
+            .any(|p| p == "SECRET_QUEUED_PROMPT_NEVER_LEAK"),
+        "waiting queued turn should auto-dispatch after PASSED"
+    );
+    let closed = st.close_sessions.lock().unwrap().clone();
+    assert!(
+        closed
+            .iter()
+            .any(|(sk, purge)| sk.starts_with("review-") && *purge),
+        "review-* subsession must be purged with purge=true"
+    );
+    let det_after = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_after
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha1.as_str())
+    );
+    assert!(det_after.active_review_cycle.is_none());
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_cumulative_diff_and_dirty_fingerprint_violation() {
+    Box::pin(v212_e2e_cumulative_diff_and_dirty_fingerprint_violation_inner()).await;
+}
+
+async fn v212_e2e_cumulative_diff_and_dirty_fingerprint_violation_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 60).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-2").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Cumulative + Violation",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    // Small Tier-1 turn -> skipped in ON_RISKY
+    let sha1 = "2".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-small",
+        Some(" crates/core/src/a.rs | 25 ++++\n crates/core/src/b.rs | 10 ++\n 2 files changed, 35 insertions(+)"),
+    );
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "small tweak".into(),
+            target_node_id: Some("node-v212-2".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, item1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &item1.item_id,
+        &item1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let cyc_list: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cyc_list.review_cycles.is_empty(),
+        "Tier1 in ON_RISKY must skip and accumulate"
+    );
+
+    // Second turn pushes cumulative diff past 120 lines -> triggers Tier2
+    let sha2 = "3".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-before-review",
+        Some(" crates/core/src/a.rs | 140 ++++++++\n 1 file changed, 140 insertions(+)"),
+    );
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "larger follow-up".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, item2) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &item2.item_id,
+        &item2.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 2 })),
+        vec![],
+    )
+    .await;
+    let cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    assert_eq!(cyc.trigger_tier, ReviewTriggerTier::Tier2);
+    let (_, rev_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Mutate dirty_fingerprint during review -> READ_ONLY_REVIEW_VIOLATION -> FAILED + commits unadvanced
+    st.set_git(
+        &sha2,
+        "fp-mutated-dirty",
+        Some(" crates/core/src/a.rs | 140 ++++++++\n 1 file changed, 140 insertions(+)"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_item.item_id,
+        &rev_item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    let failed = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Failed,
+    )
+    .await;
+    assert!(
+        failed
+            .escalation_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("READ_ONLY_REVIEW_VIOLATION")
+    );
+    let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert!(det.workspace.last_reviewed_commits.is_empty());
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_auto_remediate_reverify_passed_and_human_escape_hatches() {
+    Box::pin(v212_e2e_auto_remediate_reverify_passed_and_human_escape_hatches_inner()).await;
+}
+
+async fn v212_e2e_auto_remediate_reverify_passed_and_human_escape_hatches_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 60).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-3").await;
+
+    // Adaptive workspace tests NEEDS_FIX -> REMEDIATING -> REVERIFYING -> PASSED while queue waits
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Auto Remediate",
+        AutoReviewMode::Adaptive,
+        vec![],
+    )
+    .await;
+    let sha1 = "4".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-rem-1",
+        Some(" crates/a/src/lib.rs | 40 +++\n crates/a/src/b.rs | 5 +\n 2 files changed, 45 insertions(+)"),
+    );
+
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "add endpoint".into(),
+            target_node_id: Some("node-v212-3".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main_item) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    let q_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "queued-after-remediate".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.dispatched_action, "QUEUED");
+
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let (_, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Review r1 returns deterministic P1 -> auto-dispatches review_auto_fix SendTurn!
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 race\",\"findings\":[{\"id\":\"F-01\",\"severity\":\"P1\",\"category\":\"CONCURRENCY\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":12,\"title\":\"Fix lock\",\"evidence\":\"lock held across await\",\"fix_hint\":\"drop lock before await\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+
+    let rem_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    assert_eq!(rem_cyc.remediate_round, 1);
+    assert_eq!(rem_cyc.total_auto_rounds_used, 1);
+    for _ in 0..80 {
+        if st
+            .send_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.get("review_auto_fix").is_some_and(|m| !m.is_null()))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !st.send_turn_prompts()
+            .iter()
+            .any(|p| p == "queued-after-remediate")
+    );
+    assert!(
+        st.send_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.get("review_auto_fix").is_some_and(|m| !m.is_null())),
+        "remediation turn must carry review_auto_fix metadata"
+    );
+
+    // Remediation finishes -> transitions to REVERIFYING!
+    let sha2 = "5".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-rem-2",
+        Some(" crates/a/src/lib.rs | 42 +++\n 1 file changed, 42 insertions(+)"),
+    );
+    let (_, rem_item) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rem_item.item_id,
+        &rem_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 2 })),
+        vec![],
+    )
+    .await;
+
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let (_, rev2) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev2.item_id,
+        &rev2.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"fixed\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    for _ in 0..80 {
+        if st
+            .send_turn_prompts()
+            .iter()
+            .any(|p| p == "queued-after-remediate")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        st.send_turn_prompts()
+            .iter()
+            .any(|p| p == "queued-after-remediate")
+    );
+
+    // Finish queued-after-remediate into AWAITING_HUMAN and exercise release-queue + manual remediate
+    let (_, q_item) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    let q_wait: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "queued-release-queue".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_wait_id = q_wait.queued_turn.unwrap().queue_id;
+
+    let sha3 = "6".repeat(40);
+    st.set_git(
+        &sha3,
+        "fp-ah-1",
+        Some(" crates/a/src/lib.rs | 130 ++++++\n 1 file changed, 130 insertions(+)"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &q_item.item_id,
+        &q_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha3,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 3 })),
+        vec![],
+    )
+    .await;
+    let (_, rev3) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev3.item_id,
+        &rev3.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha3,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"BLOCKED\",\"summary\":\"needs design decision\",\"findings\":[{\"id\":\"F-09\",\"severity\":\"P1\",\"category\":\"CONTRACT_DRIFT\",\"file\":\"crates/a/src/lib.rs\",\"title\":\"Design choice\",\"evidence\":\"two options\",\"fix_hint\":\"choose A or B\",\"needs_human_decision\":true}]}"
+        })),
+        vec![],
+    )
+    .await;
+    let ah_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(!ah_cyc.barrier_released);
+
+    // Promote without cancel_review_cycle fails back safely
+    let prom_denied: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_wait_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: true,
+            delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive),
+            cancel_review_cycle: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom_denied.action, "PROMOTED_FALLBACK_QUEUED");
+
+    // Release queue preserves AWAITING_HUMAN + commits at sha2 + dispatches queued-release-queue!
+    let rel_resp: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/release-queue",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rel_resp.action, "RELEASED_QUEUE");
+    assert_eq!(
+        rel_resp.cycle.status,
+        WorkspaceReviewCycleStatus::AwaitingHuman
+    );
+    assert!(rel_resp.cycle.barrier_released);
+    assert!(rel_resp.dispatched_next);
+    let det_rel = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_rel
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha2.as_str())
+    );
+
+    // Finish queued-release-queue and verify manual remediate on AWAITING_HUMAN cycle works once idle
+    let (_, q_run) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    st.set_git(&sha3, "fp-ah-2", None);
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &q_run.item_id,
+        &q_run.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha3,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 4 })),
+        vec![],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rem_manual: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws.workspace_id, ah_cyc.cycle_id
+        ))
+        .json(&RemediateReviewCycleRequest {
+            scope: Some(AutoRemediateMode::BlockingOnly),
+            user_note: Some("apply option A".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rem_manual.action, "REMEDIATING");
+    assert_eq!(
+        rem_manual.cycle.status,
+        WorkspaceReviewCycleStatus::Remediating
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery() {
+    Box::pin(v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner()).await;
+}
+
+async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 60).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-4").await;
+
+    // 1. Test /skip & InterruptActive + cancel_review_cycle=true
+    let ws1 = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Skip Escape",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "7".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-skip",
+        Some(" crates/a/src/lib.rs | 130 ++++++\n 1 file changed, 130 insertions(+)"),
+    );
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "risky change".into(),
+            target_node_id: Some("node-v212-4".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws1.workspace_id, None).await;
+    let q_skip: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "queued-after-skip".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _q_skip_id = q_skip.queued_turn.unwrap().queue_id;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc_skip = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let skip_resp: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
+            ws1.workspace_id, cyc_skip.cycle_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        skip_resp.cycle.status,
+        WorkspaceReviewCycleStatus::CancelledByUser
+    );
+    assert!(skip_resp.dispatched_next);
+    assert!(!st.interrupts.lock().unwrap().is_empty());
+    let det_s1 = get_detail(&client, &ctrl_url, &ws1.workspace_id).await;
+    assert!(
+        det_s1.workspace.last_reviewed_commits.is_empty(),
+        "skip must NOT advance last_reviewed_commits"
+    );
+
+    // 2. Test 5A shared budget: governance profile with REQUIRED guard + max_fix_rounds=2 + max_total_auto_rounds=2
+    let prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .json(&CreateGovernanceProfileRequest {
+            slug: "v212-shared-5a-budget".into(),
+            name: "Shared 5A Budget".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "qa".into(),
+            tags: vec![],
+            description: "Tests 5A shared auto round limit".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 2,
+                    recheck_scope_freeze: true,
+                    auto_review_mode: AutoReviewMode::OnRisky,
+                    auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                    max_review_fix_rounds: 1,
+                    max_total_auto_rounds: 2,
+                    ..Default::default()
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "unit-check".into(),
+                    name: "Unit Check".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "echo fail".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 15,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws2: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "WS Shared 5A".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify 5A".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: prof.profile_id.clone(),
+                version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let sha2 = "8".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-5a",
+        Some(" crates/a/src/lib.rs | 150 ++++++\n 1 file changed, 150 insertions(+)"),
+    );
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws2.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "start 5a".into(),
+            target_node_id: Some("node-v212-4".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, w2_m) = wait_for_running_item(&client, &ctrl_url, &ws2.workspace_id, None).await;
+    // Queue Q_5A so we prove guard auto-fix during REMEDIATING does NOT yield to queued turns!
+    let q_5a: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws2.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "queued-during-5a".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_5a_id = q_5a.queued_turn.unwrap().queue_id;
+
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &w2_m.item_id,
+        &w2_m.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let (_, w2_rev) =
+        wait_for_running_item(&client, &ctrl_url, &ws2.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &w2_rev.item_id,
+        &w2_rev.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 bug\",\"findings\":[{\"id\":\"F-01\",\"severity\":\"P1\",\"category\":\"CORRECTNESS\",\"file\":\"crates/a/src/lib.rs\",\"title\":\"Fix bug\",\"evidence\":\"bad branch\",\"fix_hint\":\"fix condition\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    let (_, w2_rem) = wait_for_running_item(&client, &ctrl_url, &ws2.workspace_id, None).await;
+
+    // Remediation commits SessionIdle with failing REQUIRED guard -> guard autofix runs WITHOUT yielding!
+    let fail_guard = GuardRunEvidence {
+        rule_id: "unit-check".into(),
+        rule_name: "Unit Check".into(),
+        enforcement: GuardEnforcementMode::Required,
+        status: GuardRunStatus::Failed,
+        exit_code: Some(1),
+        duration_ms: 10,
+        output_tail_redacted: "assertion failed".into(),
+        matched_files: vec!["crates/a/src/lib.rs".into()],
+        source_profile_slug: prof.slug.clone(),
+        repo_id: None,
+        executed_at: "2026-12-17T00:00:00Z".into(),
+    };
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &w2_rem.item_id,
+        &w2_rem.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 2, "guard_runs": [fail_guard.clone()] })),
+        vec![fail_guard.clone()],
+    )
+    .await;
+
+    // Wait for total_auto_rounds_used == 2 (1 review fix + 1 guard autofix) and Q_5A still NOT dispatched
+    for _ in 0..80 {
+        let resp: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                ws2.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if resp
+            .active_review_cycle
+            .as_ref()
+            .is_some_and(|c| c.total_auto_rounds_used == 2)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !st.send_turn_prompts()
+            .iter()
+            .any(|p| p == "queued-during-5a")
+    );
+
+    // Second guard failure exhausts 5A budget (2/2) -> escalates to AWAITING_HUMAN!
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &w2_rem.item_id,
+        &w2_rem.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 3,
+            "guard_auto_fix": { "round": 1, "max_rounds": 2, "failed_rule_ids": ["unit-check"], "source_turn_count": 2 },
+            "guard_runs": [fail_guard.clone()]
+        })),
+        vec![fail_guard],
+    )
+    .await;
+    let cyc_5a_ah = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(cyc_5a_ah.total_auto_rounds_used, 2);
+
+    // Promote InterruptActive + cancel_review_cycle=true clears AWAITING_HUMAN barrier & dispatches Q_5A!
+    let prom_cancel: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_5a_id}/promote",
+            ws2.workspace_id
+        ))
+        .json(&PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: true,
+            delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive),
+            cancel_review_cycle: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom_cancel.action, "PROMOTED_AND_DISPATCHED");
+
+    // 3. Test restart/crash self-healing: shut down, seed stale PENDING_REVIEW row (>180s), start Control 2 -> recovers to AWAITING_HUMAN
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let old_ts = "2020-01-01T00:00:00Z".to_string();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-STALE-1".into(),
+        workspace_id: ws1.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: m1.task_id.clone(),
+        source_item_id: m1.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["stale test".into()],
+        review_base_commits: BTreeMap::new(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: None,
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 1,
+        created_at: old_ts.clone(),
+        updated_at: old_ts,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    repo.close().await;
+
+    let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
+    let recovered = wait_for_cycle_status(
+        &client,
+        &ctrl_url2,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(recovered.cycle_id, "RCY-STALE-1");
+    assert!(!recovered.barrier_released);
+
+    let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
+}

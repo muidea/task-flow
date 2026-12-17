@@ -259,7 +259,14 @@ impl Module for AutoSchedulerModule {
                             .await
                         {
                             for ws in ws_list {
-                                if ws.assigned_node_id.is_some() {
+                                if ws.assigned_node_id.is_some()
+                                    && lease
+                                        .get_blocking_review_cycle(&ws.workspace_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .is_none()
+                                {
                                     let _ = hub.publish(
                                         WORKSPACE_SCHEDULABLE,
                                         Destination::Broadcast,
@@ -279,13 +286,25 @@ impl Module for AutoSchedulerModule {
                         lease.list_workspaces_with_pending_subsession_work().await
                         && !pending_ws_ids.is_empty()
                     {
+                        let mut unblocked_ws_ids = Vec::with_capacity(pending_ws_ids.len());
+                        for ws_id in pending_ws_ids {
+                            if lease
+                                .get_blocking_review_cycle(&ws_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            {
+                                unblocked_ws_ids.push(ws_id);
+                            }
+                        }
                         let now = Utc::now();
                         let to_dispatch: Vec<String> = {
                             let mut guard =
                                 reclaim_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
                             guard.retain(|_, until| *until > now);
                             let mut out = Vec::new();
-                            for ws_id in pending_ws_ids {
+                            for ws_id in unblocked_ws_ids {
                                 if !guard.contains_key(&ws_id) {
                                     guard.insert(
                                         ws_id.clone(),
@@ -312,6 +331,31 @@ impl Module for AutoSchedulerModule {
                                 },
                                 MessageOptions {
                                     lane_key: Some(format!("reclaim:{ws_id}")),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    {
+                        static LAST_REVIEW_RECOVER_TS: std::sync::atomic::AtomicI64 =
+                            std::sync::atomic::AtomicI64::new(0);
+                        let now_ts = Utc::now().timestamp();
+                        let prev_ts = LAST_REVIEW_RECOVER_TS
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        if now_ts - prev_ts >= IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS
+                            && lease
+                                .list_all_in_flight_review_cycles()
+                                .await
+                                .is_ok_and(|cycles| !cycles.is_empty())
+                        {
+                            LAST_REVIEW_RECOVER_TS
+                                .store(now_ts, std::sync::atomic::Ordering::Relaxed);
+                            let _ = hub.command(
+                                crate::state_ledger::CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES,
+                                Destination::Component(ComponentRef::module("state-ledger")),
+                                crate::messages::WorkspaceRecoverReviewCyclesMsg,
+                                MessageOptions {
+                                    lane_key: Some("review-recover".to_string()),
                                     ..Default::default()
                                 },
                             );
@@ -440,6 +484,15 @@ impl SerialHandler for AutoSchedulerHandler {
                     }
                     if lease
                         .get_active_update_job(UpdateRole::Agent, node_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(Arc::new(()));
+                    }
+                    if lease
+                        .get_blocking_review_cycle(&ws.workspace_id)
                         .await
                         .ok()
                         .flatten()

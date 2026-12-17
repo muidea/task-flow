@@ -46,6 +46,10 @@ pub const CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS: &str =
     "control/workspaces/reclaim-subsessions/v1";
 pub const CONTROL_WORKSPACES_FLUSH_DELIVERY_MD: &str = "control/workspaces/flush-delivery-md/v1";
 pub const CONTROL_WORKSPACES_REATTACH_IDLE: &str = "control/workspaces/reattach-idle/v1";
+pub const CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES: &str =
+    "control/workspaces/recover-review-cycles/v1";
+pub const CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION: &str =
+    "control/workspaces/review-cycle-action/v1";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StateLedgerConfig {
@@ -197,7 +201,13 @@ impl Module for StateLedgerModule {
                 SubscriptionSpec::new(209, target.clone(), CONTROL_WORKSPACES_CONTEXT_MUTATE),
                 SubscriptionSpec::new(210, target.clone(), CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS),
                 SubscriptionSpec::new(211, target.clone(), CONTROL_WORKSPACES_FLUSH_DELIVERY_MD),
-                SubscriptionSpec::new(212, target, CONTROL_WORKSPACES_REATTACH_IDLE),
+                SubscriptionSpec::new(212, target.clone(), CONTROL_WORKSPACES_REATTACH_IDLE),
+                SubscriptionSpec::new(
+                    213,
+                    target.clone(),
+                    CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES,
+                ),
+                SubscriptionSpec::new(214, target, CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION),
             ],
         }))
     }
@@ -1567,15 +1577,121 @@ impl SerialHandler for StateLedgerHandler {
                     let req_data_repo_commit_sha = msg.req.data_repo_commit_sha.clone();
                     let req_data_repos_snapshot = msg.req.data_repos_snapshot.clone();
                     let req_guard_runs = msg.req.guard_runs.clone();
+                    let req_turn_harvest = msg
+                        .req
+                        .structured_outcome
+                        .as_ref()
+                        .and_then(|v| v.get("turn_harvest"))
+                        .and_then(|v| {
+                            serde_json::from_value::<taskflow_proto::TurnHarvestRecord>(v.clone())
+                                .ok()
+                        });
                     let req_epoch = msg.req.epoch;
                     let req_context_revision = msg.req.context_revision;
                     let req_runtime_seq = msg.req.runtime_seq;
                     let _ = self.tasks.spawn(move |_cancel| async move {
-                        if item_done || item_session_idle || deferred_pref.is_some() {
+                        let was_explicitly_destroyed = req_structured_outcome
+                            .as_ref()
+                            .and_then(|v| v.get("status"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("destroyed_session");
+                        let is_synthetic_session_close =
+                            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                                req_structured_outcome.as_ref(),
+                            );
+
+                        // Stage 0: REQUIRED guard auto-fix on converged ConsoleMultiturn SessionIdle.
+                        let mut guard_autofix_triggered = false;
+                        if !was_explicitly_destroyed
+                            && !is_synthetic_session_close
+                            && req_item_status == Some(TaskItemStatus::SessionIdle)
+                            && req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
+                            && let Some(ref idle_item_id) = req_trigger_item_id
+                        {
+                            guard_autofix_triggered = Box::pin(maybe_auto_fix_multiturn_guard_failure(
+                                &repo_handle,
+                                &dispatch_locks,
+                                &transport,
+                                &ws_id,
+                                idle_item_id,
+                                req_epoch,
+                                req_context_revision,
+                                req_runtime_seq,
+                                req_item_status,
+                                req_commit_reason,
+                                &req_guard_runs,
+                                req_structured_outcome.as_ref(),
+                                req_item_error.as_deref(),
+                            ))
+                            .await;
+                        }
+
+                        // Stage 1: Persistent v2.12 WorkspaceReviewCycle barrier & orchestrator
+                        // runs BEFORE draining queued turns or non-review TaskItems.
+                        let review_disposition = if !guard_autofix_triggered {
+                            Box::pin(crate::review_orchestrator::maybe_handle_state_commit_review_lifecycle(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &dispatch_locks,
+                                &transport,
+                                advertise_url.as_deref(),
+                                crate::review_orchestrator::ReviewCommitContext {
+                                    workspace_id: &ws_id,
+                                    trigger_item_id: req_trigger_item_id.as_deref(),
+                                    req_epoch,
+                                    req_context_revision,
+                                    req_runtime_seq,
+                                    req_item_status,
+                                    req_commit_reason,
+                                    req_guard_runs: &req_guard_runs,
+                                    req_structured_outcome: req_structured_outcome.as_ref(),
+                                    req_turn_harvest: req_turn_harvest.as_ref(),
+                                    req_item_error: req_item_error.as_deref(),
+                                },
+                            ))
+                            .await
+                        } else {
+                            crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+                        };
+
+                        // Stage 1.5: Legacy WorkTask draft auto-review fallback (when v2.12 did not handle).
+                        let mut triggered_followup = guard_autofix_triggered;
+                        if !guard_autofix_triggered
+                            && review_disposition
+                                == crate::review_orchestrator::ReviewCommitDisposition::NotHandled
+                            && !was_explicitly_destroyed
+                            && req_item_status == Some(TaskItemStatus::Completed)
+                            && let Some(ref completed_item_id) = req_trigger_item_id
+                        {
+                            triggered_followup = Box::pin(maybe_auto_review_and_followup_draft(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &deferred_dispatches,
+                                &dispatch_locks,
+                                &transport,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                completed_item_id,
+                            ))
+                            .await;
+                        }
+
+                        // Stage 2: Drain queued turns / runnable items ONLY when review barrier is clear.
+                        let barrier_released = review_disposition
+                            == crate::review_orchestrator::ReviewCommitDisposition::BarrierReleased;
+                        if !guard_autofix_triggered
+                            && review_disposition
+                                != crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+                            && !triggered_followup
+                            && (item_done
+                                || item_session_idle
+                                || deferred_pref.is_some()
+                                || barrier_released)
+                        {
                             const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
                             let mut attempt = 0usize;
                             let res = loop {
-                                let attempt_res = dispatch_next_runnable_item_inner(
+                                let attempt_res = Box::pin(dispatch_next_runnable_item_inner(
                                     &repo_handle,
                                     git_handle.as_ref(),
                                     &dispatch_locks,
@@ -1584,9 +1700,9 @@ impl SerialHandler for StateLedgerHandler {
                                     &ws_id,
                                     deferred_pref.as_deref(),
                                     only_preferred,
-                                )
+                                ))
                                 .await;
-                                if (item_done || item_session_idle)
+                                if (item_done || item_session_idle || barrier_released)
                                     && matches!(
                                         attempt_res,
                                         Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
@@ -1612,56 +1728,36 @@ impl SerialHandler for StateLedgerHandler {
                                     true,
                                 );
                             }
-                        }
-                        let was_explicitly_destroyed = req_structured_outcome
-                            .as_ref()
-                            .and_then(|v| v.get("status"))
-                            .and_then(serde_json::Value::as_str)
-                            == Some("destroyed_session");
-                        let mut triggered_followup = false;
-                        if !was_explicitly_destroyed
-                            && req_item_status == Some(TaskItemStatus::Completed)
-                            && let Some(ref completed_item_id) = req_trigger_item_id
-                        {
-                            triggered_followup = maybe_auto_review_and_followup_draft(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &deferred_dispatches,
-                                &dispatch_locks,
-                                &transport,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                completed_item_id,
-                            )
-                            .await;
-                        }
-                        let is_synthetic_session_close =
-                            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
-                                req_structured_outcome.as_ref(),
-                            );
-                        if !was_explicitly_destroyed
-                            && !is_synthetic_session_close
-                            && !triggered_followup
-                            && req_item_status == Some(TaskItemStatus::SessionIdle)
-                            && req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
-                            && let Some(ref idle_item_id) = req_trigger_item_id
-                        {
-                            triggered_followup = maybe_auto_fix_multiturn_guard_failure(
-                                &repo_handle,
-                                &dispatch_locks,
-                                &transport,
-                                &ws_id,
-                                idle_item_id,
-                                req_epoch,
-                                req_context_revision,
-                                req_runtime_seq,
-                                req_item_status,
-                                req_commit_reason,
-                                &req_guard_runs,
-                                req_structured_outcome.as_ref(),
-                                req_item_error.as_deref(),
-                            )
-                            .await;
+                            if barrier_released {
+                                let has_pending_sub = if let Ok(lease) = repo_handle.acquire() {
+                                    lease
+                                        .list_workspaces_with_pending_subsession_work()
+                                        .await
+                                        .map(|ws_ids| ws_ids.iter().any(|id| id == &ws_id))
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                if has_pending_sub {
+                                    let _ = Box::pin(crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
+                                        &repo_handle,
+                                        git_handle.as_ref(),
+                                        &transport,
+                                        advertise_url.as_deref(),
+                                        &inflight_reclaims,
+                                        &dispatch_locks,
+                                        crate::messages::WorkspaceReclaimSubsessionsMsg {
+                                            workspace_id: ws_id.clone(),
+                                            draft_ids: None,
+                                            include_idle_acp_sessions: false,
+                                            sweep_legacy_closed: false,
+                                            destroy_only: false,
+                                            wait_if_inflight: false,
+                                        },
+                                    ))
+                                    .await;
+                                }
+                            }
                         }
                         let commit_reason_eligible = (req_commit_reason
                             == taskflow_proto::CommitReason::TaskOutcome
@@ -2051,7 +2147,17 @@ impl SerialHandler for StateLedgerHandler {
                             "deferred": false
                         })));
                     }
+                    let review_blocking = lease
+                        .get_blocking_review_cycle(&msg.workspace_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| {
+                            Some(pref_id.as_str()) != c.current_review_item_id.as_deref()
+                                && Some(pref_id.as_str()) != c.current_remediate_item_id.as_deref()
+                        });
                     let busy_now = ws_awaiting_input
+                        || review_blocking
                         || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
                     if busy_now {
                         self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
@@ -2127,6 +2233,97 @@ impl SerialHandler for StateLedgerHandler {
                     &msg.workspace_id,
                 )
                 .await;
+                reply_result(res)
+            }
+            CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES => {
+                let _msg =
+                    extract_payload::<crate::messages::WorkspaceRecoverReviewCyclesMsg>(&message)?;
+                drop(lease);
+                crate::review_orchestrator::recover_stalled_review_cycles(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                )
+                .await;
+                reply_result(Ok(serde_json::json!({ "ok": true })))
+            }
+            CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION => {
+                let msg =
+                    extract_payload::<crate::messages::WorkspaceReviewCycleActionMsg>(&message)?;
+                drop(lease);
+                let res = match msg.kind.clone() {
+                    crate::messages::WorkspaceReviewCycleActionKind::Skip { reason } => {
+                        let action = "SKIPPED".to_string();
+                        crate::review_orchestrator::skip_review_cycle(
+                            &self.repo_handle,
+                            self.git_handle.as_ref(),
+                            &self.dispatch_locks,
+                            &self.transport,
+                            self.config.control_advertise_url.as_deref(),
+                            &msg.workspace_id,
+                            &msg.cycle_id,
+                            reason.as_deref(),
+                        )
+                        .await
+                        .map(|(cycle, dispatched_next)| {
+                            taskflow_proto::ReviewCycleActionResponse {
+                                workspace_id: msg.workspace_id.clone(),
+                                cycle,
+                                action,
+                                dispatched_next,
+                            }
+                        })
+                    }
+                    crate::messages::WorkspaceReviewCycleActionKind::Remediate {
+                        scope,
+                        user_note,
+                    } => {
+                        let action = "REMEDIATING".to_string();
+                        crate::review_orchestrator::manual_remediate_review_cycle(
+                            &self.repo_handle,
+                            self.git_handle.as_ref(),
+                            &self.dispatch_locks,
+                            &self.transport,
+                            self.config.control_advertise_url.as_deref(),
+                            &msg.workspace_id,
+                            &msg.cycle_id,
+                            scope,
+                            user_note.as_deref(),
+                        )
+                        .await
+                        .map(|(cycle, dispatched_next)| {
+                            taskflow_proto::ReviewCycleActionResponse {
+                                workspace_id: msg.workspace_id.clone(),
+                                cycle,
+                                action,
+                                dispatched_next,
+                            }
+                        })
+                    }
+                    crate::messages::WorkspaceReviewCycleActionKind::ReleaseQueue => {
+                        let action = "RELEASED_QUEUE".to_string();
+                        crate::review_orchestrator::release_review_cycle_queue(
+                            &self.repo_handle,
+                            self.git_handle.as_ref(),
+                            &self.dispatch_locks,
+                            &self.transport,
+                            self.config.control_advertise_url.as_deref(),
+                            &msg.workspace_id,
+                            &msg.cycle_id,
+                        )
+                        .await
+                        .map(|(cycle, dispatched_next)| {
+                            taskflow_proto::ReviewCycleActionResponse {
+                                workspace_id: msg.workspace_id.clone(),
+                                cycle,
+                                action,
+                                dispatched_next,
+                            }
+                        })
+                    }
+                };
                 reply_result(res)
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
@@ -2370,6 +2567,21 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     if !transport.is_node_schedulable_transport(&node.node).await {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
+    let blocking_review = lease
+        .get_blocking_review_cycle(workspace_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(ref cycle) = blocking_review {
+        let allowed = only_preferred
+            && preferred_item_id.is_some_and(|pid| {
+                cycle.current_review_item_id.as_deref() == Some(pid)
+                    || cycle.current_remediate_item_id.as_deref() == Some(pid)
+            });
+        if !allowed {
+            return Ok(DispatchAttempt::Busy);
+        }
+    }
     let has_running_or_awaiting = lease
         .list_workspace_items(workspace_id)
         .await
@@ -2608,6 +2820,7 @@ pub(crate) fn apply_acp_driver_config_patch(
     cfg.system_context = system_context;
     cfg.turn_id = None;
     cfg.guard_auto_fix = None;
+    cfg.review_auto_fix = None;
     if let Some(m) = model {
         cfg.model = Some(m.to_string());
         if m.to_ascii_lowercase().contains("orchestrator") && thought_level.is_none() {
@@ -2691,6 +2904,13 @@ async fn dispatch_next_queued_turn_unlocked(
     ) || taskflow_proto::is_sim_endpoint(ep)
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+    if lease
+        .get_blocking_review_cycle(workspace_id)
+        .await?
+        .is_some()
+    {
+        return Ok(DispatchAttempt::Busy);
     }
 
     for _ in 0..MAX_QUEUED_TURNS_PER_WORKSPACE {
@@ -2826,6 +3046,7 @@ async fn dispatch_next_queued_turn_unlocked(
                     system_context: main_system_context,
                     turn_id: None,
                     guard_auto_fix: None,
+                    review_auto_fix: None,
                 },
             };
             let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
@@ -4218,7 +4439,7 @@ fn is_cancelled_guard_evidence(g: &GuardRunEvidence) -> bool {
             .starts_with("[CANCELLED]")
 }
 
-fn filter_actionable_required_guard_failures<'a>(
+pub(crate) fn filter_actionable_required_guard_failures<'a>(
     guard_runs: &'a [GuardRunEvidence],
     policy: &EffectiveGovernancePolicy,
 ) -> Vec<&'a GuardRunEvidence> {
@@ -4448,6 +4669,18 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     {
         return false;
     }
+    let blocking_review = lease
+        .get_blocking_review_cycle(workspace_id)
+        .await
+        .ok()
+        .flatten();
+    let in_active_remediation = blocking_review.as_ref().is_some_and(|c| {
+        c.status == taskflow_proto::WorkspaceReviewCycleStatus::Remediating
+            && c.current_remediate_item_id.as_deref() == Some(idle_item_id)
+    });
+    if blocking_review.is_some() && !in_active_remediation {
+        return false;
+    }
     let has_blocking = lease
         .list_workspace_items(workspace_id)
         .await
@@ -4456,14 +4689,15 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     if has_blocking {
         return false;
     }
-    if lease
-        .has_dispatching_workspace_queued_turn(workspace_id)
-        .await
-        .unwrap_or(true)
-        || lease
-            .has_workspace_queued_turns(workspace_id, false, true)
+    if !in_active_remediation
+        && (lease
+            .has_dispatching_workspace_queued_turn(workspace_id)
             .await
             .unwrap_or(true)
+            || lease
+                .has_workspace_queued_turns(workspace_id, false, true)
+                .await
+                .unwrap_or(true))
     {
         return false;
     }
@@ -4533,6 +4767,20 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
             current_round,
             max_rounds,
             "multiturn guard auto-fix circuit breaker reached; skipping follow-up"
+        );
+        return false;
+    }
+    if let Some(ref cyc) = blocking_review
+        && in_active_remediation
+        && cyc.total_auto_rounds_used >= cyc.max_total_auto_rounds
+    {
+        tracing::info!(
+            workspace_id = %workspace_id,
+            item_id = %idle_item_id,
+            cycle_id = %cyc.cycle_id,
+            used = cyc.total_auto_rounds_used,
+            max = cyc.max_total_auto_rounds,
+            "5A shared auto-fix budget exhausted during review remediation; deferring to Stage 1"
         );
         return false;
     }
@@ -4625,6 +4873,7 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
             system_context: None,
             turn_id: None,
             guard_auto_fix: Some(auto_fix_meta.clone()),
+            review_auto_fix: None,
         },
     };
     let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
@@ -4644,6 +4893,11 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                     "agent reported deduplicated for revision-scoped guard auto-fix SendTurn; keeping turn active"
                 );
                 return true;
+            }
+            if in_active_remediation && let Ok(upd_lease) = repo_handle.acquire() {
+                let _ = upd_lease
+                    .record_guard_autofix_round_on_active_review_cycle(workspace_id)
+                    .await;
             }
             tracing::info!(
                 workspace_id = %workspace_id,
@@ -4698,7 +4952,11 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     }
 }
 
-fn truncate_utf8_bytes_with_suffix(input: &str, max_bytes: usize, suffix: &str) -> String {
+pub(crate) fn truncate_utf8_bytes_with_suffix(
+    input: &str,
+    max_bytes: usize,
+    suffix: &str,
+) -> String {
     if input.len() <= max_bytes {
         return input.to_string();
     }

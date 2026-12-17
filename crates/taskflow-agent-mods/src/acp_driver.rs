@@ -2142,11 +2142,35 @@ async fn handle_permission_request(
         "read" | "search" | "think" | "fetch"
     );
 
+    if bridge.permission_mode == AcpPermissionMode::ReadOnly {
+        if is_readonly_kind {
+            let chosen = allow_once_id.or(allow_always_id);
+            return Ok(match chosen {
+                Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            });
+        }
+        tracing::warn!(
+            kind = %kind_str,
+            title = %title,
+            "[READ_ONLY_REVIEW_VIOLATION] auto-rejected non-readonly ACP permission request"
+        );
+        let reject_id = options
+            .iter()
+            .find(|(_, _, k)| k == "reject_once")
+            .or_else(|| options.iter().find(|(_, _, k)| k.starts_with("reject")))
+            .map(|(id, _, _)| id.clone());
+        return Ok(match reject_id {
+            Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        });
+    }
+
     let auto_approve = already_allowed_always
         || match bridge.permission_mode {
             AcpPermissionMode::AutoInWorkspace => true,
             AcpPermissionMode::ApproveWrites => is_readonly_kind,
-            AcpPermissionMode::ApproveAll => false,
+            AcpPermissionMode::ApproveAll | AcpPermissionMode::ReadOnly => false,
         };
 
     if auto_approve {
@@ -2217,6 +2241,26 @@ async fn authorize_client_tool_action(
     let Some(bridge) = bridge_slot.read().await.clone() else {
         return Err((-32001, "no active ACP turn bridge".to_string()));
     };
+    if bridge.permission_mode == AcpPermissionMode::ReadOnly {
+        let is_readonly_kind = matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "read" | "search" | "think" | "fetch"
+        );
+        if is_readonly_kind {
+            return Ok(());
+        }
+        tracing::warn!(
+            kind = %kind,
+            title = %title,
+            "[READ_ONLY_REVIEW_VIOLATION] blocked client tool write/execute action in ReadOnly mode"
+        );
+        return Err((
+            -32003,
+            format!(
+                "[READ_ONLY_REVIEW_VIOLATION] read-only review subsession forbids {kind}: {title}"
+            ),
+        ));
+    }
     if bridge.permission_mode == AcpPermissionMode::AutoInWorkspace {
         return Ok(());
     }
@@ -3250,5 +3294,75 @@ for line in sys.stdin:
             parse_init_info(&explicit_opt_out).mid_turn_append,
             AcpMidTurnAppendMode::Unsupported
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_permission_mode_approves_reads_and_blocks_writes_without_prompting() {
+        use super::{
+            ActiveTurnBridge, BridgeSlot, authorize_client_tool_action, handle_permission_request,
+        };
+        use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel();
+        let (permission_tx, mut permission_rx) = mpsc::unbounded_channel();
+        let mut allowed = HashSet::new();
+        allowed.insert("edit:write foo.rs".to_string());
+        let tmp_ws = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(ActiveTurnBridge {
+            permission_mode: AcpPermissionMode::ReadOnly,
+            allow_always_keys: Arc::new(TokioMutex::new(allowed)),
+            event_tx,
+            stderr_tx,
+            permission_tx,
+        });
+        let slot: BridgeSlot = Arc::new(TokioRwLock::new(Some(bridge)));
+
+        let options = json!([
+            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+        ]);
+        let read_res = handle_permission_request(
+            &json!({
+                "toolCall": { "kind": "read", "title": "read lib.rs" },
+                "options": options.clone()
+            }),
+            tmp_ws.path(),
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_res["outcome"]["outcome"], "selected");
+        assert_eq!(read_res["outcome"]["optionId"], "allow_once");
+
+        // Write permission must be auto-rejected immediately without hitting permission_tx,
+        // even if allow_always_keys happened to contain a stale entry.
+        let edit_res = handle_permission_request(
+            &json!({
+                "toolCall": { "kind": "edit", "title": "write foo.rs" },
+                "options": options
+            }),
+            tmp_ws.path(),
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(edit_res["outcome"]["outcome"], "selected");
+        assert_eq!(edit_res["outcome"]["optionId"], "reject_once");
+        assert!(permission_rx.try_recv().is_err());
+
+        authorize_client_tool_action(&slot, "read", "inspect lib.rs")
+            .await
+            .expect("read action should pass in ReadOnly mode");
+        let err_edit = authorize_client_tool_action(&slot, "edit", "write foo.rs")
+            .await
+            .unwrap_err();
+        assert_eq!(err_edit.0, -32003);
+        assert!(err_edit.1.contains("READ_ONLY_REVIEW_VIOLATION"));
+        let err_exec = authorize_client_tool_action(&slot, "execute", "run cargo build")
+            .await
+            .unwrap_err();
+        assert_eq!(err_exec.0, -32003);
+        assert!(err_exec.1.contains("READ_ONLY_REVIEW_VIOLATION"));
     }
 }

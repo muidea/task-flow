@@ -4,6 +4,7 @@ mod e2e_migration;
 mod queued_turns_e2e;
 mod shared_resources_e2e;
 mod v211_online_update_e2e;
+mod v212_auto_review_and_barrier_e2e;
 mod v27_governance_e2e;
 mod v28_reverse_tunnel_e2e;
 mod workspace_git_status_e2e;

@@ -277,11 +277,20 @@ pub fn is_ephemeral_draft_session_key(session_key: &str) -> bool {
         .starts_with("draft-")
 }
 
-/// Returns true when `session_key` identifies any ephemeral isolated sub-session (`sub-*` or
-/// legacy `draft-*`) managed separately from `"main"`.
+/// Returns true when `session_key` identifies an automated read-only review sub-session
+/// (`review-*`), isolated from `"main"` and from `draft-*`/`sub-*` reclaim merging.
+pub fn is_review_subsession_key(session_key: &str) -> bool {
+    session_key
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("review-")
+}
+
+/// Returns true when `session_key` identifies any ephemeral isolated sub-session (`sub-*`,
+/// legacy `draft-*`, or `review-*`) managed separately from `"main"`.
 pub fn is_ephemeral_subsession_key(session_key: &str) -> bool {
     let lower = session_key.trim().to_ascii_lowercase();
-    lower.starts_with("sub-") || lower.starts_with("draft-")
+    lower.starts_with("sub-") || lower.starts_with("draft-") || lower.starts_with("review-")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

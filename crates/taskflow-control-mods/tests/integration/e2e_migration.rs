@@ -720,6 +720,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1065,6 +1066,7 @@ print("IPC item finished cleanly", flush=True)
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1429,6 +1431,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1677,6 +1680,7 @@ time.sleep(30)
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -1992,6 +1996,7 @@ async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -2226,6 +2231,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -2518,6 +2524,7 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -2868,6 +2875,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -3017,6 +3025,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -3239,6 +3248,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -3689,6 +3699,7 @@ MOCK_ACP_NODE = "node-b"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -4257,6 +4268,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -4841,6 +4853,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -4940,6 +4953,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5351,6 +5365,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5977,6 +5992,7 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -6284,6 +6300,7 @@ async fn e2e_workspace_online_edit_dispatch_running_pending_and_conflict() {
         default_acp_thought_level: None,
         context_manifest: None,
         governance_bindings: vec![],
+        auto_review_override: None,
     };
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
@@ -6647,6 +6664,7 @@ async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -6983,6 +7001,7 @@ async fn e2e_paused_migration_flushes_data_dir_before_handover() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -7232,6 +7251,7 @@ async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -7454,6 +7474,7 @@ async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -7772,6 +7793,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -8123,6 +8145,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -8603,6 +8626,7 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             CreateTaskItemRequest {
                 item_id: None,
@@ -8948,6 +8972,7 @@ async fn e2e_v26_multi_repo_migration_quiesce_gate_and_read_only_skip() {
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -9172,6 +9197,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -9561,6 +9587,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await

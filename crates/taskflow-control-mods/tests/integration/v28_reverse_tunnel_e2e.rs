@@ -443,6 +443,7 @@ async fn create_process_workspace(
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await

@@ -47,16 +47,17 @@ use taskflow_proto::{
     OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest,
-    ReviewSeverityCounts, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse, SealedDataRepoRef,
-    SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
+    ReviewAutoFixMeta, ReviewSeverityCounts, RunWorkspaceGuardsRequest, RunWorkspaceGuardsResponse,
+    SealedDataRepoRef, SessionMode, SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest,
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse,
     SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
     TaskItem, TaskItemStatus, TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord,
     WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand,
     WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
-    WorkspaceRuntimeStateFile, WorkspaceStatus, filter_p2_info_open_items,
-    sanitize_git_url_for_display, sanitize_session_key,
+    WorkspaceRuntimeStateFile, WorkspaceStatus, decode_bounded_utf8_preview,
+    filter_p2_info_open_items, is_review_subsession_key, sanitize_git_url_for_display,
+    sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -500,6 +501,8 @@ struct ActiveAcpTurn {
     session_mode: SessionMode,
     turn_id: Option<String>,
     guard_auto_fix: bool,
+    review_auto_fix: bool,
+    is_review_session: bool,
     stop_tx: Option<tokio::sync::mpsc::UnboundedSender<StopReason>>,
     append_tx: Option<tokio::sync::mpsc::UnboundedSender<PendingAppendTurn>>,
     finished_rx: Option<oneshot::Receiver<()>>,
@@ -5136,6 +5139,8 @@ async fn quiesce_workspace_inner_impl(
                 session_mode: turn.session_mode,
                 turn_id: turn.turn_id,
                 guard_auto_fix: turn.guard_auto_fix,
+                review_auto_fix: turn.review_auto_fix,
+                is_review_session: turn.is_review_session,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -5866,6 +5871,8 @@ async fn stop_active_item_keep_hosted(
                 session_mode: turn.session_mode,
                 turn_id: turn.turn_id,
                 guard_auto_fix: turn.guard_auto_fix,
+                review_auto_fix: turn.review_auto_fix,
+                is_review_session: turn.is_review_session,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -6277,6 +6284,7 @@ async fn handle_workspace_input(
             system_context,
             turn_id,
             guard_auto_fix,
+            review_auto_fix,
         } => {
             handle_acp_send_turn(
                 &rt,
@@ -6298,6 +6306,7 @@ async fn handle_workspace_input(
                 system_context.as_deref(),
                 turn_id.as_deref(),
                 guard_auto_fix.as_ref(),
+                review_auto_fix.as_ref(),
             )
             .await
         }
@@ -9985,6 +9994,7 @@ fn select_acp_server_mode(
     let candidates: &[&str] = match permission_mode {
         AcpPermissionMode::AutoInWorkspace => &["accept-edits", "acceptEdits", "auto"],
         AcpPermissionMode::ApproveWrites | AcpPermissionMode::ApproveAll => &["default"],
+        AcpPermissionMode::ReadOnly => &["plan", "read-only", "readOnly", "default"],
     };
     candidates
         .iter()
@@ -10730,6 +10740,133 @@ fn find_last_fenced_harvest_block(text: &str) -> Option<&str> {
         search_from = next_pos;
     }
     best
+}
+
+fn find_last_fenced_review_block(text: &str) -> Option<&str> {
+    let mut pos = 0usize;
+    let mut best: Option<&str> = None;
+    while pos < text.len() {
+        let (line_end, next_pos) = if let Some(rel) = text[pos..].find('\n') {
+            (pos + rel, pos + rel + 1)
+        } else {
+            (text.len(), text.len())
+        };
+        let line_no_cr = text[pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&text[pos..line_end]);
+        if let Some((fence_char, fence_len, lang)) = parse_fence_open(line_no_cr) {
+            let body_start = next_pos;
+            let mut inner_pos = body_start;
+            let mut closed: Option<(usize, usize)> = None;
+            while inner_pos < text.len() {
+                let (inner_line_end, inner_next_pos) =
+                    if let Some(rel) = text[inner_pos..].find('\n') {
+                        (inner_pos + rel, inner_pos + rel + 1)
+                    } else {
+                        (text.len(), text.len())
+                    };
+                let inner_no_cr = text[inner_pos..inner_line_end]
+                    .strip_suffix('\r')
+                    .unwrap_or(&text[inner_pos..inner_line_end]);
+                if is_fence_close(inner_no_cr, fence_char, fence_len) {
+                    let body_end = if inner_pos > body_start
+                        && text.as_bytes().get(inner_pos - 1) == Some(&b'\n')
+                    {
+                        let without_lf = inner_pos - 1;
+                        if without_lf > body_start
+                            && text.as_bytes().get(without_lf - 1) == Some(&b'\r')
+                        {
+                            without_lf - 1
+                        } else {
+                            without_lf
+                        }
+                    } else {
+                        inner_pos.max(body_start)
+                    };
+                    closed = Some((body_end, inner_next_pos));
+                    break;
+                }
+                if inner_next_pos <= inner_pos {
+                    break;
+                }
+                inner_pos = inner_next_pos;
+            }
+            if let Some((body_end, close_end)) = closed {
+                let body = text[body_start..body_end].trim();
+                let is_review_lang = matches!(lang.as_str(), "taskflow-review" | "taskflow_review");
+                let is_json_review = (lang.is_empty() || lang == "json")
+                    && serde_json::from_str::<Value>(body)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .is_some_and(|obj| {
+                            obj.contains_key("verdict") && obj.contains_key("findings")
+                        });
+                if is_review_lang || is_json_review {
+                    best = Some(body);
+                }
+                if close_end <= pos {
+                    break;
+                }
+                pos = close_end;
+                continue;
+            } else {
+                break;
+            }
+        }
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    best
+}
+
+fn extract_fenced_review_payload(
+    segments: &[String],
+    full_fallback_text: &str,
+    redactor: &SecretRedactor,
+) -> (Option<String>, String) {
+    const MAX_REPORT_RAW_BYTES: usize = 24 * 1024;
+    const MAX_RESPONSE_TEXT_BYTES: usize = 32 * 1024;
+
+    let raw_block = segments
+        .iter()
+        .rev()
+        .find_map(|seg| find_last_fenced_review_block(seg))
+        .map(str::to_string)
+        .or_else(|| {
+            let joined = if segments.is_empty() {
+                None
+            } else {
+                Some(segments.join("\n\n"))
+            };
+            let source = joined.as_deref().unwrap_or(full_fallback_text);
+            find_last_fenced_review_block(source).map(str::to_string)
+        });
+    let redacted_raw = raw_block.map(|raw| {
+        let safe = redactor.redact_str(&raw);
+        let bytes = safe.as_bytes();
+        if bytes.len() > MAX_REPORT_RAW_BYTES {
+            decode_bounded_utf8_preview(&bytes[..MAX_REPORT_RAW_BYTES], false, true)
+        } else {
+            safe
+        }
+    });
+
+    let joined_text = if segments.is_empty() {
+        full_fallback_text.to_string()
+    } else {
+        segments.join("\n\n")
+    };
+    let redacted_text = redactor.redact_str(&joined_text);
+    let text_bytes = redacted_text.as_bytes();
+    let bounded_text = if text_bytes.len() > MAX_RESPONSE_TEXT_BYTES {
+        let start = text_bytes.len() - MAX_RESPONSE_TEXT_BYTES;
+        decode_bounded_utf8_preview(&text_bytes[start..], true, false)
+    } else {
+        redacted_text
+    };
+    (redacted_raw, bounded_text)
 }
 
 fn strip_fenced_harvest_blocks(text: &str) -> String {
@@ -12394,13 +12531,16 @@ async fn launch_acp_turn(
         if let Some(summary) = running_summary {
             g.session_summaries.insert(session_key.clone(), summary);
         }
+        let init_item_cfg = resolve_acp_item_config(&item);
         g.active_acp_turn = Some(ActiveAcpTurn {
             session_key: session_key.clone(),
             acp_session_id: None,
             client: None,
             session_mode,
-            turn_id: resolve_acp_item_config(&item).turn_id,
-            guard_auto_fix: resolve_acp_item_config(&item).guard_auto_fix.is_some(),
+            turn_id: init_item_cfg.turn_id,
+            guard_auto_fix: init_item_cfg.guard_auto_fix.is_some(),
+            review_auto_fix: init_item_cfg.review_auto_fix.is_some(),
+            is_review_session: is_review_subsession_key(&session_key),
             stop_tx: Some(stop_tx),
             append_tx: None,
             finished_rx: Some(finished_rx),
@@ -12815,6 +12955,7 @@ async fn launch_acp_turn(
                     .unwrap_or_else(|| "main".to_string());
                 (has_res, branch, g.process_data_store.clone())
             };
+            let is_review_session = is_review_subsession_key(&session_key);
             let data_dir_hint = if turn_index == 1 || bootstrap.is_some() {
                 let mut sections = Vec::new();
                 let tmp_path = &tmp_dir;
@@ -12840,7 +12981,7 @@ async fn launch_acp_turn(
                         tmp_path.display(),
                     ));
                 }
-                if has_runtime_resources {
+                if !is_review_session && has_runtime_resources {
                     sections.push(
                         "[Shared Resources & Credentials]\n- Inspect $TASKFLOW_RESOURCES_FILE for attached servers, endpoints, configs, and credential env var names (use ssh -F \"$TASKFLOW_SSH_CONFIG\" <alias> for SSH hosts; private key files are chmod 0600 and blocked from raw file-read tools)."
                             .to_string(),
@@ -12874,7 +13015,16 @@ async fn launch_acp_turn(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let guard_auto_fix_meta = item_cfg.guard_auto_fix.clone();
+            let guard_auto_fix_meta = if is_review_session {
+                None
+            } else {
+                item_cfg.guard_auto_fix.clone()
+            };
+            let review_auto_fix_meta = if is_review_session {
+                None
+            } else {
+                item_cfg.review_auto_fix.clone()
+            };
             let current_jsonl_bytes = tokio::fs::metadata(&jsonl_path)
                 .await
                 .map(|m| m.len())
@@ -13057,7 +13207,9 @@ async fn launch_acp_turn(
                     } else {
                         Vec::new()
                     };
-                    if should_inject_goal_anchor(
+                    if is_review_subsession_key(&sess_key_anchor) {
+                        (None, None, false)
+                    } else if should_inject_goal_anchor(
                         effective_turn_index,
                         has_boot_anchor,
                         &item_id_anchor,
@@ -13276,13 +13428,15 @@ async fn launch_acp_turn(
                 } else {
                     if (item_system_context.is_some()
                         || active_turn_id.is_some()
-                        || guard_auto_fix_meta.is_some())
+                        || guard_auto_fix_meta.is_some()
+                        || review_auto_fix_meta.is_some())
                         && let Some(active_item) = g.active_item.as_mut()
                     {
                         let mut c = resolve_acp_item_config(active_item);
                         let mut changed = c.system_context.take().is_some();
                         changed |= c.turn_id.take().is_some();
                         changed |= c.guard_auto_fix.take().is_some();
+                        changed |= c.review_auto_fix.take().is_some();
                         if changed && let Ok(val) = serde_json::to_value(&c) {
                             active_item.driver_config = Some(val);
                         }
@@ -13544,6 +13698,12 @@ async fn launch_acp_turn(
                     && let Ok(v) = serde_json::to_value(af)
                 {
                     obj.insert("guard_auto_fix".to_string(), v);
+                }
+                if let Some(ref raf) = review_auto_fix_meta
+                    && let Some(obj) = user_payload.as_object_mut()
+                    && let Ok(v) = serde_json::to_value(raf)
+                {
+                    obj.insert("review_auto_fix".to_string(), v);
                 }
                 if !turn_attachments.is_empty() {
                     if let Some(obj) = user_payload.as_object_mut() {
@@ -14428,9 +14588,10 @@ async fn launch_acp_turn(
                         .as_ref()
                         .filter(|d| d.exists())
                         .map(|_| pre_turn_data_head_sha_snap.as_deref().unwrap_or(""));
-                    let has_auto_run = gov_snap
-                        .as_ref()
-                        .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
+                    let has_auto_run = !is_review_session
+                        && gov_snap
+                            .as_ref()
+                            .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
                     let (guard_cancel_tx, guard_cancel_rx) =
                         tokio::sync::watch::channel(false);
                     let (guard_stop_tx, guard_stop_rx) =
@@ -14720,17 +14881,28 @@ async fn launch_acp_turn(
                                         .find_map(|e| e.get("release_tag").and_then(Value::as_str))
                                 })
                                 .map(str::to_string);
-                            if session_mode == SessionMode::SingleTurn
-                                || (harvest.source_kind == "STRUCTURED_BLOCK"
-                                    && is_substantive_t2_delivery_with_repos_and_tag(
-                                        &harvest_for_t2_check,
-                                        (!single_root_readonly_snap)
-                                            .then_some(pre_turn_data_head_sha_snap.as_deref())
-                                            .flatten(),
-                                        (!pre_turn_repo_heads_snap.is_empty())
-                                            .then_some(&pre_turn_repo_heads_snap),
-                                        prev_release_tag.as_deref(),
-                                    ))
+                            let review_payload_extract = if is_review_session {
+                                let segs = text_ring.snapshot_segments();
+                                Some(extract_fenced_review_payload(
+                                    &segs,
+                                    &assistant_chunks,
+                                    &redactor,
+                                ))
+                            } else {
+                                None
+                            };
+                            if !is_review_session
+                                && (session_mode == SessionMode::SingleTurn
+                                    || (harvest.source_kind == "STRUCTURED_BLOCK"
+                                        && is_substantive_t2_delivery_with_repos_and_tag(
+                                            &harvest_for_t2_check,
+                                            (!single_root_readonly_snap)
+                                                .then_some(pre_turn_data_head_sha_snap.as_deref())
+                                                .flatten(),
+                                            (!pre_turn_repo_heads_snap.is_empty())
+                                                .then_some(&pre_turn_repo_heads_snap),
+                                            prev_release_tag.as_deref(),
+                                        )))
                             {
                                 record_recent_delivery_in_shared_facts(
                                     &mut g.shared_facts_pending,
@@ -14768,6 +14940,21 @@ async fn launch_acp_turn(
                                 && let Ok(v) = serde_json::to_value(af)
                             {
                                 obj.insert("guard_auto_fix".to_string(), v);
+                            }
+                            if let Some(ref raf) = review_auto_fix_meta
+                                && let Some(obj) = outcome.as_object_mut()
+                                && let Ok(v) = serde_json::to_value(raf)
+                            {
+                                obj.insert("review_auto_fix".to_string(), v);
+                            }
+                            if let Some((raw_block_opt, resp_text)) = review_payload_extract
+                                && let Some(obj) = outcome.as_object_mut()
+                            {
+                                obj.insert("is_review_session".to_string(), json!(true));
+                                obj.insert("review_response_text".to_string(), json!(resp_text));
+                                if let Some(raw_block) = raw_block_opt {
+                                    obj.insert("review_report_raw".to_string(), json!(raw_block));
+                                }
                             }
                             if session_mode == SessionMode::MultiTurn {
                                 let pct = g.live_progress_pct.clamp(25, 95);
@@ -15671,6 +15858,7 @@ async fn handle_acp_send_turn(
     system_context: Option<&str>,
     turn_id: Option<&str>,
     guard_auto_fix: Option<&GuardAutoFixMeta>,
+    review_auto_fix: Option<&ReviewAutoFixMeta>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
@@ -15753,13 +15941,14 @@ async fn handle_acp_send_turn(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        // Always overwrite `turn_id` and `guard_auto_fix` so normal user turns never inherit
-        // metadata from an earlier reclaim or guard auto-fix turn.
+        // Always overwrite `turn_id`, `guard_auto_fix`, and `review_auto_fix` so normal user
+        // turns never inherit metadata from an earlier reclaim or auto-fix turn.
         cfg.turn_id = turn_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         cfg.guard_auto_fix = guard_auto_fix.cloned();
+        cfg.review_auto_fix = review_auto_fix.cloned();
         (task, item, cfg, g.epoch)
     };
 
@@ -15976,9 +16165,19 @@ async fn handle_acp_append_turn(
                 "cannot append into an automated subsession review/reclaim turn".into(),
             ));
         }
+        if active_turn.is_review_session {
+            return Err(TaskFlowError::Conflict(
+                "cannot append into an automated read-only review subsession".into(),
+            ));
+        }
         if active_turn.guard_auto_fix {
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated guard auto-fix turn".into(),
+            ));
+        }
+        if active_turn.review_auto_fix {
+            return Err(TaskFlowError::Conflict(
+                "cannot append into an automated review remediation turn".into(),
             ));
         }
         if active_turn
@@ -18284,6 +18483,7 @@ while True:
                 system_context: None,
                 turn_id: None,
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
         let bad_res = handle_acp_send_turn(
@@ -18303,6 +18503,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
             None,
@@ -18351,6 +18552,7 @@ while True:
                 system_context: None,
                 turn_id: None,
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
         let ok_ack = handle_acp_send_turn(
@@ -18370,6 +18572,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
             None,
@@ -21038,6 +21241,7 @@ while True:
                 system_context: None,
                 turn_id: None,
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
 
@@ -21060,6 +21264,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
             None,
@@ -21092,6 +21297,7 @@ while True:
             None,
             None,
             &[],
+            None,
             None,
             None,
             None,
@@ -26643,6 +26849,8 @@ for raw in sys.stdin:
                 session_mode: SessionMode::MultiTurn,
                 turn_id: Some("trv_reclaim_1".to_string()),
                 guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
                 stop_tx: None,
                 append_tx: Some(tx),
                 finished_rx: None,
@@ -27917,6 +28125,7 @@ for raw in sys.stdin:
                 system_context: None,
                 turn_id: None,
                 guard_auto_fix: Some(af_meta.clone()),
+                review_auto_fix: None,
             },
         };
         let ack1 = super::handle_workspace_input(
@@ -28014,6 +28223,7 @@ for raw in sys.stdin:
                 system_context: None,
                 turn_id: None,
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
         let ack2 = super::handle_workspace_input(
@@ -28121,6 +28331,8 @@ for raw in sys.stdin:
                 session_mode: SessionMode::MultiTurn,
                 turn_id: None,
                 guard_auto_fix: true,
+                review_auto_fix: false,
+                is_review_session: false,
                 stop_tx: None,
                 append_tx: Some(tx),
                 finished_rx: None,
@@ -28375,6 +28587,7 @@ time.sleep(8)
                 system_context: None,
                 turn_id: None,
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
         let ack = super::handle_workspace_input(
@@ -28524,5 +28737,155 @@ time.sleep(8)
         assert!(!formatted.contains("alice:"));
         assert!(!formatted.contains("leaked_tok_xyz"));
         assert!(formatted.contains("127.0.0.1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v212_review_auto_fix_append_guard_and_review_subsession_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-V212-SUP");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let (task, item) = make_test_task_and_item(
+            "WS-V212-SUP",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-V212-SUP",
+            &ws_dir,
+            Some(task),
+            Some(item.clone()),
+            WorkspaceStatus::Active,
+        );
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-v212".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        // 1. Active `review_auto_fix` turn rejects AppendTurn.
+        let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut g = rt.lock().await;
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".to_string(),
+                acp_session_id: Some("sid-raf".to_string()),
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: true,
+                is_review_session: false,
+                stop_tx: None,
+                append_tx: Some(tx1),
+                finished_rx: None,
+            });
+        }
+        let err_raf = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-V212-SUP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "app-raf".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "main".into(),
+                    item_id: Some(item.item_id.clone()),
+                    prompt: "interrupt".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_raf, TaskFlowError::Conflict(ref m) if m.contains("review remediation")),
+            "got {err_raf:?}"
+        );
+
+        // 2. Active `review-*` subsession rejects AppendTurn.
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut g = rt.lock().await;
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "review-cyc1-r0".to_string(),
+                acp_session_id: Some("sid-rev".to_string()),
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: true,
+                stop_tx: None,
+                append_tx: Some(tx2),
+                finished_rx: None,
+            });
+        }
+        let err_rev = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-V212-SUP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "app-rev".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "review-cyc1-r0".into(),
+                    item_id: None,
+                    prompt: "contaminate review".into(),
+                    attachments: Vec::new(),
+                    turn_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_rev, TaskFlowError::Conflict(ref m) if m.contains("read-only review subsession")),
+            "got {err_rev:?}"
+        );
+
+        // 3. Fenced taskflow-review block extraction + secret redaction.
+        let redactor = crate::runtime_resources::SecretRedactor::from_entries(&[
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "REV_SECRET".to_string(),
+                value: "super_secret_token_999".to_string(),
+            },
+        ]);
+        let segs = vec![
+            "Checking files...\n```json\n{\"foo\": 1}\n```".to_string(),
+            "Done.\n```taskflow-review\n{\"verdict\":\"NEEDS_FIX\",\"summary\":\"leaked super_secret_token_999\",\"findings\":[]}\n```".to_string(),
+        ];
+        let (raw_block, resp_text) = super::extract_fenced_review_payload(&segs, "", &redactor);
+        let raw = raw_block.expect("must extract taskflow-review block");
+        assert!(!raw.contains("super_secret_token_999"));
+        assert!(raw.contains("\"NEEDS_FIX\""));
+        assert!(!resp_text.contains("super_secret_token_999"));
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

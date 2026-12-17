@@ -379,6 +379,7 @@ fn base_ws_req(
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,
+        auto_review_override: None,
     }
 }
 
@@ -1172,6 +1173,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     allow_lgtm: true,
                     max_fix_rounds: 2,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "sentinel-check".into(),
@@ -2356,6 +2358,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     allow_lgtm: true,
                     max_fix_rounds: 1,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "sentinel-check".into(),
@@ -2402,6 +2405,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     allow_lgtm: true,
                     max_fix_rounds: 1,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "sentinel-adv".into(),
@@ -2888,6 +2892,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     allow_lgtm: true,
                     max_fix_rounds: 2,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "sentinel-check-2r".into(),
@@ -2995,6 +3000,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     allow_lgtm: true,
                     max_fix_rounds: 0,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "sentinel-check-0r".into(),
@@ -3085,6 +3091,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     allow_lgtm: true,
                     max_fix_rounds: 2,
                     recheck_scope_freeze: true,
+                    ..Default::default()
                 },
                 guard_rules: vec![GovernanceGuardRule {
                     rule_id: "missing-dep-guard".into(),
@@ -3223,6 +3230,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json(&PromoteWorkspaceQueuedTurnRequest {
             interrupt_active: false,
             delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive),
+            cancel_review_cycle: false,
         })
         .send()
         .await

@@ -621,6 +621,7 @@ async fn e2e_blocked_start_failure_rolls_back_to_blocked_not_paused_and_tunnel_p
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -843,6 +844,7 @@ async fn e2e_blocked_start_failure_rolls_back_to_blocked_not_paused_and_tunnel_p
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await
@@ -959,6 +961,7 @@ async fn e2e_start_with_no_auto_dispatchable_item_converges_to_idle_not_phantom_
             default_acp_thought_level: None,
             context_manifest: None,
             governance_bindings: vec![],
+            auto_review_override: None,
         })
         .send()
         .await

@@ -9,8 +9,13 @@ use taskflow_proto::{
     NodeAdminStatus, NodeHealthStatus, PatchTaskItemRequest, ReclaimWorkspaceSubsessionsResponse,
     SessionMode, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItemAction,
     TaskItemStatus, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceManagedSubsession, WorkspaceStatus, is_ephemeral_subsession_key, sanitize_session_key,
+    WorkspaceManagedSubsession, WorkspaceStatus, is_ephemeral_subsession_key,
+    is_review_subsession_key, sanitize_session_key,
 };
+
+fn is_non_review_ephemeral_subsession_key(sk: &str) -> bool {
+    is_ephemeral_subsession_key(sk) && !is_review_subsession_key(sk)
+}
 use taskflow_storage::TaskFlowRepo;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -348,7 +353,7 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
     mark_all_by_session_key: bool,
 ) -> TaskFlowResult<bool> {
     let clean_sk = sanitize_session_key(session_key);
-    if !is_ephemeral_subsession_key(&clean_sk) {
+    if !is_non_review_ephemeral_subsession_key(&clean_sk) {
         return Ok(false);
     }
 
@@ -734,7 +739,7 @@ async fn collect_orphan_git_subsession_keys(
         .into_iter()
         .filter_map(|d| d.dispatched_session_key)
         .map(|sk| sanitize_session_key(&sk))
-        .filter(|sk| is_ephemeral_subsession_key(sk))
+        .filter(|sk| is_non_review_ephemeral_subsession_key(sk))
         .collect();
 
     if let Ok(managed_subs) = lease.list_workspace_managed_subsessions(workspace_id).await {
@@ -753,7 +758,7 @@ async fn collect_orphan_git_subsession_keys(
                 && let Some(sk) = cfg.session_key
             {
                 let clean = sanitize_session_key(&sk);
-                if !is_ephemeral_subsession_key(&clean) {
+                if !is_non_review_ephemeral_subsession_key(&clean) {
                     continue;
                 }
                 if matches!(
@@ -792,7 +797,7 @@ async fn collect_orphan_git_subsession_keys(
                 .or_else(|| rest.strip_suffix(".jsonl"));
             if let Some(raw) = sk_raw {
                 let clean = sanitize_session_key(raw);
-                if is_ephemeral_subsession_key(&clean) && !keep_keys.contains(&clean) {
+                if is_non_review_ephemeral_subsession_key(&clean) && !keep_keys.contains(&clean) {
                     candidates.insert(clean);
                 }
             }
@@ -830,6 +835,22 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
+    if lease
+        .get_blocking_review_cycle(&msg.workspace_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Ok(ReclaimWorkspaceSubsessionsResponse {
+            workspace_id: msg.workspace_id,
+            triggered_main_reclaim_draft_ids: Vec::new(),
+            swept_destroyed_session_keys: Vec::new(),
+            main_review_item_id: None,
+            status: "DEFERRED_REVIEW_BARRIER".to_string(),
+        });
+    }
+
     reconcile_main_reclaiming_drafts(&lease, &msg.workspace_id).await;
 
     let mut swept_keys_set = BTreeSet::new();
@@ -847,7 +868,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
             continue;
         };
         let clean_sk = sanitize_session_key(raw_sk);
-        if !is_ephemeral_subsession_key(&clean_sk) {
+        if !is_non_review_ephemeral_subsession_key(&clean_sk) {
             continue;
         }
         let shared_active = active_drafts.iter().any(|other| {
@@ -1270,6 +1291,7 @@ async fn dispatch_prepared_main_turn_unlocked(
     cfg.system_context = sys_ctx.map(str::to_string);
     cfg.turn_id = turn_id.map(str::to_string);
     cfg.guard_auto_fix = None;
+    cfg.review_auto_fix = None;
 
     if reused_idle {
         if taskflow_proto::is_sim_endpoint(ep) {
@@ -1343,6 +1365,7 @@ async fn dispatch_prepared_main_turn_unlocked(
                 system_context: sys_ctx.map(str::to_string),
                 turn_id: turn_id.map(str::to_string),
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
         let input_path = format!("/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
@@ -2776,7 +2799,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         && let Some(sk) = structured_outcome
             .and_then(|v| v.get("session_key"))
             .and_then(Value::as_str)
-            .filter(|s| is_ephemeral_subsession_key(s))
+            .filter(|s| is_non_review_ephemeral_subsession_key(s))
     {
         let _ = lease
             .mark_draft_subsession_destroyed_by_session_key(workspace_id, sk)
@@ -2791,7 +2814,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         && draft
             .dispatched_session_key
             .as_deref()
-            .is_some_and(is_ephemeral_subsession_key)
+            .is_some_and(is_non_review_ephemeral_subsession_key)
         && !draft_task_has_remaining_work(&lease, &draft).await
         && matches!(
             lease
@@ -2937,7 +2960,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
         && draft
             .dispatched_session_key
             .as_deref()
-            .is_some_and(is_ephemeral_subsession_key)
+            .is_some_and(is_non_review_ephemeral_subsession_key)
         && matches!(
             lease
                 .mark_draft_subsession_pending_reclaim(&draft.draft_id, active_item_id)
@@ -3269,7 +3292,7 @@ pub(crate) async fn collect_auto_draft_delivery_bindings_with_repo(
             let is_ephemeral = d.subsession_reclaim_status.is_some()
                 || d.dispatched_session_key
                     .as_deref()
-                    .is_some_and(is_ephemeral_subsession_key);
+                    .is_some_and(is_non_review_ephemeral_subsession_key);
             if !is_ephemeral {
                 if reclaimed_main_review {
                     continue;
@@ -3437,6 +3460,8 @@ mod tests {
             version: 1,
             created_at: "2026-12-17T00:00:00Z".into(),
             updated_at: "2026-12-17T00:00:00Z".into(),
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
         }
     }
 
@@ -4079,6 +4104,7 @@ mod tests {
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
+                    auto_review_override: None,
                 },
                 None,
             )

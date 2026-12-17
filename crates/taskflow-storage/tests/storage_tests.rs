@@ -144,6 +144,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -181,6 +182,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         default_acp_model: None,
         default_acp_thought_level: None,
         context_manifest: None,
+        auto_review_override: None,
     };
     let (ws, created1) = repo
         .create_workspace(ws_req.clone(), Some("req-ws-1"))
@@ -528,6 +530,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -817,6 +820,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1100,6 +1104,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1182,6 +1187,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1308,6 +1314,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         default_acp_model: None,
                         default_acp_thought_level: None,
                         context_manifest: None,
+                        auto_review_override: None,
                     },
                     None,
                 )
@@ -1402,6 +1409,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1434,6 +1442,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1467,6 +1476,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
+                    auto_review_override: None,
                 },
                 None,
             )
@@ -1684,6 +1694,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1802,6 +1813,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -1940,6 +1952,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2029,6 +2042,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2170,6 +2184,7 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2345,6 +2360,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2432,6 +2448,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2545,6 +2562,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2788,6 +2806,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -2836,6 +2855,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -3082,6 +3102,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -3276,6 +3297,7 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -3421,6 +3443,7 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -3545,6 +3568,7 @@ async fn workspace_routing_keywords_persist_and_patch() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -4198,6 +4222,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -5017,6 +5042,7 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -5259,6 +5285,7 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -5461,6 +5488,7 @@ async fn ensure_session_turn_item_handles_attachment_only_and_clears_stale_attac
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -5549,6 +5577,7 @@ async fn workspace_acp_defaults_create_patch_clear_and_orchestrator_normalizatio
                 default_acp_model: Some("  gemini-pro-orchestrator-neon  ".into()),
                 default_acp_thought_level: Some("high".into()),
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -6325,6 +6354,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -6495,6 +6525,7 @@ async fn report_workspace_status_only_bumps_version_on_state_change() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -6670,6 +6701,7 @@ async fn draft_dispatch_work_task_atomic_commits_and_rolls_back_cleanly() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -6964,6 +6996,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -7275,6 +7308,7 @@ async fn draft_followup_atomic_rolls_back_on_cas_mismatch() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -7474,6 +7508,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -7990,6 +8025,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -8627,6 +8663,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -9273,6 +9310,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -9657,6 +9695,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -10078,6 +10117,7 @@ async fn next_auto_dispatchable_item_skips_failed_dependents_but_allows_independ
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -10598,6 +10638,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -10810,6 +10851,7 @@ async fn main_review_turn_id_isolates_concurrent_and_same_second_reclaims() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         None,
     )
@@ -10973,6 +11015,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         None,
     )
@@ -11586,6 +11629,7 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -11733,6 +11777,7 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                 }],
                 ..Default::default()
             }),
+            auto_review_override: None,
         },
         None,
     )
@@ -11878,6 +11923,7 @@ async fn dispatched_data_repo_head_sha_capture_backfill_followup_and_reset() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         None,
     )
@@ -12025,6 +12071,7 @@ async fn dispatched_data_repo_head_sha_capture_backfill_followup_and_reset() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         None,
     )
@@ -12271,6 +12318,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         None,
     )
@@ -12654,6 +12702,7 @@ async fn report_workspace_status_protects_paused_and_migrating_from_stale_active
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -12908,6 +12957,7 @@ async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_ver
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -13280,6 +13330,7 @@ async fn patch_workspace_forbids_layout_mode_switch_and_guards_dirty_removal() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -13322,6 +13373,7 @@ async fn patch_workspace_forbids_layout_mode_switch_and_guards_dirty_removal() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -13359,6 +13411,7 @@ async fn patch_workspace_forbids_layout_mode_switch_and_guards_dirty_removal() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -13440,6 +13493,7 @@ async fn patch_workspace_forbids_layout_mode_switch_and_guards_dirty_removal() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -13734,6 +13788,7 @@ async fn multi_repo_credential_ref_protection_blocks_delete() {
             default_acp_model: None,
             default_acp_thought_level: None,
             context_manifest: None,
+            auto_review_override: None,
         },
         None,
     )
@@ -13796,6 +13851,7 @@ async fn multi_repo_draft_dispatched_heads_and_delivery_sync() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -14019,6 +14075,7 @@ async fn multi_repo_storage_hardening_c1_migrating_branch_guard_merge_and_focus_
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -14187,6 +14244,7 @@ async fn multi_repo_storage_hardening_c1_migrating_branch_guard_merge_and_focus_
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -14481,6 +14539,7 @@ async fn blocked_start_deduplicates_failed_multiturn_items_per_session_key() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -14658,6 +14717,7 @@ async fn ensure_session_turn_item_prefers_active_item_when_multiple_session_idle
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -14828,6 +14888,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -15140,6 +15201,7 @@ async fn paused_workspace_heartbeat_grace_protects_in_flight_quiesce_then_fences
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -15316,6 +15378,7 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -15358,6 +15421,7 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -15515,6 +15579,7 @@ async fn pause_active_pty_item_clears_active_item_and_returns_workspace_to_idle(
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -15704,6 +15769,7 @@ async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_versi
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -15927,6 +15993,7 @@ async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_versi
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -16075,6 +16142,7 @@ async fn heartbeat_heals_phantom_active_when_no_running_items() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -16218,6 +16286,7 @@ async fn delayed_runtime_reports_cannot_revive_paused_item_and_proposals_enforce
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -16603,6 +16672,7 @@ async fn ensure_session_turn_item_with_context_persists_system_context_and_turn_
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -16739,6 +16809,7 @@ async fn workspace_queued_turns_fifo_promote_idempotency_dispatching_guard_and_r
                 default_acp_thought_level: None,
                 context_manifest: None,
                 governance_bindings: vec![],
+                auto_review_override: None,
             },
             None,
         )
@@ -17048,6 +17119,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
                 default_acp_thought_level: None,
                 context_manifest: None,
                 governance_bindings: vec![],
+                auto_review_override: None,
             },
             None,
         )
@@ -17679,6 +17751,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
                 default_acp_thought_level: None,
                 context_manifest: None,
                 governance_bindings: vec![],
+                auto_review_override: None,
             },
             None,
         )
@@ -18782,6 +18855,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -18992,6 +19066,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -19385,6 +19460,7 @@ async fn mark_session_idle_item_running_seq_updates_workspace_active_item_id() {
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -19556,6 +19632,7 @@ async fn record_drafts_delivery_state_with_cas_enforces_unbound_and_item_guards(
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -19821,6 +19898,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -20101,6 +20179,7 @@ async fn mark_session_idle_item_running_seq_rejects_paused_and_migrating_workspa
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -20226,6 +20305,7 @@ async fn dispatch_draft_acp_turn_atomic_clears_stale_guard_auto_fix_on_reused_id
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 context_manifest: None,
+                auto_review_override: None,
             },
             None,
         )
@@ -20333,4 +20413,277 @@ async fn dispatch_draft_acp_turn_atomic_clears_stale_guard_auto_fix_on_reused_id
         None,
         "reused SESSION_IDLE item must clear stale guard_auto_fix before draft execution"
     );
+}
+
+#[tokio::test]
+async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override() {
+    use std::collections::BTreeMap;
+    use taskflow_proto::{
+        AutoRemediateMode, AutoReviewMode, ReviewFinding, ReviewFindingSeverity, ReviewTriggerTier,
+        ReviewVerdict, WorkspaceAutoReviewOverride, WorkspaceReviewCycle,
+        WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    };
+    use taskflow_storage::ReviewCycleTransitionPatch;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-REV-BARRIER".into()),
+                name: "Review Barrier WS".into(),
+                owner_group: "default".into(),
+                common_goal: "test review barrier".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: Some(WorkspaceAutoReviewOverride {
+                    auto_review_mode: Some(AutoReviewMode::OnRisky),
+                    auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+                    review_model: Some("sonnet".into()),
+                    ..Default::default()
+                }),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.auto_review_override
+            .as_ref()
+            .and_then(|o| o.auto_review_mode),
+        Some(AutoReviewMode::OnRisky)
+    );
+    assert!(ws.last_reviewed_commits.is_empty());
+
+    // Partial patch leaves auto_review_override untouched.
+    let ws_p1 = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_p1
+            .auto_review_override
+            .as_ref()
+            .and_then(|o| o.review_model.as_deref()),
+        Some("sonnet")
+    );
+
+    // Explicit empty override clears auto_review_override cleanly.
+    let ws_p2 = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                auto_review_override: Some(WorkspaceAutoReviewOverride::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_p2.auto_review_override, None);
+
+    let now = "2026-12-17T00:00:00Z".to_string();
+    let mk_cycle = |cid: &str| WorkspaceReviewCycle {
+        cycle_id: cid.to_string(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: "TSK-1".into(),
+        source_item_id: "ITM-1".into(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::PendingReview,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["lines>=120".into()],
+        review_base_commits: BTreeMap::from([("default".into(), "aaa111".into())]),
+        review_target_commits: BTreeMap::from([("default".into(), "bbb222".into())]),
+        dirty_fingerprint_before: Some("sha256:fp1".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+
+    let c1 = repo
+        .create_review_cycle_if_clear(&mk_cycle("CYC-1"))
+        .await
+        .unwrap();
+    assert_eq!(c1.status, WorkspaceReviewCycleStatus::PendingReview);
+    assert_eq!(
+        repo.get_blocking_review_cycle(&ws.workspace_id)
+            .await
+            .unwrap()
+            .map(|c| c.cycle_id),
+        Some("CYC-1".to_string())
+    );
+
+    // Second active cycle must be rejected by single-active barrier.
+    let err2 = repo.create_review_cycle_if_clear(&mk_cycle("CYC-2")).await;
+    assert!(matches!(err2, Err(TaskFlowError::Conflict(_))));
+
+    // Advance CYC-1 -> Reviewing -> AwaitingHuman(barrier_released=0) still blocks.
+    let c1 = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-1",
+            &[WorkspaceReviewCycleStatus::PendingReview],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                current_review_item_id: Some(Some("ITM-REV-1".into())),
+                current_review_session_key: Some(Some("review-cyc1-r0".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.find_active_review_cycle_by_item(&ws.workspace_id, "ITM-REV-1")
+            .await
+            .unwrap()
+            .map(|c| c.cycle_id),
+        Some("CYC-1".to_string())
+    );
+    let finding = ReviewFinding {
+        id: "F-01".into(),
+        severity: ReviewFindingSeverity::P1,
+        category: "CORRECTNESS".into(),
+        file: "src/lib.rs".into(),
+        line_start: Some(10),
+        line_end: Some(20),
+        title: "Missing guard".into(),
+        evidence: "fn x()".into(),
+        fix_hint: "Add guard".into(),
+        needs_human_decision: true,
+        blocks_auto_remediate_reason: Some("product choice".into()),
+    };
+    let c1 = repo
+        .mark_review_cycle_awaiting_human(
+            &ws.workspace_id,
+            &c1.cycle_id,
+            "needs human decision",
+            Some(ReviewVerdict::Blocked),
+            0,
+            1,
+            0,
+            vec![finding.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(c1.status, WorkspaceReviewCycleStatus::AwaitingHuman);
+    assert!(!c1.barrier_released);
+    assert!(
+        repo.get_blocking_review_cycle(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Releasing barrier unblocks queue without advancing last_reviewed_commits.
+    let c1_rel = repo
+        .release_review_cycle_barrier(&ws.workspace_id, "CYC-1")
+        .await
+        .unwrap();
+    assert!(c1_rel.barrier_released);
+    assert!(
+        repo.get_blocking_review_cycle(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits
+            .is_empty()
+    );
+
+    // Now CYC-2 can be created, pass, and atomically advance last_reviewed_commits!
+    repo.create_review_cycle_if_clear(&mk_cycle("CYC-2"))
+        .await
+        .unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "CYC-2",
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let passed = repo
+        .complete_review_cycle_passed_and_advance_commits(
+            &ws.workspace_id,
+            "CYC-2",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            1,
+            vec![],
+            &BTreeMap::from([("default".into(), "ccc333".into())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(passed.status, WorkspaceReviewCycleStatus::Passed);
+    assert!(passed.barrier_released);
+    assert!(passed.finished_at.is_some());
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits
+            .get("default")
+            .map(String::as_str),
+        Some("ccc333")
+    );
+
+    // Terminal state PASSED cannot be resurrected.
+    let revive_err = repo
+        .transition_review_cycle_status_checked(
+            &ws.workspace_id,
+            "CYC-2",
+            &[],
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::Reviewing),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(revive_err, Err(TaskFlowError::Conflict(_))));
 }

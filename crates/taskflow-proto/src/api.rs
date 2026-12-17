@@ -713,6 +713,8 @@ pub struct CreateWorkspaceRequest {
     pub default_acp_thought_level: Option<String>,
     #[serde(default)]
     pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_override: Option<crate::governance::WorkspaceAutoReviewOverride>,
 }
 
 fn default_owner_group() -> String {
@@ -747,6 +749,8 @@ pub struct PatchWorkspaceRequest {
     pub default_acp_thought_level: Option<String>,
     #[serde(default)]
     pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_override: Option<crate::governance::WorkspaceAutoReviewOverride>,
     #[serde(default)]
     pub force_remove_dirty: bool,
 }
@@ -827,6 +831,12 @@ pub struct WorkspaceDetailResponse {
     /// Persisted server-side queued ACP turns waiting to execute sequentially on this workspace.
     #[serde(default)]
     pub queued_turns: Vec<WorkspaceQueuedTurn>,
+    /// Currently blocking or in-flight automatic independent review cycle (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_review_cycle: Option<WorkspaceReviewCycle>,
+    /// Recent workspace review cycles (newest first, up to 5) for UI evidence rendering.
+    #[serde(default)]
+    pub review_cycles: Vec<WorkspaceReviewCycle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1057,6 +1067,8 @@ pub struct PromoteWorkspaceQueuedTurnRequest {
     pub interrupt_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_mode: Option<PromoteWorkspaceQueuedTurnDeliveryMode>,
+    #[serde(default)]
+    pub cancel_review_cycle: bool,
 }
 
 impl PromoteWorkspaceQueuedTurnRequest {
@@ -1467,6 +1479,8 @@ pub struct RepoGitStatus {
     pub remote_checked_at: Option<String>,
     #[serde(default)]
     pub diff_stat_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_fingerprint: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -1501,9 +1515,37 @@ impl RepoGitStatus {
             remote_checked_live: false,
             remote_checked_at: None,
             diff_stat_summary: None,
+            dirty_fingerprint: None,
             error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListWorkspaceReviewCyclesResponse {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_review_cycle: Option<WorkspaceReviewCycle>,
+    #[serde(default)]
+    pub review_cycles: Vec<WorkspaceReviewCycle>,
+    pub effective_review_policy: crate::governance::GovernanceReviewPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RemediateReviewCycleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::governance::AutoRemediateMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewCycleActionResponse {
+    pub workspace_id: String,
+    pub cycle: WorkspaceReviewCycle,
+    pub action: String,
+    #[serde(default)]
+    pub dispatched_next: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

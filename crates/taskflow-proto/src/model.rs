@@ -775,6 +775,8 @@ pub enum AcpPermissionMode {
     AutoInWorkspace,
     ApproveWrites,
     ApproveAll,
+    /// Strictly read-only mode used for isolated `review-*` verification subsessions.
+    ReadOnly,
 }
 
 impl AcpPermissionMode {
@@ -783,6 +785,7 @@ impl AcpPermissionMode {
             Self::AutoInWorkspace => "AUTO_IN_WORKSPACE",
             Self::ApproveWrites => "APPROVE_WRITES",
             Self::ApproveAll => "APPROVE_ALL",
+            Self::ReadOnly => "READ_ONLY",
         }
     }
 
@@ -791,6 +794,7 @@ impl AcpPermissionMode {
             "AUTO_IN_WORKSPACE" => Some(Self::AutoInWorkspace),
             "APPROVE_WRITES" => Some(Self::ApproveWrites),
             "APPROVE_ALL" => Some(Self::ApproveAll),
+            "READ_ONLY" | "READONLY" => Some(Self::ReadOnly),
             _ => None,
         }
     }
@@ -827,6 +831,285 @@ pub struct GuardAutoFixMeta {
     pub source_turn_count: Option<u32>,
 }
 
+/// Metadata attached to a system-initiated review auto-remediation turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewAutoFixMeta {
+    pub cycle_id: String,
+    pub round: u8,
+    pub max_rounds: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_finding_ids: Vec<String>,
+    #[serde(default)]
+    pub p0_count: u32,
+    #[serde(default)]
+    pub p1_count: u32,
+    #[serde(default)]
+    pub p2_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_count: Option<u32>,
+}
+
+/// Source trigger kind for a workspace automatic independent review cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceReviewSourceKind {
+    ConsoleMultiturn,
+    WorkTask,
+}
+
+impl WorkspaceReviewSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ConsoleMultiturn => "CONSOLE_MULTITURN",
+            Self::WorkTask => "WORK_TASK",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CONSOLE_MULTITURN" => Some(Self::ConsoleMultiturn),
+            "WORK_TASK" => Some(Self::WorkTask),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent status machine for `WorkspaceReviewCycle` transaction barriers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceReviewCycleStatus {
+    PendingReview,
+    Reviewing,
+    PendingRemediate,
+    Remediating,
+    Reverifying,
+    Passed,
+    AwaitingHuman,
+    CancelledByUser,
+    Failed,
+}
+
+impl WorkspaceReviewCycleStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PendingReview => "PENDING_REVIEW",
+            Self::Reviewing => "REVIEWING",
+            Self::PendingRemediate => "PENDING_REMEDIATE",
+            Self::Remediating => "REMEDIATING",
+            Self::Reverifying => "REVERIFYING",
+            Self::Passed => "PASSED",
+            Self::AwaitingHuman => "AWAITING_HUMAN",
+            Self::CancelledByUser => "CANCELLED_BY_USER",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PENDING_REVIEW" => Some(Self::PendingReview),
+            "REVIEWING" => Some(Self::Reviewing),
+            "PENDING_REMEDIATE" => Some(Self::PendingRemediate),
+            "REMEDIATING" => Some(Self::Remediating),
+            "REVERIFYING" => Some(Self::Reverifying),
+            "PASSED" => Some(Self::Passed),
+            "AWAITING_HUMAN" => Some(Self::AwaitingHuman),
+            "CANCELLED_BY_USER" => Some(Self::CancelledByUser),
+            "FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Passed | Self::CancelledByUser | Self::Failed)
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        matches!(
+            self,
+            Self::PendingReview
+                | Self::Reviewing
+                | Self::PendingRemediate
+                | Self::Remediating
+                | Self::Reverifying
+        )
+    }
+
+    pub fn is_blocking_queue(&self, barrier_released: bool) -> bool {
+        self.is_in_flight() || (matches!(self, Self::AwaitingHuman) && !barrier_released)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewTriggerTier {
+    Tier1,
+    Tier2,
+}
+
+impl ReviewTriggerTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tier1 => "TIER1",
+            Self::Tier2 => "TIER2",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "TIER1" => Some(Self::Tier1),
+            "TIER2" => Some(Self::Tier2),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewFindingSeverity {
+    P0,
+    P1,
+    P2,
+}
+
+impl ReviewFindingSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::P0 => "P0",
+            Self::P1 => "P1",
+            Self::P2 => "P2",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "P0" => Some(Self::P0),
+            "P1" => Some(Self::P1),
+            "P2" => Some(Self::P2),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewVerdict {
+    Lgtm,
+    NeedsFix,
+    Blocked,
+}
+
+impl ReviewVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lgtm => "LGTM",
+            Self::NeedsFix => "NEEDS_FIX",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "LGTM" => Some(Self::Lgtm),
+            "NEEDS_FIX" => Some(Self::NeedsFix),
+            "BLOCKED" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    pub id: String,
+    pub severity: ReviewFindingSeverity,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<u32>,
+    pub title: String,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub fix_hint: String,
+    #[serde(default)]
+    pub needs_human_decision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks_auto_remediate_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReviewCycle {
+    pub cycle_id: String,
+    pub workspace_id: String,
+    pub source_kind: WorkspaceReviewSourceKind,
+    pub source_task_id: String,
+    pub source_item_id: String,
+    pub source_session_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_draft_id: Option<String>,
+    pub status: WorkspaceReviewCycleStatus,
+    pub trigger_tier: ReviewTriggerTier,
+    #[serde(default)]
+    pub trigger_reasons: Vec<String>,
+    #[serde(default)]
+    pub review_base_commits: BTreeMap<String, String>,
+    #[serde(default)]
+    pub review_target_commits: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_fingerprint_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_review_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_review_session_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_remediate_item_id: Option<String>,
+    #[serde(default)]
+    pub remediate_round: u8,
+    #[serde(default = "default_review_max_remediate_rounds")]
+    pub max_remediate_rounds: u8,
+    #[serde(default)]
+    pub total_auto_rounds_used: u8,
+    #[serde(default = "default_review_max_total_auto_rounds")]
+    pub max_total_auto_rounds: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<ReviewVerdict>,
+    #[serde(default)]
+    pub last_p0_count: u32,
+    #[serde(default)]
+    pub last_p1_count: u32,
+    #[serde(default)]
+    pub last_p2_count: u32,
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<String>,
+    #[serde(default)]
+    pub barrier_released: bool,
+    #[serde(default = "default_expected_epoch")]
+    pub expected_epoch: i64,
+    #[serde(default)]
+    pub context_revision: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+fn default_review_max_remediate_rounds() -> u8 {
+    1
+}
+
+fn default_review_max_total_auto_rounds() -> u8 {
+    3
+}
+
+fn default_expected_epoch() -> i64 {
+    1
+}
+
 /// Per-TaskItem configuration for `ExecutionDriverMode::AcpAgent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDriverConfig {
@@ -856,6 +1139,8 @@ pub struct AcpDriverConfig {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_auto_fix: Option<GuardAutoFixMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_auto_fix: Option<ReviewAutoFixMeta>,
 }
 
 fn default_acp_profile_id() -> String {
@@ -878,6 +1163,7 @@ impl Default for AcpDriverConfig {
             system_context: None,
             turn_id: None,
             guard_auto_fix: None,
+            review_auto_fix: None,
         }
     }
 }
@@ -1742,6 +2028,10 @@ pub struct Workspace {
     pub last_harvest_audit: Option<WorkspaceHarvestAuditReport>,
     #[serde(default)]
     pub last_harvest_audited_at: Option<String>,
+    #[serde(default)]
+    pub last_reviewed_commits: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_override: Option<crate::governance::WorkspaceAutoReviewOverride>,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -2117,6 +2407,8 @@ pub enum WorkspaceInputPayload {
         turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guard_auto_fix: Option<GuardAutoFixMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_auto_fix: Option<ReviewAutoFixMeta>,
     },
     AppendTurn {
         session_key: String,
@@ -2828,6 +3120,7 @@ mod tests {
             system_context: None,
             turn_id: None,
             guard_auto_fix: Some(meta.clone()),
+            review_auto_fix: None,
         };
         let payload_json = serde_json::to_string(&payload).unwrap();
         let payload_parsed: WorkspaceInputPayload = serde_json::from_str(&payload_json).unwrap();
@@ -2858,5 +3151,38 @@ mod tests {
             serde_json::from_str(r#"{"round":1,"max_rounds":1}"#).unwrap();
         assert!(minimal_meta.failed_rule_ids.is_empty());
         assert_eq!(minimal_meta.source_turn_count, None);
+
+        // v2.12 ReviewAutoFixMeta & AcpPermissionMode::ReadOnly & ReviewCycleStatus.
+        assert_eq!(
+            AcpPermissionMode::parse("read_only"),
+            Some(AcpPermissionMode::ReadOnly)
+        );
+        assert_eq!(AcpPermissionMode::ReadOnly.as_str(), "READ_ONLY");
+        assert!(crate::is_review_subsession_key("review-abc-r1"));
+        assert!(crate::is_ephemeral_subsession_key("review-abc-r1"));
+        assert!(!crate::is_review_subsession_key("draft-abc"));
+        assert!(WorkspaceReviewCycleStatus::AwaitingHuman.is_blocking_queue(false));
+        assert!(!WorkspaceReviewCycleStatus::AwaitingHuman.is_blocking_queue(true));
+        assert!(WorkspaceReviewCycleStatus::Passed.is_terminal());
+
+        let r_meta = ReviewAutoFixMeta {
+            cycle_id: "CYC-1".to_string(),
+            round: 1,
+            max_rounds: 1,
+            blocking_finding_ids: vec!["F-01".to_string()],
+            p0_count: 0,
+            p1_count: 1,
+            p2_count: 2,
+            source_turn_count: Some(4),
+        };
+        let r_cfg = AcpDriverConfig {
+            review_auto_fix: Some(r_meta.clone()),
+            permission_mode: AcpPermissionMode::ReadOnly,
+            ..Default::default()
+        };
+        let r_cfg_rt: AcpDriverConfig =
+            serde_json::from_str(&serde_json::to_string(&r_cfg).unwrap()).unwrap();
+        assert_eq!(r_cfg_rt.review_auto_fix.as_ref(), Some(&r_meta));
+        assert_eq!(r_cfg_rt.permission_mode, AcpPermissionMode::ReadOnly);
     }
 }

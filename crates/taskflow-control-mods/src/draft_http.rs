@@ -3093,6 +3093,13 @@ async fn trigger_draft(
             PublishPolicy::DropNewest,
         );
         "SCHEDULING".to_string()
+    } else if lease.get_blocking_review_cycle(&ws_id).await?.is_some()
+        && matches!(
+            latest_ws.status,
+            WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        )
+    {
+        "QUEUED_FOR_NEXT_IDLE".to_string()
     } else if matches!(
         latest_ws.status,
         WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
@@ -4823,6 +4830,8 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
         };
 
         let fallback = taskflow_proto::AcpDriverConfig {

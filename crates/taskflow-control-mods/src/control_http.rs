@@ -107,7 +107,7 @@ use taskflow_proto::{
     WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
     WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
     classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    is_ephemeral_subsession_key, normalize_and_validate_dir_path,
+    is_ephemeral_subsession_key, is_review_subsession_key, normalize_and_validate_dir_path,
     normalize_and_validate_workspace_file_path, normalize_tunnel_control_base_url,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -792,6 +792,22 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/subsessions/reclaim",
             post(post_reclaim_workspace_subsessions),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles",
+            get(list_workspace_review_cycles),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/skip",
+            post(skip_workspace_review_cycle),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/remediate",
+            post(remediate_workspace_review_cycle),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/release-queue",
+            post(release_workspace_review_cycle_queue),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/sessions/{session_key}/history",
@@ -1858,16 +1874,27 @@ async fn get_workspace(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let workspace = lease.get_workspace(&ws_id).await?;
-    let (tasks, items, states, migrations, dispatched_drafts_by_item, linked_drafts, queued_turns) =
-        tokio::try_join!(
-            lease.list_work_tasks(&ws_id),
-            lease.list_workspace_items(&ws_id),
-            lease.list_workspace_states(&ws_id),
-            lease.list_workspace_migrations(&ws_id, 50),
-            lease.list_dispatched_drafts_by_item(&ws_id),
-            lease.list_workspace_linked_drafts(&ws_id),
-            lease.list_workspace_queued_turns(&ws_id),
-        )?;
+    let (
+        tasks,
+        items,
+        states,
+        migrations,
+        dispatched_drafts_by_item,
+        linked_drafts,
+        queued_turns,
+        active_review_cycle,
+        review_cycles,
+    ) = tokio::try_join!(
+        lease.list_work_tasks(&ws_id),
+        lease.list_workspace_items(&ws_id),
+        lease.list_workspace_states(&ws_id),
+        lease.list_workspace_migrations(&ws_id, 50),
+        lease.list_dispatched_drafts_by_item(&ws_id),
+        lease.list_workspace_linked_drafts(&ws_id),
+        lease.list_workspace_queued_turns(&ws_id),
+        lease.get_blocking_review_cycle(&ws_id),
+        lease.list_workspace_review_cycles(&ws_id, 5),
+    )?;
     Ok(Json(WorkspaceDetailResponse {
         workspace,
         tasks,
@@ -1877,6 +1904,8 @@ async fn get_workspace(
         dispatched_drafts_by_item,
         linked_drafts,
         queued_turns,
+        active_review_cycle,
+        review_cycles,
     }))
 }
 
@@ -1886,6 +1915,9 @@ async fn create_workspace(
     Json(mut req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<Workspace>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    if let Some(ref ov) = req.auto_review_override {
+        ov.validate().map_err(TaskFlowError::InvalidRequest)?;
+    }
     validate_process_data_store(req.process_data_store.as_mut())?;
     let idem = headers
         .get("x-request-id")
@@ -1928,6 +1960,9 @@ async fn patch_workspace(
     Json(mut req): Json<PatchWorkspaceRequest>,
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    if let Some(ref ov) = req.auto_review_override {
+        ov.validate().map_err(TaskFlowError::InvalidRequest)?;
+    }
     validate_process_data_store(req.process_data_store.as_mut())?;
     let pds_patched = req.process_data_store.is_some();
     let force_remove_dirty = req.force_remove_dirty;
@@ -3110,6 +3145,7 @@ fn build_control_cache_workspace_git_status(
         remote_checked_at: None,
         diff_stat_summary: None,
         error,
+        dirty_fingerprint: None,
     }
 }
 
@@ -3162,6 +3198,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
             remote_checked_at: None,
             diff_stat_summary: None,
             error,
+            dirty_fingerprint: None,
         };
     }
     let branch = ws
@@ -3199,6 +3236,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
         remote_checked_at: None,
         diff_stat_summary: None,
         error,
+        dirty_fingerprint: None,
     }
 }
 
@@ -3271,6 +3309,7 @@ fn build_control_cache_data_repos_git_status(
                     remote_checked_at: None,
                     diff_stat_summary: None,
                     error: error.clone(),
+                    dirty_fingerprint: None,
                 },
             }
         })
@@ -8238,6 +8277,9 @@ async fn post_workspace_input(
                 let _ = lease
                     .clear_session_item_guard_auto_fix(&ws_id, iid.as_deref(), sk)
                     .await;
+                let _ = lease
+                    .clear_session_item_review_auto_fix(&ws_id, iid.as_deref(), sk)
+                    .await;
             }
         }
         if let Some((ref sk, ref cid, ref val)) = config_option_change {
@@ -8385,6 +8427,7 @@ fn check_append_active_eligibility<'a>(
     ws: &taskflow_proto::Workspace,
     active_item: Option<&'a TaskItem>,
     promoted: &taskflow_proto::WorkspaceQueuedTurn,
+    blocking_review: Option<&taskflow_proto::WorkspaceReviewCycle>,
 ) -> Result<&'a TaskItem, String> {
     match ws.status {
         WorkspaceStatus::Active => {}
@@ -8443,6 +8486,27 @@ fn check_append_active_eligibility<'a>(
             "当前 ACP 任务配置不完整，无法轮中追加，已置顶待本轮结束后优先执行".to_string(),
         );
     };
+    if let Some(cyc) = blocking_review {
+        return Err(format!(
+            "当前工作区处于自动评审事务屏障保护期 ({})，暂不可轮中追加，已置顶待评审闭环或释放后优先执行",
+            cyc.status.as_str()
+        ));
+    }
+    if active_cfg
+        .session_key
+        .as_deref()
+        .is_some_and(is_review_subsession_key)
+    {
+        return Err(
+            "当前正在执行独立只读评审子会话，暂不可轮中追加，已置顶待评审完成后优先执行"
+                .to_string(),
+        );
+    }
+    if active_cfg.review_auto_fix.is_some() {
+        return Err(
+            "当前正在执行自动评审收口轮，暂不可轮中追加，已置顶待评审闭环后优先执行".to_string(),
+        );
+    }
     if active_cfg.session_mode != SessionMode::MultiTurn {
         return Err(
             "当前处于单轮非对话任务执行中，不支持轮中追加，已置顶待本轮结束后优先执行".to_string(),
@@ -8628,12 +8692,14 @@ async fn promote_workspace_queued_turn(
         .as_ref()
         .map(|b| b.0.effective_delivery_mode())
         .unwrap_or(PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly);
+    let cancel_review_cycle = body.as_ref().is_some_and(|b| b.0.cancel_review_cycle);
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let mut dispatch_guard = Some(lease.acquire_workspace_dispatch_lock(&ws_id).await);
     let ws = lease.get_workspace(&ws_id).await?;
+    let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
@@ -8650,7 +8716,78 @@ async fn promote_workspace_queued_turn(
     let mut action = "PROMOTED".to_string();
     let mut fallback_reason: Option<String> = None;
 
-    if active_item.is_none() && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
+    if let Some(ref rev_cyc) = blocking_review {
+        match delivery_mode {
+            PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly => {
+                let _ = dispatch_guard.take();
+                fallback_reason =
+                    Some("已置顶，将在当前评审闭环或人工释放屏障后优先执行".to_string());
+            }
+            PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive => {
+                let err_reason = check_append_active_eligibility(
+                    &ws,
+                    active_item.as_ref(),
+                    &promoted,
+                    blocking_review.as_ref(),
+                )
+                .err()
+                .unwrap_or_else(|| {
+                    "当前工作区处于评审屏障保护期，已置顶待屏障释放后优先执行".to_string()
+                });
+                let _ = dispatch_guard.take();
+                action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                fallback_reason = Some(err_reason);
+            }
+            PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive => {
+                if !cancel_review_cycle {
+                    let _ = dispatch_guard.take();
+                    action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                    fallback_reason = Some(
+                        "当前存在活跃评审屏障，如需立即中断评审并插队执行请确认跳过评审"
+                            .to_string(),
+                    );
+                } else {
+                    let cycle_id = rev_cyc.cycle_id.clone();
+                    let _ = dispatch_guard.take();
+                    drop(lease);
+                    let action_resp: taskflow_proto::ReviewCycleActionResponse =
+                        dispatch_review_cycle_action_command(
+                            &s,
+                            crate::messages::WorkspaceReviewCycleActionMsg {
+                                workspace_id: ws_id.clone(),
+                                cycle_id,
+                                kind: crate::messages::WorkspaceReviewCycleActionKind::Skip {
+                                    reason: Some("interrupted by user queued-turn promote".into()),
+                                },
+                            },
+                        )
+                        .await?;
+                    let dispatched_next = action_resp.dispatched_next;
+                    let after_lease = s
+                        .repo_handle
+                        .acquire()
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                    let queued_turns = after_lease.list_workspace_queued_turns(&ws_id).await?;
+                    let final_action = if dispatched_next
+                        || !queued_turns.iter().any(|q| q.queue_id == queue_id)
+                    {
+                        "PROMOTED_AND_DISPATCHED".to_string()
+                    } else {
+                        "PROMOTED_AND_INTERRUPTED".to_string()
+                    };
+                    return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                        workspace_id: ws_id,
+                        queue_id,
+                        action: final_action,
+                        queued_turns,
+                        dispatched_turn: None,
+                        fallback_reason: None,
+                    }));
+                }
+            }
+        }
+    } else if active_item.is_none()
+        && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
     {
         let _ = dispatch_guard.take();
         if try_dispatch_next_queued_turn_rpc(&s, &ws_id).await {
@@ -8668,7 +8805,7 @@ async fn promote_workspace_queued_turn(
             PublishPolicy::DropNewest,
         );
     } else if delivery_mode == PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive {
-        match check_append_active_eligibility(&ws, active_item.as_ref(), &promoted) {
+        match check_append_active_eligibility(&ws, active_item.as_ref(), &promoted, None) {
             Err(reason) => {
                 let _ = dispatch_guard.take();
                 action = "PROMOTED_FALLBACK_QUEUED".to_string();
@@ -9713,6 +9850,111 @@ async fn post_reclaim_workspace_subsessions(
     Ok(Json(res))
 }
 
+async fn list_workspace_review_cycles(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<taskflow_proto::ListWorkspaceReviewCyclesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+    let active_review_cycle = lease.get_blocking_review_cycle(&ws_id).await?;
+    let review_cycles = lease.list_workspace_review_cycles(&ws_id, 20).await?;
+    let effective_review_policy =
+        crate::review_orchestrator::resolve_effective_review_policy(&lease, &ws).await?;
+    Ok(Json(taskflow_proto::ListWorkspaceReviewCyclesResponse {
+        workspace_id: ws_id,
+        active_review_cycle,
+        review_cycles,
+        effective_review_policy,
+    }))
+}
+
+async fn dispatch_review_cycle_action_command(
+    s: &HttpState,
+    msg: crate::messages::WorkspaceReviewCycleActionMsg,
+) -> Result<taskflow_proto::ReviewCycleActionResponse, AppHttpError> {
+    let ws_id = msg.workspace_id.clone();
+    let h = s
+        .external
+        .request::<_, Value>(
+            crate::state_ledger::CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            msg,
+            MessageOptions {
+                lane_key: Some(format!("review-action:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let reply = h.wait(Duration::from_secs(60)).await.map_err(map_hub_err)?;
+    Ok(decode_reply(reply)?)
+}
+
+async fn skip_workspace_review_cycle(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id)): Path<(String, String)>,
+) -> Result<Json<taskflow_proto::ReviewCycleActionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let res = dispatch_review_cycle_action_command(
+        &s,
+        crate::messages::WorkspaceReviewCycleActionMsg {
+            workspace_id: ws_id,
+            cycle_id,
+            kind: crate::messages::WorkspaceReviewCycleActionKind::Skip {
+                reason: Some("skipped by user".to_string()),
+            },
+        },
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn remediate_workspace_review_cycle(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id)): Path<(String, String)>,
+    body: Option<Json<taskflow_proto::RemediateReviewCycleRequest>>,
+) -> Result<Json<taskflow_proto::ReviewCycleActionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let res = dispatch_review_cycle_action_command(
+        &s,
+        crate::messages::WorkspaceReviewCycleActionMsg {
+            workspace_id: ws_id,
+            cycle_id,
+            kind: crate::messages::WorkspaceReviewCycleActionKind::Remediate {
+                scope: req.scope,
+                user_note: req.user_note,
+            },
+        },
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn release_workspace_review_cycle_queue(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id)): Path<(String, String)>,
+) -> Result<Json<taskflow_proto::ReviewCycleActionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let res = dispatch_review_cycle_action_command(
+        &s,
+        crate::messages::WorkspaceReviewCycleActionMsg {
+            workspace_id: ws_id,
+            cycle_id,
+            kind: crate::messages::WorkspaceReviewCycleActionKind::ReleaseQueue,
+        },
+    )
+    .await?;
+    Ok(Json(res))
+}
+
 fn format_chat_attachment_unavailable_reason(
     ws: &Workspace,
     node: Option<&WorkerNodeView>,
@@ -10072,6 +10314,14 @@ async fn finish_workspace_turn_preflight(
         ))
         .into());
     }
+    if let Some(ref cyc) = lease.get_blocking_review_cycle(ws_id).await? {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {ws_id} has active review cycle barrier {} ({})",
+            cyc.cycle_id,
+            cyc.status.as_str()
+        ))
+        .into());
+    }
     if lease.has_dispatching_workspace_queued_turn(ws_id).await?
         || (!req.urgent && lease.has_workspace_queued_turns(ws_id, false, true).await?)
     {
@@ -10347,6 +10597,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 system_context: main_system_context,
                 turn_id: None,
                 guard_auto_fix: None,
+                review_auto_fix: None,
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =
@@ -10656,7 +10907,9 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .await?
                 .into_iter()
                 .any(|it| it.is_blocking_serial_dispatch());
-        let has_existing_queue = lease.has_dispatching_workspace_queued_turn(&ws_id).await?
+        let has_blocking_review = lease.get_blocking_review_cycle(&ws_id).await?.is_some();
+        let has_existing_queue = has_blocking_review
+            || lease.has_dispatching_workspace_queued_turn(&ws_id).await?
             || (!req.urgent
                 && lease
                     .has_workspace_queued_turns(&ws_id, false, true)
@@ -10731,6 +10984,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             if req.queue_if_busy
                 && (msg.contains("already has active item")
                     || msg.contains("migrating")
+                    || msg.contains("active review cycle barrier")
                     || msg.contains("queued turns waiting")) =>
         {
             if let Some((
@@ -12845,6 +13099,8 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
         };
         let make_node =
             |admin_status: NodeAdminStatus, health_status: NodeHealthStatus| WorkerNodeView {

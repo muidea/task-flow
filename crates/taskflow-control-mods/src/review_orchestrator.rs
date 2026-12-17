@@ -1,0 +1,3635 @@
+use crate::agent_transport::AgentTransport;
+use crate::builtin_git::BuiltinGitService;
+use crate::context_refresh::sanitize_excerpt_inline_secrets;
+use crate::control_http::fetch_live_workspace_git_status;
+use crate::state_ledger::{
+    WorkspaceDispatchLocks, acquire_repo_dispatch_lock, dispatch_next_runnable_item_inner,
+    filter_actionable_required_guard_failures, truncate_utf8_bytes_with_suffix,
+};
+use crate::subsession_lifecycle::is_session_lifecycle_close_outcome;
+use chrono::{DateTime, Utc};
+use modorch::ServiceHandle;
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use taskflow_proto::{
+    AcpDriverConfig, AcpPermissionMode, AutoRemediateMode, AutoReviewMode, CommitReason,
+    CreateTaskItemRequest, CreateWorkTaskRequest, DataRepoSyncPolicy, ExecutionDriverMode,
+    GitStatusScopeFilter, GovernanceReviewPolicy, GuardRunEvidence, NodeAdminStatus,
+    NodeHealthStatus, ReviewAutoFixMeta, ReviewFinding, ReviewFindingSeverity, ReviewTriggerTier,
+    ReviewVerdict, SessionMode, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
+    TaskItemStatus, TaskPriority, TurnChangeKind, TurnHarvestRecord, UpdateRole, WorkTask,
+    Workspace, WorkspaceGitStatusQuery, WorkspaceGitStatusResponse, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+    WorkspaceReviewSourceKind, WorkspaceStatus, is_review_subsession_key, is_sim_endpoint,
+    matches_sensitive_path_globs,
+};
+use taskflow_storage::TaskFlowRepo;
+use uuid::Uuid;
+
+pub const REVIEW_REPORT_MAX_BYTES: usize = 24 * 1024;
+pub const REVIEW_MAX_FINDINGS: usize = 16;
+pub const REVIEW_STALL_GRACE_SECS: i64 = 180;
+const REVIEW_TEXT_FIELD_MAX_BYTES: usize = 1200;
+const REVIEW_SUMMARY_MAX_BYTES: usize = 1024;
+const REVIEW_GIT_STATUS_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewCommitDisposition {
+    NotHandled,
+    BarrierHolding,
+    BarrierReleased,
+}
+
+pub struct ReviewCommitContext<'a> {
+    pub workspace_id: &'a str,
+    pub trigger_item_id: Option<&'a str>,
+    pub req_epoch: i64,
+    pub req_context_revision: i64,
+    pub req_runtime_seq: u64,
+    pub req_item_status: Option<TaskItemStatus>,
+    pub req_commit_reason: CommitReason,
+    pub req_guard_runs: &'a [GuardRunEvidence],
+    pub req_structured_outcome: Option<&'a Value>,
+    pub req_turn_harvest: Option<&'a TurnHarvestRecord>,
+    pub req_item_error: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WritableRepoSnapshot {
+    pub repo_id: String,
+    pub head_sha: Option<String>,
+    pub dirty_fingerprint: Option<String>,
+    pub diff_stat_summary: Option<String>,
+    pub dirty_paths: Vec<String>,
+    pub dirty_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffMetrics {
+    pub total_changed_lines: u32,
+    pub total_source_files: u32,
+    pub touched_files: Vec<String>,
+    pub touched_crates_count: u32,
+    pub touches_frontend_and_backend: bool,
+    pub touched_writable_repos_count: u32,
+    pub hit_sensitive_paths: Vec<String>,
+    pub only_non_code_or_release_bump: bool,
+    pub any_code_changes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerDecision {
+    Skip(&'static str),
+    EscalateBudgetExhausted {
+        tier: ReviewTriggerTier,
+        reasons: Vec<String>,
+    },
+    Trigger {
+        tier: ReviewTriggerTier,
+        reasons: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedReviewReport {
+    pub verdict: ReviewVerdict,
+    pub summary: String,
+    pub p0_count: u32,
+    pub p1_count: u32,
+    pub p2_count: u32,
+    pub findings: Vec<ReviewFinding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewBlock {
+    verdict: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    findings: Vec<RawReviewFinding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewFinding {
+    #[serde(default)]
+    id: String,
+    severity: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    line_start: Option<u32>,
+    #[serde(default)]
+    line_end: Option<u32>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    evidence: String,
+    #[serde(default)]
+    fix_hint: String,
+    #[serde(default)]
+    needs_human_decision: bool,
+    #[serde(default)]
+    blocks_auto_remediate_reason: Option<String>,
+}
+
+/// Resolves the effective workspace review policy by compiling bound governance profiles
+/// and layering any workspace-specific `auto_review_override`.
+pub async fn resolve_effective_review_policy(
+    repo: &TaskFlowRepo,
+    ws: &Workspace,
+) -> TaskFlowResult<GovernanceReviewPolicy> {
+    let compiled = repo
+        .compile_effective_governance_policy(&ws.workspace_id)
+        .await?;
+    let base = compiled.map(|p| p.review_policy).unwrap_or_default();
+    Ok(base.apply_workspace_auto_review_override(ws.auto_review_override.as_ref()))
+}
+
+async fn load_workspace_redaction_secrets(repo: &TaskFlowRepo, workspace_id: &str) -> Vec<String> {
+    let mut secrets: Vec<String> = repo
+        .build_workspace_resources_payload(workspace_id)
+        .await
+        .map(|p| {
+            p.redaction_secrets
+                .into_iter()
+                .map(|e| e.value)
+                .filter(|v| v.chars().count() >= 4)
+                .collect()
+        })
+        .unwrap_or_default();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn redact_field(raw: &str, max_bytes: usize, extra_secrets: &[String]) -> String {
+    let sanitized = sanitize_excerpt_inline_secrets(raw, extra_secrets);
+    let trimmed = sanitized.trim();
+    truncate_utf8_bytes_with_suffix(trimmed, max_bytes, "...[truncated]")
+}
+
+fn normalize_repo_id(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+pub fn build_git_status_query_for_review(
+    ws: &Workspace,
+    base_commits: &BTreeMap<String, String>,
+) -> WorkspaceGitStatusQuery {
+    let data_base_sha = base_commits
+        .get("default")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let workspace_base_sha = base_commits
+        .get("workspace")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let multi_pairs: Vec<String> = base_commits
+        .iter()
+        .filter(|(k, v)| {
+            !k.eq_ignore_ascii_case("default")
+                && !k.eq_ignore_ascii_case("workspace")
+                && !v.trim().is_empty()
+        })
+        .map(|(k, v)| format!("{}={}", k.trim(), v.trim()))
+        .collect();
+    let has_pds = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
+    WorkspaceGitStatusQuery {
+        refresh_remote: false,
+        scope: if has_pds {
+            GitStatusScopeFilter::Data
+        } else {
+            GitStatusScopeFilter::Workspace
+        },
+        force: true,
+        include_diff_stat: true,
+        base_sha: None,
+        workspace_base_sha,
+        data_base_sha,
+        repo_id: None,
+        data_base_shas: (!multi_pairs.is_empty()).then(|| multi_pairs.join(",")),
+    }
+}
+
+pub fn collect_writable_repo_snapshots(
+    ws: &Workspace,
+    git_status: &WorkspaceGitStatusResponse,
+) -> Vec<WritableRepoSnapshot> {
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
+        let wr = &git_status.workspace_repo;
+        return vec![WritableRepoSnapshot {
+            repo_id: "workspace".to_string(),
+            head_sha: wr
+                .head_sha
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| ws.node_synced_commit_sha.clone())
+                .or_else(|| ws.head_commit_sha.clone()),
+            dirty_fingerprint: wr.dirty_fingerprint.clone(),
+            diff_stat_summary: wr.diff_stat_summary.clone(),
+            dirty_paths: wr
+                .dirty_sample
+                .iter()
+                .map(|e| e.path.clone())
+                .filter(|p| !p.trim().is_empty())
+                .collect(),
+            dirty_count: wr.dirty_count,
+        }];
+    };
+
+    if pds.is_multi_repo() {
+        let ro_ids: BTreeSet<String> = pds
+            .effective_repos()
+            .into_iter()
+            .filter(|r| !r.enabled || r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull)
+            .map(|r| r.repo_id.to_ascii_lowercase())
+            .collect();
+        let mut out = Vec::new();
+        for nr in &git_status.data_repos {
+            if !nr.enabled
+                || nr.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                || ro_ids.contains(&nr.repo_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            out.push(WritableRepoSnapshot {
+                repo_id: normalize_repo_id(&nr.repo_id),
+                head_sha: nr.status.head_sha.clone().filter(|s| !s.trim().is_empty()),
+                dirty_fingerprint: nr.status.dirty_fingerprint.clone(),
+                diff_stat_summary: nr.status.diff_stat_summary.clone(),
+                dirty_paths: nr
+                    .status
+                    .dirty_sample
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .filter(|p| !p.trim().is_empty())
+                    .collect(),
+                dirty_count: nr.status.dirty_count,
+            });
+        }
+        return out;
+    }
+
+    if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+        return Vec::new();
+    }
+    let dr = &git_status.data_repo;
+    vec![WritableRepoSnapshot {
+        repo_id: "default".to_string(),
+        head_sha: dr
+            .head_sha
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ws.data_repo_head_sha.clone()),
+        dirty_fingerprint: dr.dirty_fingerprint.clone(),
+        diff_stat_summary: dr.diff_stat_summary.clone(),
+        dirty_paths: dr
+            .dirty_sample
+            .iter()
+            .map(|e| e.path.clone())
+            .filter(|p| !p.trim().is_empty())
+            .collect(),
+        dirty_count: dr.dirty_count,
+    }]
+}
+
+pub fn target_commits_from_snapshots(
+    snapshots: &[WritableRepoSnapshot],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for s in snapshots {
+        if let Some(ref sha) = s.head_sha {
+            let clean = sha.trim();
+            if !clean.is_empty() {
+                out.insert(s.repo_id.clone(), clean.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn combine_dirty_fingerprint(snapshots: &[WritableRepoSnapshot]) -> Option<String> {
+    let mut parts: Vec<(&str, &str)> = snapshots
+        .iter()
+        .filter_map(|s| {
+            s.dirty_fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|fp| !fp.is_empty())
+                .map(|fp| (s.repo_id.as_str(), fp))
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hasher = Sha256::new();
+    for (repo_id, fp) in parts {
+        hasher.update(repo_id.as_bytes());
+        hasher.update(b":");
+        hasher.update(fp.as_bytes());
+        hasher.update(b"\n");
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_outcome_changed_files(outcome: Option<&Value>) -> Vec<String> {
+    let Some(val) = outcome else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["turn_changed_files", "changed_files"] {
+        if let Some(arr) = val.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_outcome_diff_counts(outcome: Option<&Value>) -> (u32, u32) {
+    let Some(ds) = outcome.and_then(|v| v.get("diff_stat")) else {
+        return (0, 0);
+    };
+    let lines = ds
+        .get("changed_lines")
+        .or_else(|| ds.get("total_changed_lines"))
+        .or_else(|| ds.get("lines"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| {
+            let ins = ds
+                .get("insertions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+            let del = ds
+                .get("deletions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+            ins.saturating_add(del)
+        });
+    let files = ds
+        .get("changed_files")
+        .or_else(|| ds.get("total_files"))
+        .or_else(|| ds.get("files"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    (lines, files)
+}
+
+fn parse_diff_stat_text(raw: &str, files_out: &mut BTreeSet<String>) -> u32 {
+    let mut insertions: u32 = 0;
+    let mut deletions: u32 = 0;
+    let mut per_file_sum: u32 = 0;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Untracked files:") {
+            for p in rest.split(',') {
+                let clean = p.trim();
+                if !clean.is_empty() {
+                    files_out.insert(clean.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some((left, right)) = trimmed.split_once(" | ") {
+            let clean_path = left.trim();
+            if !clean_path.is_empty() {
+                files_out.insert(clean_path.to_string());
+            }
+            let num_token = right
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<u32>().ok())
+                .unwrap_or(0);
+            per_file_sum = per_file_sum.saturating_add(num_token);
+            continue;
+        }
+        if trimmed.contains("file changed") || trimmed.contains("files changed") {
+            for seg in trimmed.split(',') {
+                let s = seg.trim();
+                if let Some(num_tok) = s
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    if s.contains("insertion") {
+                        insertions = insertions.saturating_add(num_tok);
+                    } else if s.contains("deletion") {
+                        deletions = deletions.saturating_add(num_tok);
+                    }
+                }
+            }
+        }
+    }
+
+    let summary_lines = insertions.saturating_add(deletions);
+    if summary_lines > 0 {
+        summary_lines
+    } else {
+        per_file_sum
+    }
+}
+
+fn is_non_code_doc_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    norm.starts_with("artifacts/")
+        || norm.starts_with("docs/")
+        || norm.starts_with("drafts/")
+        || norm.starts_with("outcomes/")
+        || norm.starts_with(".taskflow/outcomes/")
+        || norm.ends_with(".md")
+}
+
+fn is_release_manifest_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "cargo.toml" | "cargo.lock" | "readme.md" | "changelog.md"
+    ) || (norm.starts_with("docs/releases/") && norm.ends_with(".md"))
+}
+
+pub fn compute_diff_metrics(
+    snapshots: &[WritableRepoSnapshot],
+    base_commits: &BTreeMap<String, String>,
+    outcome: Option<&Value>,
+    harvest: Option<&TurnHarvestRecord>,
+    policy: &GovernanceReviewPolicy,
+) -> DiffMetrics {
+    let mut files = BTreeSet::new();
+    let mut total_lines: u32 = 0;
+    let mut touched_repos: u32 = 0;
+
+    for snap in snapshots {
+        let mut repo_files = BTreeSet::new();
+        let mut repo_lines = 0u32;
+        if let Some(ref stat) = snap.diff_stat_summary {
+            repo_lines = parse_diff_stat_text(stat, &mut repo_files);
+        }
+        for dp in &snap.dirty_paths {
+            let clean = dp.trim();
+            if !clean.is_empty() {
+                repo_files.insert(clean.to_string());
+            }
+        }
+        let base_sha = base_commits
+            .get(&snap.repo_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let head_changed = snap
+            .head_sha
+            .as_deref()
+            .is_some_and(|h| !base_sha.is_empty() && !h.eq_ignore_ascii_case(base_sha));
+        if !repo_files.is_empty() || repo_lines > 0 || snap.dirty_count > 0 || head_changed {
+            touched_repos = touched_repos.saturating_add(1);
+        }
+        total_lines = total_lines.saturating_add(repo_lines);
+        files.extend(repo_files);
+    }
+
+    for p in collect_outcome_changed_files(outcome) {
+        files.insert(p);
+    }
+    let (out_lines, out_files) = collect_outcome_diff_counts(outcome);
+    if total_lines == 0 && out_lines > 0 {
+        total_lines = out_lines;
+    }
+
+    let touched_files: Vec<String> = files.into_iter().collect();
+    let total_source_files = (touched_files
+        .iter()
+        .filter(|p| !is_non_code_doc_path(p))
+        .count() as u32)
+        .max(out_files);
+
+    let mut crates = BTreeSet::new();
+    let mut has_rust_or_backend = false;
+    let mut has_frontend = false;
+    let mut sensitive_hits = Vec::new();
+
+    for path in &touched_files {
+        let norm = path.trim().replace('\\', "/");
+        if norm.starts_with("crates/") {
+            if let Some(crate_name) = norm
+                .strip_prefix("crates/")
+                .and_then(|r| r.split('/').next())
+            {
+                crates.insert(crate_name.to_string());
+            }
+            has_rust_or_backend = true;
+        } else if norm.starts_with("bins/") {
+            if let Some(bin_name) = norm.strip_prefix("bins/").and_then(|r| r.split('/').next()) {
+                crates.insert(bin_name.to_string());
+            }
+            has_rust_or_backend = true;
+        } else if norm.ends_with(".rs") {
+            has_rust_or_backend = true;
+        }
+        if norm.starts_with("frontend/") {
+            has_frontend = true;
+        }
+        if matches_sensitive_path_globs(&policy.sensitive_path_globs, &norm) {
+            sensitive_hits.push(norm);
+        }
+    }
+
+    let any_code_changes = touched_files.iter().any(|p| !is_non_code_doc_path(p))
+        || total_source_files > 0
+        || total_lines > 0 && touched_files.is_empty();
+
+    let change_kind = harvest.and_then(|h| h.change_kind);
+    let all_non_code =
+        !touched_files.is_empty() && touched_files.iter().all(|p| is_non_code_doc_path(p));
+    let pure_release_manifest = !touched_files.is_empty()
+        && touched_files
+            .iter()
+            .all(|p| is_non_code_doc_path(p) || is_release_manifest_path(p))
+        && change_kind != Some(TurnChangeKind::Feature)
+        && total_lines <= 60;
+    let only_non_code_or_release_bump = all_non_code || pure_release_manifest;
+
+    DiffMetrics {
+        total_changed_lines: total_lines,
+        total_source_files,
+        touched_files,
+        touched_crates_count: crates.len() as u32,
+        touches_frontend_and_backend: has_rust_or_backend && has_frontend,
+        touched_writable_repos_count: touched_repos,
+        hit_sensitive_paths: sensitive_hits,
+        only_non_code_or_release_bump,
+        any_code_changes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_auto_review_trigger(
+    ws: &Workspace,
+    node_schedulable: bool,
+    source_kind: WorkspaceReviewSourceKind,
+    trigger_item: &TaskItem,
+    ctx: &ReviewCommitContext<'_>,
+    policy: &GovernanceReviewPolicy,
+    has_other_blocking: bool,
+    prior_guard_fix_rounds: u8,
+    metrics: &DiffMetrics,
+) -> TriggerDecision {
+    if policy.auto_review_mode == AutoReviewMode::Off {
+        return TriggerDecision::Skip("auto_review_mode_off");
+    }
+    if has_other_blocking {
+        return TriggerDecision::Skip("existing_blocking_item_or_cycle");
+    }
+    let session_key = trigger_item
+        .acp_driver_config()
+        .and_then(|c| c.session_key)
+        .unwrap_or_default();
+    if is_review_subsession_key(&session_key) {
+        return TriggerDecision::Skip("review_subsession_origin");
+    }
+    if trigger_item.exec_type == "ACP_REVIEW" {
+        return TriggerDecision::Skip("review_exec_type_origin");
+    }
+    if is_session_lifecycle_close_outcome(ctx.req_structured_outcome) {
+        return TriggerDecision::Skip("synthetic_session_close");
+    }
+    let destroyed = ctx
+        .req_structured_outcome
+        .and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        == Some("destroyed_session");
+    if destroyed {
+        return TriggerDecision::Skip("destroyed_session");
+    }
+    if source_kind == WorkspaceReviewSourceKind::ConsoleMultiturn
+        && trigger_item.driver_mode != ExecutionDriverMode::AcpAgent
+    {
+        return TriggerDecision::Skip("non_acp_console_turn");
+    }
+    if ctx
+        .req_item_error
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty())
+    {
+        return TriggerDecision::Skip("item_error_present");
+    }
+    if !matches!(
+        ctx.req_item_status,
+        Some(TaskItemStatus::Completed) | Some(TaskItemStatus::SessionIdle)
+    ) {
+        return TriggerDecision::Skip("non_converged_item_status");
+    }
+    if ctx.req_item_status == Some(TaskItemStatus::SessionIdle)
+        && ctx.req_commit_reason != CommitReason::IdleSuspend
+    {
+        return TriggerDecision::Skip("session_idle_not_idle_suspend");
+    }
+    let stop_reason = ctx
+        .req_structured_outcome
+        .and_then(|v| v.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(stop_reason.as_str(), "cancelled" | "error") {
+        return TriggerDecision::Skip("non_converged_stop_reason");
+    }
+    if ctx
+        .req_structured_outcome
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty())
+    {
+        return TriggerDecision::Skip("outcome_error_present");
+    }
+
+    let ws_schedulable_state = matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
+        || (ws.status == WorkspaceStatus::Completed
+            && ws.assigned_node_id.is_some()
+            && ctx.req_item_status == Some(TaskItemStatus::Completed));
+    if !ws_schedulable_state || !node_schedulable {
+        return TriggerDecision::Skip("workspace_or_node_unschedulable");
+    }
+
+    let effective_harvest = ctx.req_turn_harvest.or(trigger_item.turn_harvest.as_ref());
+    let change_kind = effective_harvest.and_then(|h| h.change_kind);
+    let goal_partial = effective_harvest
+        .and_then(|h| h.goal_alignment.as_deref())
+        .is_some_and(|g| g.trim().eq_ignore_ascii_case("PARTIAL"));
+
+    if change_kind == Some(TurnChangeKind::ResearchQa) && !metrics.any_code_changes {
+        return TriggerDecision::Skip("research_qa_without_code_changes");
+    }
+    if metrics.only_non_code_or_release_bump {
+        return TriggerDecision::Skip("docs_or_release_bump_only");
+    }
+    if !metrics.any_code_changes && !goal_partial && prior_guard_fix_rounds == 0 {
+        return TriggerDecision::Skip("no_unreviewed_code_changes");
+    }
+
+    let mut tier2_reasons = Vec::new();
+    if metrics.total_changed_lines >= policy.diff_lines_threshold {
+        tier2_reasons.push(format!(
+            "changed_lines={} >= {}",
+            metrics.total_changed_lines, policy.diff_lines_threshold
+        ));
+    }
+    if metrics.total_source_files >= policy.diff_files_threshold {
+        tier2_reasons.push(format!(
+            "source_files={} >= {}",
+            metrics.total_source_files, policy.diff_files_threshold
+        ));
+    }
+    if !metrics.hit_sensitive_paths.is_empty() {
+        let sample = metrics
+            .hit_sensitive_paths
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        tier2_reasons.push(format!("sensitive_paths=[{sample}]"));
+    }
+    if metrics.touched_crates_count >= 2 {
+        tier2_reasons.push(format!("touched_crates={}", metrics.touched_crates_count));
+    }
+    if metrics.touches_frontend_and_backend {
+        tier2_reasons.push("cross_frontend_and_backend".to_string());
+    }
+    if metrics.touched_writable_repos_count >= 2 {
+        tier2_reasons.push(format!(
+            "multi_repo={}",
+            metrics.touched_writable_repos_count
+        ));
+    }
+    if prior_guard_fix_rounds >= 1 {
+        tier2_reasons.push(format!(
+            "prior_guard_autofix_rounds={prior_guard_fix_rounds}"
+        ));
+    }
+    if goal_partial {
+        tier2_reasons.push("goal_alignment=PARTIAL".to_string());
+    }
+
+    if !tier2_reasons.is_empty() {
+        if prior_guard_fix_rounds >= policy.max_total_auto_rounds {
+            return TriggerDecision::EscalateBudgetExhausted {
+                tier: ReviewTriggerTier::Tier2,
+                reasons: tier2_reasons,
+            };
+        }
+        return TriggerDecision::Trigger {
+            tier: ReviewTriggerTier::Tier2,
+            reasons: tier2_reasons,
+        };
+    }
+
+    let mut tier1_reasons = Vec::new();
+    if metrics.total_changed_lines >= 20 {
+        tier1_reasons.push(format!(
+            "changed_lines={} >= 20",
+            metrics.total_changed_lines
+        ));
+    }
+    if metrics.total_source_files >= 2 {
+        tier1_reasons.push(format!("source_files={} >= 2", metrics.total_source_files));
+    }
+    if change_kind == Some(TurnChangeKind::Feature) {
+        tier1_reasons.push("change_kind=FEATURE".to_string());
+    }
+
+    if !tier1_reasons.is_empty() {
+        if policy.auto_review_mode == AutoReviewMode::Adaptive {
+            if prior_guard_fix_rounds >= policy.max_total_auto_rounds {
+                return TriggerDecision::EscalateBudgetExhausted {
+                    tier: ReviewTriggerTier::Tier1,
+                    reasons: tier1_reasons,
+                };
+            }
+            return TriggerDecision::Trigger {
+                tier: ReviewTriggerTier::Tier1,
+                reasons: tier1_reasons,
+            };
+        }
+        return TriggerDecision::Skip("tier1_accumulating_in_on_risky_mode");
+    }
+
+    TriggerDecision::Skip("tier0_below_threshold")
+}
+
+fn matched_t1_spec_files(ws: &Workspace, touched_files: &[String]) -> Vec<String> {
+    let Some(ref manifest) = ws.context_manifest else {
+        return Vec::new();
+    };
+    let lower_files: Vec<String> = touched_files
+        .iter()
+        .map(|f| f.trim().replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    let mut specs = BTreeSet::new();
+    for feat in &manifest.feature_context_map {
+        let prefix_hit = !feat.path_prefixes.is_empty()
+            && feat.path_prefixes.iter().any(|pref| {
+                let p_low = pref.trim().replace('\\', "/").to_ascii_lowercase();
+                !p_low.is_empty() && lower_files.iter().any(|tf| tf.starts_with(&p_low))
+            });
+        let kw_hit = !feat.match_keywords.is_empty()
+            && feat.match_keywords.iter().any(|kw| {
+                let k_low = kw.trim().to_ascii_lowercase();
+                !k_low.is_empty() && lower_files.iter().any(|tf| tf.contains(&k_low))
+            });
+        if prefix_hit || kw_hit || lower_files.is_empty() {
+            for sf in &feat.spec_files {
+                let clean = sf.trim();
+                if !clean.is_empty() {
+                    specs.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    specs.into_iter().take(12).collect()
+}
+
+/// Builds an isolated, strictly redacted M1 read-only review prompt.
+/// Never injects queued turns (`workspace_queued_turns`) or unrelated `draft-*`/`sub-*` status.
+#[allow(clippy::too_many_arguments)]
+pub fn build_readonly_review_prompt(
+    ws: &Workspace,
+    policy: &GovernanceReviewPolicy,
+    source_kind: WorkspaceReviewSourceKind,
+    source_scope_summary: &str,
+    trigger_tier: ReviewTriggerTier,
+    trigger_reasons: &[String],
+    base_commits: &BTreeMap<String, String>,
+    target_commits: &BTreeMap<String, String>,
+    snapshots: &[WritableRepoSnapshot],
+    metrics: &DiffMetrics,
+    prior_findings: Option<&[ReviewFinding]>,
+    extra_secrets: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str("# [TaskFlow M1 独立只读对抗评审]\n\n");
+    out.push_str(
+        "> 严格约束：你当前处于 `AcpPermissionMode::ReadOnly` 隔离 `review-*` 子会话，严禁修改/新建/删除任何文件，严禁执行任何写命令或测试副作用。请只读核对真实代码与真实 diff。\n\n",
+    );
+
+    out.push_str("## [T0 Charter & ReviewPolicy]\n");
+    if !ws.common_goal.trim().is_empty() {
+        out.push_str(&format!(
+            "- 工作区目标：{}\n",
+            redact_field(&ws.common_goal, 600, extra_secrets)
+        ));
+    }
+    out.push_str(&format!(
+        "- 阻断级别：{}\n- P2 作 INFO 展示：{}\n- 触发层级：{}\n- 触发原因：{}\n\n",
+        policy.blocking_severities.join(", "),
+        policy.p2_as_info,
+        trigger_tier.as_str(),
+        redact_field(&trigger_reasons.join("; "), 400, extra_secrets),
+    ));
+
+    let t1_specs = matched_t1_spec_files(ws, &metrics.touched_files);
+    if !t1_specs.is_empty() {
+        out.push_str("## [T1 命中设计文档参考]\n");
+        for sf in t1_specs {
+            out.push_str(&format!("- `{}`\n", redact_field(&sf, 200, extra_secrets)));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## [本周期变更范围锚点]\n");
+    out.push_str(&format!("- 来源类型：{}\n", source_kind.as_str()));
+    if !source_scope_summary.trim().is_empty() {
+        out.push_str(&format!(
+            "- 目标摘要：\n{}\n",
+            redact_field(source_scope_summary, 2400, extra_secrets)
+        ));
+    }
+
+    out.push_str("- 可写仓基线范围：\n");
+    for snap in snapshots {
+        let base_s = base_commits
+            .get(&snap.repo_id)
+            .map(String::as_str)
+            .unwrap_or("<initial>");
+        let tgt_s = target_commits
+            .get(&snap.repo_id)
+            .map(String::as_str)
+            .unwrap_or("<head>");
+        out.push_str(&format!(
+            "  - repo `{}`: {}..{} (dirty_count={})\n",
+            snap.repo_id, base_s, tgt_s, snap.dirty_count
+        ));
+        if let Some(ref stat) = snap.diff_stat_summary {
+            out.push_str(&format!(
+                "    diff_stat:\n{}\n",
+                redact_field(stat, 1800, extra_secrets)
+            ));
+        }
+    }
+    if !metrics.touched_files.is_empty() {
+        out.push_str("- 涉及变更文件清单：\n");
+        for f in metrics.touched_files.iter().take(48) {
+            out.push_str(&format!("  - `{}`\n", redact_field(f, 220, extra_secrets)));
+        }
+    }
+
+    if let Some(prev) = prior_findings.filter(|f| !f.is_empty()) {
+        out.push_str("\n## [REVERIFYING 增量复核要求]\n");
+        out.push_str("请重点核验以下上轮遗留问题是否已彻底修复，并检查是否引入新的 P0/P1 回归：\n");
+        for f in prev.iter().take(REVIEW_MAX_FINDINGS) {
+            out.push_str(&format!(
+                "- [{}][{}] `{}` — {}\n",
+                f.id,
+                f.severity.as_str(),
+                redact_field(&f.file, 160, extra_secrets),
+                redact_field(&f.title, 200, extra_secrets),
+            ));
+        }
+    }
+
+    out.push_str("\n## [M1 三维度核查清单]\n");
+    out.push_str(
+        "1. **正确性、异常分支与边界条件**：状态机合法转换、错误传播、空态/越界/资源清理。\n",
+    );
+    out.push_str("2. **并发锁序、持久化幂等与安全红线**：跨任务竞态、锁跨 await 风险、SQL 事务边界、路径穿越、密钥/URL 凭证泄露、CSP 零内联脚本。\n");
+    out.push_str("3. **T0/T1 契约与测试真实性**：禁止违反 `product_spec_and_ui_invariants.md`、禁止静默改动契约、核对测试断言名实相符。\n\n");
+    out.push_str("请在回复末段严格输出单个可机读 JSON 围栏块：\n```taskflow-review\n{\n  \"verdict\": \"LGTM | NEEDS_FIX | BLOCKED\",\n  \"severity_counts\": { \"p0\": 0, \"p1\": 0, \"p2\": 0 },\n  \"summary\": \"一句话总结发现\",\n  \"findings\": [\n    {\n      \"id\": \"F-01\",\n      \"severity\": \"P0 | P1 | P2\",\n      \"category\": \"CONCURRENCY | CORRECTNESS | SECURITY | CONTRACT_DRIFT | TESTS\",\n      \"file\": \"crates/...\",\n      \"line_start\": 10,\n      \"line_end\": 25,\n      \"title\": \"简短标题\",\n      \"evidence\": \"直接源码与行为证据（含精确符号名）\",\n      \"fix_hint\": \"可确定性落地的修复方案\",\n      \"needs_human_decision\": false,\n      \"blocks_auto_remediate_reason\": null\n    }\n  ]\n}\n```\n");
+    out
+}
+
+fn is_severity_blocking(policy: &GovernanceReviewPolicy, sev: ReviewFindingSeverity) -> bool {
+    if policy.blocking_severities.is_empty() {
+        return matches!(sev, ReviewFindingSeverity::P0 | ReviewFindingSeverity::P1);
+    }
+    let target = sev.as_str();
+    policy
+        .blocking_severities
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case(target))
+}
+
+pub fn build_review_remediation_prompt(
+    cycle: &WorkspaceReviewCycle,
+    policy: &GovernanceReviewPolicy,
+    scope: AutoRemediateMode,
+    user_note: Option<&str>,
+    extra_secrets: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# [自动评审受控收口 {} ({}/{})]\n\n",
+        cycle.cycle_id,
+        cycle.remediate_round,
+        cycle.max_remediate_rounds.max(cycle.remediate_round)
+    ));
+    out.push_str("独立只读评审在本周期发现以下问题，请严格针对下列清单直接修改代码并运行相关测试验证，完成后简洁汇报修改与验证结果：\n\n");
+
+    let selected: Vec<&ReviewFinding> = cycle
+        .findings
+        .iter()
+        .filter(|f| match scope {
+            AutoRemediateMode::AllFindings => true,
+            AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
+                is_severity_blocking(policy, f.severity)
+            }
+        })
+        .take(REVIEW_MAX_FINDINGS)
+        .collect();
+
+    for f in selected {
+        let loc = match (f.line_start, f.line_end) {
+            (Some(s), Some(e)) => format!("{}:L{s}-L{e}", f.file),
+            (Some(s), None) => format!("{}:L{s}", f.file),
+            _ => f.file.clone(),
+        };
+        out.push_str(&format!(
+            "### [{}][{}][{}] {}\n- 位置：`{}`\n- 证据：{}\n- 修复指引：{}\n\n",
+            f.id,
+            f.severity.as_str(),
+            if f.category.trim().is_empty() {
+                "CORRECTNESS"
+            } else {
+                f.category.as_str()
+            },
+            redact_field(&f.title, 240, extra_secrets),
+            redact_field(&loc, 200, extra_secrets),
+            redact_field(&f.evidence, 600, extra_secrets),
+            redact_field(&f.fix_hint, 600, extra_secrets),
+        ));
+    }
+    if let Some(note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "## 人工补充指令\n{}\n\n",
+            redact_field(note, 800, extra_secrets)
+        ));
+    }
+    out.push_str("注意：切勿引入新 Cargo 依赖或无关重构；修复后请确认 `REQUIRED` 门禁全绿。\n");
+    out
+}
+
+pub fn find_last_fenced_review_json(raw: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_end_matches('\r').trim();
+        let is_open = if let Some(tag) = line.strip_prefix("```") {
+            let clean = tag.trim().to_ascii_lowercase();
+            clean == "taskflow-review" || clean == "taskflow_review"
+        } else {
+            false
+        };
+        if is_open {
+            i += 1;
+            let start = i;
+            while i < lines.len() {
+                let end_line = lines[i].trim_end_matches('\r').trim();
+                if end_line == "```" {
+                    best = Some(lines[start..i].join("\n"));
+                    break;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+pub fn parse_taskflow_review_report(
+    outcome: Option<&Value>,
+    extra_secrets: &[String],
+) -> Result<ParsedReviewReport, String> {
+    let Some(val) = outcome else {
+        return Err("missing structured_outcome from review subsession".to_string());
+    };
+    let candidate_json = if let Some(raw_block) = val
+        .get("review_report_raw")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        raw_block.to_string()
+    } else if let Some(text) = val
+        .get("review_response_text")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("response_preview").and_then(Value::as_str))
+    {
+        find_last_fenced_review_json(text)
+            .ok_or_else(|| "no ```taskflow-review fenced JSON block found".to_string())?
+    } else {
+        return Err("missing review_report_raw and review_response_text".to_string());
+    };
+
+    if candidate_json.len() > REVIEW_REPORT_MAX_BYTES * 2 {
+        return Err(format!(
+            "review report exceeds hard envelope ({} bytes)",
+            candidate_json.len()
+        ));
+    }
+
+    let raw: RawReviewBlock = serde_json::from_str(&candidate_json)
+        .map_err(|e| format!("invalid taskflow-review JSON: {e}"))?;
+    let mut verdict = ReviewVerdict::parse(&raw.verdict)
+        .ok_or_else(|| format!("unknown review verdict '{}'", raw.verdict))?;
+
+    let mut findings = Vec::with_capacity(raw.findings.len().min(REVIEW_MAX_FINDINGS));
+    for (idx, rf) in raw
+        .findings
+        .into_iter()
+        .take(REVIEW_MAX_FINDINGS)
+        .enumerate()
+    {
+        let severity = ReviewFindingSeverity::parse(&rf.severity)
+            .ok_or_else(|| format!("invalid finding severity '{}'", rf.severity))?;
+        let id_clean = rf.id.trim();
+        let id = if id_clean.is_empty() {
+            format!("F-{:02}", idx + 1)
+        } else {
+            truncate_utf8_bytes_with_suffix(id_clean, 32, "")
+        };
+        findings.push(ReviewFinding {
+            id,
+            severity,
+            category: redact_field(&rf.category, 48, extra_secrets).to_ascii_uppercase(),
+            file: redact_field(&rf.file, 260, extra_secrets),
+            line_start: rf.line_start,
+            line_end: rf.line_end,
+            title: redact_field(&rf.title, 260, extra_secrets),
+            evidence: redact_field(&rf.evidence, REVIEW_TEXT_FIELD_MAX_BYTES, extra_secrets),
+            fix_hint: redact_field(&rf.fix_hint, REVIEW_TEXT_FIELD_MAX_BYTES, extra_secrets),
+            needs_human_decision: rf.needs_human_decision,
+            blocks_auto_remediate_reason: rf
+                .blocks_auto_remediate_reason
+                .as_deref()
+                .map(|r| redact_field(r, 320, extra_secrets))
+                .filter(|r| !r.is_empty()),
+        });
+    }
+
+    let p0_count = findings
+        .iter()
+        .filter(|f| f.severity == ReviewFindingSeverity::P0)
+        .count() as u32;
+    let p1_count = findings
+        .iter()
+        .filter(|f| f.severity == ReviewFindingSeverity::P1)
+        .count() as u32;
+    let p2_count = findings
+        .iter()
+        .filter(|f| f.severity == ReviewFindingSeverity::P2)
+        .count() as u32;
+
+    if verdict == ReviewVerdict::Lgtm && (p0_count > 0 || p1_count > 0) {
+        verdict = ReviewVerdict::NeedsFix;
+    }
+
+    let summary = redact_field(&raw.summary, REVIEW_SUMMARY_MAX_BYTES, extra_secrets);
+    let serialized_len =
+        serde_json::to_vec(&findings).map(|v| v.len()).unwrap_or(0) + summary.len();
+    if serialized_len > REVIEW_REPORT_MAX_BYTES {
+        return Err(format!(
+            "sanitized review report exceeds {} bytes limit",
+            REVIEW_REPORT_MAX_BYTES
+        ));
+    }
+
+    Ok(ParsedReviewReport {
+        verdict,
+        summary,
+        p0_count,
+        p1_count,
+        p2_count,
+        findings,
+    })
+}
+
+fn finding_requires_dependency_or_schema_migration(f: &ReviewFinding) -> bool {
+    let file_low = f.file.to_ascii_lowercase();
+    let hint_low = f.fix_hint.to_ascii_lowercase();
+    let ev_low = f.evidence.to_ascii_lowercase();
+    file_low.ends_with("cargo.toml")
+        || file_low.ends_with("cargo.lock")
+        || file_low.contains("/migrations/")
+        || file_low.starts_with("migrations/")
+        || hint_low.contains("cargo.toml")
+        || hint_low.contains("cargo.lock")
+        || hint_low.contains("sqlx migrate")
+        || hint_low.contains("migrations/")
+        || hint_low.contains("drop table")
+        || ev_low.contains("drop table")
+}
+
+/// Evaluates the 6 mandatory Human Escalation gates from v2.12 design Section 6.2.
+pub fn evaluate_human_escalation_reason(
+    cycle: &WorkspaceReviewCycle,
+    policy: &GovernanceReviewPolicy,
+    report: &ParsedReviewReport,
+) -> Option<String> {
+    if report.verdict == ReviewVerdict::Blocked {
+        return Some("独立评审判定 verdict=BLOCKED，需人工确认决策".to_string());
+    }
+    let relevant_findings: Vec<&ReviewFinding> = report
+        .findings
+        .iter()
+        .filter(|f| match policy.auto_remediate_mode {
+            AutoRemediateMode::AllFindings => true,
+            AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
+                is_severity_blocking(policy, f.severity)
+            }
+        })
+        .collect();
+
+    if let Some(hit) = relevant_findings
+        .iter()
+        .find(|f| f.needs_human_decision || f.blocks_auto_remediate_reason.is_some())
+    {
+        let extra = hit
+            .blocks_auto_remediate_reason
+            .as_deref()
+            .unwrap_or("需人工拍板架构/产品契约或外部环境");
+        return Some(format!("[{}] 需要人工裁决：{extra}", hit.id));
+    }
+
+    if let Some(hit) = relevant_findings
+        .iter()
+        .find(|f| finding_requires_dependency_or_schema_migration(f))
+    {
+        return Some(format!(
+            "[{}] 涉及 Cargo 依赖或数据库 Schema 迁移变更，禁止无人值守自动改写",
+            hit.id
+        ));
+    }
+
+    if policy.auto_remediate_mode == AutoRemediateMode::Off {
+        return Some(
+            "当前策略 auto_remediate_mode=OFF（仅评审不自动改码），请人工处理发现项".to_string(),
+        );
+    }
+
+    if cycle.status == WorkspaceReviewCycleStatus::Reverifying {
+        let prev_blocking = cycle.last_p0_count.saturating_add(cycle.last_p1_count);
+        let new_blocking = report.p0_count.saturating_add(report.p1_count);
+        if new_blocking > prev_blocking {
+            return Some(format!(
+                "增量复核触发恶化熔断：阻断问题数由 {prev_blocking} 增至 {new_blocking}，停止自动收口"
+            ));
+        }
+    }
+
+    if cycle.remediate_round >= cycle.max_remediate_rounds {
+        return Some(format!(
+            "已达自动评审收口轮次上限 ({}/{})，仍有未清零问题需人工处理",
+            cycle.remediate_round, cycle.max_remediate_rounds
+        ));
+    }
+
+    if cycle.total_auto_rounds_used >= cycle.max_total_auto_rounds {
+        return Some(format!(
+            "已达联合自动续轮硬上限 ({}/{})，停止自动收口",
+            cycle.total_auto_rounds_used, cycle.max_total_auto_rounds
+        ));
+    }
+
+    None
+}
+
+async fn check_node_schedulable(
+    repo: &TaskFlowRepo,
+    transport: &AgentTransport,
+    ws: &Workspace,
+) -> Option<taskflow_proto::WorkerNodeView> {
+    let node_id = ws.assigned_node_id.as_deref()?;
+    if repo
+        .get_active_update_job(UpdateRole::Agent, node_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return None;
+    }
+    let node = repo.get_node(node_id).await.ok()?;
+    if node.node.admin_status != NodeAdminStatus::Online
+        || node.node.health_status != NodeHealthStatus::Healthy
+        || !transport.is_node_schedulable_transport(&node.node).await
+        || is_sim_endpoint(&node.node.endpoint)
+    {
+        return None;
+    }
+    Some(node)
+}
+
+async fn collect_live_snapshots_with_drop(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ws: &Workspace,
+    node: &taskflow_proto::WorkerNodeView,
+    base_commits: &BTreeMap<String, String>,
+) -> Option<Vec<WritableRepoSnapshot>> {
+    let git_handle = git_handle?;
+    let query = build_git_status_query_for_review(ws, base_commits);
+    let live = fetch_live_workspace_git_status(
+        repo_handle,
+        git_handle,
+        transport,
+        control_advertise_url,
+        ws,
+        node,
+        &query,
+        Duration::from_secs(REVIEW_GIT_STATUS_TIMEOUT_SECS),
+    )
+    .await
+    .ok()?;
+    Some(collect_writable_repo_snapshots(ws, &live))
+}
+
+fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnapshot> {
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
+        return vec![WritableRepoSnapshot {
+            repo_id: "workspace".to_string(),
+            head_sha: ws
+                .node_synced_commit_sha
+                .clone()
+                .or_else(|| ws.head_commit_sha.clone()),
+            dirty_fingerprint: None,
+            diff_stat_summary: None,
+            dirty_paths: Vec::new(),
+            dirty_count: 0,
+        }];
+    };
+    if pds.is_multi_repo() {
+        let mut out = Vec::new();
+        for r in pds.effective_repos() {
+            if !r.enabled || r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                continue;
+            }
+            let st = ws
+                .data_repos_state
+                .iter()
+                .find(|s| s.repo_id.eq_ignore_ascii_case(&r.repo_id));
+            out.push(WritableRepoSnapshot {
+                repo_id: normalize_repo_id(&r.repo_id),
+                head_sha: st.and_then(|s| s.head_sha.clone()),
+                dirty_fingerprint: None,
+                diff_stat_summary: None,
+                dirty_paths: Vec::new(),
+                dirty_count: st.map(|s| s.dirty_count).unwrap_or(0),
+            });
+        }
+        return out;
+    }
+    if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+        return Vec::new();
+    }
+    vec![WritableRepoSnapshot {
+        repo_id: "default".to_string(),
+        head_sha: ws.data_repo_head_sha.clone(),
+        dirty_fingerprint: None,
+        diff_stat_summary: None,
+        dirty_paths: Vec::new(),
+        dirty_count: ws.data_repo_dirty_count,
+    }]
+}
+
+async fn purge_review_subsession_best_effort(
+    transport: &AgentTransport,
+    ws: &Workspace,
+    session_key: &str,
+) {
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return;
+    };
+    if !is_review_subsession_key(session_key) {
+        return;
+    }
+    let cmd = WorkspaceInputCommand {
+        expected_epoch: ws.current_epoch,
+        idempotency_key: format!(
+            "purge-review-{}-{}",
+            ws.workspace_id,
+            Uuid::new_v4().simple()
+        ),
+        payload: WorkspaceInputPayload::CloseSession {
+            session_key: session_key.to_string(),
+            purge: true,
+            reclaim_record: None,
+        },
+    };
+    let path = format!("/agent/v1/workspaces/{}/input", ws.workspace_id);
+    if let Err(err) = transport
+        .post_json(node_id, &path, &cmd, Some(Duration::from_secs(10)))
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            session_key = %session_key,
+            error = %err,
+            "best-effort purge of review subsession failed"
+        );
+    }
+}
+
+async fn interrupt_agent_item_best_effort(
+    transport: &AgentTransport,
+    ws: &Workspace,
+    item_id: &str,
+) {
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return;
+    };
+    let cmd = WorkspaceInputCommand {
+        expected_epoch: ws.current_epoch,
+        idempotency_key: format!("int-review-{}-{}", item_id, Uuid::new_v4().simple()),
+        payload: WorkspaceInputPayload::Interrupt {
+            item_id: Some(item_id.to_string()),
+        },
+    };
+    let path = format!("/agent/v1/workspaces/{}/input", ws.workspace_id);
+    let _ = transport
+        .post_json(node_id, &path, &cmd, Some(Duration::from_secs(10)))
+        .await;
+}
+
+async fn ensure_cycle_review_work_task(
+    repo: &TaskFlowRepo,
+    workspace_id: &str,
+    cycle_id: &str,
+) -> TaskFlowResult<WorkTask> {
+    if let Ok(tasks) = repo.list_work_tasks(workspace_id).await {
+        if let Some(found) = tasks.into_iter().find(|t| {
+            t.task_params
+                .get("system_review_cycle_id")
+                .and_then(Value::as_str)
+                == Some(cycle_id)
+        }) {
+            return Ok(found);
+        }
+    }
+    let short = cycle_id.chars().take(12).collect::<String>();
+    repo.create_work_task(
+        workspace_id,
+        CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(900_000),
+            name: format!("[自动评审] {short}"),
+            goal_description: "独立只读对抗评审（由 WorkspaceReviewCycle 自动托管）".to_string(),
+            priority: TaskPriority::P1,
+            task_params: serde_json::json!({
+                "system_review": true,
+                "system_review_cycle_id": cycle_id,
+            }),
+        },
+    )
+    .await
+}
+
+fn short_cycle_prefix(cycle_id: &str) -> String {
+    let cleaned: String = cycle_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    if cleaned.is_empty() {
+        "cycle".to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_and_dispatch_review_item(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    target_cycle_status: WorkspaceReviewCycleStatus,
+    round: u8,
+    prompt: String,
+    snapshots: &[WritableRepoSnapshot],
+) -> TaskFlowResult<bool> {
+    let review_session_key = format!("review-{}-r{}", short_cycle_prefix(cycle_id), round.max(1));
+    let dirty_fp = combine_dirty_fingerprint(snapshots);
+    let target_commits = target_commits_from_snapshots(snapshots);
+
+    let (review_item_id, ws_clone) = {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(workspace_id).await?;
+        let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        let policy = resolve_effective_review_policy(&lease, &ws).await?;
+        let src_cfg = lease
+            .get_task_item(&cycle.source_item_id)
+            .await
+            .ok()
+            .and_then(|it| it.acp_driver_config());
+        let agent_profile = src_cfg
+            .as_ref()
+            .map(|c| c.agent_profile.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let model = policy
+            .review_model
+            .clone()
+            .or_else(|| src_cfg.as_ref().and_then(|c| c.model.clone()))
+            .or_else(|| ws.default_acp_model.clone());
+        let thought_level = policy
+            .review_thought_level
+            .clone()
+            .or_else(|| {
+                if policy.review_model.is_none() {
+                    src_cfg.as_ref().and_then(|c| c.thought_level.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if policy.review_model.is_none() {
+                    ws.default_acp_thought_level.clone()
+                } else {
+                    None
+                }
+            });
+
+        let drv_cfg = AcpDriverConfig {
+            agent_profile,
+            session_key: Some(review_session_key.clone()),
+            session_mode: SessionMode::SingleTurn,
+            permission_mode: AcpPermissionMode::ReadOnly,
+            prompt: prompt.clone(),
+            extra_args: Vec::new(),
+            model,
+            thought_level,
+            agent_name: Some("AutoReviewer".to_string()),
+            attachments: Vec::new(),
+            system_context: None,
+            turn_id: None,
+            guard_auto_fix: None,
+            review_auto_fix: None,
+        };
+        let task = ensure_cycle_review_work_task(&lease, workspace_id, cycle_id).await?;
+        let item = lease
+            .create_task_item(
+                workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: None,
+                    depends_on: Vec::new(),
+                    name: format!("独立只读评审 r{}", round.max(1)),
+                    exec_type: "ACP_REVIEW".to_string(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: serde_json::to_value(&drv_cfg).ok(),
+                    exec_command: prompt,
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: false,
+                    cross_platform: true,
+                },
+            )
+            .await?;
+        lease.enable_task_item_auto_dispatch(&item.item_id).await?;
+        lease
+            .transition_review_cycle_status_checked(
+                workspace_id,
+                cycle_id,
+                &[],
+                review_cycles_repo_patch(
+                    Some(target_cycle_status),
+                    Some(Some(item.item_id.clone())),
+                    Some(Some(review_session_key.clone())),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(None),
+                    Some(dirty_fp),
+                    if target_commits.is_empty() {
+                        None
+                    } else {
+                        Some(target_commits)
+                    },
+                    Some(false),
+                ),
+            )
+            .await?;
+        (item.item_id, ws)
+    };
+
+    match Box::pin(dispatch_next_runnable_item_inner(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        Some(&review_item_id),
+        true,
+    ))
+    .await
+    {
+        Ok(crate::state_ledger::DispatchAttempt::Dispatched) => Ok(true),
+        Ok(other) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                cycle_id = %cycle_id,
+                review_item_id = %review_item_id,
+                ?other,
+                "review item was not immediately dispatched"
+            );
+            purge_review_subsession_best_effort(transport, &ws_clone, &review_session_key).await;
+            let _ = mark_item_skipped_and_escalate(
+                repo_handle,
+                dispatch_locks,
+                workspace_id,
+                cycle_id,
+                &review_item_id,
+                &format!("无法立即派发独立评审子会话 ({other:?})，请人工确认后重试或释放队列"),
+            )
+            .await;
+            Ok(false)
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                cycle_id = %cycle_id,
+                review_item_id = %review_item_id,
+                error = %err,
+                "failed dispatching independent review item"
+            );
+            purge_review_subsession_best_effort(transport, &ws_clone, &review_session_key).await;
+            let _ = mark_item_skipped_and_escalate(
+                repo_handle,
+                dispatch_locks,
+                workspace_id,
+                cycle_id,
+                &review_item_id,
+                &format!("派发独立评审子会话失败：{err}"),
+            )
+            .await;
+            Ok(false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_cycles_repo_patch(
+    next_status: Option<WorkspaceReviewCycleStatus>,
+    current_review_item_id: Option<Option<String>>,
+    current_review_session_key: Option<Option<String>>,
+    current_remediate_item_id: Option<Option<String>>,
+    remediate_round: Option<u8>,
+    total_auto_rounds_used: Option<u8>,
+    last_verdict: Option<Option<ReviewVerdict>>,
+    last_p0_count: Option<u32>,
+    last_p1_count: Option<u32>,
+    last_p2_count: Option<u32>,
+    findings: Option<Vec<ReviewFinding>>,
+    escalation_reason: Option<Option<String>>,
+    dirty_fingerprint_before: Option<Option<String>>,
+    review_target_commits: Option<BTreeMap<String, String>>,
+    barrier_released: Option<bool>,
+) -> taskflow_storage::ReviewCycleTransitionPatch {
+    taskflow_storage::ReviewCycleTransitionPatch {
+        next_status,
+        current_review_item_id,
+        current_review_session_key,
+        current_remediate_item_id,
+        remediate_round,
+        total_auto_rounds_used,
+        last_verdict,
+        last_p0_count,
+        last_p1_count,
+        last_p2_count,
+        findings,
+        escalation_reason,
+        dirty_fingerprint_before,
+        review_target_commits,
+        barrier_released,
+    }
+}
+
+async fn mark_item_skipped_and_escalate(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    workspace_id: &str,
+    cycle_id: &str,
+    item_id: &str,
+    reason: &str,
+) -> TaskFlowResult<()> {
+    let _dispatch_guard =
+        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+    let lease = repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    if let Ok(it) = lease.get_task_item(item_id).await
+        && matches!(
+            it.status,
+            TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Paused
+        )
+    {
+        let _ = lease
+            .apply_task_item_action(item_id, TaskItemAction::Skip, Some(reason))
+            .await;
+    }
+    let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+    if !cycle.status.is_terminal() {
+        let _ = lease
+            .mark_review_cycle_awaiting_human(
+                workspace_id,
+                cycle_id,
+                reason,
+                cycle.last_verdict,
+                cycle.last_p0_count,
+                cycle.last_p1_count,
+                cycle.last_p2_count,
+                cycle.findings,
+            )
+            .await;
+    }
+    Ok(())
+}
+
+async fn load_source_scope_summary(
+    repo: &TaskFlowRepo,
+    cycle_or_item: (&TaskItem, Option<&str>),
+) -> String {
+    let (item, draft_id_opt) = cycle_or_item;
+    let mut parts = Vec::new();
+    if let Some(draft_id) = draft_id_opt
+        && let Ok(draft) = repo.get_draft(draft_id).await
+    {
+        if let Some(ref title) = draft.title {
+            parts.push(format!("关联草案 {}：{title}", draft.draft_id));
+        }
+        if let Some(ref summary) = draft.organized_summary
+            && !summary.trim().is_empty()
+        {
+            parts.push(format!("草案组织摘要：\n{}", summary.trim()));
+        } else if !draft.raw_content.trim().is_empty() {
+            parts.push(format!("草案内容节选：\n{}", draft.raw_content.trim()));
+        }
+    }
+    if !item.exec_command.trim().is_empty() {
+        parts.push(format!("来源执行指令：\n{}", item.exec_command.trim()));
+    }
+    if let Some(ref h) = item.turn_harvest
+        && !h.summary.trim().is_empty()
+    {
+        parts.push(format!("TurnHarvest 摘要：\n{}", h.summary.trim()));
+    }
+    parts.join("\n\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_review_remediation(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    allowed_from: &[WorkspaceReviewCycleStatus],
+    scope: AutoRemediateMode,
+    user_note: Option<&str>,
+) -> TaskFlowResult<bool> {
+    enum RemediatePlan {
+        Console {
+            ws: Box<Workspace>,
+            source_item: Box<TaskItem>,
+            snapshot: Box<taskflow_storage::SessionIdleAutofixPrepareSnapshot>,
+            prompt: String,
+            session_key: String,
+            meta: ReviewAutoFixMeta,
+        },
+        WorkTask {
+            followup_item_id: String,
+        },
+    }
+
+    let plan = {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(workspace_id).await?;
+        let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        let policy = resolve_effective_review_policy(&lease, &ws).await?;
+        let next_round = cycle.remediate_round.saturating_add(1);
+        let next_total = cycle.total_auto_rounds_used.saturating_add(1);
+        let secrets = load_workspace_redaction_secrets(&lease, workspace_id).await;
+        let mut updated_preview = cycle.clone();
+        updated_preview.remediate_round = next_round;
+        let prompt =
+            build_review_remediation_prompt(&updated_preview, &policy, scope, user_note, &secrets);
+        let blocking_ids: Vec<String> = cycle
+            .findings
+            .iter()
+            .filter(|f| match scope {
+                AutoRemediateMode::AllFindings => true,
+                AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
+                    is_severity_blocking(&policy, f.severity)
+                }
+            })
+            .map(|f| f.id.clone())
+            .collect();
+        let src_item = lease.get_task_item(&cycle.source_item_id).await?;
+        let source_turn_count = src_item
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("turn_count"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let meta = ReviewAutoFixMeta {
+            cycle_id: cycle_id.to_string(),
+            round: next_round,
+            max_rounds: cycle.max_remediate_rounds.max(next_round),
+            blocking_finding_ids: blocking_ids,
+            p0_count: cycle.last_p0_count,
+            p1_count: cycle.last_p1_count,
+            p2_count: cycle.last_p2_count,
+            source_turn_count,
+        };
+
+        if cycle.source_kind == WorkspaceReviewSourceKind::ConsoleMultiturn
+            && src_item.is_multiturn_acp()
+            && src_item.status == TaskItemStatus::SessionIdle
+        {
+            let snap = lease
+                .prepare_session_idle_item_for_review_remediation(
+                    workspace_id,
+                    &src_item.item_id,
+                    ws.current_epoch,
+                    ws.context_revision,
+                    ws.runtime_seq,
+                    meta.clone(),
+                    &prompt,
+                )
+                .await?
+                .ok_or_else(|| {
+                    TaskFlowError::Conflict(
+                        "source SessionIdle item state changed concurrently before review remediation"
+                            .into(),
+                    )
+                })?;
+            lease
+                .transition_review_cycle_status_checked(
+                    workspace_id,
+                    cycle_id,
+                    allowed_from,
+                    review_cycles_repo_patch(
+                        Some(WorkspaceReviewCycleStatus::Remediating),
+                        None,
+                        None,
+                        Some(Some(src_item.item_id.clone())),
+                        Some(next_round),
+                        Some(next_total),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(None),
+                        None,
+                        None,
+                        Some(false),
+                    ),
+                )
+                .await?;
+            let sk = src_item
+                .acp_driver_config()
+                .and_then(|c| c.session_key)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| cycle.source_session_key.clone());
+            RemediatePlan::Console {
+                ws: Box::new(ws),
+                source_item: Box::new(src_item),
+                snapshot: Box::new(snap),
+                prompt,
+                session_key: sk,
+                meta,
+            }
+        } else {
+            let mut drv = src_item.acp_driver_config().unwrap_or_default();
+            drv.session_mode = SessionMode::SingleTurn;
+            if drv
+                .session_key
+                .as_deref()
+                .is_some_and(is_review_subsession_key)
+            {
+                drv.session_key = None;
+            }
+            drv.permission_mode = AcpPermissionMode::ApproveAll;
+            drv.prompt = prompt.clone();
+            drv.system_context = None;
+            drv.turn_id = None;
+            drv.guard_auto_fix = None;
+            drv.review_auto_fix = Some(meta);
+
+            let followup_item = lease
+                .create_task_item(
+                    workspace_id,
+                    &cycle.source_task_id,
+                    CreateTaskItemRequest {
+                        item_id: None,
+                        step_index: None,
+                        depends_on: Vec::new(),
+                        name: format!("评审自动收口 r{next_round}"),
+                        exec_type: "ACP_REVIEW_REMEDIATE".to_string(),
+                        driver_mode: ExecutionDriverMode::AcpAgent,
+                        driver_config: serde_json::to_value(&drv).ok(),
+                        exec_command: prompt,
+                        quiesce_hook_cmd: None,
+                        env_overrides: BTreeMap::new(),
+                        resumable: true,
+                        cross_platform: src_item.cross_platform,
+                    },
+                )
+                .await?;
+            lease
+                .enable_task_item_auto_dispatch(&followup_item.item_id)
+                .await?;
+            lease
+                .transition_review_cycle_status_checked(
+                    workspace_id,
+                    cycle_id,
+                    allowed_from,
+                    review_cycles_repo_patch(
+                        Some(WorkspaceReviewCycleStatus::Remediating),
+                        None,
+                        None,
+                        Some(Some(followup_item.item_id.clone())),
+                        Some(next_round),
+                        Some(next_total),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(None),
+                        None,
+                        None,
+                        Some(false),
+                    ),
+                )
+                .await?;
+            RemediatePlan::WorkTask {
+                followup_item_id: followup_item.item_id,
+            }
+        }
+    };
+
+    match plan {
+        RemediatePlan::Console {
+            ws,
+            source_item,
+            snapshot,
+            prompt,
+            session_key,
+            meta,
+        } => {
+            let Some(ref node_id) = ws.assigned_node_id else {
+                let _ = revert_console_remediate(
+                    repo_handle,
+                    dispatch_locks,
+                    workspace_id,
+                    &source_item.item_id,
+                    cycle_id,
+                    &snapshot,
+                    "节点离线，无法发送自动收口轮",
+                )
+                .await;
+                return Ok(false);
+            };
+            let cfg = source_item.acp_driver_config().unwrap_or_default();
+            let cmd = WorkspaceInputCommand {
+                expected_epoch: ws.current_epoch,
+                idempotency_key: format!(
+                    "review-autofix-{workspace_id}-{}-{session_key}-r{}",
+                    cycle_id, meta.round
+                ),
+                payload: WorkspaceInputPayload::SendTurn {
+                    session_key,
+                    item_id: Some(source_item.item_id.clone()),
+                    prompt,
+                    model: cfg.model,
+                    thought_level: cfg.thought_level,
+                    attachments: Vec::new(),
+                    system_context: None,
+                    turn_id: None,
+                    guard_auto_fix: None,
+                    review_auto_fix: Some(meta),
+                },
+            };
+            let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
+            match transport
+                .post_json(node_id, &input_path, &cmd, Some(Duration::from_secs(30)))
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => Ok(true),
+                Ok(resp) => {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let _ = revert_console_remediate(
+                        repo_handle,
+                        dispatch_locks,
+                        workspace_id,
+                        &source_item.item_id,
+                        cycle_id,
+                        &snapshot,
+                        &format!("发送自动收口轮失败 ({st}): {body}"),
+                    )
+                    .await;
+                    Ok(false)
+                }
+                Err(err) => {
+                    let _ = revert_console_remediate(
+                        repo_handle,
+                        dispatch_locks,
+                        workspace_id,
+                        &source_item.item_id,
+                        cycle_id,
+                        &snapshot,
+                        &format!("发送自动收口轮网络异常：{err}"),
+                    )
+                    .await;
+                    Ok(false)
+                }
+            }
+        }
+        RemediatePlan::WorkTask { followup_item_id } => {
+            match Box::pin(dispatch_next_runnable_item_inner(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                workspace_id,
+                Some(&followup_item_id),
+                true,
+            ))
+            .await
+            {
+                Ok(crate::state_ledger::DispatchAttempt::Dispatched) => Ok(true),
+                Ok(other) => {
+                    let _ = mark_item_skipped_and_escalate(
+                        repo_handle,
+                        dispatch_locks,
+                        workspace_id,
+                        cycle_id,
+                        &followup_item_id,
+                        &format!("无法派发自动收口任务项 ({other:?})"),
+                    )
+                    .await;
+                    Ok(false)
+                }
+                Err(err) => {
+                    let _ = mark_item_skipped_and_escalate(
+                        repo_handle,
+                        dispatch_locks,
+                        workspace_id,
+                        cycle_id,
+                        &followup_item_id,
+                        &format!("派发自动收口任务项失败：{err}"),
+                    )
+                    .await;
+                    Ok(false)
+                }
+            }
+        }
+    }
+}
+
+async fn revert_console_remediate(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    workspace_id: &str,
+    item_id: &str,
+    cycle_id: &str,
+    snapshot: &taskflow_storage::SessionIdleAutofixPrepareSnapshot,
+    reason: &str,
+) -> TaskFlowResult<()> {
+    let _dispatch_guard =
+        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+    let lease = repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ = lease
+        .revert_review_remediation_item_to_session_idle(workspace_id, item_id, snapshot)
+        .await;
+    let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+    if !cycle.status.is_terminal() {
+        let _ = lease
+            .mark_review_cycle_awaiting_human(
+                workspace_id,
+                cycle_id,
+                reason,
+                cycle.last_verdict,
+                cycle.last_p0_count,
+                cycle.last_p1_count,
+                cycle.last_p2_count,
+                cycle.findings,
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Main `STATE_COMMIT` Stage-1 orchestrator entrypoint.
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_handle_state_commit_review_lifecycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ctx: ReviewCommitContext<'_>,
+) -> ReviewCommitDisposition {
+    let Some(trigger_item_id) = ctx.trigger_item_id else {
+        return ReviewCommitDisposition::NotHandled;
+    };
+
+    enum CycleLookup {
+        ReviewFinished {
+            cycle: Box<WorkspaceReviewCycle>,
+            ws: Box<Workspace>,
+            policy: Box<GovernanceReviewPolicy>,
+            node: Option<taskflow_proto::WorkerNodeView>,
+            item_outcome: Option<Value>,
+            secrets: Vec<String>,
+        },
+        RemediateFinished {
+            cycle: Box<WorkspaceReviewCycle>,
+            ws: Box<Workspace>,
+            policy: Box<GovernanceReviewPolicy>,
+            node: Option<taskflow_proto::WorkerNodeView>,
+            source_item: Box<TaskItem>,
+            rem_item: Box<TaskItem>,
+            secrets: Vec<String>,
+        },
+        AlreadyBlockingOther,
+        EvaluateNewTrigger {
+            ws: Box<Workspace>,
+            item: Box<TaskItem>,
+            policy: Box<GovernanceReviewPolicy>,
+            node: Option<taskflow_proto::WorkerNodeView>,
+            has_other_blocking: bool,
+            source_kind: WorkspaceReviewSourceKind,
+            source_draft_id: Option<String>,
+            prior_guard_fix_rounds: u8,
+            base_commits: BTreeMap<String, String>,
+            secrets: Vec<String>,
+            source_scope_summary: String,
+        },
+        SkipFast,
+    }
+
+    let lookup = {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        let Ok(lease) = repo_handle.acquire() else {
+            return ReviewCommitDisposition::NotHandled;
+        };
+        let Ok(ws) = lease.get_workspace(ctx.workspace_id).await else {
+            return ReviewCommitDisposition::NotHandled;
+        };
+        if ctx.req_epoch > 0 && ws.current_epoch != ctx.req_epoch {
+            return ReviewCommitDisposition::NotHandled;
+        }
+        let policy = resolve_effective_review_policy(&lease, &ws)
+            .await
+            .unwrap_or_default();
+
+        if let Ok(Some(active_cycle)) = lease
+            .find_active_review_cycle_by_item(ctx.workspace_id, trigger_item_id)
+            .await
+        {
+            if active_cycle.current_review_item_id.as_deref() == Some(trigger_item_id)
+                && matches!(
+                    active_cycle.status,
+                    WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
+                )
+            {
+                let item_outcome = lease
+                    .get_task_item(trigger_item_id)
+                    .await
+                    .ok()
+                    .and_then(|it| it.structured_outcome);
+                let node = check_node_schedulable(&lease, transport, &ws).await;
+                let secrets = load_workspace_redaction_secrets(&lease, ctx.workspace_id).await;
+                CycleLookup::ReviewFinished {
+                    cycle: Box::new(active_cycle),
+                    ws: Box::new(ws),
+                    policy: Box::new(policy),
+                    node,
+                    item_outcome,
+                    secrets,
+                }
+            } else if active_cycle.current_remediate_item_id.as_deref() == Some(trigger_item_id)
+                && active_cycle.status == WorkspaceReviewCycleStatus::Remediating
+            {
+                let Ok(rem_item) = lease.get_task_item(trigger_item_id).await else {
+                    return ReviewCommitDisposition::BarrierHolding;
+                };
+                let Ok(source_item) = lease.get_task_item(&active_cycle.source_item_id).await
+                else {
+                    return ReviewCommitDisposition::BarrierHolding;
+                };
+                let node = check_node_schedulable(&lease, transport, &ws).await;
+                let secrets = load_workspace_redaction_secrets(&lease, ctx.workspace_id).await;
+                CycleLookup::RemediateFinished {
+                    cycle: Box::new(active_cycle),
+                    ws: Box::new(ws),
+                    policy: Box::new(policy),
+                    node,
+                    source_item: Box::new(source_item),
+                    rem_item: Box::new(rem_item),
+                    secrets,
+                }
+            } else {
+                CycleLookup::AlreadyBlockingOther
+            }
+        } else if lease
+            .get_blocking_review_cycle(ctx.workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            CycleLookup::AlreadyBlockingOther
+        } else if policy.auto_review_mode == AutoReviewMode::Off {
+            CycleLookup::SkipFast
+        } else {
+            let Ok(item) = lease.get_task_item(trigger_item_id).await else {
+                return ReviewCommitDisposition::NotHandled;
+            };
+            let source_draft_id = lease
+                .list_dispatched_drafts_by_item(ctx.workspace_id)
+                .await
+                .ok()
+                .and_then(|map| map.get(trigger_item_id).cloned());
+            let source_kind = if source_draft_id.is_none() && item.is_multiturn_acp() {
+                WorkspaceReviewSourceKind::ConsoleMultiturn
+            } else {
+                WorkspaceReviewSourceKind::WorkTask
+            };
+            let has_other_blocking = lease
+                .list_workspace_items(ctx.workspace_id)
+                .await
+                .map(|items| {
+                    items
+                        .iter()
+                        .any(|it| it.item_id != item.item_id && it.is_blocking_serial_dispatch())
+                })
+                .unwrap_or(true);
+            let prior_guard_fix_rounds = ctx
+                .req_structured_outcome
+                .and_then(|v| v.get("guard_auto_fix"))
+                .and_then(|v| {
+                    serde_json::from_value::<taskflow_proto::GuardAutoFixMeta>(v.clone()).ok()
+                })
+                .map(|g| g.round)
+                .unwrap_or(0);
+            let node = check_node_schedulable(&lease, transport, &ws).await;
+            let mut base_commits = ws.last_reviewed_commits.clone();
+            if base_commits.is_empty()
+                && let Some(ref did) = source_draft_id
+                && let Ok(draft) = lease.get_draft(did).await
+            {
+                for (k, v) in draft.dispatched_data_repo_heads {
+                    if !v.trim().is_empty() {
+                        base_commits.insert(k, v);
+                    }
+                }
+                if base_commits.is_empty()
+                    && let Some(sha) = draft
+                        .dispatched_data_repo_head_sha
+                        .as_ref()
+                        .or(draft.dispatched_commit_sha.as_ref())
+                    && !sha.trim().is_empty()
+                {
+                    let key = if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
+                        "default".to_string()
+                    } else {
+                        "workspace".to_string()
+                    };
+                    base_commits.insert(key, sha.clone());
+                }
+            }
+            let secrets = load_workspace_redaction_secrets(&lease, ctx.workspace_id).await;
+            let source_scope_summary =
+                load_source_scope_summary(&lease, (&item, source_draft_id.as_deref())).await;
+            CycleLookup::EvaluateNewTrigger {
+                ws: Box::new(ws),
+                item: Box::new(item),
+                policy: Box::new(policy),
+                node,
+                has_other_blocking,
+                source_kind,
+                source_draft_id,
+                prior_guard_fix_rounds,
+                base_commits,
+                secrets,
+                source_scope_summary,
+            }
+        }
+    };
+
+    match lookup {
+        CycleLookup::SkipFast => ReviewCommitDisposition::NotHandled,
+        CycleLookup::AlreadyBlockingOther => ReviewCommitDisposition::BarrierHolding,
+        CycleLookup::ReviewFinished {
+            cycle,
+            ws,
+            policy,
+            node,
+            item_outcome,
+            secrets,
+        } => {
+            if !matches!(
+                ctx.req_item_status,
+                Some(TaskItemStatus::Completed)
+                    | Some(TaskItemStatus::Failed)
+                    | Some(TaskItemStatus::Skipped)
+            ) {
+                return ReviewCommitDisposition::BarrierHolding;
+            }
+            if let Some(ref sk) = cycle.current_review_session_key {
+                purge_review_subsession_best_effort(transport, &ws, sk).await;
+            }
+            let outcome = ctx.req_structured_outcome.or(item_outcome.as_ref());
+            let destroyed = outcome
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_str)
+                == Some("destroyed_session");
+            if destroyed || ctx.req_item_status != Some(TaskItemStatus::Completed) {
+                let reason = ctx
+                    .req_item_error
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("独立只读评审子会话异常中断或失败，请人工确认或跳过");
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                if let Ok(lease) = repo_handle.acquire() {
+                    let _ = lease
+                        .mark_review_cycle_awaiting_human(
+                            ctx.workspace_id,
+                            &cycle.cycle_id,
+                            reason,
+                            cycle.last_verdict,
+                            cycle.last_p0_count,
+                            cycle.last_p1_count,
+                            cycle.last_p2_count,
+                            cycle.findings,
+                        )
+                        .await;
+                }
+                return ReviewCommitDisposition::BarrierHolding;
+            }
+
+            let snapshots_opt = if let Some(ref n) = node {
+                collect_live_snapshots_with_drop(
+                    repo_handle,
+                    git_handle,
+                    transport,
+                    control_advertise_url,
+                    &ws,
+                    n,
+                    &cycle.review_base_commits,
+                )
+                .await
+            } else {
+                None
+            };
+            if let Some(ref snaps) = snapshots_opt
+                && let Some(ref before_fp) = cycle.dirty_fingerprint_before
+                && let Some(ref after_fp) = combine_dirty_fingerprint(snaps)
+                && after_fp != before_fp
+            {
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                if let Ok(lease) = repo_handle.acquire() {
+                    let _ = lease
+                        .fail_review_cycle(
+                            ctx.workspace_id,
+                            &cycle.cycle_id,
+                            "[READ_ONLY_REVIEW_VIOLATION] 评审期间检测到工作树产生未预期变更，已作废结论并禁止推进基线",
+                        )
+                        .await;
+                }
+                return ReviewCommitDisposition::BarrierReleased;
+            }
+
+            let report = match parse_taskflow_review_report(outcome, &secrets) {
+                Ok(r) => r,
+                Err(parse_err) => {
+                    let reason = format!(
+                        "独立评审未输出合法 ```taskflow-review 结构化结论 ({parse_err})，请人工核查"
+                    );
+                    let _dispatch_guard =
+                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id)
+                            .await;
+                    if let Ok(lease) = repo_handle.acquire() {
+                        let _ = lease
+                            .mark_review_cycle_awaiting_human(
+                                ctx.workspace_id,
+                                &cycle.cycle_id,
+                                &reason,
+                                cycle.last_verdict,
+                                cycle.last_p0_count,
+                                cycle.last_p1_count,
+                                cycle.last_p2_count,
+                                cycle.findings,
+                            )
+                            .await;
+                    }
+                    return ReviewCommitDisposition::BarrierHolding;
+                }
+            };
+
+            let target_commits = snapshots_opt
+                .as_ref()
+                .map(|s| target_commits_from_snapshots(s))
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| cycle.review_target_commits.clone());
+
+            let has_blocking_findings = report
+                .findings
+                .iter()
+                .any(|f| is_severity_blocking(&policy, f.severity));
+            let has_any_actionable = !report.findings.is_empty()
+                && policy.auto_remediate_mode == AutoRemediateMode::AllFindings
+                && report.verdict == ReviewVerdict::NeedsFix;
+            let clean_pass = !has_blocking_findings
+                && report.p0_count == 0
+                && report.p1_count == 0
+                && (report.verdict == ReviewVerdict::Lgtm || !has_any_actionable);
+            if clean_pass {
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                if let Ok(lease) = repo_handle.acquire() {
+                    let _ = lease
+                        .complete_review_cycle_passed_and_advance_commits(
+                            ctx.workspace_id,
+                            &cycle.cycle_id,
+                            report.verdict,
+                            report.p0_count,
+                            report.p1_count,
+                            report.p2_count,
+                            report.findings,
+                            &target_commits,
+                        )
+                        .await;
+                }
+                return ReviewCommitDisposition::BarrierReleased;
+            }
+
+            if let Some(reason) = evaluate_human_escalation_reason(&cycle, &policy, &report) {
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                if let Ok(lease) = repo_handle.acquire() {
+                    let _ = lease
+                        .mark_review_cycle_awaiting_human(
+                            ctx.workspace_id,
+                            &cycle.cycle_id,
+                            &reason,
+                            Some(report.verdict),
+                            report.p0_count,
+                            report.p1_count,
+                            report.p2_count,
+                            report.findings,
+                        )
+                        .await;
+                }
+                return ReviewCommitDisposition::BarrierHolding;
+            }
+
+            {
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                let Ok(lease) = repo_handle.acquire() else {
+                    return ReviewCommitDisposition::BarrierHolding;
+                };
+                if lease
+                    .transition_review_cycle_status_checked(
+                        ctx.workspace_id,
+                        &cycle.cycle_id,
+                        &[
+                            WorkspaceReviewCycleStatus::Reviewing,
+                            WorkspaceReviewCycleStatus::Reverifying,
+                        ],
+                        review_cycles_repo_patch(
+                            Some(WorkspaceReviewCycleStatus::PendingRemediate),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(Some(report.verdict)),
+                            Some(report.p0_count),
+                            Some(report.p1_count),
+                            Some(report.p2_count),
+                            Some(report.findings),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                        ),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return ReviewCommitDisposition::BarrierHolding;
+                }
+            }
+
+            let _ = Box::pin(dispatch_review_remediation(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                ctx.workspace_id,
+                &cycle.cycle_id,
+                &[WorkspaceReviewCycleStatus::PendingRemediate],
+                policy.auto_remediate_mode,
+                None,
+            ))
+            .await;
+            ReviewCommitDisposition::BarrierHolding
+        }
+        CycleLookup::RemediateFinished {
+            cycle,
+            ws,
+            policy,
+            node,
+            source_item,
+            rem_item,
+            secrets,
+        } => {
+            if matches!(
+                ctx.req_item_status,
+                Some(TaskItemStatus::Running) | Some(TaskItemStatus::AwaitingInput)
+            ) {
+                return ReviewCommitDisposition::BarrierHolding;
+            }
+            let outcome = ctx
+                .req_structured_outcome
+                .or(rem_item.structured_outcome.as_ref());
+            let stop_reason = outcome
+                .and_then(|v| v.get("stop_reason"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let outcome_err = outcome
+                .and_then(|v| v.get("error"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|e| !e.is_empty());
+            let item_err = ctx
+                .req_item_error
+                .map(str::trim)
+                .is_some_and(|e| !e.is_empty());
+            let bad_end = item_err
+                || outcome_err
+                || matches!(stop_reason.as_str(), "cancelled" | "error")
+                || !matches!(
+                    ctx.req_item_status,
+                    Some(TaskItemStatus::SessionIdle) | Some(TaskItemStatus::Completed)
+                );
+            if bad_end {
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                if let Ok(lease) = repo_handle.acquire() {
+                    let _ = lease
+                        .mark_review_cycle_awaiting_human(
+                            ctx.workspace_id,
+                            &cycle.cycle_id,
+                            "自动评审收口轮未能正常完成（中止或出错），请人工核查",
+                            cycle.last_verdict,
+                            cycle.last_p0_count,
+                            cycle.last_p1_count,
+                            cycle.last_p2_count,
+                            cycle.findings,
+                        )
+                        .await;
+                }
+                return ReviewCommitDisposition::BarrierHolding;
+            }
+
+            let compiled_opt = {
+                let Ok(lease) = repo_handle.acquire() else {
+                    return ReviewCommitDisposition::BarrierHolding;
+                };
+                lease
+                    .compile_effective_governance_policy(ctx.workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            if let Some(ref eff_policy) = compiled_opt {
+                let guard_runs: Vec<GuardRunEvidence> = if !ctx.req_guard_runs.is_empty() {
+                    ctx.req_guard_runs.to_vec()
+                } else if let Some(gv) = outcome.and_then(|v| v.get("guard_runs")) {
+                    serde_json::from_value(gv.clone()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let failed_req = filter_actionable_required_guard_failures(&guard_runs, eff_policy);
+                if !failed_req.is_empty() {
+                    let ids = failed_req
+                        .iter()
+                        .map(|g| g.rule_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _dispatch_guard =
+                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id)
+                            .await;
+                    if let Ok(lease) = repo_handle.acquire() {
+                        let _ = lease
+                            .mark_review_cycle_awaiting_human(
+                                ctx.workspace_id,
+                                &cycle.cycle_id,
+                                &format!(
+                                    "自动收口后 REQUIRED 门禁仍失败 [{ids}]，已暂停等待人工处理"
+                                ),
+                                cycle.last_verdict,
+                                cycle.last_p0_count,
+                                cycle.last_p1_count,
+                                cycle.last_p2_count,
+                                cycle.findings,
+                            )
+                            .await;
+                    }
+                    return ReviewCommitDisposition::BarrierHolding;
+                }
+            }
+
+            let snapshots = if let Some(ref n) = node {
+                collect_live_snapshots_with_drop(
+                    repo_handle,
+                    git_handle,
+                    transport,
+                    control_advertise_url,
+                    &ws,
+                    n,
+                    &cycle.review_base_commits,
+                )
+                .await
+                .unwrap_or_else(|| fallback_snapshots_from_ws(&ws))
+            } else {
+                fallback_snapshots_from_ws(&ws)
+            };
+            let metrics = compute_diff_metrics(
+                &snapshots,
+                &cycle.review_base_commits,
+                outcome,
+                ctx.req_turn_harvest,
+                &policy,
+            );
+            let target_commits = target_commits_from_snapshots(&snapshots);
+            let scope_summary = {
+                let Ok(lease) = repo_handle.acquire() else {
+                    return ReviewCommitDisposition::BarrierHolding;
+                };
+                load_source_scope_summary(&lease, (&source_item, cycle.source_draft_id.as_deref()))
+                    .await
+            };
+            let prompt = build_readonly_review_prompt(
+                &ws,
+                &policy,
+                cycle.source_kind,
+                &scope_summary,
+                cycle.trigger_tier,
+                &cycle.trigger_reasons,
+                &cycle.review_base_commits,
+                &target_commits,
+                &snapshots,
+                &metrics,
+                Some(&cycle.findings),
+                &secrets,
+            );
+            let reverify_round = cycle.remediate_round.saturating_add(1);
+            let _ = Box::pin(create_and_dispatch_review_item(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                ctx.workspace_id,
+                &cycle.cycle_id,
+                WorkspaceReviewCycleStatus::Reverifying,
+                reverify_round,
+                prompt,
+                &snapshots,
+            ))
+            .await;
+            ReviewCommitDisposition::BarrierHolding
+        }
+        CycleLookup::EvaluateNewTrigger {
+            ws,
+            item,
+            policy,
+            node,
+            has_other_blocking,
+            source_kind,
+            source_draft_id,
+            prior_guard_fix_rounds,
+            base_commits,
+            secrets,
+            source_scope_summary,
+        } => {
+            if is_review_subsession_key(
+                item.acp_driver_config()
+                    .and_then(|c| c.session_key)
+                    .as_deref()
+                    .unwrap_or(""),
+            ) || item.exec_type == "ACP_REVIEW"
+                || has_other_blocking
+                || node.is_none()
+            {
+                return ReviewCommitDisposition::NotHandled;
+            }
+            let snapshots = if let Some(ref n) = node {
+                collect_live_snapshots_with_drop(
+                    repo_handle,
+                    git_handle,
+                    transport,
+                    control_advertise_url,
+                    &ws,
+                    n,
+                    &base_commits,
+                )
+                .await
+                .unwrap_or_else(|| fallback_snapshots_from_ws(&ws))
+            } else {
+                fallback_snapshots_from_ws(&ws)
+            };
+            let outcome = ctx
+                .req_structured_outcome
+                .or(item.structured_outcome.as_ref());
+            let metrics = compute_diff_metrics(
+                &snapshots,
+                &base_commits,
+                outcome,
+                ctx.req_turn_harvest,
+                &policy,
+            );
+
+            let decision = evaluate_auto_review_trigger(
+                &ws,
+                node.is_some(),
+                source_kind,
+                &item,
+                &ctx,
+                &policy,
+                has_other_blocking,
+                prior_guard_fix_rounds,
+                &metrics,
+            );
+
+            let (tier, reasons, budget_exhausted) = match decision {
+                TriggerDecision::Skip(_) => return ReviewCommitDisposition::NotHandled,
+                TriggerDecision::EscalateBudgetExhausted { tier, reasons } => (tier, reasons, true),
+                TriggerDecision::Trigger { tier, reasons } => (tier, reasons, false),
+            };
+
+            let now_str = Utc::now().to_rfc3339();
+            let cycle_id = format!(
+                "RCY-{}",
+                Uuid::new_v4().simple().to_string()[..12].to_uppercase()
+            );
+            let session_key = item
+                .acp_driver_config()
+                .and_then(|c| c.session_key)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            let target_commits = target_commits_from_snapshots(&snapshots);
+            let max_rem = policy
+                .max_review_fix_rounds
+                .min(taskflow_proto::GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT);
+            let max_tot = policy
+                .max_total_auto_rounds
+                .min(taskflow_proto::GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT);
+            let cycle = WorkspaceReviewCycle {
+                cycle_id: cycle_id.clone(),
+                workspace_id: ws.workspace_id.clone(),
+                source_kind,
+                source_task_id: item.task_id.clone(),
+                source_item_id: item.item_id.clone(),
+                source_session_key: session_key,
+                source_draft_id,
+                status: if budget_exhausted {
+                    WorkspaceReviewCycleStatus::AwaitingHuman
+                } else {
+                    WorkspaceReviewCycleStatus::PendingReview
+                },
+                trigger_tier: tier,
+                trigger_reasons: reasons.clone(),
+                review_base_commits: base_commits.clone(),
+                review_target_commits: target_commits.clone(),
+                dirty_fingerprint_before: combine_dirty_fingerprint(&snapshots),
+                current_review_item_id: None,
+                current_review_session_key: None,
+                current_remediate_item_id: None,
+                remediate_round: 0,
+                max_remediate_rounds: max_rem,
+                total_auto_rounds_used: prior_guard_fix_rounds,
+                max_total_auto_rounds: max_tot,
+                last_verdict: None,
+                last_p0_count: 0,
+                last_p1_count: 0,
+                last_p2_count: 0,
+                findings: Vec::new(),
+                escalation_reason: budget_exhausted.then(|| {
+                    format!(
+                        "门禁自动修复已耗尽全部联合预算 ({prior_guard_fix_rounds}/{max_tot})，直接转交人工审查"
+                    )
+                }),
+                barrier_released: false,
+                expected_epoch: ws.current_epoch,
+                context_revision: ws.context_revision,
+                created_at: now_str.clone(),
+                updated_at: now_str,
+                finished_at: None,
+            };
+
+            {
+                let _dispatch_guard =
+                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+                let Ok(lease) = repo_handle.acquire() else {
+                    return ReviewCommitDisposition::NotHandled;
+                };
+                if let Err(err) = lease.create_review_cycle_if_clear(&cycle).await {
+                    tracing::info!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "skipped review cycle creation due to concurrent barrier"
+                    );
+                    return ReviewCommitDisposition::BarrierHolding;
+                }
+            }
+
+            if budget_exhausted {
+                return ReviewCommitDisposition::BarrierHolding;
+            }
+
+            let prompt = build_readonly_review_prompt(
+                &ws,
+                &policy,
+                source_kind,
+                &source_scope_summary,
+                tier,
+                &reasons,
+                &base_commits,
+                &target_commits,
+                &snapshots,
+                &metrics,
+                None,
+                &secrets,
+            );
+
+            let _ = Box::pin(create_and_dispatch_review_item(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                ctx.workspace_id,
+                &cycle_id,
+                WorkspaceReviewCycleStatus::Reviewing,
+                1,
+                prompt,
+                &snapshots,
+            ))
+            .await;
+            ReviewCommitDisposition::BarrierHolding
+        }
+    }
+}
+
+/// Control HTTP / queue-promote action: cancel an active/awaiting review cycle without
+/// advancing `last_reviewed_commits`, interrupt/purge in-flight review subsession, and dispatch queue.
+#[allow(clippy::too_many_arguments)]
+pub async fn skip_review_cycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    reason: Option<&str>,
+) -> TaskFlowResult<(WorkspaceReviewCycle, bool)> {
+    let (cancelled, ws, prev_review_item, prev_rem_item, prev_review_sk) = {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(workspace_id).await?;
+        let before = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        let cancelled = lease
+            .cancel_review_cycle_by_user(
+                workspace_id,
+                cycle_id,
+                Some(reason.unwrap_or("skipped by user")),
+            )
+            .await?;
+        (
+            cancelled,
+            ws,
+            before.current_review_item_id,
+            before.current_remediate_item_id,
+            before.current_review_session_key,
+        )
+    };
+
+    for item_id in [prev_review_item.as_deref(), prev_rem_item.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        interrupt_agent_item_best_effort(transport, &ws, item_id).await;
+    }
+    if let Some(ref sk) = prev_review_sk {
+        purge_review_subsession_best_effort(transport, &ws, sk).await;
+    }
+
+    {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            if let Some(ref rev_id) = prev_review_item
+                && let Ok(it) = lease.get_task_item(rev_id).await
+                && matches!(
+                    it.status,
+                    TaskItemStatus::Pending
+                        | TaskItemStatus::Ready
+                        | TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::SessionIdle
+                        | TaskItemStatus::Paused
+                        | TaskItemStatus::Failed
+                )
+            {
+                let _ = lease
+                    .apply_task_item_action(
+                        rev_id,
+                        TaskItemAction::Skip,
+                        Some("review cycle skipped by user"),
+                    )
+                    .await;
+            }
+            if let Some(ref rem_id) = prev_rem_item
+                && let Ok(it) = lease.get_task_item(rem_id).await
+                && !it.is_multiturn_acp()
+                && matches!(
+                    it.status,
+                    TaskItemStatus::Pending
+                        | TaskItemStatus::Ready
+                        | TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::Paused
+                        | TaskItemStatus::Failed
+                )
+            {
+                let _ = lease
+                    .apply_task_item_action(
+                        rem_id,
+                        TaskItemAction::Skip,
+                        Some("review cycle skipped by user"),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    let dispatched = dispatch_next_runnable_item_inner(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        None,
+        false,
+    )
+    .await
+    .is_ok_and(|d| d == crate::state_ledger::DispatchAttempt::Dispatched);
+
+    Ok((cancelled, dispatched))
+}
+
+/// Control HTTP action: release the queue barrier while leaving an `AWAITING_HUMAN` cycle
+/// and its findings preserved (`last_reviewed_commits` untouched).
+pub async fn release_review_cycle_queue(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+) -> TaskFlowResult<(WorkspaceReviewCycle, bool)> {
+    let released = {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
+            .release_review_cycle_barrier(workspace_id, cycle_id)
+            .await?
+    };
+
+    let dispatched = dispatch_next_runnable_item_inner(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        None,
+        false,
+    )
+    .await
+    .is_ok_and(|d| d == crate::state_ledger::DispatchAttempt::Dispatched);
+
+    Ok((released, dispatched))
+}
+
+/// Control HTTP action: explicitly authorize auto-remediation on an `AWAITING_HUMAN` cycle.
+#[allow(clippy::too_many_arguments)]
+pub async fn manual_remediate_review_cycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    scope: Option<AutoRemediateMode>,
+    user_note: Option<&str>,
+) -> TaskFlowResult<(WorkspaceReviewCycle, bool)> {
+    let eff_scope = {
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(workspace_id).await?;
+        let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
+        if cycle.status != WorkspaceReviewCycleStatus::AwaitingHuman {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is {}, expected AWAITING_HUMAN",
+                cycle.status.as_str()
+            )));
+        }
+        if cycle.findings.is_empty() && user_note.map(str::trim).unwrap_or("").is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "review cycle has no findings and no user_note to remediate".into(),
+            ));
+        }
+        if check_node_schedulable(&lease, transport, &ws)
+            .await
+            .is_none()
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{workspace_id}' hosting node is offline or busy"
+            )));
+        }
+        let policy = resolve_effective_review_policy(&lease, &ws).await?;
+        scope.unwrap_or(match policy.auto_remediate_mode {
+            AutoRemediateMode::Off => AutoRemediateMode::BlockingOnly,
+            other => other,
+        })
+    };
+
+    let started = dispatch_review_remediation(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        cycle_id,
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        eff_scope,
+        user_note,
+    )
+    .await?;
+
+    let updated = {
+        let lease = repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease.get_review_cycle(workspace_id, cycle_id).await?
+    };
+    Ok((updated, started))
+}
+
+fn cycle_age_secs(updated_at: &str) -> i64 {
+    DateTime::parse_from_rfc3339(updated_at.trim())
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0))
+        .unwrap_or(0)
+}
+
+/// Crash / restart self-healing sweep for `WorkspaceReviewCycle` barriers.
+pub async fn recover_stalled_review_cycles(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+) {
+    let cycles = {
+        let Ok(lease) = repo_handle.acquire() else {
+            return;
+        };
+        lease
+            .list_all_in_flight_review_cycles()
+            .await
+            .unwrap_or_default()
+    };
+
+    for cycle in cycles {
+        let ws_id = cycle.workspace_id.as_str();
+        let (ws_opt, active_item_opt, node_ok) = {
+            let Ok(lease) = repo_handle.acquire() else {
+                continue;
+            };
+            let ws_res = lease.get_workspace(ws_id).await;
+            let Ok(ws) = ws_res else {
+                let _ = lease
+                    .fail_review_cycle(
+                        ws_id,
+                        &cycle.cycle_id,
+                        "workspace deleted during review cycle",
+                    )
+                    .await;
+                continue;
+            };
+            let tracked_id = match cycle.status {
+                WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying => {
+                    cycle.current_review_item_id.as_deref()
+                }
+                WorkspaceReviewCycleStatus::Remediating => {
+                    cycle.current_remediate_item_id.as_deref()
+                }
+                _ => None,
+            };
+            let tracked_item = match tracked_id {
+                Some(id) => lease.get_task_item(id).await.ok(),
+                None => None,
+            };
+            let node_ok = check_node_schedulable(&lease, transport, &ws)
+                .await
+                .is_some();
+            (ws, tracked_item, node_ok)
+        };
+
+        if matches!(
+            ws_opt.status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+        ) {
+            let _dispatch_guard =
+                acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ws_id).await;
+            if let Ok(lease) = repo_handle.acquire() {
+                let _ = lease
+                    .mark_review_cycle_awaiting_human(
+                        ws_id,
+                        &cycle.cycle_id,
+                        &format!(
+                            "工作区处于 {} 状态，暂停自动评审并等待人工处理",
+                            ws_opt.status.as_str()
+                        ),
+                        cycle.last_verdict,
+                        cycle.last_p0_count,
+                        cycle.last_p1_count,
+                        cycle.last_p2_count,
+                        cycle.findings,
+                    )
+                    .await;
+            }
+            continue;
+        }
+
+        let age = cycle_age_secs(&cycle.updated_at);
+        match cycle.status {
+            WorkspaceReviewCycleStatus::PendingReview => {
+                if age >= REVIEW_STALL_GRACE_SECS || !node_ok {
+                    let _dispatch_guard =
+                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ws_id).await;
+                    if let Ok(lease) = repo_handle.acquire() {
+                        let _ = lease
+                            .mark_review_cycle_awaiting_human(
+                                ws_id,
+                                &cycle.cycle_id,
+                                "PENDING_REVIEW 超时未拉起评审子会话，转为人工确认",
+                                cycle.last_verdict,
+                                cycle.last_p0_count,
+                                cycle.last_p1_count,
+                                cycle.last_p2_count,
+                                cycle.findings,
+                            )
+                            .await;
+                    }
+                }
+            }
+            WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying => {
+                match active_item_opt {
+                    Some(ref it)
+                        if matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending)
+                            && node_ok =>
+                    {
+                        let _ = dispatch_next_runnable_item_inner(
+                            repo_handle,
+                            git_handle,
+                            dispatch_locks,
+                            transport,
+                            control_advertise_url,
+                            ws_id,
+                            Some(&it.item_id),
+                            true,
+                        )
+                        .await;
+                    }
+                    Some(ref it)
+                        if matches!(
+                            it.status,
+                            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                        ) && node_ok
+                            && age < REVIEW_STALL_GRACE_SECS * 5 => {}
+                    _ if age >= REVIEW_STALL_GRACE_SECS
+                        || active_item_opt.is_none()
+                        || matches!(
+                            active_item_opt.as_ref().map(|i| i.status),
+                            Some(
+                                TaskItemStatus::Failed
+                                    | TaskItemStatus::Skipped
+                                    | TaskItemStatus::Completed
+                                    | TaskItemStatus::SessionIdle
+                            )
+                        ) =>
+                    {
+                        if let Some(ref sk) = cycle.current_review_session_key {
+                            purge_review_subsession_best_effort(transport, &ws_opt, sk).await;
+                        }
+                        let _dispatch_guard =
+                            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ws_id).await;
+                        if let Ok(lease) = repo_handle.acquire() {
+                            let _ = lease
+                                .mark_review_cycle_awaiting_human(
+                                    ws_id,
+                                    &cycle.cycle_id,
+                                    "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
+                                    cycle.last_verdict,
+                                    cycle.last_p0_count,
+                                    cycle.last_p1_count,
+                                    cycle.last_p2_count,
+                                    cycle.findings,
+                                )
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WorkspaceReviewCycleStatus::PendingRemediate
+            | WorkspaceReviewCycleStatus::Remediating => match active_item_opt {
+                Some(ref it)
+                    if matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending)
+                        && node_ok =>
+                {
+                    let _ = dispatch_next_runnable_item_inner(
+                        repo_handle,
+                        git_handle,
+                        dispatch_locks,
+                        transport,
+                        control_advertise_url,
+                        ws_id,
+                        Some(&it.item_id),
+                        true,
+                    )
+                    .await;
+                }
+                Some(ref it)
+                    if matches!(
+                        it.status,
+                        TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                    ) && node_ok
+                        && age < REVIEW_STALL_GRACE_SECS * 5 => {}
+                _ if age >= REVIEW_STALL_GRACE_SECS
+                    || (cycle.status == WorkspaceReviewCycleStatus::Remediating
+                        && (active_item_opt.is_none()
+                            || matches!(
+                                active_item_opt.as_ref().map(|i| i.status),
+                                Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
+                            ))) =>
+                {
+                    let _dispatch_guard =
+                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ws_id).await;
+                    if let Ok(lease) = repo_handle.acquire() {
+                        let _ = lease
+                            .mark_review_cycle_awaiting_human(
+                                ws_id,
+                                &cycle.cycle_id,
+                                "自动评审收口轮中断或超时未恢复，转为人工处理",
+                                cycle.last_verdict,
+                                cycle.last_p0_count,
+                                cycle.last_p1_count,
+                                cycle.last_p2_count,
+                                cycle.findings,
+                            )
+                            .await;
+                    }
+                }
+                _ => {}
+            },
+            WorkspaceReviewCycleStatus::Passed
+            | WorkspaceReviewCycleStatus::AwaitingHuman
+            | WorkspaceReviewCycleStatus::CancelledByUser
+            | WorkspaceReviewCycleStatus::Failed => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskflow_proto::{
+        GitRepoScope, GitRepoSource, GitStatusSource, InteractionTimeoutPolicy, RepoGitStatus,
+        WorkspaceRetentionPolicy,
+    };
+
+    fn test_ws() -> Workspace {
+        Workspace {
+            workspace_id: "WS-UNIT-1".into(),
+            name: "unit".into(),
+            work_dir: "WS-UNIT-1".into(),
+            owner_group: "core".into(),
+            common_goal: "test goal https://user:supersecret@git.example.com/repo.git".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 128,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: Some("node-1".into()),
+            current_epoch: 1,
+            instance_token: None,
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: vec![],
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            metadata_version: 1,
+            context_manifest: None,
+            governance_policy_revision: 1,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            last_reviewed_commits: BTreeMap::new(),
+            auto_review_override: None,
+            version: 1,
+            created_at: "2026-12-17T00:00:00Z".into(),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+        }
+    }
+
+    fn test_item(sk: &str) -> TaskItem {
+        TaskItem {
+            item_id: "ITM-1".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-UNIT-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "main".into(),
+            exec_type: "ACP".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::json!({
+                "agent_profile": "default",
+                "session_key": sk,
+                "session_mode": "MULTI_TURN"
+            })),
+            exec_command: "implement feature".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::SessionIdle,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![],
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-17T00:00:00Z".into(),
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn trigger_gate_respects_hard_skips_and_tiered_modes() {
+        let ws = test_ws();
+        let item = test_item("main");
+        let ctx = ReviewCommitContext {
+            workspace_id: "WS-UNIT-1",
+            trigger_item_id: Some("ITM-1"),
+            req_epoch: 1,
+            req_context_revision: 1,
+            req_runtime_seq: 1,
+            req_item_status: Some(TaskItemStatus::SessionIdle),
+            req_commit_reason: CommitReason::IdleSuspend,
+            req_guard_runs: &[],
+            req_structured_outcome: None,
+            req_turn_harvest: None,
+            req_item_error: None,
+        };
+        let tier1_metrics = DiffMetrics {
+            total_changed_lines: 35,
+            total_source_files: 2,
+            touched_files: vec!["crates/a/src/lib.rs".into(), "crates/a/src/m.rs".into()],
+            touched_crates_count: 1,
+            touches_frontend_and_backend: false,
+            touched_writable_repos_count: 1,
+            hit_sensitive_paths: vec![],
+            only_non_code_or_release_bump: false,
+            any_code_changes: true,
+        };
+
+        let off_policy = GovernanceReviewPolicy::default();
+        assert_eq!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &item,
+                &ctx,
+                &off_policy,
+                false,
+                0,
+                &tier1_metrics
+            ),
+            TriggerDecision::Skip("auto_review_mode_off")
+        );
+
+        let mut on_risky = off_policy.clone();
+        on_risky.auto_review_mode = AutoReviewMode::OnRisky;
+        assert_eq!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &item,
+                &ctx,
+                &on_risky,
+                false,
+                0,
+                &tier1_metrics
+            ),
+            TriggerDecision::Skip("tier1_accumulating_in_on_risky_mode")
+        );
+
+        let mut adaptive = off_policy;
+        adaptive.auto_review_mode = AutoReviewMode::Adaptive;
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &item,
+                &ctx,
+                &adaptive,
+                false,
+                0,
+                &tier1_metrics
+            ),
+            TriggerDecision::Trigger {
+                tier: ReviewTriggerTier::Tier1,
+                ..
+            }
+        ));
+
+        let rev_item = test_item("review-1234-r1");
+        assert_eq!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &rev_item,
+                &ctx,
+                &adaptive,
+                false,
+                0,
+                &tier1_metrics
+            ),
+            TriggerDecision::Skip("review_subsession_origin")
+        );
+    }
+
+    #[test]
+    fn writable_repo_snapshot_excludes_readonly_pull_and_redacts_prompt() {
+        let mut ws = test_ws();
+        ws.process_data_store = Some(taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "app".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    git_repo_url: "https://example.invalid/app.git".into(),
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "vendor_ro".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    git_repo_url: "https://example.invalid/ro.git".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let dummy_status = RepoGitStatus {
+            scope: GitRepoScope::Data,
+            enabled: true,
+            is_git_repo: true,
+            source: GitStatusSource::AgentLive,
+            local_path: None,
+            branch: Some("master".into()),
+            detached_head: false,
+            head_sha: Some("aaaa1111".into()),
+            has_uncommitted_changes: false,
+            dirty_count: 0,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflicted_count: 0,
+            filtered_runtime_count: 0,
+            dirty_sample: vec![],
+            has_remote: false,
+            remote_name: None,
+            remote_url: None,
+            remote_ref: None,
+            remote_sha: None,
+            sync_state: taskflow_proto::GitRemoteSyncState::InSync,
+            ahead_count: Some(0),
+            behind_count: Some(0),
+            remote_checked_live: false,
+            remote_checked_at: None,
+            diff_stat_summary: Some("crates/app/src/main.rs | 25 ++++++++++".into()),
+            dirty_fingerprint: Some("fp-1".into()),
+            error: None,
+        };
+        let gs = WorkspaceGitStatusResponse {
+            workspace_id: "WS-UNIT-1".into(),
+            node_id: Some("node-1".into()),
+            checked_at: "2026-12-17T00:00:00Z".into(),
+            workspace_repo: RepoGitStatus::disabled(GitRepoScope::Workspace),
+            data_repo: RepoGitStatus::disabled(GitRepoScope::Data),
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            data_repos: vec![
+                taskflow_proto::NamedRepoGitStatus {
+                    repo_id: "app".into(),
+                    display_name: None,
+                    mount_path: "app".into(),
+                    role: Default::default(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    enabled: true,
+                    status: dummy_status.clone(),
+                },
+                taskflow_proto::NamedRepoGitStatus {
+                    repo_id: "vendor_ro".into(),
+                    display_name: None,
+                    mount_path: "vendor_ro".into(),
+                    role: Default::default(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    enabled: true,
+                    status: dummy_status,
+                },
+            ],
+        };
+        let snaps = collect_writable_repo_snapshots(&ws, &gs);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].repo_id, "app");
+
+        let secrets = vec!["my-top-secret-token".to_string()];
+        let prompt = build_readonly_review_prompt(
+            &ws,
+            &GovernanceReviewPolicy::default(),
+            WorkspaceReviewSourceKind::ConsoleMultiturn,
+            "token=my-top-secret-token",
+            ReviewTriggerTier::Tier2,
+            &["changed_lines=150".into()],
+            &BTreeMap::new(),
+            &target_commits_from_snapshots(&snaps),
+            &snaps,
+            &DiffMetrics::default(),
+            None,
+            &secrets,
+        );
+        assert!(!prompt.contains("supersecret"));
+        assert!(!prompt.contains("my-top-secret-token"));
+        assert!(!prompt.contains("workspace_queued_turns"));
+    }
+
+    #[test]
+    fn parse_review_report_recomputes_counts_redacts_and_checks_escalation() {
+        let outcome = serde_json::json!({
+            "review_response_text": "notes\n```taskflow-review\n{\n  \"verdict\": \"LGTM\",\n  \"severity_counts\": { \"p0\": 0, \"p1\": 0, \"p2\": 0 },\n  \"summary\": \"found bearer sk-secret999999\",\n  \"findings\": [\n    {\n      \"id\": \"F-01\",\n      \"severity\": \"P1\",\n      \"category\": \"security\",\n      \"file\": \"crates/a/Cargo.toml\",\n      \"line_start\": 12,\n      \"title\": \"Need dep\",\n      \"evidence\": \"password=hunter2\",\n      \"fix_hint\": \"Edit Cargo.toml to add crate\",\n      \"needs_human_decision\": false\n    }\n  ]\n}\n```"
+        });
+        let parsed = parse_taskflow_review_report(Some(&outcome), &[]).expect("valid report");
+        assert_eq!(parsed.verdict, ReviewVerdict::NeedsFix);
+        assert_eq!(parsed.p1_count, 1);
+        assert!(!parsed.summary.contains("sk-secret999999"));
+        assert!(!parsed.findings[0].evidence.contains("hunter2"));
+
+        let cycle = WorkspaceReviewCycle {
+            cycle_id: "RCY-1".into(),
+            workspace_id: "WS-UNIT-1".into(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: "TSK-1".into(),
+            source_item_id: "ITM-1".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Reviewing,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec![],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: Some("ITM-REV".into()),
+            current_review_session_key: Some("review-1-r1".into()),
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 1,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2026-12-17T00:00:00Z".into(),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+            finished_at: None,
+        };
+        let esc =
+            evaluate_human_escalation_reason(&cycle, &GovernanceReviewPolicy::default(), &parsed);
+        assert!(esc.is_some());
+        assert!(esc.unwrap().contains("Cargo"));
+    }
+}

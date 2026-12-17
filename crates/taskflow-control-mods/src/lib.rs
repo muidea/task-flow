@@ -14,6 +14,7 @@ pub mod messages;
 pub mod migration_orchestrator;
 pub mod node_registry;
 pub mod resource_sync;
+pub mod review_orchestrator;
 pub mod state_ledger;
 pub mod subsession_lifecycle;
 pub mod update_coordinator;

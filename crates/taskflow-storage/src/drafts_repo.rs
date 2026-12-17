@@ -3398,6 +3398,7 @@ impl TaskFlowRepo {
             cfg.system_context = input.main_system_context.clone();
             cfg.turn_id = None;
             cfg.guard_auto_fix = None;
+            cfg.review_auto_fix = None;
             if let Some(ref m) = input.model {
                 cfg.model = Some(m.clone());
                 if m.to_ascii_lowercase().contains("orchestrator") && input.thought_level.is_none()
@@ -6797,6 +6798,7 @@ mod tests {
                     default_acp_model: None,
                     default_acp_thought_level: None,
                     context_manifest: None,
+                    auto_review_override: None,
                 },
                 Some("work-orphan-ts"),
             )

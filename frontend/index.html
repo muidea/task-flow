@@ -770,6 +770,7 @@
 
             <div id="wc-truncation-banner" class="hidden px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-900 text-[11px] shrink-0"></div>
             <div id="wc-interaction-bar" class="hidden px-4 py-3 bg-violet-50 border-b border-violet-200 space-y-2 shrink-0"></div>
+            <div id="wc-review-barrier-bar" class="hidden px-4 py-2.5 bg-amber-50/95 border-b border-amber-200 text-[11px] shrink-0"></div>
             <div id="wc-queued-items-bar" class="hidden px-4 py-2 bg-sky-50/90 border-b border-sky-200 text-[11px] shrink-0"></div>
             <div id="wc-subsessions-bar" class="hidden px-4 py-2 bg-indigo-50/60 border-b border-indigo-200 text-[11px] shrink-0"></div>
 
@@ -1720,6 +1721,40 @@
           <input id="pm-auto-plan" type="checkbox" class="rounded border-slate-300" />
           <span>允许智能体运行中提议追加任务</span>
         </label>
+        <div class="p-3 rounded-xl border border-indigo-200/80 bg-indigo-50/35 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-bold text-slate-700">自动独立评审工作区覆写（可选，留空跟随工程规程）</span>
+            <span class="text-[10px] text-slate-500">清空后将恢复跟随绑定规程默认策略</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label for="pm-ar-mode" class="block font-medium text-slate-700 mb-1">自动只读评审模式</label>
+              <select id="pm-ar-mode" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white text-xs">
+                <option value="">跟随规程</option>
+                <option value="OFF">强制关闭 (OFF)</option>
+                <option value="ON_RISKY">仅高危改动 (ON_RISKY)</option>
+                <option value="ADAPTIVE">中+高危自适应 (ADAPTIVE)</option>
+              </select>
+            </div>
+            <div>
+              <label for="pm-ar-remediate" class="block font-medium text-slate-700 mb-1">自动收口策略</label>
+              <select id="pm-ar-remediate" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white text-xs">
+                <option value="">跟随规程</option>
+                <option value="OFF">仅告警不自动收口 (OFF)</option>
+                <option value="BLOCKING_ONLY">仅自动收口阻断项 P0/P1 (BLOCKING_ONLY)</option>
+                <option value="ALL_FINDINGS">自动收口全部项 P0/P1/P2 (ALL_FINDINGS)</option>
+              </select>
+            </div>
+            <div>
+              <label for="pm-ar-model" class="block font-medium text-slate-700 mb-1">指定评审模型（可选）</label>
+              <input id="pm-ar-model" list="acp-model-presets-list" placeholder="留空跟随规程或主对话默认" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white font-mono text-xs" />
+            </div>
+            <div>
+              <label for="pm-ar-thought" class="block font-medium text-slate-700 mb-1">指定评审思考等级 / Effort（可选）</label>
+              <select id="pm-ar-thought" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white font-mono text-xs disabled:opacity-50"></select>
+            </div>
+          </div>
+        </div>
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
           <label class="flex items-center justify-between gap-2 cursor-pointer">
             <span class="font-bold text-slate-700">中间数据目录（独立远程 Git 仓库）</span>
@@ -2785,6 +2820,57 @@
             <div>
               <label for="gp-rp-maxfix" class="block text-[11px] text-slate-600 mb-0.5">最大追修轮次 (0..3)</label>
               <input id="gp-rp-maxfix" type="number" min="0" max="3" value="1" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono" />
+            </div>
+          </div>
+          <div class="pt-2.5 mt-2 border-t border-slate-200/80 space-y-2">
+            <div class="font-semibold text-[11px] text-slate-700">自动独立只读评审与自动收口（v2.12）</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 items-end">
+              <div>
+                <label for="gp-rp-auto-review-mode" class="block text-[11px] text-slate-600 mb-0.5">自动评审模式</label>
+                <select id="gp-rp-auto-review-mode" class="w-full px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
+                  <option value="OFF">关闭 [默认] (OFF)</option>
+                  <option value="ON_RISKY">仅高危改动 (ON_RISKY)</option>
+                  <option value="ADAPTIVE">中+高危自适应 (ADAPTIVE)</option>
+                </select>
+              </div>
+              <div>
+                <label for="gp-rp-auto-remediate-mode" class="block text-[11px] text-slate-600 mb-0.5">自动收口范围</label>
+                <select id="gp-rp-auto-remediate-mode" class="w-full px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
+                  <option value="BLOCKING_ONLY">仅阻断项 P0/P1 (BLOCKING_ONLY)</option>
+                  <option value="OFF">仅告警不自动改码 (OFF)</option>
+                  <option value="ALL_FINDINGS">全部发现 P0/P1/P2 (ALL_FINDINGS)</option>
+                </select>
+              </div>
+              <div>
+                <label for="gp-rp-max-review-fix" class="block text-[11px] text-slate-600 mb-0.5">评审最大收口轮次 (0..2)</label>
+                <input id="gp-rp-max-review-fix" type="number" min="0" max="2" value="1" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono" />
+              </div>
+              <div>
+                <label for="gp-rp-max-total-auto" class="block text-[11px] text-slate-600 mb-0.5">联合自动预算上限 (0..4)</label>
+                <input id="gp-rp-max-total-auto" type="number" min="0" max="4" value="3" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono" />
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 items-end">
+              <div>
+                <label for="gp-rp-review-model" class="block text-[11px] text-slate-600 mb-0.5">评审模型（可选）</label>
+                <input id="gp-rp-review-model" list="acp-model-presets-list" placeholder="留空继承工作区模型" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
+              </div>
+              <div>
+                <label for="gp-rp-review-thought" class="block text-[11px] text-slate-600 mb-0.5">评审思考等级（可选）</label>
+                <select id="gp-rp-review-thought" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px] disabled:opacity-50"></select>
+              </div>
+              <div>
+                <label for="gp-rp-diff-lines" class="block text-[11px] text-slate-600 mb-0.5">Diff 行数阈值 (&ge;10)</label>
+                <input id="gp-rp-diff-lines" type="number" min="10" value="120" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono" />
+              </div>
+              <div>
+                <label for="gp-rp-diff-files" class="block text-[11px] text-slate-600 mb-0.5">变更文件数阈值 (&ge;1)</label>
+                <input id="gp-rp-diff-files" type="number" min="1" value="4" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono" />
+              </div>
+            </div>
+            <div>
+              <label for="gp-rp-sensitive-globs" class="block text-[11px] text-slate-600 mb-0.5">敏感路径 Globs（每行或逗号分隔，最多 32 项）</label>
+              <textarea id="gp-rp-sensitive-globs" rows="2" placeholder="例如：crates/taskflow-storage/migrations/**&#10;**/auth*" class="w-full px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]"></textarea>
             </div>
           </div>
         </div>
