@@ -7543,6 +7543,21 @@ pub async fn remove_runtime_state_file(workspace_dir: &Path) {
     let _ = tokio::fs::remove_file(tf.join("runtime_state.json.tmp")).await;
 }
 
+fn format_reqwest_error_with_source(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut msg = e.to_string();
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !msg.contains(&s) {
+            msg.push_str(": ");
+            msg.push_str(&s);
+        }
+        cur = src.source();
+    }
+    msg
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn post_workspace_state_commit(
     http: &reqwest::Client,
@@ -7656,6 +7671,7 @@ async fn post_workspace_state_commit(
                 )));
             }
             Err(e) => {
+                let err_detail = format_reqwest_error_with_source(&e);
                 if attempt < BACKOFFS_MS.len() {
                     let delay = Duration::from_millis(BACKOFFS_MS[attempt]);
                     attempt += 1;
@@ -7664,14 +7680,14 @@ async fn post_workspace_state_commit(
                         epoch,
                         context_revision,
                         attempt,
-                        error = %e,
+                        error = %err_detail,
                         "retrying transient workspace state commit transport failure"
                     );
                     tokio::time::sleep(delay).await;
                     continue;
                 }
                 return Err(TaskFlowError::Internal(format!(
-                    "post workspace state failed: {e}"
+                    "post workspace state failed: {err_detail}"
                 )));
             }
         }
@@ -17869,10 +17885,10 @@ while True:
     }
 
     fn fast_refuse_control_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://{addr}")
+        // Use reserved privileged port 1 (strictly outside 127.0.0.1:0 ephemeral ranges) so
+        // concurrent tests never collide with dropped-then-reassigned mock ports while failing
+        // immediately with ECONNREFUSED.
+        "http://127.0.0.1:1".to_string()
     }
 
     #[test]
@@ -20227,81 +20243,75 @@ while True:
     }
 
     async fn spawn_state_commit_mock(
-        responses: Vec<(&'static str, &'static str)>,
+        expected_ws_id: &'static str,
+        responses: Vec<(axum::http::StatusCode, &'static str)>,
     ) -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        use axum::{
+            Router, extract::Path as AxumPath, extract::State, http::StatusCode, routing::post,
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        #[derive(Clone)]
+        struct MockState {
+            expected_ws_id: &'static str,
+            responses: Arc<Vec<(StatusCode, &'static str)>>,
+            hits: Arc<AtomicUsize>,
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let st = MockState {
+            expected_ws_id,
+            responses: Arc::new(responses),
+            hits: hits.clone(),
+        };
+        let router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(
+                    |AxumPath(ws_id): AxumPath<String>, State(st): State<MockState>| async move {
+                        if ws_id != st.expected_ws_id {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                "unexpected workspace id",
+                            );
+                        }
+                        let idx = st.hits.fetch_add(1, Ordering::SeqCst);
+                        let (code, body) = st.responses.get(idx).copied().unwrap_or((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "unexpected extra request",
+                        ));
+                        (
+                            code,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    },
+                ),
+            )
+            .with_state(st);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = hits.clone();
         let handle = tokio::spawn(async move {
-            let mut idx = 0usize;
-            while idx < responses.len() {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let (status_line, body) = responses[idx];
-                idx += 1;
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let mut header_end = None;
-                    let mut content_len = 0usize;
-                    loop {
-                        match stream.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                buf.extend_from_slice(&tmp[..n]);
-                                if header_end.is_none()
-                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                                {
-                                    let end = pos + 4;
-                                    header_end = Some(end);
-                                    let hdr = String::from_utf8_lossy(&buf[..end]);
-                                    for line in hdr.lines() {
-                                        if let Some((k, v)) = line.split_once(':')
-                                            && k.trim().eq_ignore_ascii_case("content-length")
-                                        {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
-                                }
-                                if let Some(end) = header_end
-                                    && buf.len() >= end + content_len
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let resp = format!(
-                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
+            let _ = axum::serve(listener, router).await;
         });
         (format!("http://{addr}"), hits, handle)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn post_workspace_state_commit_retries_transient_503_and_does_not_retry_first_409() {
         use super::{CheckpointPushOutput, CommitReason, post_workspace_state_commit};
+        use axum::http::StatusCode;
         use std::sync::atomic::Ordering;
         use taskflow_proto::WorkspaceContextFile;
 
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
         let ckpt = CheckpointPushOutput {
@@ -20328,10 +20338,13 @@ while True:
         };
 
         // 1) Transient 503 then 201 Created -> retries and returns state_id.
-        let (url1, hits1, h1) = spawn_state_commit_mock(vec![
-            ("503 Service Unavailable", r#"{"error":"busy"}"#),
-            ("201 Created", r#"{"state_id":"ST-OK"}"#),
-        ])
+        let (url1, hits1, h1) = spawn_state_commit_mock(
+            "WS-RETRY",
+            vec![
+                (StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"busy"}"#),
+                (StatusCode::CREATED, r#"{"state_id":"ST-OK"}"#),
+            ],
+        )
         .await;
         let cfg1 = SessionSupervisorConfig {
             node_id: "node-retry".into(),
@@ -20368,7 +20381,7 @@ while True:
 
         // 2) First-attempt 409 EpochFenced -> must NOT retry.
         let (url2, hits2, h2) =
-            spawn_state_commit_mock(vec![("409 Conflict", "epoch fenced")]).await;
+            spawn_state_commit_mock("WS-RETRY", vec![(StatusCode::CONFLICT, "epoch fenced")]).await;
         let cfg2 = SessionSupervisorConfig {
             node_id: "node-retry".into(),
             control_url: url2,
@@ -20403,13 +20416,16 @@ while True:
         h2.abort();
 
         // 3) Transient 503 then retry receives 409 "duplicate or invalid state commit" -> Ok(None).
-        let (url3, hits3, h3) = spawn_state_commit_mock(vec![
-            ("503 Service Unavailable", "temporary"),
-            (
-                "409 Conflict",
-                "duplicate or invalid state commit for rev=1",
-            ),
-        ])
+        let (url3, hits3, h3) = spawn_state_commit_mock(
+            "WS-RETRY",
+            vec![
+                (StatusCode::SERVICE_UNAVAILABLE, "temporary"),
+                (
+                    StatusCode::CONFLICT,
+                    "duplicate or invalid state commit for rev=1",
+                ),
+            ],
+        )
         .await;
         let cfg3 = SessionSupervisorConfig {
             node_id: "node-retry".into(),
@@ -20495,12 +20511,13 @@ while True:
             CheckpointPushOutput, CommitReason, OutcomeCommitGuard, execute_workspace_item,
             post_workspace_state_commit,
         };
+        use axum::http::StatusCode;
         use std::sync::atomic::Ordering;
         use taskflow_proto::WorkspaceContextFile;
 
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
         let ckpt = CheckpointPushOutput {
@@ -20527,10 +20544,13 @@ while True:
         };
 
         // 1) First-attempt 409 "duplicate or invalid state commit" -> TaskFlowError::Conflict (1 hit).
-        let (url_dup, hits_dup, h_dup) = spawn_state_commit_mock(vec![(
-            "409 Conflict",
-            "duplicate or invalid state commit for (WS-CONF, epoch=1, rev=5)",
-        )])
+        let (url_dup, hits_dup, h_dup) = spawn_state_commit_mock(
+            "WS-CONF",
+            vec![(
+                StatusCode::CONFLICT,
+                "duplicate or invalid state commit for (WS-CONF, epoch=1, rev=5)",
+            )],
+        )
         .await;
         let cfg_dup = SessionSupervisorConfig {
             node_id: "node-conf".into(),
@@ -20566,10 +20586,13 @@ while True:
         h_dup.abort();
 
         // 2) First-attempt 409 "regresses behind" -> TaskFlowError::Conflict (1 hit).
-        let (url_reg, hits_reg, h_reg) = spawn_state_commit_mock(vec![(
-            "409 Conflict",
-            "context_revision 5 regresses behind current revision 6",
-        )])
+        let (url_reg, hits_reg, h_reg) = spawn_state_commit_mock(
+            "WS-CONF",
+            vec![(
+                StatusCode::CONFLICT,
+                "context_revision 5 regresses behind current revision 6",
+            )],
+        )
         .await;
         let cfg_reg = SessionSupervisorConfig {
             node_id: "node-conf".into(),
