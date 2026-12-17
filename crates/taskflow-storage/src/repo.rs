@@ -6039,15 +6039,16 @@ impl TaskFlowRepo {
         if !matches!(ws_status.as_str(), "IDLE" | "ACTIVE" | "COMPLETED") {
             return Ok(None);
         }
-        let cur_item_row: Option<(String, String)> = sqlx::query_as(
-            "SELECT status, task_id FROM task_items WHERE item_id = ? AND workspace_id = ?",
-        )
-        .bind(item_id)
-        .bind(workspace_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let Some((status_raw, task_id)) = cur_item_row else {
+        let cur_item_row: Option<(String, String, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                "SELECT status, task_id, guard_runs_json, COALESCE(completed_at, updated_at) FROM task_items WHERE item_id = ? AND workspace_id = ?",
+            )
+            .bind(item_id)
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let Some((status_raw, task_id, prev_guard_runs_json, prev_guard_ts)) = cur_item_row else {
             return Ok(None);
         };
         if !TaskItemStatus::parse(&status_raw).is_some_and(|st| {
@@ -6082,6 +6083,13 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         let changed = res.rows_affected() == 1;
         let next_seq = if changed {
+            Self::preserve_workspace_latest_guard_runs_if_newer_tx(
+                &mut tx,
+                workspace_id,
+                prev_guard_runs_json.as_deref(),
+                prev_guard_ts.as_deref(),
+            )
+            .await?;
             sqlx::query(
                 r#"
                 UPDATE workspaces
@@ -6172,6 +6180,7 @@ impl TaskFlowRepo {
             structured_outcome_json: Option<String>,
             turn_harvest_json: Option<String>,
             guard_runs_json: Option<String>,
+            prev_guard_ts: Option<String>,
         }
 
         let mut tx = self.begin_write().await?;
@@ -6201,7 +6210,8 @@ impl TaskFlowRepo {
         let Some(cur_item_row) = sqlx::query_as::<_, ItemAutofixSnapshotRow>(
             r#"
             SELECT status, task_id, driver_config_json, exec_command,
-                   structured_outcome_json, turn_harvest_json, guard_runs_json
+                   structured_outcome_json, turn_harvest_json, guard_runs_json,
+                   COALESCE(completed_at, updated_at) AS prev_guard_ts
             FROM task_items
             WHERE item_id = ? AND workspace_id = ?
             "#,
@@ -6281,6 +6291,13 @@ impl TaskFlowRepo {
         if res.rows_affected() != 1 {
             return Ok(None);
         }
+        Self::preserve_workspace_latest_guard_runs_if_newer_tx(
+            &mut tx,
+            workspace_id,
+            prev_guard_runs_json.as_deref(),
+            cur_item_row.prev_guard_ts.as_deref(),
+        )
+        .await?;
 
         sqlx::query(
             r#"
@@ -7757,6 +7774,15 @@ impl TaskFlowRepo {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+                if allow_meta_enrichment && !stale_runtime_seq && !is_synthetic_session_close {
+                    Self::preserve_workspace_latest_guard_runs_if_newer_tx(
+                        &mut tx,
+                        workspace_id,
+                        guard_runs_json.as_deref(),
+                        Some(&now),
+                    )
+                    .await?;
+                }
             }
         }
 

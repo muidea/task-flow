@@ -1926,31 +1926,80 @@ impl TaskFlowRepo {
 
         match (manual_runs, item_runs) {
             (Some((m_vec, m_ts)), Some((i_vec, i_ts))) => {
-                let m_dt = m_ts.as_deref().and_then(parse_utc);
-                let i_dt = i_ts.as_deref().and_then(parse_utc);
-                match (m_dt, i_dt) {
-                    (Some(md), Some(id)) => {
-                        if md >= id {
-                            Ok(m_vec)
-                        } else {
-                            Ok(i_vec)
-                        }
-                    }
-                    (Some(_), None) => Ok(m_vec),
-                    (None, Some(_)) => Ok(i_vec),
-                    (None, None) => {
-                        if m_ts.as_deref().unwrap_or("") >= i_ts.as_deref().unwrap_or("") {
-                            Ok(m_vec)
-                        } else {
-                            Ok(i_vec)
-                        }
-                    }
-                }
+                let m_wins = match (m_ts.as_deref(), i_ts.as_deref()) {
+                    (Some(ms), Some(is)) => is_guard_ts_newer_or_equal(ms, Some(is)),
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => true,
+                };
+                if m_wins { Ok(m_vec) } else { Ok(i_vec) }
             }
             (Some((m_vec, _)), None) => Ok(m_vec),
             (None, Some((i_vec, _))) => Ok(i_vec),
             (None, None) => Ok(vec![]),
         }
+    }
+
+    /// Preserves the most recent non-empty item guard evidence onto `workspaces.latest_manual_guard_runs_json`
+    /// so subsequent `SESSION_IDLE -> RUNNING` transitions on a persistent multi-turn item do not cause
+    /// `list_latest_workspace_guard_runs` to silently fall back to an older completed item.
+    pub(crate) async fn preserve_workspace_latest_guard_runs_if_newer_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        guard_runs_json: Option<&str>,
+        observed_at: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let Some(raw) = guard_runs_json.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Ok(runs) = serde_json::from_str::<Vec<GuardRunEvidence>>(raw) else {
+            return Ok(());
+        };
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let obs_ts = observed_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(now_utc_str);
+        let cur_row: Option<(String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT latest_manual_guard_runs_json, latest_manual_guard_runs_at
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((cur_raw, cur_ts)) = cur_row else {
+            return Ok(());
+        };
+        let has_existing = serde_json::from_str::<Vec<GuardRunEvidence>>(&cur_raw)
+            .ok()
+            .is_some_and(|v| !v.is_empty());
+        if !has_existing || is_guard_ts_newer_or_equal(&obs_ts, cur_ts.as_deref()) {
+            let normalized_json = serde_json::to_string(&runs).map_err(|e| {
+                TaskFlowError::Internal(format!("serialize preserved guard_runs: {e}"))
+            })?;
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET latest_manual_guard_runs_json = ?,
+                    latest_manual_guard_runs_at = ?
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(&normalized_json)
+            .bind(&obs_ts)
+            .bind(workspace_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
     }
 
     pub async fn list_latest_workspace_guard_runs(
@@ -1959,6 +2008,19 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<Vec<GuardRunEvidence>> {
         let mut conn = self.begin_read().await?;
         Self::list_latest_workspace_guard_runs_tx(&mut conn, workspace_id).await
+    }
+}
+
+fn is_guard_ts_newer_or_equal(candidate_ts: &str, current_ts: Option<&str>) -> bool {
+    let Some(cur_str) = current_ts.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let cand_trimmed = candidate_ts.trim();
+    match (parse_utc(cand_trimmed), parse_utc(cur_str)) {
+        (Some(cd), Some(cur)) => cd >= cur,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => cand_trimmed >= cur_str,
     }
 }
 
@@ -3131,5 +3193,233 @@ mod tests {
             .find(|r| r.rule_id == "fe-syntax-and-tests")
             .unwrap();
         assert_eq!(fe_rule_enabled.cwd_scope, GuardCwdScope::DataRepo);
+    }
+
+    #[tokio::test]
+    async fn preserve_latest_guard_runs_across_multiturn_session_idle_to_running_and_autofix() {
+        use std::collections::BTreeMap;
+        use taskflow_proto::{
+            AcpDriverConfig, CreateTaskItemRequest, CreateWorkTaskRequest, ExecutionDriverMode,
+            GuardRunStatus, SessionMode, TaskPriority,
+        };
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(dummy_ws_req("WS-GUARD-PRESERVE", vec![]), None)
+            .await
+            .unwrap();
+        let task = repo
+            .create_work_task(
+                &ws.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "Guard preserve task".to_string(),
+                    goal_description: String::new(),
+                    priority: TaskPriority::default(),
+                    task_params: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let old_item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(0),
+                    depends_on: vec![],
+                    name: "Old completed item".to_string(),
+                    exec_type: "PROCESS".to_string(),
+                    driver_mode: ExecutionDriverMode::default(),
+                    driver_config: None,
+                    exec_command: "echo old".to_string(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: false,
+                    cross_platform: false,
+                },
+            )
+            .await
+            .unwrap();
+        let multi_cfg = AcpDriverConfig {
+            session_key: Some("main".to_string()),
+            session_mode: SessionMode::MultiTurn,
+            prompt: "initial".to_string(),
+            ..Default::default()
+        };
+        let multi_item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "Persistent multi-turn ACP".to_string(),
+                    exec_type: "PROCESS".to_string(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(serde_json::to_value(&multi_cfg).unwrap()),
+                    exec_command: "acp".to_string(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mk_run = |rule_id: &str, status: GuardRunStatus, executed_at: &str| GuardRunEvidence {
+            rule_id: rule_id.to_string(),
+            rule_name: rule_id.to_string(),
+            source_profile_slug: "rust-workspace".to_string(),
+            enforcement: GuardEnforcementMode::Required,
+            status,
+            exit_code: Some(if status == GuardRunStatus::Passed {
+                0
+            } else {
+                1
+            }),
+            duration_ms: 120,
+            matched_files: vec!["src/lib.rs".to_string()],
+            repo_id: None,
+            output_tail_redacted: format!("{rule_id} {}", status.as_str()),
+            executed_at: executed_at.to_string(),
+        };
+
+        let old_runs_json = serde_json::to_string(&vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Passed,
+            "2026-12-17T01:00:00Z",
+        )])
+        .unwrap();
+        sqlx::query(
+            "UPDATE task_items SET status = 'COMPLETED', guard_runs_json = ?, completed_at = '2026-12-17T01:00:00Z', updated_at = '2026-12-17T01:00:00Z' WHERE item_id = ?",
+        )
+        .bind(&old_runs_json)
+        .bind(&old_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let multi_failed_json = serde_json::to_string(&vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Failed,
+            "2026-12-17T10:00:00Z",
+        )])
+        .unwrap();
+        sqlx::query(
+            "UPDATE task_items SET status = 'SESSION_IDLE', guard_runs_json = ?, updated_at = '2026-12-17T10:00:00Z' WHERE item_id = ?",
+        )
+        .bind(&multi_failed_json)
+        .bind(&multi_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE workspaces SET status = 'IDLE', current_epoch = 1 WHERE workspace_id = ?",
+        )
+        .bind(&ws.workspace_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        // Transition SESSION_IDLE -> RUNNING: item's guard_runs_json is cleared to '[]',
+        // but list_latest_workspace_guard_runs must STILL return multi_item's FAILED run (not old_item's PASSED run).
+        let seq = repo
+            .mark_session_idle_item_running_seq(&ws.workspace_id, &multi_item.item_id)
+            .await
+            .unwrap();
+        assert!(seq.is_some());
+        let (cleared_json,): (String,) =
+            sqlx::query_as("SELECT guard_runs_json FROM task_items WHERE item_id = ?")
+                .bind(&multi_item.item_id)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(cleared_json, "[]");
+        let latest_after_run = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_run.len(), 1);
+        assert_eq!(latest_after_run[0].status, GuardRunStatus::Failed);
+        assert_eq!(latest_after_run[0].executed_at, "2026-12-17T10:00:00Z");
+
+        // Record a newer manual guard run at T3 > T2, then give multi_item an older T2 run
+        // and transition via autofix: the newer T3 manual run must NOT be overwritten by T2.
+        let manual_passed = vec![mk_run(
+            "rust-clippy",
+            GuardRunStatus::Passed,
+            "2026-12-17T12:00:00Z",
+        )];
+        repo.record_manual_workspace_guard_runs(
+            &ws.workspace_id,
+            &manual_passed,
+            &[],
+            "2026-12-17T12:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE task_items SET status = 'SESSION_IDLE', guard_runs_json = ?, updated_at = '2026-12-17T10:05:00Z' WHERE item_id = ?",
+        )
+        .bind(&multi_failed_json)
+        .bind(&multi_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let ws_snap = repo.get_workspace(&ws.workspace_id).await.unwrap();
+        let next_cfg_json = serde_json::to_string(&AcpDriverConfig {
+            session_key: Some("main".to_string()),
+            session_mode: SessionMode::MultiTurn,
+            prompt: "autofix".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let autofix_snap = repo
+            .prepare_session_idle_item_for_guard_autofix(
+                &ws.workspace_id,
+                &multi_item.item_id,
+                ws_snap.current_epoch,
+                ws_snap.context_revision,
+                ws_snap.runtime_seq,
+                &next_cfg_json,
+                "acp",
+            )
+            .await
+            .unwrap();
+        assert!(autofix_snap.is_some());
+
+        let latest_after_manual = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_manual.len(), 1);
+        assert_eq!(latest_after_manual[0].status, GuardRunStatus::Passed);
+        assert_eq!(latest_after_manual[0].executed_at, "2026-12-17T12:00:00Z");
+
+        // Now suppose a fresh turn at T5 > T3 finishes with FAILED guard_runs and transitions again: must overwrite T3.
+        sqlx::query(
+            "UPDATE task_items SET status = 'SESSION_IDLE', guard_runs_json = ?, updated_at = '2026-12-17T15:00:00Z' WHERE item_id = ?",
+        )
+        .bind(&multi_failed_json)
+        .bind(&multi_item.item_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let _ = repo
+            .mark_session_idle_item_running_seq(&ws.workspace_id, &multi_item.item_id)
+            .await
+            .unwrap();
+        let latest_after_t5 = repo
+            .list_latest_workspace_guard_runs(&ws.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_after_t5.len(), 1);
+        assert_eq!(latest_after_t5[0].status, GuardRunStatus::Failed);
     }
 }

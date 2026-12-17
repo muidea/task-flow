@@ -6493,13 +6493,16 @@ fn evaluate_outcome_integrity_check(
                 th.severity_counts,
             )
             .unwrap_or_default();
-            let filtered_open = taskflow_proto::filter_p2_info_open_items(
+            let filtered_open = taskflow_proto::filter_harvest_open_items(
                 th.open_items
                     .iter()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
                 p2_as_info,
+                Some(ga.as_str()),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
             );
             let has_open = !filtered_open.is_empty();
             if !matches!(ga.as_str(), "PARTIAL" | "BLOCKED") && !has_open {
@@ -6555,13 +6558,16 @@ fn evaluate_outcome_integrity_check(
                 th.severity_counts,
             )
             .unwrap_or_default();
-            let filtered_open = taskflow_proto::filter_p2_info_open_items(
+            let filtered_open = taskflow_proto::filter_harvest_open_items(
                 th.open_items
                     .iter()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
                 p2_as_info,
+                Some(ga.as_str()),
+                th.review_verdict.as_deref(),
+                th.severity_counts,
             );
             let open_count = filtered_open.len();
             if !is_superseded && ga == "BLOCKED" {
@@ -13668,6 +13674,40 @@ mod tests {
         let chk_d = super::evaluate_outcome_integrity_check(&[p2_only], true, &mut lvl_d);
         assert_eq!(lvl_d, HarvestAuditLevel::Healthy);
         assert_eq!(chk_d.status, "OK");
+
+        // Case D2: Clean PASS + LGTM turn carrying only non-technical approval deferral yields OK,
+        // whereas PARTIAL or a technical open_item still escalates to ATTENTION/WARN.
+        let mut approval_only = mk_item("ITM-APPROVAL", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        approval_only.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        approval_only.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("PASS".into()),
+            review_verdict: Some("LGTM".into()),
+            severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            }),
+            open_items: vec!["Await user confirmation before committing/releasing".into()],
+            ..Default::default()
+        });
+        let mut lvl_d2 = HarvestAuditLevel::Healthy;
+        let chk_d2 = super::evaluate_outcome_integrity_check(&[approval_only], true, &mut lvl_d2);
+        assert_eq!(lvl_d2, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_d2.status, "OK");
+
+        let mut tech_gap = mk_item("ITM-TECH", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        tech_gap.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        tech_gap.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("PARTIAL".into()),
+            open_items: vec!["Await user confirmation before committing/releasing".into()],
+            ..Default::default()
+        });
+        let mut lvl_d3 = HarvestAuditLevel::Healthy;
+        let chk_d3 = super::evaluate_outcome_integrity_check(&[tech_gap], true, &mut lvl_d3);
+        assert_eq!(lvl_d3, HarvestAuditLevel::Attention);
+        assert_eq!(chk_d3.status, "WARN");
 
         // Completed drafts whose OWN item/harvest produced data changes and lack bound commit/tag
         // surface non-escalating INFO; doc-only completed drafts whose data SHA never advanced

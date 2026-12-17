@@ -56,8 +56,7 @@ use taskflow_proto::{
     WorkTask, WorkspaceAction, WorkspaceContextManifest, WorkspaceInputAck, WorkspaceInputCommand,
     WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
     WorkspaceRuntimeStateFile, WorkspaceStatus, decode_bounded_utf8_preview,
-    filter_p2_info_open_items, is_review_subsession_key, sanitize_git_url_for_display,
-    sanitize_session_key,
+    is_review_subsession_key, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -3277,6 +3276,136 @@ fn attach_data_archive_metadata_to_outcome(
             "data_repo_archive_warning".to_string(),
             Value::String(w.to_string()),
         );
+    }
+}
+
+fn extract_clean_hex_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn backfill_harvest_deliverables_after_archive(
+    outcome_val: &mut Option<Value>,
+    archive: &DataArchiveCheckpointOutcome,
+    pre_turn_data_head_sha: Option<&str>,
+    pre_turn_repo_heads: &BTreeMap<String, String>,
+    writable_repo_ids: Option<&std::collections::HashSet<String>>,
+) {
+    let Some(Value::Object(map)) = outcome_val.as_mut() else {
+        return;
+    };
+    let Some(th_val) = map.get("turn_harvest") else {
+        return;
+    };
+    let Ok(mut th) = serde_json::from_value::<TurnHarvestRecord>(th_val.clone()) else {
+        return;
+    };
+
+    th.deliverables.release_tag = th
+        .deliverables
+        .release_tag
+        .as_deref()
+        .and_then(normalize_release_tag_token)
+        .map(|(tok, _)| tok);
+
+    let clean_map_values = |src: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (k, v) in src {
+            let clean_k = k.trim();
+            if !clean_k.is_empty()
+                && let Some(clean_sha) = extract_clean_hex_sha(v)
+            {
+                out.insert(clean_k.to_string(), clean_sha);
+            }
+        }
+        out
+    };
+
+    if archive.repo_anchors.is_empty() {
+        let single_writable = writable_repo_ids.is_none_or(|w| !w.is_empty());
+        let final_sha = single_writable
+            .then(|| {
+                archive
+                    .anchor
+                    .as_ref()
+                    .and_then(|a| a.data_repo_head_sha.as_deref())
+                    .and_then(extract_clean_hex_sha)
+            })
+            .flatten();
+        let advanced = single_writable
+            && (archive.auto_committed
+                || final_sha.as_deref().is_some_and(|fin| {
+                    pre_turn_data_head_sha.is_none_or(|pre| !sha_matches_prev(fin, pre))
+                }));
+        let existing_clean = th
+            .deliverables
+            .data_repo_commit
+            .as_deref()
+            .and_then(extract_clean_hex_sha);
+        if advanced && let Some(fin) = final_sha {
+            let should_backfill = existing_clean.is_none()
+                || existing_clean.as_deref().is_some_and(|ex| {
+                    pre_turn_data_head_sha.is_some_and(|pre| sha_matches_prev(ex, pre))
+                });
+            th.deliverables.data_repo_commit = if should_backfill {
+                Some(fin)
+            } else {
+                existing_clean
+            };
+        } else {
+            th.deliverables.data_repo_commit = existing_clean;
+        }
+        th.deliverables.data_repo_commits = clean_map_values(&th.deliverables.data_repo_commits);
+    } else {
+        th.deliverables.data_repo_commit = th
+            .deliverables
+            .data_repo_commit
+            .as_deref()
+            .and_then(extract_clean_hex_sha);
+        let mut cleaned_commits = clean_map_values(&th.deliverables.data_repo_commits);
+        for ra in &archive.repo_anchors {
+            if writable_repo_ids
+                .is_some_and(|allowed| !allowed.iter().any(|w| w.eq_ignore_ascii_case(&ra.repo_id)))
+            {
+                continue;
+            }
+            let Some(fin) = ra.head_sha.as_deref().and_then(extract_clean_hex_sha) else {
+                continue;
+            };
+            let prev_opt = pre_turn_repo_heads
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&ra.repo_id))
+                .map(|(_, v)| v.as_str());
+            let repo_advanced = prev_opt.is_none_or(|pre| !sha_matches_prev(&fin, pre));
+            if repo_advanced {
+                let existing_key = cleaned_commits
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&ra.repo_id))
+                    .cloned();
+                let should_backfill = match existing_key.as_deref() {
+                    None => true,
+                    Some(k) => {
+                        let ex = cleaned_commits.get(k).map(String::as_str).unwrap_or("");
+                        prev_opt.is_some_and(|pre| sha_matches_prev(ex, pre))
+                    }
+                };
+                if should_backfill {
+                    if let Some(old_k) = existing_key {
+                        cleaned_commits.remove(&old_k);
+                    }
+                    cleaned_commits.insert(ra.repo_id.clone(), fin);
+                }
+            }
+        }
+        th.deliverables.data_repo_commits = cleaned_commits;
+    }
+
+    if let Ok(updated_val) = serde_json::to_value(&th) {
+        map.insert("turn_harvest".to_string(), updated_val);
     }
 }
 
@@ -9113,9 +9242,45 @@ fn is_short_continuation_prompt(prompt: &str) -> bool {
     }
     let lower = trimmed.to_lowercase();
     let cue_hit = [
-        "继续", "同意", "确认", "收口", "提交", "发布", "评审", "修复", "方案", "执行", "处理",
-        "ok", "yes", "go", "proceed", "lgtm", "continue", "fix", "commit", "release", "p0", "p1",
+        "继续",
+        "同意",
+        "确认",
+        "收口",
+        "提交",
+        "发布",
+        "评审",
+        "修复",
+        "方案",
+        "执行",
+        "处理",
+        "选项",
+        "阶段",
+        "推进",
+        "实施",
+        "落地",
+        "开始",
+        "根治",
+        "调优",
+        "改造",
+        "按方案",
+        "全量",
+        "ok",
+        "yes",
+        "go",
+        "proceed",
+        "lgtm",
+        "continue",
+        "fix",
+        "commit",
+        "release",
+        "p0",
+        "p1",
         "p2",
+        "option",
+        "phase",
+        "apply",
+        "implement",
+        "ship",
     ]
     .iter()
     .any(|kw| taskflow_proto::keyword_matches_text(&lower, kw));
@@ -9438,6 +9603,50 @@ fn compose_t1_focus_switch_micro_anchor(
         .then(|| format!(" | RetryGuards: {}", recent_failed_guard_ids.join(",")));
     let body = format_t1_with_reserved_retry_clause(&t1_base, retry_clause.as_deref(), None, 390);
     format!("[TaskFlow T1 Focus Switch]\n{body}")
+}
+
+fn compose_continuation_policy_micro_anchor(
+    manifest: &WorkspaceContextManifest,
+    inherited: &[&FeatureContextEntry],
+    gov_policy: Option<&EffectiveGovernancePolicy>,
+    task_id: &str,
+    is_multi_repo: bool,
+) -> String {
+    let mut lines = vec!["[TaskFlow T1 Focus Switch]".to_string()];
+    if let Some(t0_line) = gov_policy
+        .map(|p| {
+            clip_chars_budget(
+                &p.t0_compiled_anchor,
+                taskflow_proto::GOVERNANCE_T0_ANCHOR_MAX_CHARS,
+            )
+        })
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(t0_line);
+    }
+    let (feat_desc, guard_desc) =
+        format_t1_features_and_guards(manifest, inherited, gov_policy, true);
+    if feat_desc.is_some() || guard_desc.is_some() {
+        let mut t1_base = format!("[T1 Scope (Weight {})]", manifest.tier_weights.t1);
+        if let Some(fd) = feat_desc {
+            t1_base.push_str(&format!(" Features: {fd}"));
+        }
+        if let Some(gd) = guard_desc {
+            t1_base.push_str(&format!(" | Guard: {gd}"));
+        }
+        lines.push(format_t1_with_reserved_retry_clause(
+            &t1_base, None, None, 320,
+        ));
+    }
+    let deliverable_hint = if is_multi_repo {
+        "deliverables.data_repo_commits{}"
+    } else {
+        "deliverables.data_repo_commit"
+    };
+    lines.push(format!(
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, review_verdict + severity_counts)."
+    ));
+    lines.join("\n")
 }
 
 #[allow(dead_code)]
@@ -13239,7 +13448,7 @@ async fn launch_acp_turn(
                         == Some(item_id_anchor.as_str())
                         && effective_turn_index
                             .saturating_sub(cursor_snap.last_matched_feature_turn)
-                            <= 3
+                            <= 4
                         && is_short_continuation_prompt(&prompt_anchor);
                     let inherited_keys = if can_inherit {
                         cursor_snap.last_matched_feature_keys.clone()
@@ -13345,15 +13554,27 @@ async fn launch_acp_turn(
                                 .filter(|k| !k.is_empty())
                                 .collect();
                             let switched = !next_set.is_empty() && !next_set.is_subset(&prev_set);
-                            let should_emit_micro = switched || !relevant_failed_ids.is_empty();
-                            let micro_opt = should_emit_micro.then(|| {
-                                compose_t1_focus_switch_micro_anchor(
+                            let micro_opt = if switched || !relevant_failed_ids.is_empty() {
+                                Some(compose_t1_focus_switch_micro_anchor(
                                     &manifest_snap,
                                     &fresh,
                                     gov_policy_anchor.as_ref(),
                                     &relevant_failed_ids,
-                                )
-                            });
+                                ))
+                            } else if is_short_cont
+                                && !prompt_has_q
+                                && gov_policy_anchor.is_some()
+                            {
+                                Some(compose_continuation_policy_micro_anchor(
+                                    &manifest_snap,
+                                    &fresh,
+                                    gov_policy_anchor.as_ref(),
+                                    &task_id_anchor,
+                                    is_multi_repo_anchor,
+                                ))
+                            } else {
+                                None
+                            };
                             (
                                 micro_opt,
                                 Some(SessionAnchorCursor {
@@ -13401,6 +13622,20 @@ async fn launch_acp_turn(
                                 None
                             };
                             (Some(micro), next_cursor, false)
+                        } else if is_short_cont
+                            && !prompt_has_q
+                            && (gov_policy_anchor.is_some() || !inherited_keys.is_empty())
+                        {
+                            let inherited_entries =
+                                resolve_inherited_features(&manifest_snap, &inherited_keys);
+                            let micro = compose_continuation_policy_micro_anchor(
+                                &manifest_snap,
+                                &inherited_entries,
+                                gov_policy_anchor.as_ref(),
+                                &task_id_anchor,
+                                is_multi_repo_anchor,
+                            );
+                            (Some(micro), None, false)
                         } else if !is_short_cont
                             && !cursor_snap.last_matched_feature_keys.is_empty()
                         {
@@ -14871,13 +15106,10 @@ async fn launch_acp_turn(
                                 &linked_draft_ids,
                                 &session_key,
                             );
-                            let p2_as_info = g
-                                .effective_governance_policy
-                                .as_ref()
-                                .is_some_and(|p| p.review_policy.p2_as_info);
-                            harvest.open_items = filter_p2_info_open_items(
-                                harvest.open_items,
-                                p2_as_info,
+                            taskflow_proto::reconcile_harvest_governance_fields(
+                                &mut harvest,
+                                &acp_guard_runs,
+                                g.effective_governance_policy.as_ref(),
                             );
                             if acp_turn_succeeded
                                 && !close_single_turn_session
@@ -15449,6 +15681,13 @@ async fn commit_acp_turn_outcome(
             DataArchiveCheckpointOutcome::default()
         };
         attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
+        backfill_harvest_deliverables_after_archive(
+            &mut outcome_val,
+            &data_archive,
+            pre_turn_data_head_sha.as_deref(),
+            &pre_turn_repo_heads,
+            writable_repo_ids.as_ref(),
+        );
         let anchor_for_ckpt = data_archive.anchor;
         let repo_anchors_for_ckpt = data_archive.repo_anchors;
         let data_archive_warn = data_archive.warning;
@@ -28997,5 +29236,263 @@ time.sleep(8)
         );
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn backfill_harvest_deliverables_normalizes_prose_and_backfills_post_archive_shas() {
+        let mk_outcome =
+            |commit: Option<&str>, tag: Option<&str>, extra_commits: Vec<(&str, &str)>| {
+                let mut commits_map = std::collections::BTreeMap::new();
+                for (k, v) in extra_commits {
+                    commits_map.insert(k.to_string(), v.to_string());
+                }
+                Some(json!({
+                    "turn_harvest": taskflow_proto::TurnHarvestRecord {
+                        scope: Some("TSK-1".into()),
+                        goal_alignment: Some("PASS".into()),
+                        summary: "Done".into(),
+                        deliverables: taskflow_proto::TurnHarvestDeliverables {
+                            workspace_docs: vec![],
+                            data_repo_commit: commit.map(str::to_string),
+                            data_repo_commits: commits_map,
+                            release_tag: tag.map(str::to_string),
+                        },
+                        verification: vec![],
+                        open_items: vec![],
+                        source_kind: "STRUCTURED_BLOCK".into(),
+                        review_verdict: Some("LGTM".into()),
+                        severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+                            p0: 0,
+                            p1: 0,
+                            p2: 0,
+                        }),
+                        change_kind: None,
+                    }
+                }))
+            };
+
+        // 1. Single-root auto-archive commits working tree (pre=a332067, post=7b7b06a):
+        // prose "uncommitted (based on a332067)" and stale pre-turn SHA both backfill to post SHA;
+        // annotated unchanged release_tag strips to None.
+        let mut out_prose = mk_outcome(
+            Some("uncommitted on master (based on a332067)"),
+            Some("v0.2.0-rc.75 (unchanged)"),
+            vec![],
+        );
+        let archive_committed = super::DataArchiveCheckpointOutcome {
+            anchor: Some(taskflow_proto::ProcessDataAnchor {
+                git_repo_url: String::new(),
+                data_repo_branch: "master".into(),
+                data_repo_head_sha: Some("7b7b06a11223344".into()),
+            }),
+            repo_anchors: vec![],
+            dirty_repos: BTreeMap::new(),
+            dirty_count: 0,
+            warning: None,
+            auto_committed: true,
+            has_pds: true,
+        };
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_prose,
+            &archive_committed,
+            Some("a33206799887766"),
+            &BTreeMap::new(),
+            None,
+        );
+        let th_prose: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_prose.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
+        assert_eq!(
+            th_prose.deliverables.data_repo_commit.as_deref(),
+            Some("7b7b06a11223344")
+        );
+        assert_eq!(th_prose.deliverables.release_tag, None);
+
+        let mut out_stale = mk_outcome(Some("a332067"), Some("v0.2.0-rc.76"), vec![]);
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_stale,
+            &archive_committed,
+            Some("a33206799887766"),
+            &BTreeMap::new(),
+            None,
+        );
+        let th_stale: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_stale.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
+        assert_eq!(
+            th_stale.deliverables.data_repo_commit.as_deref(),
+            Some("7b7b06a11223344")
+        );
+        assert_eq!(
+            th_stale.deliverables.release_tag.as_deref(),
+            Some("v0.2.0-rc.76")
+        );
+
+        // 2. Single-root non-advancing read-only turn strips prose to None.
+        let mut out_readonly = mk_outcome(Some("unchanged (based on 976209c)"), None, vec![]);
+        let archive_noop = super::DataArchiveCheckpointOutcome {
+            anchor: Some(taskflow_proto::ProcessDataAnchor {
+                git_repo_url: String::new(),
+                data_repo_branch: "master".into(),
+                data_repo_head_sha: Some("976209c83f3b9e1".into()),
+            }),
+            repo_anchors: vec![],
+            dirty_repos: BTreeMap::new(),
+            dirty_count: 0,
+            warning: None,
+            auto_committed: false,
+            has_pds: true,
+        };
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_readonly,
+            &archive_noop,
+            Some("976209c83f3b9e1"),
+            &BTreeMap::new(),
+            None,
+        );
+        let th_ro: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_readonly.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
+        assert_eq!(th_ro.deliverables.data_repo_commit, None);
+
+        // 3. Multi-repo: advancing writable repo backfills, read-only repo does not, prose removed.
+        let mut out_multi = mk_outcome(
+            Some("none"),
+            None,
+            vec![("app", "uncommitted"), ("dep-ro", "uncommitted")],
+        );
+        let archive_multi = super::DataArchiveCheckpointOutcome {
+            anchor: None,
+            repo_anchors: vec![
+                taskflow_proto::DataRepoAnchor {
+                    repo_id: "app".into(),
+                    mount_path: "app".into(),
+                    git_repo_url: String::new(),
+                    branch: "master".into(),
+                    head_sha: Some("bbb2222ccc3333".into()),
+                },
+                taskflow_proto::DataRepoAnchor {
+                    repo_id: "dep-ro".into(),
+                    mount_path: "deps/ro".into(),
+                    git_repo_url: String::new(),
+                    branch: "master".into(),
+                    head_sha: Some("ddd4444eee5555".into()),
+                },
+            ],
+            dirty_repos: BTreeMap::new(),
+            dirty_count: 0,
+            warning: None,
+            auto_committed: true,
+            has_pds: true,
+        };
+        let mut pre_heads = BTreeMap::new();
+        pre_heads.insert("app".into(), "aaa11110000000".into());
+        pre_heads.insert("dep-ro".into(), "ccc33330000000".into());
+        let mut writable = std::collections::HashSet::new();
+        writable.insert("app".to_string());
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_multi,
+            &archive_multi,
+            None,
+            &pre_heads,
+            Some(&writable),
+        );
+        let th_multi: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_multi.as_ref().unwrap()["turn_harvest"].clone()).unwrap();
+        assert_eq!(th_multi.deliverables.data_repo_commit, None);
+        assert_eq!(
+            th_multi
+                .deliverables
+                .data_repo_commits
+                .get("app")
+                .map(String::as_str),
+            Some("bbb2222ccc3333")
+        );
+        assert!(
+            !th_multi
+                .deliverables
+                .data_repo_commits
+                .contains_key("dep-ro")
+        );
+    }
+
+    #[test]
+    fn short_confirmation_cues_and_policy_micro_anchor_preserve_qa_silence() {
+        for prompt in [
+            "A",
+            "选项 A",
+            "1，2（P1 + P2）",
+            "1 + 2（线上即时调优 + TaskFlow 源码根治）",
+            "从 Phase 1 到 Phase 4 分阶段连续推进",
+        ] {
+            assert!(
+                super::is_short_continuation_prompt(prompt),
+                "expected short continuation: {prompt}"
+            );
+        }
+        for qa_prompt in [
+            "为什么仍然存在漂移，而没有实现自动更新",
+            "如何排查 reverse tunnel 断连？",
+        ] {
+            assert!(
+                !super::is_short_continuation_prompt(qa_prompt),
+                "expected Q&A silence: {qa_prompt}"
+            );
+        }
+
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier_weights: taskflow_proto::ContextTierWeights {
+                t0: 100,
+                t1: 80,
+                t2: 50,
+                ..Default::default()
+            },
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "governance-profiles".into(),
+                weight: 96,
+                match_keywords: vec!["governance".into()],
+                spec_files: vec![
+                    "artifacts/design_v2.7_shared_governance_profiles_and_guard_runner.md".into(),
+                ],
+                test_commands: vec!["cargo test -p taskflow-proto --locked".into()],
+                path_prefixes: vec![],
+                repo_ids: vec![],
+                locked: false,
+            }],
+            ..Default::default()
+        };
+        let gov_policy = taskflow_proto::EffectiveGovernancePolicy {
+            workspace_id: "WS-1".into(),
+            policy_revision: 4,
+            compiled_hash: "h".into(),
+            t0_compiled_anchor:
+                "[T0 Policy (rev=4)] SelfCheck: run guards | StopRule: block=P0/P1; P2=INFO".into(),
+            source_profiles: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: Default::default(),
+            guard_rules: vec![],
+            materializations: vec![],
+        };
+        let micro = super::compose_continuation_policy_micro_anchor(
+            &manifest,
+            &[&manifest.feature_context_map[0]],
+            Some(&gov_policy),
+            "TSK-5390CFDF",
+            false,
+        );
+        assert!(micro.starts_with("[TaskFlow T1 Focus Switch]"));
+        assert!(micro.contains("[T0 Policy (rev=4)]"));
+        assert!(micro.contains("[T1 Scope (Weight 80)]"));
+        assert!(micro.contains("[Harvest Contract]"));
+        assert!(micro.contains("TSK-5390CFDF"));
+        assert!(
+            micro.chars().count() < 900,
+            "unexpected bloat: {}",
+            micro.len()
+        );
+        assert_eq!(
+            super::strip_injected_prompt_preamble(&format!(
+                "{micro}\n\n[Current Instruction]\n选项 A"
+            )),
+            "选项 A"
+        );
     }
 }

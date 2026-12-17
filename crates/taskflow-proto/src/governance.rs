@@ -2188,6 +2188,8 @@ pub fn is_p2_or_info_open_item(item: &str) -> bool {
     }
     contains_ascii_word_ci(&upper, "P2")
         && (contains_ascii_word_ci(&upper, "INFO")
+            || contains_ascii_word_ci(&upper, "OPTIONAL")
+            || trimmed.contains("可选")
             || trimmed.contains("仅参考")
             || trimmed.contains("非阻断")
             || trimmed.contains("非阻塞")
@@ -2202,6 +2204,198 @@ pub fn filter_p2_info_open_items(items: Vec<String>, p2_as_info: bool) -> Vec<St
         .into_iter()
         .filter(|item| !is_p2_or_info_open_item(item))
         .collect()
+}
+
+/// Returns `true` when an `open_items` entry only defers a git commit, release, or manual
+/// draft completion to user approval without carrying any blocking/technical severity cues.
+pub fn is_non_technical_approval_open_item(item: &str) -> bool {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    for tech in [
+        "P0",
+        "P1",
+        "BLOCKED",
+        "NEEDS_FIX",
+        "FAILED",
+        "FAIL",
+        "ERROR",
+        "PANIC",
+        "DEADLOCK",
+        "REGRESSION",
+        "BUG",
+        "CLIPPY",
+        "FMT",
+        "UNFIXED",
+        "BROKEN",
+    ] {
+        if contains_ascii_word_ci(&upper, tech) {
+            return false;
+        }
+    }
+    if ["阻断", "阻塞", "失败", "报错", "异常", "缺陷", "未修复"]
+        .iter()
+        .any(|cn| trimmed.contains(cn))
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const EN_APPROVAL_CUES: &[&str] = &[
+        "await user",
+        "awaiting user",
+        "awaiting confirmation",
+        "awaiting approval",
+        "wait for user",
+        "waiting for user",
+        "pending user",
+        "pending approval",
+        "pending confirmation",
+        "pending manual",
+        "remains dispatched",
+        "user sign-off",
+        "user approval",
+        "manual draft completion",
+        "awaiting commit",
+        "awaiting release",
+        "awaiting push",
+        "before committing",
+        "before releasing",
+        "before pushing",
+        "on user request",
+    ];
+    const CN_APPROVAL_CUES: &[&str] = &[
+        "待用户",
+        "等待用户",
+        "待人工",
+        "等待人工",
+        "待确认提交",
+        "待确认发布",
+        "待用户确认",
+        "待用户决定",
+        "等待确认",
+        "保持 dispatched",
+        "保持dispatched",
+    ];
+    EN_APPROVAL_CUES.iter().any(|p| lower.contains(p))
+        || CN_APPROVAL_CUES.iter().any(|p| lower.contains(p))
+}
+
+/// Applies StopRule `p2_as_info` filtering and, on clean (`PASS`/`INTENTIONAL_CHANGE`, non-failing
+/// verdict & severity) turns, strips pure user-approval/deploy/manual-draft deferral notices.
+pub fn filter_harvest_open_items(
+    items: Vec<String>,
+    p2_as_info: bool,
+    goal_alignment: Option<&str>,
+    review_verdict: Option<&str>,
+    severity_counts: Option<ReviewSeverityCounts>,
+) -> Vec<String> {
+    let p2_filtered = filter_p2_info_open_items(items, p2_as_info);
+    let ga_clean = matches!(
+        goal_alignment
+            .map(|s| s.trim().to_ascii_uppercase())
+            .as_deref(),
+        Some("PASS" | "INTENTIONAL_CHANGE")
+    );
+    let verdict_clean = matches!(
+        review_verdict
+            .map(|s| s.trim().to_ascii_uppercase())
+            .as_deref(),
+        None | Some("") | Some("LGTM")
+    );
+    let sev_clean = !severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+    if ga_clean && verdict_clean && sev_clean {
+        p2_filtered
+            .into_iter()
+            .filter(|item| !is_non_technical_approval_open_item(item))
+            .collect()
+    } else {
+        p2_filtered
+    }
+}
+
+/// Enforces platform-side StopRule & Harvest Contract invariants on an extracted `TurnHarvestRecord`:
+/// filters P2/optional/approval noise, reconciles failed `REQUIRED` guards into `NEEDS_FIX`/`PARTIAL`,
+/// and fills omitted `review_verdict` / `severity_counts` on `STRUCTURED_BLOCK` harvests.
+pub fn reconcile_harvest_governance_fields(
+    harvest: &mut crate::model::TurnHarvestRecord,
+    guard_runs: &[GuardRunEvidence],
+    gov_policy: Option<&EffectiveGovernancePolicy>,
+) {
+    let p2_as_info = gov_policy.is_some_and(|p| p.review_policy.p2_as_info);
+    let open_items = std::mem::take(&mut harvest.open_items);
+    harvest.open_items = filter_harvest_open_items(
+        open_items,
+        p2_as_info,
+        harvest.goal_alignment.as_deref(),
+        harvest.review_verdict.as_deref(),
+        harvest.severity_counts,
+    );
+
+    if gov_policy.is_some() && harvest.source_kind == "STRUCTURED_BLOCK" {
+        harvest.review_verdict = harvest.review_verdict.as_deref().and_then(|v| {
+            match v.trim().to_ascii_uppercase().as_str() {
+                "LGTM" => Some("LGTM".to_string()),
+                "NEEDS_FIX" => Some("NEEDS_FIX".to_string()),
+                "BLOCKED" => Some("BLOCKED".to_string()),
+                _ => None,
+            }
+        });
+        let has_failed_required_guard = guard_runs.iter().any(|g| {
+            g.enforcement == GuardEnforcementMode::Required
+                && matches!(
+                    g.status,
+                    GuardRunStatus::Failed | GuardRunStatus::TimedOut | GuardRunStatus::Error
+                )
+        });
+        if has_failed_required_guard {
+            if harvest.review_verdict.as_deref() != Some("BLOCKED") {
+                harvest.review_verdict = Some("NEEDS_FIX".to_string());
+            }
+        } else if harvest.review_verdict.is_none() {
+            let ga = reconcile_harvest_goal_alignment(
+                harvest.goal_alignment.as_deref(),
+                None,
+                harvest.severity_counts,
+            );
+            match ga.as_deref() {
+                Some("BLOCKED") => {
+                    harvest.review_verdict = Some("BLOCKED".to_string());
+                }
+                Some("PARTIAL") => {
+                    harvest.review_verdict = Some("NEEDS_FIX".to_string());
+                }
+                Some("PASS" | "INTENTIONAL_CHANGE") => {
+                    if harvest
+                        .severity_counts
+                        .is_some_and(|c| c.p0 > 0 || c.p1 > 0)
+                        || !harvest.open_items.is_empty()
+                    {
+                        harvest.review_verdict = Some("NEEDS_FIX".to_string());
+                    } else {
+                        harvest.review_verdict = Some("LGTM".to_string());
+                        if harvest.severity_counts.is_none() {
+                            harvest.severity_counts = Some(ReviewSeverityCounts {
+                                p0: 0,
+                                p1: 0,
+                                p2: 0,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if harvest.goal_alignment.is_some() {
+        harvest.goal_alignment = reconcile_harvest_goal_alignment(
+            harvest.goal_alignment.as_deref(),
+            harvest.review_verdict.as_deref(),
+            harvest.severity_counts,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2838,5 +3032,125 @@ mod tests {
             Some("sonnet")
         );
         assert_eq!(compiled_empty.review_policy.review_thought_level, None);
+    }
+
+    #[test]
+    fn stop_rule_open_items_filter_and_harvest_reconciliation() {
+        assert!(is_p2_or_info_open_item("P2（可选）：优化注释"));
+        assert!(is_p2_or_info_open_item("Optional P2 cleanup"));
+        assert!(!is_p2_or_info_open_item("P1/P2 mixed issue"));
+
+        let cleaned = filter_harvest_open_items(
+            vec![
+                "Await user confirmation before committing/releasing".to_string(),
+                "DRF-20261217-19F684 remains DISPATCHED pending user confirmation".to_string(),
+                "待用户确认后提交并发布".to_string(),
+                "P2（可选）：补充注释".to_string(),
+            ],
+            true,
+            Some("PASS"),
+            Some("LGTM"),
+            Some(ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 1,
+            }),
+        );
+        assert!(
+            cleaned.is_empty(),
+            "expected clean approval items stripped: {cleaned:?}"
+        );
+
+        // Never strip approval-phrased items on PARTIAL turns or when technical/P1 cues exist.
+        let kept_partial = filter_harvest_open_items(
+            vec!["Await user confirmation before committing/releasing".to_string()],
+            true,
+            Some("PARTIAL"),
+            Some("NEEDS_FIX"),
+            None,
+        );
+        assert_eq!(kept_partial.len(), 1);
+        let kept_tech = filter_harvest_open_items(
+            vec!["P1: failed clippy check awaiting user decision".to_string()],
+            true,
+            Some("PASS"),
+            Some("LGTM"),
+            Some(ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            }),
+        );
+        assert_eq!(kept_tech.len(), 1);
+
+        let policy = EffectiveGovernancePolicy {
+            workspace_id: "WS-1".to_string(),
+            policy_revision: 1,
+            compiled_hash: "h".to_string(),
+            t0_compiled_anchor: String::new(),
+            source_profiles: vec![],
+            charter_rules: vec![],
+            preflight_checklist: vec![],
+            review_policy: GovernanceReviewPolicy::default(),
+            guard_rules: vec![],
+            materializations: vec![],
+        };
+
+        let mut clean_harvest = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "All good".to_string(),
+            deliverables: Default::default(),
+            verification: vec!["cargo test".to_string()],
+            open_items: vec!["Await user confirmation before committing".to_string()],
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: None,
+            severity_counts: None,
+            change_kind: None,
+        };
+        reconcile_harvest_governance_fields(&mut clean_harvest, &[], Some(&policy));
+        assert_eq!(clean_harvest.goal_alignment.as_deref(), Some("PASS"));
+        assert_eq!(clean_harvest.review_verdict.as_deref(), Some("LGTM"));
+        assert_eq!(
+            clean_harvest.severity_counts,
+            Some(ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            })
+        );
+        assert!(clean_harvest.open_items.is_empty());
+
+        let failed_req_guard = GuardRunEvidence {
+            rule_id: "rust-clippy".to_string(),
+            rule_name: "Clippy".to_string(),
+            source_profile_slug: "rust-workspace".to_string(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 50,
+            matched_files: vec![],
+            repo_id: None,
+            output_tail_redacted: "err".to_string(),
+            executed_at: "2026-12-17T00:00:00Z".to_string(),
+        };
+        reconcile_harvest_governance_fields(
+            &mut clean_harvest,
+            std::slice::from_ref(&failed_req_guard),
+            Some(&policy),
+        );
+        assert_eq!(clean_harvest.review_verdict.as_deref(), Some("NEEDS_FIX"));
+        assert_eq!(clean_harvest.goal_alignment.as_deref(), Some("PARTIAL"));
+
+        // Non-STRUCTURED_BLOCK leaves omitted review_verdict None.
+        let mut fallback_harvest = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "Plain segment".to_string(),
+            source_kind: "FINAL_SEGMENT".to_string(),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut fallback_harvest, &[], Some(&policy));
+        assert_eq!(fallback_harvest.review_verdict, None);
     }
 }
