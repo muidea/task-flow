@@ -835,6 +835,9 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
+    let _ = lease
+        .wait_review_eval_clear(&msg.workspace_id, std::time::Duration::from_millis(3000))
+        .await;
     if lease.is_review_eval_in_flight(&msg.workspace_id)
         || lease
             .get_blocking_review_cycle(&msg.workspace_id)
@@ -1158,11 +1161,15 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .flatten();
 
     let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
-    let _dispatch_guard = lease
-        .acquire_workspace_dispatch_lock(&msg.workspace_id)
+    let (_dispatch_guard, eval_in_flight) = lease
+        .acquire_workspace_dispatch_lock_after_review_eval(
+            &msg.workspace_id,
+            std::time::Duration::from_millis(3000),
+        )
         .await;
 
-    if lease.is_review_eval_in_flight(&msg.workspace_id)
+    if eval_in_flight
+        || lease.is_review_eval_in_flight(&msg.workspace_id)
         || lease
             .get_blocking_review_cycle(&msg.workspace_id)
             .await
@@ -2546,6 +2553,9 @@ async fn trigger_main_review_for_managed_subsessions(
     let Ok(lease) = repo_handle.acquire() else {
         return;
     };
+    let _ = lease
+        .wait_review_eval_clear(workspace_id, std::time::Duration::from_millis(1500))
+        .await;
     if lease.is_review_eval_in_flight(workspace_id)
         || lease
             .get_blocking_review_cycle(workspace_id)
@@ -2628,8 +2638,14 @@ async fn trigger_main_review_for_managed_subsessions(
         .ok()
         .flatten();
 
-    let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
-    if lease.is_review_eval_in_flight(workspace_id)
+    let (_dispatch_guard, eval_in_flight) = lease
+        .acquire_workspace_dispatch_lock_after_review_eval(
+            workspace_id,
+            std::time::Duration::from_millis(1500),
+        )
+        .await;
+    if eval_in_flight
+        || lease.is_review_eval_in_flight(workspace_id)
         || lease
             .get_blocking_review_cycle(workspace_id)
             .await

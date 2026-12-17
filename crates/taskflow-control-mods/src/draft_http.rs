@@ -3081,6 +3081,9 @@ async fn trigger_draft(
             .await?;
     }
 
+    let _ = lease
+        .wait_review_eval_clear(&ws_id, Duration::from_millis(3000))
+        .await;
     let latest_ws = lease.get_workspace(&ws_id).await?;
     let dispatch_state = if latest_ws.status == WorkspaceStatus::Unbound {
         let _ = s.external.publish(
@@ -3714,6 +3717,7 @@ async fn reclaim_draft_subsession_best_effort(
         ProxyInputMsg {
             workspace_id: ws_id.to_string(),
             cmd,
+            skip_eval_gate_wait: false,
         },
         MessageOptions::default(),
     ) {

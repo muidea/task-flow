@@ -1172,6 +1172,35 @@ impl TaskFlowRepo {
             .is_ok_and(|res| res.is_ok())
     }
 
+    /// Waits for any in-flight review barrier evaluation to complete and acquires
+    /// `workspace_dispatch_lock` without holding `dispatch_lock` while waiting on
+    /// `review_eval_gates` (preventing AB-BA lock inversion with `review_orchestrator`).
+    ///
+    /// Returns `(dispatch_guard, review_eval_still_in_flight)`.
+    pub async fn acquire_workspace_dispatch_lock_after_review_eval(
+        &self,
+        workspace_id: &str,
+        timeout: std::time::Duration,
+    ) -> (tokio::sync::OwnedMutexGuard<()>, bool) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !rem.is_zero() {
+                let _ = self.wait_review_eval_clear(workspace_id, rem).await;
+            }
+            let guard = self.acquire_workspace_dispatch_lock(workspace_id).await;
+            if !self.is_review_eval_in_flight(workspace_id) {
+                return (guard, false);
+            }
+            let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem_after.is_zero() {
+                return (guard, true);
+            }
+            drop(guard);
+            let _ = self.wait_review_eval_clear(workspace_id, rem_after).await;
+        }
+    }
+
     pub fn subscribe_review_cycle_changes(&self) -> broadcast::Receiver<ReviewCycleChangeNotice> {
         self.review_cycle_events.subscribe()
     }

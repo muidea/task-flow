@@ -1423,6 +1423,78 @@ impl SerialHandler for StateLedgerHandler {
                     .req
                     .item_status
                     .is_some_and(|s| matches!(s, TaskItemStatus::Failed | TaskItemStatus::Skipped));
+                let was_explicitly_destroyed = msg
+                    .req
+                    .structured_outcome
+                    .as_ref()
+                    .and_then(|v| v.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("destroyed_session");
+                let is_synthetic_session_close =
+                    crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                        msg.req.structured_outcome.as_ref(),
+                    );
+                // Acquire eval_gate_guard BEFORE committing terminal/SessionIdle state so concurrent
+                // HTTP/Proxy callers cannot observe settled state while Stage 0/1 still needs to run,
+                // and avoid holding it at all when neither Stage 0 nor Stage 1 is eligible.
+                let (stage0_candidate, stage1_candidate, mut eval_gate_guard) = if item_done
+                    || item_session_idle
+                    || item_terminal_fail
+                {
+                    let s0 = !was_explicitly_destroyed
+                        && !is_synthetic_session_close
+                        && is_multiturn_guard_autofix_candidate(
+                            msg.req.trigger_item_id.as_deref(),
+                            msg.req.item_status,
+                            msg.req.commit_reason,
+                            &msg.req.guard_runs,
+                            msg.req.structured_outcome.as_ref(),
+                            msg.req.item_error.as_deref(),
+                        );
+                    let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
+                        if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
+                            && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
+                        {
+                            if lease
+                                .find_active_review_cycle_by_item(
+                                    &msg.workspace_id,
+                                    trigger_item_id,
+                                )
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some()
+                                || lease
+                                    .get_blocking_review_cycle(&msg.workspace_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                            {
+                                true
+                            } else {
+                                crate::review_orchestrator::resolve_effective_review_policy(
+                                    &lease, &ws,
+                                )
+                                .await
+                                .map(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
+                                .unwrap_or(false)
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let guard = if s0 || s1 {
+                        Some(lease.acquire_review_eval_gate(&msg.workspace_id))
+                    } else {
+                        None
+                    };
+                    (s0, s1, guard)
+                } else {
+                    (false, false, None)
+                };
                 let res = lease
                     .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
                     .await;
@@ -1589,30 +1661,10 @@ impl SerialHandler for StateLedgerHandler {
                     let req_epoch = msg.req.epoch;
                     let req_context_revision = msg.req.context_revision;
                     let req_runtime_seq = msg.req.runtime_seq;
-                    let mut eval_gate_guard = self
-                        .repo_handle
-                        .acquire()
-                        .ok()
-                        .map(|l| l.acquire_review_eval_gate(&msg.workspace_id));
                     let _ = self.tasks.spawn(move |_cancel| async move {
-                        let was_explicitly_destroyed = req_structured_outcome
-                            .as_ref()
-                            .and_then(|v| v.get("status"))
-                            .and_then(serde_json::Value::as_str)
-                            == Some("destroyed_session");
-                        let is_synthetic_session_close =
-                            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
-                                req_structured_outcome.as_ref(),
-                            );
-
                         // Stage 0: REQUIRED guard auto-fix on converged ConsoleMultiturn SessionIdle.
                         let mut guard_autofix_triggered = false;
-                        if !was_explicitly_destroyed
-                            && !is_synthetic_session_close
-                            && req_item_status == Some(TaskItemStatus::SessionIdle)
-                            && req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
-                            && let Some(ref idle_item_id) = req_trigger_item_id
-                        {
+                        if stage0_candidate && let Some(ref idle_item_id) = req_trigger_item_id {
                             guard_autofix_triggered = Box::pin(maybe_auto_fix_multiturn_guard_failure(
                                 &repo_handle,
                                 &dispatch_locks,
@@ -1633,7 +1685,9 @@ impl SerialHandler for StateLedgerHandler {
 
                         // Stage 1: Persistent v2.12 WorkspaceReviewCycle barrier & orchestrator
                         // runs BEFORE draining queued turns or non-review TaskItems.
-                        let review_disposition = if !guard_autofix_triggered {
+                        let review_disposition = if guard_autofix_triggered {
+                            crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+                        } else if stage1_candidate {
                             Box::pin(crate::review_orchestrator::maybe_handle_state_commit_review_lifecycle(
                                 &repo_handle,
                                 git_handle.as_ref(),
@@ -1656,7 +1710,7 @@ impl SerialHandler for StateLedgerHandler {
                             ))
                             .await
                         } else {
-                            crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+                            crate::review_orchestrator::ReviewCommitDisposition::NotHandled
                         };
                         drop(eval_gate_guard.take());
 
@@ -4712,25 +4766,36 @@ fn build_multiturn_guard_autofix_prompt(
     truncate_utf8_bytes_with_suffix(&prompt, MAX_QUEUED_TURN_PROMPT_BYTES, "\n... (truncated)")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
-    repo_handle: &ServiceHandle<TaskFlowRepo>,
-    dispatch_locks: &WorkspaceDispatchLocks,
-    transport: &AgentTransport,
-    workspace_id: &str,
-    idle_item_id: &str,
-    req_epoch: i64,
-    req_context_revision: i64,
-    req_runtime_seq: u64,
+fn extract_multiturn_autofix_pre_guard_runs(
+    req_guard_runs: &[GuardRunEvidence],
+    req_structured_outcome: Option<&serde_json::Value>,
+) -> Vec<GuardRunEvidence> {
+    if !req_guard_runs.is_empty() {
+        req_guard_runs.to_vec()
+    } else if let Some(gv) = req_structured_outcome.and_then(|v| v.get("guard_runs"))
+        && gv.is_array()
+    {
+        serde_json::from_value::<Vec<GuardRunEvidence>>(gv.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn is_multiturn_guard_autofix_candidate(
+    req_trigger_item_id: Option<&str>,
     req_item_status: Option<TaskItemStatus>,
     req_commit_reason: CommitReason,
     req_guard_runs: &[GuardRunEvidence],
     req_structured_outcome: Option<&serde_json::Value>,
     req_item_error: Option<&str>,
 ) -> bool {
-    if req_item_status != Some(TaskItemStatus::SessionIdle)
+    if req_trigger_item_id.is_none()
+        || req_item_status != Some(TaskItemStatus::SessionIdle)
         || req_commit_reason != CommitReason::IdleSuspend
     {
+        return false;
+    }
+    if crate::subsession_lifecycle::is_session_lifecycle_close_outcome(req_structured_outcome) {
         return false;
     }
     if req_item_error.map(str::trim).is_some_and(|s| !s.is_empty()) {
@@ -4763,23 +4828,47 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
         return false;
     }
 
-    let pre_guard_runs: Vec<GuardRunEvidence> = if !req_guard_runs.is_empty() {
-        req_guard_runs.to_vec()
-    } else if let Some(gv) = outcome_val.get("guard_runs")
-        && gv.is_array()
-    {
-        serde_json::from_value::<Vec<GuardRunEvidence>>(gv.clone()).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    if !pre_guard_runs.iter().any(|g| {
+    let pre_guard_runs =
+        extract_multiturn_autofix_pre_guard_runs(req_guard_runs, req_structured_outcome);
+    pre_guard_runs.iter().any(|g| {
         g.enforcement == GuardEnforcementMode::Required
             && g.status.is_failure()
             && !is_preflight_missing_guard_evidence(g)
             && !is_cancelled_guard_evidence(g)
-    }) {
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    workspace_id: &str,
+    idle_item_id: &str,
+    req_epoch: i64,
+    req_context_revision: i64,
+    req_runtime_seq: u64,
+    req_item_status: Option<TaskItemStatus>,
+    req_commit_reason: CommitReason,
+    req_guard_runs: &[GuardRunEvidence],
+    req_structured_outcome: Option<&serde_json::Value>,
+    req_item_error: Option<&str>,
+) -> bool {
+    if !is_multiturn_guard_autofix_candidate(
+        Some(idle_item_id),
+        req_item_status,
+        req_commit_reason,
+        req_guard_runs,
+        req_structured_outcome,
+        req_item_error,
+    ) {
         return false;
     }
+    let Some(outcome_val) = req_structured_outcome else {
+        return false;
+    };
+    let pre_guard_runs =
+        extract_multiturn_autofix_pre_guard_runs(req_guard_runs, req_structured_outcome);
 
     let _dispatch_guard =
         acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
@@ -5604,5 +5693,110 @@ mod tests {
         assert!(prompt.contains("[repo: repo-b]"));
         assert!(prompt.contains("(+1 more)"));
         assert!(prompt.contains("另有 1 条失败门禁已省略"));
+    }
+
+    #[test]
+    fn is_multiturn_guard_autofix_candidate_filters_clean_and_non_actionable_commits() {
+        use serde_json::json;
+        use taskflow_proto::{CommitReason, GuardEnforcementMode, GuardRunStatus, TaskItemStatus};
+
+        let acp_outcome = json!({
+            "driver": "ACP_AGENT",
+            "stop_reason": "end_turn",
+            "turn_count": 1
+        });
+        let req_fail = mk_guard_run(
+            "rust-clippy",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Failed,
+            Some(101),
+            vec!["src/lib.rs"],
+            "clippy err",
+        );
+        let req_passed = mk_guard_run(
+            "rust-clippy",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Passed,
+            Some(0),
+            vec![],
+            "",
+        );
+        let advisory_fail = mk_guard_run(
+            "rust-unit",
+            GuardEnforcementMode::Advisory,
+            GuardRunStatus::Failed,
+            Some(1),
+            vec![],
+            "adv err",
+        );
+        let preflight_fail = mk_guard_run(
+            "missing-tool",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Error,
+            Some(127),
+            vec![],
+            "[PREFLIGHT_MISSING_DEPENDENCY] missing tool",
+        );
+        let cancelled_fail = mk_guard_run(
+            "cancelled",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Error,
+            None,
+            vec![],
+            "[CANCELLED]\nguard execution cancelled",
+        );
+
+        // Clean SessionIdle (empty or Passed guards) -> false.
+        assert!(!super::is_multiturn_guard_autofix_candidate(
+            Some("ITM-1"),
+            Some(TaskItemStatus::SessionIdle),
+            CommitReason::IdleSuspend,
+            &[],
+            Some(&acp_outcome),
+            None,
+        ));
+        assert!(!super::is_multiturn_guard_autofix_candidate(
+            Some("ITM-1"),
+            Some(TaskItemStatus::SessionIdle),
+            CommitReason::IdleSuspend,
+            &[req_passed],
+            Some(&acp_outcome),
+            None,
+        ));
+
+        // Required non-preflight non-cancelled failure -> true.
+        assert!(super::is_multiturn_guard_autofix_candidate(
+            Some("ITM-1"),
+            Some(TaskItemStatus::SessionIdle),
+            CommitReason::IdleSuspend,
+            std::slice::from_ref(&req_fail),
+            Some(&acp_outcome),
+            None,
+        ));
+
+        // Advisory, preflight missing, and [CANCELLED] -> false.
+        assert!(!super::is_multiturn_guard_autofix_candidate(
+            Some("ITM-1"),
+            Some(TaskItemStatus::SessionIdle),
+            CommitReason::IdleSuspend,
+            &[advisory_fail, preflight_fail, cancelled_fail],
+            Some(&acp_outcome),
+            None,
+        ));
+
+        // destroyed_session synthetic close outcome -> false even with req_fail.
+        let destroyed_outcome = json!({
+            "driver": "ACP_AGENT",
+            "status": "destroyed_session",
+            "stop_reason": "end_turn"
+        });
+        assert!(!super::is_multiturn_guard_autofix_candidate(
+            Some("ITM-1"),
+            Some(TaskItemStatus::SessionIdle),
+            CommitReason::IdleSuspend,
+            &[req_fail],
+            Some(&destroyed_outcome),
+            None,
+        ));
     }
 }

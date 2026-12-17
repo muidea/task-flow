@@ -21124,3 +21124,86 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn acquire_workspace_dispatch_lock_after_review_eval_breaks_abba_and_waits_for_gate() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. No eval gate active -> acquires immediately with still_in_flight = false.
+    let (guard_idle, timed_out_idle) = repo
+        .acquire_workspace_dispatch_lock_after_review_eval(
+            "WS-ABBA-1",
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+    assert!(!timed_out_idle);
+    drop(guard_idle);
+
+    // 2. Eval gate holder needs workspace_dispatch_lock before dropping eval_gate_guard.
+    // Even if dispatch_lock was contended briefly or re-entered during unlock/relock,
+    // caller releases dispatch_lock cleanly so holder completes with zero AB-BA deadlock.
+    let gate = repo.acquire_review_eval_gate("WS-ABBA-1");
+    let repo_bg = repo.clone();
+    let started = std::time::Instant::now();
+    let holder = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _dg = repo_bg.acquire_workspace_dispatch_lock("WS-ABBA-1").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(_dg);
+        drop(gate);
+    });
+    let (guard_waited, timed_out_waited) = repo
+        .acquire_workspace_dispatch_lock_after_review_eval(
+            "WS-ABBA-1",
+            std::time::Duration::from_millis(1500),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(!timed_out_waited);
+    assert!(
+        elapsed < std::time::Duration::from_millis(1000),
+        "AB-BA waiter took too long: {elapsed:?}"
+    );
+    drop(guard_waited);
+    holder.await.unwrap();
+
+    // 3. Interleaved gate raise after first wait_review_eval_clear passes (exercises drop(guard) retry loop).
+    let pre_dg = repo.acquire_workspace_dispatch_lock("WS-ABBA-2").await;
+    let repo_bg2 = repo.clone();
+    let flip_started = std::time::Instant::now();
+    let flip_task = tokio::spawn(async move {
+        // Give caller time to pass initial wait_review_eval_clear (count == 0) and block on dispatch_lock.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let gate2 = repo_bg2.acquire_review_eval_gate("WS-ABBA-2");
+        drop(pre_dg);
+        // Caller now acquires dispatch_lock, detects is_review_eval_in_flight == true, and drops dispatch_lock.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let dg2 = repo_bg2.acquire_workspace_dispatch_lock("WS-ABBA-2").await;
+        drop(dg2);
+        drop(gate2);
+    });
+    let (guard_flip, timed_out_flip) = repo
+        .acquire_workspace_dispatch_lock_after_review_eval(
+            "WS-ABBA-2",
+            std::time::Duration::from_millis(1500),
+        )
+        .await;
+    assert!(!timed_out_flip);
+    assert!(flip_started.elapsed() < std::time::Duration::from_millis(1000));
+    drop(guard_flip);
+    flip_task.await.unwrap();
+
+    // 4. Held beyond timeout -> returns (guard, true) bounded by timeout without deadlocking.
+    let held_forever = repo.acquire_review_eval_gate("WS-ABBA-3");
+    let to_start = std::time::Instant::now();
+    let (guard_to, timed_out) = repo
+        .acquire_workspace_dispatch_lock_after_review_eval(
+            "WS-ABBA-3",
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+    assert!(timed_out);
+    assert!(to_start.elapsed() < std::time::Duration::from_millis(500));
+    drop(guard_to);
+    drop(held_forever);
+}

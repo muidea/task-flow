@@ -205,6 +205,7 @@ struct MockAgentState {
     close_sessions: Arc<Mutex<Vec<(String, bool)>>>,
     interrupts: Arc<Mutex<Vec<Option<String>>>>,
     git_snapshot: Arc<Mutex<MockGitSnapshot>>,
+    git_status_delay_ms: Arc<Mutex<u64>>,
 }
 
 impl MockAgentState {
@@ -371,6 +372,10 @@ async fn spawn_mock_agent_tunnel(
         AxumPath(ws_id): AxumPath<String>,
         _body: Json<Value>,
     ) -> Json<WorkspaceGitStatusResponse> {
+        let delay_ms = *st.git_status_delay_ms.lock().unwrap();
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let g = st.git_snapshot.lock().unwrap().clone();
         let ws_repo = RepoGitStatus {
             scope: GitRepoScope::Workspace,
@@ -2213,6 +2218,192 @@ async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner() {
         .await
         .unwrap();
     assert_eq!(r_busy_rem.status(), StatusCode::CONFLICT);
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_409() {
+    Box::pin(v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_409_inner())
+        .await;
+}
+
+async fn v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_409_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-abba").await;
+
+    // 1. AutoReviewMode::Off -> immediate POST /turns (no queue_if_busy) right after SessionIdle
+    // must NEVER raise spurious review_eval_gates 409 Conflict across consecutive turns.
+    let ws_off = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Off Fast Submit",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let sub1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_off.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "off turn 1".into(),
+            target_node_id: Some("node-v212-abba".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, off_item) = wait_for_running_item(&client, &ctrl_url, &ws_off.workspace_id, None).await;
+
+    for round in 2..=3u32 {
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws_off.workspace_id,
+            &off_item.item_id,
+            &sub1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &"1".repeat(40),
+            Some(json!({ "status": "ok", "turn_count": round - 1 })),
+            vec![],
+        )
+        .await;
+        // Intentionally zero sleep between SessionIdle commit and POST /turns without queue_if_busy!
+        let next_resp = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws_off.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: format!("off turn {round}"),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        let next_status = next_resp.status();
+        let next_body = next_resp.text().await.unwrap();
+        assert!(
+            next_status.is_success(),
+            "AutoReviewMode::Off rapid turn {round} must not hit 409: status={next_status} body={next_body}"
+        );
+        let next_parsed: SubmitWorkspaceTurnResponse = serde_json::from_str(&next_body).unwrap();
+        assert_eq!(next_parsed.dispatched_action, "SEND_TURN");
+    }
+
+    // 2. AutoReviewMode::OnRisky with a 180ms slow git-status while review_orchestrator holds eval_gate
+    // and contends on workspace_dispatch_lock for a zero-change QA turn -> immediate POST /turns
+    // must wait for eval_gate (>= 120ms, proving zero TOCTOU) and break AB-BA cleanly (< 2000ms)
+    // instead of deadlocking at 1500ms with 409.
+    *st.git_status_delay_ms.lock().unwrap() = 180;
+    let same_sha = "2".repeat(40);
+    st.set_git(&same_sha, "fp-qa-clean", None);
+
+    let ws_auto = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Auto ABBA",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+
+    let t_auto_1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_auto.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "read-only question".into(),
+            target_node_id: Some("node-v212-abba".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, auto_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws_auto.workspace_id, None).await;
+
+    // Wait briefly isn't needed: commit clean zero-change ResearchQa outcome and immediately POST /turns.
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_auto.workspace_id,
+        &auto_item.item_id,
+        &t_auto_1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &same_sha,
+        Some(json!({
+            "status": "ok",
+            "driver": "ACP_AGENT",
+            "turn_count": 1,
+            "turn_harvest": {
+                "scope": auto_item.item_id,
+                "goal_alignment": "PASS",
+                "change_kind": "RESEARCH_QA",
+                "summary": "QA only",
+                "deliverables": {
+                    "workspace_docs": [],
+                    "data_repo_commit": same_sha,
+                    "release_tag": null
+                },
+                "verification": ["checked"],
+                "open_items": [],
+                "review_verdict": "LGTM",
+                "severity_counts": { "p0": 0, "p1": 0, "p2": 0 }
+            }
+        })),
+        vec![],
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let t_auto_2_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_auto.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "follow-up question after QA".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let t_auto_2_status = t_auto_2_resp.status();
+    let t_auto_2_body = t_auto_2_resp.text().await.unwrap();
+    assert!(
+        t_auto_2_status.is_success(),
+        "AutoReviewMode::OnRisky QA rapid turn 2 failed (status={t_auto_2_status} elapsed={elapsed:?} body={t_auto_2_body})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "expected POST /turns to observe pre-commit eval_gate and wait for 180ms git-status RPC, only took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2000),
+        "AB-BA waiter should settle promptly once git-status completes, took {elapsed:?}"
+    );
+    let t_auto_2: SubmitWorkspaceTurnResponse = serde_json::from_str(&t_auto_2_body).unwrap();
+    assert_eq!(t_auto_2.dispatched_action, "SEND_TURN");
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

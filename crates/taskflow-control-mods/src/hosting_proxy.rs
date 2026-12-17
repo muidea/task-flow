@@ -50,6 +50,7 @@ pub struct ProxyRuntimeMsg {
 pub struct ProxyInputMsg {
     pub workspace_id: String,
     pub cmd: WorkspaceInputCommand,
+    pub skip_eval_gate_wait: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +238,12 @@ impl ConcurrentHandler for HostingProxyHandler {
                 let msg = message.payload::<ProxyInputMsg>()?;
                 let res = self
                     .service
-                    .submit_input(&lease, &msg.workspace_id, msg.cmd.clone())
+                    .submit_input_with_options(
+                        &lease,
+                        &msg.workspace_id,
+                        msg.cmd.clone(),
+                        msg.skip_eval_gate_wait,
+                    )
                     .await;
                 reply_result(res)
             }
@@ -552,6 +558,17 @@ impl HostingProxyService {
         workspace_id: &str,
         cmd: WorkspaceInputCommand,
     ) -> TaskFlowResult<WorkspaceInputAck> {
+        self.submit_input_with_options(repo, workspace_id, cmd, false)
+            .await
+    }
+
+    pub async fn submit_input_with_options(
+        &self,
+        repo: &TaskFlowRepo,
+        workspace_id: &str,
+        cmd: WorkspaceInputCommand,
+        skip_eval_gate_wait: bool,
+    ) -> TaskFlowResult<WorkspaceInputAck> {
         let ws = repo.get_workspace(workspace_id).await?;
         if cmd.expected_epoch != ws.current_epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -610,14 +627,20 @@ impl HostingProxyService {
                 | WorkspaceInputPayload::CloseSession { .. }
         );
         if blocked_by_review_barrier {
-            let _ = repo
-                .wait_review_eval_clear(workspace_id, std::time::Duration::from_millis(1500))
-                .await;
-            if repo.is_review_eval_in_flight(workspace_id)
-                || repo
-                    .get_blocking_review_cycle(workspace_id)
-                    .await?
-                    .is_some()
+            if !skip_eval_gate_wait {
+                let _ = repo
+                    .wait_review_eval_clear(workspace_id, std::time::Duration::from_millis(3000))
+                    .await;
+                if repo.is_review_eval_in_flight(workspace_id) {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace {workspace_id} has active review cycle barrier"
+                    )));
+                }
+            }
+            if repo
+                .get_blocking_review_cycle(workspace_id)
+                .await?
+                .is_some()
             {
                 return Err(TaskFlowError::Conflict(format!(
                     "workspace {workspace_id} has active review cycle barrier"

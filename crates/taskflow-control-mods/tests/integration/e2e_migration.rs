@@ -3799,7 +3799,7 @@ MOCK_ACP_NODE = "node-b"
     );
 
     // 4) Turn 2 via POST /turns on same MultiTurn item -> reuses exact same live ACP process & sid1
-    let t2: SubmitWorkspaceTurnResponse = client
+    let t2_resp = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/turns",
             ws.workspace_id
@@ -3819,10 +3819,14 @@ MOCK_ACP_NODE = "node-b"
         })
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let t2_status = t2_resp.status();
+    let t2_body = t2_resp.text().await.unwrap();
+    assert!(
+        t2_status.is_success(),
+        "Turn 2 submit failed: status={t2_status} body={t2_body}"
+    );
+    let t2: SubmitWorkspaceTurnResponse = serde_json::from_str(&t2_body).unwrap();
     assert_eq!(t2.item_id, t1.item_id);
 
     let mut h2_opt = None;
@@ -7949,10 +7953,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .send()
         .await
         .unwrap();
+    let t2_status = t2_resp.status();
+    let t2_body = t2_resp.text().await.unwrap();
     assert!(
-        t2_resp.status().is_success(),
-        "urgent Turn #2 submit failed: {}",
-        t2_resp.status()
+        t2_status.is_success(),
+        "urgent Turn #2 submit failed: status={t2_status} body={t2_body}"
     );
 
     let mut urgent_done = false;
@@ -8333,10 +8338,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .send()
         .await
         .unwrap();
+    let t2_status = t2_resp.status();
+    let t2_body = t2_resp.text().await.unwrap();
     assert!(
-        t2_resp.status().is_success(),
-        "attachment turn #2 submit failed: {}",
-        t2_resp.status()
+        t2_status.is_success(),
+        "attachment turn #2 submit failed: status={t2_status} body={t2_body}"
     );
 
     let mut att_delivered = false;

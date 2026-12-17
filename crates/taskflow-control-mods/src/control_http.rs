@@ -8261,6 +8261,7 @@ async fn post_workspace_input(
             ProxyInputMsg {
                 workspace_id: ws_id.clone(),
                 cmd,
+                skip_eval_gate_wait: false,
             },
             MessageOptions::default(),
         )
@@ -8713,13 +8714,13 @@ async fn promote_workspace_queued_turn(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let _ = lease
-        .wait_review_eval_clear(&ws_id, Duration::from_millis(1500))
+    let (dg, eval_timed_out) = lease
+        .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
         .await;
-    let mut dispatch_guard = Some(lease.acquire_workspace_dispatch_lock(&ws_id).await);
+    let mut dispatch_guard = Some(dg);
     let ws = lease.get_workspace(&ws_id).await?;
     let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
-    let review_eval_in_flight = lease.is_review_eval_in_flight(&ws_id);
+    let review_eval_in_flight = eval_timed_out || lease.is_review_eval_in_flight(&ws_id);
     let promoted = lease
         .promote_workspace_queued_turn(&ws_id, &queue_id)
         .await?;
@@ -8901,6 +8902,7 @@ async fn promote_workspace_queued_turn(
                     ProxyInputMsg {
                         workspace_id: ws_id.clone(),
                         cmd,
+                        skip_eval_gate_wait: false,
                     },
                     MessageOptions::default(),
                 ) {
@@ -9016,6 +9018,7 @@ async fn promote_workspace_queued_turn(
             ProxyInputMsg {
                 workspace_id: ws_id.clone(),
                 cmd,
+                skip_eval_gate_wait: false,
             },
             MessageOptions::default(),
         ) && let Ok(reply) = h.wait(Duration::from_secs(10)).await
@@ -10659,6 +10662,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 ProxyInputMsg {
                     workspace_id: ws_id.clone(),
                     cmd,
+                    skip_eval_gate_wait: true,
                 },
                 MessageOptions::default(),
             ) {
@@ -10943,10 +10947,10 @@ pub(crate) async fn submit_workspace_turn_inner(
     {
         return Ok(cached);
     }
-    let _ = lease
-        .wait_review_eval_clear(&ws_id, Duration::from_millis(1500))
+    let (dg, _review_eval_in_flight) = lease
+        .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
         .await;
-    let mut dispatch_guard = Some(lease.acquire_workspace_dispatch_lock(&ws_id).await);
+    let mut dispatch_guard = Some(dg);
 
     let params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
     if req.queue_if_busy {
