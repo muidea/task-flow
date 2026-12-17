@@ -19,31 +19,34 @@ const WS_STATUS_META = {
   UNBOUND: {
     label: '待调度',
     shortLabel: '待调度',
-    badge: 'bg-amber-50 text-amber-800 border-amber-400 border-dashed',
+    badge: 'bg-amber-50 text-amber-900 border-amber-400 border-dashed',
+    switcherBadge: 'bg-amber-50 text-amber-900 border-amber-400 border-dashed',
     dot: 'bg-amber-500',
     pulse: false,
     titleCls: 'font-semibold text-slate-800',
     indicatorKind: 'dashed-ring',
     haloCls: '',
-    summaryChip: 'bg-amber-50 text-amber-800 border-amber-300 border-dashed',
-    summaryDot: 'border border-dashed border-amber-600 bg-amber-100',
+    summaryChip: 'bg-amber-50 text-amber-900 border-amber-400 border-dashed',
+    summaryDot: 'bg-amber-500',
   },
   ACTIVE: {
     label: '运行中',
     shortLabel: '运行',
-    badge: 'bg-emerald-600 text-white border-emerald-700',
+    badge: 'bg-emerald-100 text-emerald-900 border-emerald-400',
+    switcherBadge: 'bg-emerald-700 text-white border-emerald-800',
     dot: 'bg-emerald-500',
     pulse: true,
     titleCls: 'font-bold text-slate-900',
     indicatorKind: 'pulse-dot',
     haloCls: 'bg-emerald-400',
-    summaryChip: 'bg-emerald-600 text-white border-emerald-700',
+    summaryChip: 'bg-emerald-700 text-white border-emerald-800',
     summaryDot: 'bg-emerald-200',
   },
   AWAITING_INPUT: {
     label: '待响应',
     shortLabel: '待响应',
-    badge: 'bg-violet-600 text-white border-violet-700',
+    badge: 'bg-violet-100 text-violet-900 border-violet-400',
+    switcherBadge: 'bg-violet-600 text-white border-violet-700',
     dot: 'bg-violet-500',
     pulse: true,
     titleCls: 'font-bold text-slate-900',
@@ -55,55 +58,60 @@ const WS_STATUS_META = {
   IDLE: {
     label: '空闲中',
     shortLabel: '空闲',
-    badge: 'bg-white text-cyan-800 border-cyan-300',
+    badge: 'bg-slate-50 text-cyan-900 border-cyan-600',
+    switcherBadge: 'bg-slate-50 text-cyan-900 border-cyan-600',
     dot: 'bg-cyan-500',
     pulse: false,
     titleCls: 'font-medium text-slate-700',
     indicatorKind: 'hollow-ring',
     haloCls: '',
-    summaryChip: 'bg-white text-cyan-800 border-cyan-300',
-    summaryDot: 'border border-cyan-600 bg-white',
+    summaryChip: 'bg-slate-50 text-cyan-900 border-cyan-600',
+    summaryDot: 'border border-cyan-700 bg-white',
   },
   MIGRATING: {
     label: '迁移中',
     shortLabel: '迁移',
     badge: 'bg-sky-100 text-sky-900 border-sky-400',
+    switcherBadge: 'bg-sky-100 text-sky-900 border-sky-400',
     dot: 'bg-sky-500',
     pulse: true,
     titleCls: 'font-semibold text-slate-900',
     indicatorKind: 'pulse-dot',
     haloCls: 'bg-sky-400',
-    summaryChip: 'bg-sky-100 text-sky-900 border-sky-300',
-    summaryDot: 'bg-sky-500',
+    summaryChip: 'bg-sky-100 text-sky-900 border-sky-400',
+    summaryDot: 'bg-sky-600',
   },
   PAUSED: {
     label: '已暂停',
     shortLabel: '暂停',
-    badge: 'bg-slate-200 text-slate-700 border-slate-300',
+    badge: 'bg-slate-200 text-slate-800 border-slate-400',
+    switcherBadge: 'bg-slate-200 text-slate-800 border-slate-400',
     dot: 'bg-slate-500',
     pulse: false,
-    titleCls: 'font-medium text-slate-600',
+    titleCls: 'font-medium text-slate-700',
     indicatorKind: 'pause',
     haloCls: '',
-    summaryChip: 'bg-slate-200 text-slate-700 border-slate-300',
-    summaryDot: 'bg-slate-500',
+    summaryChip: 'bg-slate-200 text-slate-800 border-slate-400',
+    summaryDot: 'bg-slate-600',
   },
   COMPLETED: {
     label: '已完成',
     shortLabel: '完成',
-    badge: 'bg-teal-50 text-teal-800 border-teal-300',
+    badge: 'bg-teal-50 text-teal-900 border-teal-400',
+    switcherBadge: 'bg-teal-50 text-teal-900 border-teal-400',
     dot: 'bg-teal-500',
     pulse: false,
-    titleCls: 'font-medium text-slate-500',
+    titleCls: 'font-medium text-slate-600',
     indicatorKind: 'check',
     haloCls: '',
-    summaryChip: 'bg-teal-50 text-teal-800 border-teal-300',
-    summaryDot: 'bg-teal-500',
+    summaryChip: 'bg-teal-50 text-teal-900 border-teal-400',
+    summaryDot: 'bg-teal-600',
   },
   BLOCKED: {
     label: '已阻塞',
     shortLabel: '阻塞',
-    badge: 'bg-rose-600 text-white border-rose-700',
+    badge: 'bg-rose-100 text-rose-900 border-rose-400',
+    switcherBadge: 'bg-rose-600 text-white border-rose-700',
     dot: 'bg-rose-600',
     pulse: false,
     titleCls: 'font-bold text-rose-950',
@@ -4001,7 +4009,7 @@ const WS_STATUS_SUMMARY_ORDER = [
 const WS_STATUS_BADGE_ICON_PATHS = {
   ACTIVE: '<path d="M5 3.4L13 8l-8 4.6z" fill="currentColor"/>',
   AWAITING_INPUT: '<path d="M3 4.2A1.2 1.2 0 0 1 4.2 3h7.6A1.2 1.2 0 0 1 13 4.2v5.2a1.2 1.2 0 0 1-1.2 1.2H7L4.2 13v-2.4A1.2 1.2 0 0 1 3 9.4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
-  BLOCKED: '<path d="M8 2.6L14 13H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6.4v3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.3" r="0.85" fill="currentColor"/>',
+  BLOCKED: '<path d="M8 2.1L14.3 13.5H1.7z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 5.6v3.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.1" r="0.8" fill="currentColor"/>',
   MIGRATING: '<path d="M3.2 5.5h8.8m0 0L9.8 3.3M12 5.5L9.8 7.7M12.8 10.5H4m0 0l2.2-2.2M4 10.5l2.2 2.2" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>',
   UNBOUND: '<circle cx="8" cy="8" r="4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-dasharray="2.4 2"/>',
   IDLE: '<circle cx="8" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
@@ -4010,23 +4018,27 @@ const WS_STATUS_BADGE_ICON_PATHS = {
 };
 
 function normalizeWorkspaceStatusKey(status) {
-  return Object.prototype.hasOwnProperty.call(WS_STATUS_META, status) ? status : 'UNKNOWN';
+  const upper = String(status ?? '').trim().toUpperCase();
+  return Object.prototype.hasOwnProperty.call(WS_STATUS_META, upper) ? upper : 'UNKNOWN';
 }
 
 function getWorkspaceStatusMeta(status) {
-  if (Object.prototype.hasOwnProperty.call(WS_STATUS_META, status)) {
-    return WS_STATUS_META[status];
+  const raw = String(status ?? '').trim();
+  const upper = raw.toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(WS_STATUS_META, upper)) {
+    return WS_STATUS_META[upper];
   }
   return {
-    label: status || '--',
-    shortLabel: status || '--',
+    label: raw || '--',
+    shortLabel: raw || '--',
     badge: 'bg-slate-100 text-slate-700 border-slate-200',
+    switcherBadge: 'bg-slate-100 text-slate-700 border-slate-200',
     dot: 'bg-slate-400',
     pulse: false,
     titleCls: 'font-semibold text-slate-700',
     indicatorKind: 'dot',
     haloCls: '',
-    summaryChip: 'bg-slate-100 text-slate-600 border-slate-200',
+    summaryChip: 'bg-slate-100 text-slate-600 border-slate-300',
     summaryDot: 'bg-slate-400',
   };
 }
@@ -4050,7 +4062,8 @@ function renderWorkspaceStatusIndicatorHtml(statusKey, sm) {
   } else if (sm.indicatorKind === 'hollow-ring') {
     inner = '<span class="w-2.5 h-2.5 rounded-full border-2 border-cyan-500 bg-white"></span>';
   } else if (sm.indicatorKind === 'dashed-ring') {
-    inner = '<span class="w-2.5 h-2.5 rounded-full border-2 border-dashed border-amber-500 bg-amber-50"></span>';
+    inner =
+      '<svg class="w-3.5 h-3.5 text-amber-600 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="2.6 2.1" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/></svg>';
   } else if (sm.indicatorKind === 'pause') {
     inner =
       '<svg class="w-3.5 h-3.5 text-slate-500 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="3.2" width="2.8" height="9.6" rx="0.8"/><rect x="9.2" y="3.2" width="2.8" height="9.6" rx="0.8"/></svg>';
@@ -4156,26 +4169,35 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
     return;
   }
 
+  const countSource = query ? filtered : items;
   const statusCounts = new Map();
-  for (const item of items) {
+  for (const item of countSource) {
     const k = normalizeWorkspaceStatusKey(item.status);
     statusCounts.set(k, (statusCounts.get(k) || 0) + 1);
   }
-  const countChips = WS_STATUS_SUMMARY_ORDER.map(({ status, always }) => {
+  const unknownCnt = statusCounts.get('UNKNOWN') || 0;
+  const countChipsArr = WS_STATUS_SUMMARY_ORDER.map(({ status, always }) => {
     const cnt = statusCounts.get(status) || 0;
     if (!always && cnt === 0) return '';
     const sm = getWorkspaceStatusMeta(status);
-    const chipCls = cnt > 0 ? sm.summaryChip : 'bg-slate-100 text-slate-400 border-slate-200';
-    const dotCls = cnt > 0 ? sm.summaryDot : 'bg-slate-300';
+    const chipCls = cnt > 0 ? sm.summaryChip : 'bg-slate-100 text-slate-600 border-slate-300';
+    const dotCls = cnt > 0 ? sm.summaryDot : 'bg-slate-400';
     return (
-      `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold leading-none ${chipCls}">` +
+      `<span class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full border text-[10px] font-semibold leading-tight ${chipCls}">` +
       `<span class="w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}" aria-hidden="true"></span>` +
       `<span>${esc(sm.shortLabel)} ${cnt}</span>` +
       `</span>`
     );
-  })
-    .filter(Boolean)
-    .join('');
+  }).filter(Boolean);
+  if (unknownCnt > 0) {
+    countChipsArr.push(
+      '<span class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full border text-[10px] font-semibold leading-tight bg-slate-100 text-slate-700 border-slate-300">' +
+        '<span class="w-1.5 h-1.5 rounded-full shrink-0 bg-slate-500" aria-hidden="true"></span>' +
+        `<span>其他 ${unknownCnt}</span>` +
+        '</span>'
+    );
+  }
+  const countChips = countChipsArr.join('');
   const summaryLeft = query
     ? `<span class="font-medium text-slate-600">匹配 ${filtered.length} / ${items.length}</span>`
     : `<span class="font-medium text-slate-600">共 ${items.length} 个工作区</span>`;
@@ -4195,6 +4217,9 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
           const titleText = `${x.name} · ${x.workspace_id} · ${sm.label}${
             x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
           }`;
+          const optAriaLabel = `${x.name}${isSelected ? '（当前）' : ''}，${sm.label}，${x.workspace_id}${
+            x.assigned_node_id ? `，节点 ${x.assigned_node_id}` : ''
+          }`;
           const rowCls = [
             'ws-switcher-opt',
             'w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 transition',
@@ -4204,7 +4229,9 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
             .filter(Boolean)
             .join(' ');
           return (
-            `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" tabindex="${isTabbable ? '0' : '-1'}" ` +
+            `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" aria-label="${esc(
+              optAriaLabel
+            )}" tabindex="${isTabbable ? '0' : '-1'}" ` +
             `data-ws-switcher-opt="${esc(kind)}" data-ws-id="${esc(x.workspace_id)}" data-ws-status="${esc(statusKey)}" title="${esc(titleText)}" ` +
             `class="${rowCls}">` +
             `<span class="flex items-center gap-2 min-w-0 flex-1">` +
@@ -4216,17 +4243,17 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
               ? '<span class="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[9px] font-bold leading-none shrink-0">当前</span>'
               : '') +
             `</span>` +
-            `<span class="block text-[10px] ${isSelected ? 'text-indigo-700/75' : 'text-slate-400'} font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
+            `<span class="block text-[10px] ${isSelected ? 'text-indigo-700' : 'text-slate-600'} font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
             `</span>` +
             `</span>` +
-            `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold leading-tight whitespace-nowrap shrink-0 ${sm.badge}">${badgeIcon}${esc(
-              sm.label
-            )}</span>` +
+            `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold leading-tight whitespace-nowrap shrink-0 ${
+              sm.switcherBadge || sm.badge
+            }">${badgeIcon}${esc(sm.label)}</span>` +
             `</button>`
           );
         })
         .join('')
-    : '<div class="px-3 py-4 text-center text-[11px] text-slate-400">未找到匹配的工作区</div>';
+    : `<div class="px-3 py-4 text-center text-[11px] text-slate-500">${query ? '未找到匹配的工作区' : '暂无工作区'}</div>`;
 
   const prevScrollTop = listEl ? listEl.scrollTop : 0;
   const activeEl = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
@@ -5566,7 +5593,7 @@ function renderCharts(ov) {
 
   const sb = ov.status_breakdown || {};
   const counts = WORKSPACE_STATES.map(s => sb[s] || 0);
-  const statusLabels = WORKSPACE_STATES.map(s => (WS_STATUS_META[s] ? WS_STATUS_META[s].label : s));
+  const statusLabels = WORKSPACE_STATES.map(s => getWorkspaceStatusMeta(s).label);
   const colors = ['#f59e0b', '#10b981', '#8b5cf6', '#06b6d4', '#0284c7', '#64748b', '#14b8a6', '#e11d48'];
   if (state.charts.status) {
     state.charts.status.data.labels = statusLabels;
@@ -5818,7 +5845,7 @@ function renderWorkspaces() {
   const tbody = document.getElementById('workspaces-tbody');
   if (tbody) {
     tbody.innerHTML = visibleWorkspaces.map(w => {
-      const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100 text-slate-700' };
+      const sm = getWorkspaceStatusMeta(w.status);
       const gitLabel = w.git_source?.source === 'EXTERNAL'
         ? `外部仓库: ${w.git_source.repo_url || '-'}`
         : `内置仓库 (${w.git_source?.base_ref || 'main'})`;
@@ -5872,7 +5899,7 @@ function renderWorkspaces() {
       ? WORKSPACE_STATES.filter(st => visibleWorkspaces.some(w => w.status === st))
       : WORKSPACE_STATES;
     kanban.innerHTML = colsToShow.map(st => {
-      const sm = WS_STATUS_META[st];
+      const sm = getWorkspaceStatusMeta(st);
       const list = visibleWorkspaces.filter(w => w.status === st);
       return `
         <div class="kanban-col bg-slate-100/70 border border-slate-200 rounded-2xl p-2.5 flex flex-col gap-2">
@@ -7122,7 +7149,7 @@ function renderWsDetail(opts = {}) {
   const detail = state.wsDetail;
   if (!detail || !detail.workspace) return;
   const w = detail.workspace;
-  const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100' };
+  const sm = getWorkspaceStatusMeta(w.status);
 
   document.getElementById('ws-detail-title').textContent = `${w.name} (${w.workspace_id})`;
   const stBadge = document.getElementById('ws-detail-status');
@@ -10800,7 +10827,7 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   const w = getConsoleWorkspace();
   const wsName = w?.name || lc.wsId;
   const st = resolveConsoleEffectiveWorkspaceStatus(lc, w, opts?.effectiveStatus || '');
-  const sm = WS_STATUS_META[st] || { label: st || '--', badge: 'bg-slate-100 text-slate-700 border-slate-200' };
+  const sm = getWorkspaceStatusMeta(st);
   renderWorkspaceSwitcher('wc', {
     currentWsId: lc.wsId,
     currentWs: w,
@@ -14020,12 +14047,12 @@ function renderConsoleBanner() {
   const baseCls = 'px-4 py-2 border-b text-[11px] shrink-0';
 
   if (wsErr && ['PAUSED', 'BLOCKED'].includes(st)) {
-    const stLabel = WS_STATUS_META[st]?.label || st;
+    const stLabel = getWorkspaceStatusMeta(st).label;
     truncBanner.className = `${baseCls} bg-rose-50 border-rose-200 text-rose-800`;
     truncBanner.textContent = `当前工作区状态为「${stLabel}」· 最近错误：${wsErr}`;
     truncBanner.classList.remove('hidden');
   } else if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
-    const stLabel = WS_STATUS_META[lc.wsStatus]?.label || lc.wsStatus;
+    const stLabel = getWorkspaceStatusMeta(lc.wsStatus).label;
     truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
     truncBanner.textContent =
       lc.channel === 'pty'
@@ -14050,7 +14077,7 @@ function syncLiveConsoleInteractiveState() {
   const st = lc.wsStatus || '';
   const isHosted = Boolean(lc.wsId) && !nonHostedStates.includes(st) && Boolean(getConsoleWorkspace()?.assigned_node_id || lc.snapshot?.node_id);
   lc.interactive = isHosted;
-  const stLabel = WS_STATUS_META[st]?.label || st || '未托管';
+  const stLabel = st ? getWorkspaceStatusMeta(st).label : '未托管';
   if (!isHosted) {
     setSseBadge(st === 'UNBOUND' ? '未托管 · 按需连接' : `离线快照 (${stLabel})`, 'border-slate-200 bg-slate-100 text-slate-600');
   }
@@ -24938,7 +24965,7 @@ function syncWorkspaceFilesHeaderMeta() {
         : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
   }
 
-  const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100 text-slate-700' };
+  const sm = getWorkspaceStatusMeta(w.status);
   const stEl = document.getElementById('fe-ws-status');
   if (stEl) {
     stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;

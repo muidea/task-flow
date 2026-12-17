@@ -1228,39 +1228,41 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   transform: rotate(180deg);
 }
 
-.ws-switcher-opt {
+/* Specificity >= (0,1,1) guards row surface/rail rules against Tailwind Play CDN runtime <style> appended after styles.css */
+button.ws-switcher-opt {
   border: 1px solid var(--ws-row-border, #e2e8f0);
   border-left: 3px solid var(--ws-rail, #94a3b8);
   background-color: var(--ws-row-bg, #ffffff);
 }
 
-.ws-switcher-opt:hover {
+button.ws-switcher-opt:hover {
   background-color: var(--ws-row-hover, #f8fafc);
   border-color: var(--ws-row-hover-border, var(--ws-row-border, #cbd5e1));
   border-left-color: var(--ws-rail, #94a3b8);
 }
 
-.ws-switcher-opt.is-selected {
+button.ws-switcher-opt.is-selected {
   background-color: #eef2ff;
   border-color: #818cf8;
   border-left-color: var(--ws-rail, #6366f1);
   box-shadow: inset 0 0 0 1px rgba(99, 102, 241, 0.25);
 }
 
-.ws-switcher-opt.is-selected:hover {
+button.ws-switcher-opt.is-selected:hover {
   background-color: #e0e7ff;
   border-left-color: var(--ws-rail, #6366f1);
 }
 
-.ws-switcher-opt.is-archived {
-  opacity: 0.86;
+button.ws-switcher-opt.is-archived {
+  opacity: 0.92;
 }
 
-.ws-switcher-opt.is-archived:hover {
+button.ws-switcher-opt.is-archived:hover,
+button.ws-switcher-opt.is-archived:focus-visible {
   opacity: 1;
 }
 
-.ws-switcher-opt[data-ws-status="ACTIVE"] {
+button.ws-switcher-opt[data-ws-status="ACTIVE"] {
   --ws-rail: #10b981;
   --ws-row-bg: rgba(236, 253, 245, 0.72);
   --ws-row-border: #a7f3d0;
@@ -1268,7 +1270,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   --ws-row-hover-border: #6ee7b7;
 }
 
-.ws-switcher-opt[data-ws-status="AWAITING_INPUT"] {
+button.ws-switcher-opt[data-ws-status="AWAITING_INPUT"] {
   --ws-rail: #7c3aed;
   --ws-row-bg: rgba(245, 243, 255, 0.78);
   --ws-row-border: #ddd6fe;
@@ -1276,7 +1278,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   --ws-row-hover-border: #c4b5fd;
 }
 
-.ws-switcher-opt[data-ws-status="BLOCKED"] {
+button.ws-switcher-opt[data-ws-status="BLOCKED"] {
   --ws-rail: #e11d48;
   --ws-row-bg: rgba(255, 241, 242, 0.82);
   --ws-row-border: #fecdd3;
@@ -1284,7 +1286,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   --ws-row-hover-border: #fda4af;
 }
 
-.ws-switcher-opt[data-ws-status="MIGRATING"] {
+button.ws-switcher-opt[data-ws-status="MIGRATING"] {
   --ws-rail: #0284c7;
   --ws-row-bg: rgba(240, 249, 255, 0.76);
   --ws-row-border: #bae6fd;
@@ -1292,7 +1294,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   --ws-row-hover-border: #7dd3fc;
 }
 
-.ws-switcher-opt[data-ws-status="UNBOUND"] {
+button.ws-switcher-opt[data-ws-status="UNBOUND"] {
   --ws-rail: #d97706;
   --ws-row-bg: rgba(255, 251, 235, 0.68);
   --ws-row-border: #fde68a;
@@ -1300,15 +1302,15 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   --ws-row-hover-border: #fcd34d;
 }
 
-.ws-switcher-opt[data-ws-status="IDLE"] {
-  --ws-rail: #67e8f9;
+button.ws-switcher-opt[data-ws-status="IDLE"] {
+  --ws-rail: #0891b2;
   --ws-row-bg: #ffffff;
   --ws-row-border: #e2e8f0;
   --ws-row-hover: #f8fafc;
   --ws-row-hover-border: #cbd5e1;
 }
 
-.ws-switcher-opt[data-ws-status="PAUSED"] {
+button.ws-switcher-opt[data-ws-status="PAUSED"] {
   --ws-rail: #64748b;
   --ws-row-bg: rgba(241, 245, 249, 0.85);
   --ws-row-border: #cbd5e1;
@@ -1316,8 +1318,8 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   --ws-row-hover-border: #94a3b8;
 }
 
-.ws-switcher-opt[data-ws-status="COMPLETED"] {
-  --ws-rail: #2dd4bf;
+button.ws-switcher-opt[data-ws-status="COMPLETED"] {
+  --ws-rail: #0d9488;
   --ws-row-bg: rgba(248, 250, 252, 0.78);
   --ws-row-border: #e2e8f0;
   --ws-row-hover: rgba(240, 253, 250, 0.85);
@@ -1349,9 +1351,9 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   100% { transform: scale(1.25); opacity: 0; }
 }
 
-.ws-switcher-opt:focus-visible {
-  outline: 2px solid #6366f1;
-  outline-offset: -2px;
+button.ws-switcher-opt:focus-visible {
+  outline: 2px solid #4f46e5;
+  outline-offset: 1px;
 }
 
 @media (prefers-reduced-motion: reduce) {
