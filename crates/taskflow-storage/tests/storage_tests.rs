@@ -1,24 +1,25 @@
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use taskflow_proto::{
-    AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest,
+    AcpDriverConfig, AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest,
     CreateCredentialRequest, CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
     CreateWorkspaceRequest, CredentialSecretPayload, DataRepoConfig, DataRepoRole,
     DataRepoRuntimeState, DataRepoSyncPolicy, DataRootInfo, DataStoreLayoutMode, DiskPartitionInfo,
     DraftDispatchMode, DraftDomain, DraftKind, DraftSource, ExecutionDriverMode, GitRepoSource,
-    HostInfo, HostedWorkspaceReport, HostingMode, InteractionPromptKind, InteractionTimeoutPolicy,
+    GuardAutoFixMeta, GuardEnforcementMode, GuardRunEvidence, GuardRunStatus, HostInfo,
+    HostedWorkspaceReport, HostingMode, InteractionPromptKind, InteractionTimeoutPolicy,
     MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES, MigrateWorkspaceRequest,
     MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
     PatchNodeRequest, PatchWorkspaceRequest, PendingInteraction, PlatformArtifacts,
     ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
     RolloutStrategy, SessionMode, TaskFlowError, TaskItemAction, TaskItemStatus, TaskPriority,
-    TaskStatus, TurnAttachmentRef, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout,
-    UpdateRolloutStatus, WorkspaceAction, WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy,
-    WorkspaceStatus,
+    TaskStatus, TurnAttachmentRef, TurnHarvestDeliverables, TurnHarvestRecord, UpdateJob,
+    UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus, WorkspaceAction,
+    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::{
-    CreateDraftRecord, DeliveryMdClearTarget, DeliveryMdClearTargetEx, DraftDispatchRecord,
-    EnqueueWorkspaceQueuedTurnInput, TaskFlowRepo,
+    AtomicAcpTurnDraftDispatch, CreateDraftRecord, DeliveryMdClearTarget, DeliveryMdClearTargetEx,
+    DraftDispatchRecord, EnqueueWorkspaceQueuedTurnInput, TaskFlowRepo,
 };
 
 fn sha1_hex(ch: char) -> String {
@@ -19775,5 +19776,561 @@ async fn record_drafts_delivery_state_with_cas_enforces_unbound_and_item_guards(
     assert_eq!(
         manual_override[0].delivered_commit_sha.as_deref(),
         Some("dddd4444")
+    );
+}
+
+#[tokio::test]
+async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_status_epoch_rev_guards()
+ {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-af-prep".into()),
+        name: "Autofix Prep Node".into(),
+        endpoint: "tunnel://n-af-prep".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-AF-PREP".into()),
+                name: "AF Prep".into(),
+                owner_group: "qa".into(),
+                common_goal: "test atomic prepare and revert".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-af-prep".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-af-prep"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+    let (task, item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "user turn 1",
+        )
+        .await
+        .unwrap();
+
+    let harvest = TurnHarvestRecord {
+        scope: Some(task.task_id.clone()),
+        goal_alignment: Some("PARTIAL".into()),
+        change_kind: Some(taskflow_proto::TurnChangeKind::Bugfix),
+        review_verdict: Some("NEEDS_FIX".into()),
+        severity_counts: Some(taskflow_proto::ReviewSeverityCounts {
+            p0: 1,
+            p1: 0,
+            p2: 0,
+        }),
+        summary: "required clippy failed".into(),
+        deliverables: TurnHarvestDeliverables::default(),
+        verification: vec![],
+        open_items: vec!["fix clippy".into()],
+        source_kind: "STRUCTURED_BLOCK".into(),
+    };
+    let guard_ev = GuardRunEvidence {
+        rule_id: "rust-clippy".into(),
+        rule_name: "Clippy".into(),
+        source_profile_slug: "gov-rust".into(),
+        enforcement: GuardEnforcementMode::Required,
+        status: GuardRunStatus::Failed,
+        exit_code: Some(101),
+        duration_ms: 42,
+        matched_files: vec!["src/lib.rs".into()],
+        repo_id: None,
+        output_tail_redacted: "clippy failed".into(),
+        executed_at: "2026-12-17T00:00:00Z".into(),
+    };
+
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 4,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: ws_bound.context_revision + 1,
+            instance_token: tok,
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_bound.current_epoch),
+            git_commit_sha: sha1_hex('e'),
+            context_digest_sha256: sha256_hex('f'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-af-prep".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            structured_outcome: Some(json!({
+                "driver": "ACP_AGENT",
+                "stop_reason": "end_turn",
+                "turn_count": 1,
+                "turn_harvest": harvest,
+            })),
+            guard_runs: vec![guard_ev.clone()],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 4,
+            item_status_already_reported: true,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    let next_cfg = AcpDriverConfig {
+        agent_profile: "agy".into(),
+        session_key: Some("main".into()),
+        session_mode: SessionMode::MultiTurn,
+        prompt: "[TaskFlow 门禁自动修复 1/1]".into(),
+        guard_auto_fix: Some(GuardAutoFixMeta {
+            round: 1,
+            max_rounds: 1,
+            failed_rule_ids: vec!["rust-clippy".into()],
+            source_turn_count: Some(1),
+        }),
+        ..Default::default()
+    };
+    let next_cfg_json = serde_json::to_string(&next_cfg).unwrap();
+
+    // Wrong epoch / rev / runtime_seq must refuse atomically without modifying DB.
+    assert!(
+        repo.prepare_session_idle_item_for_guard_autofix(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_bound.current_epoch + 1,
+            ws_bound.context_revision + 1,
+            4,
+            &next_cfg_json,
+            "[TaskFlow 门禁自动修复 1/1]",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        repo.prepare_session_idle_item_for_guard_autofix(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_bound.current_epoch,
+            ws_bound.context_revision,
+            4,
+            &next_cfg_json,
+            "[TaskFlow 门禁自动修复 1/1]",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        repo.prepare_session_idle_item_for_guard_autofix(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_bound.current_epoch,
+            ws_bound.context_revision + 1,
+            3,
+            &next_cfg_json,
+            "[TaskFlow 门禁自动修复 1/1]",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    let snap = repo
+        .prepare_session_idle_item_for_guard_autofix(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_bound.current_epoch,
+            ws_bound.context_revision + 1,
+            4,
+            &next_cfg_json,
+            "[TaskFlow 门禁自动修复 1/1]",
+        )
+        .await
+        .unwrap()
+        .expect("matching commit causality must succeed");
+    assert_eq!(snap.marked_runtime_seq, 5);
+    let during = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(during.status, TaskItemStatus::Running);
+    assert!(during.structured_outcome.is_none());
+    assert!(during.turn_harvest.is_none());
+    assert!(during.guard_runs.is_empty());
+
+    assert!(
+        repo.revert_guard_autofix_item_to_session_idle(&ws.workspace_id, &item.item_id, &snap)
+            .await
+            .unwrap()
+    );
+    let restored = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(restored.status, TaskItemStatus::SessionIdle);
+    assert_eq!(restored.exec_command, "user turn 1");
+    assert_eq!(restored.guard_runs.len(), 1);
+    assert_eq!(restored.guard_runs[0].rule_id, "rust-clippy");
+    assert_eq!(
+        restored
+            .turn_harvest
+            .as_ref()
+            .and_then(|h| h.review_verdict.as_deref()),
+        Some("NEEDS_FIX")
+    );
+    assert_eq!(
+        restored
+            .structured_outcome
+            .as_ref()
+            .and_then(|o| o.get("turn_count"))
+            .and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert_eq!(
+        restored.acp_driver_config().unwrap().guard_auto_fix,
+        None,
+        "driver_config guard_auto_fix must be restored to prior state"
+    );
+    let ws_after = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after.runtime_seq, 4);
+    assert_eq!(ws_after.status, WorkspaceStatus::Idle);
+}
+
+#[tokio::test]
+async fn mark_session_idle_item_running_seq_rejects_paused_and_migrating_workspace() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-gate".into()),
+        name: "Gate Node".into(),
+        endpoint: "tunnel://n-gate".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-GATE-PAUSE".into()),
+                name: "Gate Pause".into(),
+                owner_group: "qa".into(),
+                common_goal: "gate paused/migrating".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-gate".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-gate"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+    let (task, item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "p1",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Paused, None)
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_session_idle_item_running_seq(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_session_idle_item_running_seq(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+}
+
+#[tokio::test]
+async fn dispatch_draft_acp_turn_atomic_clears_stale_guard_auto_fix_on_reused_idle_item() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-drf-af".into()),
+        name: "Draft AF Node".into(),
+        endpoint: "tunnel://n-drf-af".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-DRF-AF".into()),
+                name: "Draft AF".into(),
+                owner_group: "qa".into(),
+                common_goal: "clear guard_auto_fix on draft reuse".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-drf-af".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-drf-af"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.unwrap();
+    let (task, mut item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "turn 1",
+        )
+        .await
+        .unwrap();
+    let mut cfg = item.acp_driver_config().unwrap();
+    cfg.guard_auto_fix = Some(GuardAutoFixMeta {
+        round: 1,
+        max_rounds: 1,
+        failed_rule_ids: vec!["rust-fmt".into()],
+        source_turn_count: Some(1),
+    });
+    item = repo
+        .patch_task_item(
+            &item.item_id,
+            taskflow_proto::PatchTaskItemRequest {
+                driver_config: Some(serde_json::to_value(&cfg).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let draft = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "dispatch onto main idle item".into(),
+            source: DraftSource::WebQuick,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let res = repo
+        .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            draft_id: draft.draft_id,
+            workspace_id: ws.workspace_id,
+            session_key: "main".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "fresh draft prompt".into(),
+            model: None,
+            thought_level: None,
+            attachments: vec![],
+            main_system_context: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(res.reused_idle);
+    assert_eq!(
+        res.item.acp_driver_config().unwrap().guard_auto_fix,
+        None,
+        "reused SESSION_IDLE item must clear stale guard_auto_fix before draft execution"
     );
 }

@@ -412,6 +412,7 @@ const state = {
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _stoppingOtherItem: false,
+    _interruptInFlight: false,
     _stoppingItemActionById: {},
     _queuedItemActionInFlight: new Set(),
     _statusRefreshing: false,
@@ -8498,7 +8499,7 @@ async function recallActiveAcpTurn(turnNum) {
   const skey = lc.sessionKey || 'main';
   const bucket = ensureSessionBucket(skey);
   const turn = bucket.turns[turnNum];
-  if (!turn || turn.completed || turn._recalling || getTurnRecallInfo(lc, skey, turnNum)) return;
+  if (!turn || turn.completed || turn._recalling || turn.guardAutoFix || getTurnRecallInfo(lc, skey, turnNum)) return;
 
   const { userText: cleanText } = splitAcpUserPrompt(turn.userText, turn.systemContext);
   const appendedItems = Array.isArray(turn.appendedPrompts) ? turn.appendedPrompts : [];
@@ -10574,21 +10575,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (parsedPrompt.systemContext) {
       turn.systemContext = parsedPrompt.systemContext;
     }
-    if (payload?.guard_auto_fix && typeof payload.guard_auto_fix === 'object') {
-      turn.guardAutoFix = {
-        round: Number(payload.guard_auto_fix.round || 1),
-        maxRounds: Number(payload.guard_auto_fix.max_rounds || 1),
-        failedRuleIds: Array.isArray(payload.guard_auto_fix.failed_rule_ids)
-          ? payload.guard_auto_fix.failed_rule_ids.map(String).filter(Boolean)
-          : [],
-        sourceTurnCount:
-          payload.guard_auto_fix.source_turn_count != null
-            ? Number(payload.guard_auto_fix.source_turn_count)
-            : null,
-      };
-    } else {
-      turn.guardAutoFix = null;
-    }
+    turn.guardAutoFix = sanitizeGuardAutoFixMeta(payload?.guard_auto_fix);
     turn.timestamp = rec.timestamp || turn.timestamp;
     const hasModelMeta = Boolean(String(payload.current_model || '').trim());
     applyAcpModelEffortPayload(
@@ -10739,8 +10726,9 @@ function ingestSessionUpdate(rec, opts = {}) {
     turn.completed = true;
     turn.hasCompletionEvent = true;
     turn.stopReason = payload.stop_reason || 'end_turn';
-    if (Array.isArray(payload.guard_runs)) {
-      turn.guardRuns = payload.guard_runs;
+    const sanitizedGuardRuns = sanitizeGuardRunsList(payload.guard_runs);
+    if (sanitizedGuardRuns !== null) {
+      turn.guardRuns = sanitizedGuardRuns;
     }
     if (!fromHistory && lc.wsId) {
       const targetWsId = lc.wsId;
@@ -13127,7 +13115,6 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     w?.work_dir || '',
     w?.active_data_dir || '',
     turn.turnIndex,
-    turn.completed ? 1 : 0,
     turn.optimisticFailed ? 1 : 0,
     autoFixSig,
     isTurnRecallCommitted(getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex)) ? 1 : 0,
@@ -13231,6 +13218,9 @@ function renderAcpTurnCard(turn) {
   const isLatestOpenTurn = !turn.completed && cardSlotKey === visibleOrder.at(-1);
   const recallStatus = isLatestOpenTurn ? deriveAcpExecutionStatus() : null;
   const autoFixMeta = turn.guardAutoFix || null;
+  const failedRuleIds = Array.isArray(autoFixMeta?.failedRuleIds) ? autoFixMeta.failedRuleIds : [];
+  const visibleFailedRules = failedRuleIds.slice(0, 3);
+  const overflowFailedRules = Math.max(0, failedRuleIds.length - visibleFailedRules.length);
   const canRecallActive =
     !autoFixMeta &&
     isLatestOpenTurn &&
@@ -13250,7 +13240,8 @@ function renderAcpTurnCard(turn) {
   const userHeaderHtml = autoFixMeta
     ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
           <span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">🛡 门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>
-          ${(autoFixMeta.failedRuleIds || []).slice(0, 3).map(rid => `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-semibold">${esc(rid)}</span>`).join('')}
+          ${visibleFailedRules.map(rid => `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-semibold break-all">${esc(rid)}</span>`).join('')}
+          ${overflowFailedRules > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-semibold" title="${esc(failedRuleIds.slice(3).join(', '))}">+${overflowFailedRules}</span>` : ''}
           <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
           ${canStopAutoFix ? '<button type="button" data-action="wc-stop-autofix-turn" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="立即中断本轮门禁自动修复">⏹ 中止修复</button>' : ''}
         </div>`
@@ -13264,9 +13255,9 @@ function renderAcpTurnCard(turn) {
       ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-amber-50 border border-amber-200 text-amber-950 shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
       : `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
     : '';
-  const userHtml = cleanUserText || turnAtts.length ? `
+  const userHtml = cleanUserText || turnAtts.length || autoFixMeta ? `
     <div class="flex justify-end">
-      <div class="max-w-[82%] space-y-1">
+      <div class="max-w-[82%] min-w-0 space-y-1">
         ${userHeaderHtml}
         ${userBubbleHtml}
         ${userAttsHtml}
@@ -13465,7 +13456,7 @@ function renderAcpTurnCard(turn) {
   const assistantHtml = hasAssistantBody ? `
     <div class="flex justify-start">
       <div class="max-w-[92%] w-full sm:w-auto sm:min-w-[380px] space-y-1">
-        <div class="flex items-center justify-between gap-2 text-[10px] text-slate-500 badge-mono">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500 badge-mono">
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">${esc(lc.agentProfile)}</span>
             <span>Turn #${turn.turnIndex}</span>
@@ -13475,10 +13466,10 @@ function renderAcpTurnCard(turn) {
             ${isCancelledBadge ? '<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-semibold">已中止</span>' : ''}
             ${activeBadge}
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="flex items-center gap-1.5 shrink-0">
             ${isQuietHarvest ? `<button type="button" data-action="wc-toggle-turn-harvest" data-turn="${turn.turnIndex}" aria-expanded="${isHarvestOpen ? 'true' : 'false'}" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${isHarvestOpen ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'}" title="交付汇总已核对通过 (PASS)，点击${isHarvestOpen ? '收起' : '展开'}交付汇总明细"><span class="text-emerald-600 font-bold">✓</span><span>已核对</span><span class="text-[9px] text-slate-400">${isHarvestOpen ? '▾' : '▸'}</span></button>` : ''}
             ${copyAssistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
-            ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
+            ${turn.optimisticFailed && !autoFixMeta && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
         </div>
         <div class="p-3.5 rounded-2xl rounded-tl-sm bg-white border ${turn.optimisticFailed ? 'border-rose-200' : isCancelledBadge ? 'border-amber-200' : !turn.completed ? 'border-emerald-200' : 'border-slate-200'} shadow-sm space-y-2.5">
@@ -13524,6 +13515,7 @@ function getConsoleInputHistoryList(wsId) {
       const seeded = [];
       for (const idx of bucket.turnOrder) {
         const turn = bucket.turns?.[idx];
+        if (turn?.guardAutoFix) continue;
         const txt = String(turn?.userText || '').trim();
         if (txt && seeded[seeded.length - 1] !== txt) {
           seeded.push(txt);
@@ -15326,6 +15318,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _stoppingOtherItem: false,
+    _interruptInFlight: false,
     _stoppingItemActionById: {},
     _queuedItemActionInFlight: new Set(),
     _statusRefreshing: false,
@@ -15812,11 +15805,14 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       !lastTurn.itemId
   );
   let nextLocalTurn;
-  if (lastTurn && (lastTurn.optimisticFailed || canReuseRecalledSlot)) {
+  if (lastTurn && !lastTurn.guardAutoFix && (lastTurn.optimisticFailed || canReuseRecalledSlot)) {
     nextLocalTurn = lastIdx;
     lastTurn.userText = txt;
     lastTurn.attachments = attachments;
     lastTurn.appendedPrompts = [];
+    lastTurn.systemContext = '';
+    lastTurn.guardAutoFix = null;
+    lastTurn.guardRuns = null;
     lastTurn.thoughtText = '';
     lastTurn.assistantText = '';
     lastTurn.planEntries = [];
@@ -15840,6 +15836,8 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         userText: txt,
         attachments,
         appendedPrompts: [],
+        guardAutoFix: null,
+        guardRuns: null,
         thoughtText: '',
         assistantText: '',
         planEntries: [],
@@ -20022,22 +20020,44 @@ document.getElementById('wc-pty-quick-launch-btn')?.addEventListener('click', as
   await launchOnDemandPtyShell(resolveDefaultPtyCommand(w));
 });
 async function requestStopActiveConsoleTurn() {
+  const lc = state.liveConsole;
+  if (!lc?.open) return;
   const st = deriveAcpExecutionStatus();
   if (st.code === 'busy_other_item') {
     await requestStopOtherConsoleItem(st.itemId);
     return;
   }
+  if (st.code === 'busy_other_session') {
+    toast(`当前工作区正在执行会话 ${st.runningSessionKey || ''}，请先切换到该会话后再操作`, true);
+    return;
+  }
+  if (st.code === 'migrating') {
+    toast('当前工作区正在迁移中，请等待迁移完成后再操作', true);
+    return;
+  }
   if (!ensureLiveConsoleInteractive()) return;
-  const targetItemId = st.itemId || state.liveConsole.activeItemId;
+  if (lc._interruptInFlight) return;
+  const startWsId = lc.wsId;
+  const startSessionKey = lc.sessionKey;
+  const targetItemId = st.itemId || lc.activeItemId;
+  lc._interruptInFlight = true;
   try {
     await sendConsoleCommand({ action: 'INTERRUPT', item_id: targetItemId });
-    if (!state.liveConsole.sse) {
-      state.liveConsole.turnStreaming = false;
+    if (
+      state.liveConsole === lc &&
+      lc.open &&
+      lc.wsId === startWsId &&
+      lc.sessionKey === startSessionKey &&
+      !lc.sse
+    ) {
+      lc.turnStreaming = false;
       renderWorkspaceConsoleControls();
     }
     toast('已发送中断信号，等待当前轮收尾');
   } catch (err) {
-    toast(err.message, true);
+    toast(err?.message || String(err), true);
+  } finally {
+    lc._interruptInFlight = false;
   }
 }
 document.getElementById('wc-stop-turn-btn')?.addEventListener('click', () => requestStopActiveConsoleTurn());
@@ -20896,14 +20916,7 @@ document.addEventListener('click', async e => {
     } else if (action === 'wc-stop-other-item') {
       await requestStopOtherConsoleItem(btn.dataset.itemId || '');
     } else if (action === 'wc-interrupt-turn') {
-      const st = deriveAcpExecutionStatus();
-      if (st.code === 'busy_other_item') {
-        await requestStopOtherConsoleItem(st.itemId);
-        return;
-      }
-      if (!ensureLiveConsoleInteractive()) return;
-      await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || state.liveConsole.activeItemId });
-      toast('已发送中断信号');
+      await requestStopActiveConsoleTurn();
     } else if (action === 'wc-reconnect-sse') {
       if (!state.liveConsole.wsId) return;
       if (!state.liveConsole.interactive) {
@@ -34904,9 +34917,41 @@ function renderPwGovernanceSection() {
 }
 
 // Scene 4: Console Turn Card Guard Evidence + Read-Only Context Drawer Governance Summary
+function sanitizeGuardAutoFixMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const round = raw.round;
+  const maxRoundsRaw = raw.max_rounds;
+  if (typeof round !== 'number' || !Number.isInteger(round) || round < 1) return null;
+  if (typeof maxRoundsRaw !== 'number' || !Number.isInteger(maxRoundsRaw) || maxRoundsRaw < 1) {
+    return null;
+  }
+  const maxRounds = Math.max(round, maxRoundsRaw);
+  const failedRuleIds = Array.isArray(raw.failed_rule_ids)
+    ? raw.failed_rule_ids
+        .filter(r => typeof r === 'string')
+        .map(r => r.trim())
+        .filter(Boolean)
+    : [];
+  const srcRaw = raw.source_turn_count;
+  const sourceTurnCount =
+    typeof srcRaw === 'number' && Number.isInteger(srcRaw) && srcRaw >= 0 ? srcRaw : null;
+  return {
+    round,
+    maxRounds,
+    failedRuleIds,
+    sourceTurnCount,
+  };
+}
+
+function sanitizeGuardRunsList(raw) {
+  if (!Array.isArray(raw)) return null;
+  return raw.filter(g => g && typeof g === 'object' && !Array.isArray(g));
+}
+
 function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
-  if (Array.isArray(turn?.guardRuns) && turn.guardRuns.length) {
-    return turn.guardRuns;
+  const turnRuns = sanitizeGuardRunsList(turn?.guardRuns);
+  if (turnRuns !== null) {
+    return turnRuns;
   }
   const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
   const targetSession = String(lc?.sessionKey || 'main');
@@ -34936,8 +34981,10 @@ function resolveTurnGuardRuns(lc, turn, bucket, visibleOrder) {
           String(it.structured_outcome?.session_key || 'main') === targetSession
       ) || null;
   }
-  const itemRuns = matchedItem?.guard_runs || matchedItem?.structured_outcome?.guard_runs;
-  if (Array.isArray(itemRuns) && itemRuns.length) {
+  const itemRuns = sanitizeGuardRunsList(
+    matchedItem?.guard_runs || matchedItem?.structured_outcome?.guard_runs
+  );
+  if (itemRuns && itemRuns.length) {
     return itemRuns;
   }
   return [];
@@ -34957,13 +35004,14 @@ function formatMarkdownErrorBlock(label, rawError) {
 }
 
 function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
-  if (!Array.isArray(guardRuns) || !guardRuns.length) return '';
-  const reqFail = guardRuns.filter(g => g.enforcement === 'REQUIRED' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
-  const advFail = guardRuns.filter(g => g.enforcement === 'ADVISORY' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
-  const preflightMissingCount = guardRuns.filter(isPreflightMissingGuardRun).length;
-  const passed = guardRuns.filter(g => g.status === 'PASSED').length;
-  const skipped = guardRuns.filter(g => g.status === 'SKIPPED_NO_MATCH' || g.status === 'SKIPPED_UNSUPPORTED_PLATFORM').length;
-  const total = guardRuns.length;
+  const safeRuns = sanitizeGuardRunsList(guardRuns);
+  if (!safeRuns || !safeRuns.length) return '';
+  const reqFail = safeRuns.filter(g => g.enforcement === 'REQUIRED' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const advFail = safeRuns.filter(g => g.enforcement === 'ADVISORY' && ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status)).length;
+  const preflightMissingCount = safeRuns.filter(isPreflightMissingGuardRun).length;
+  const passed = safeRuns.filter(g => g.status === 'PASSED').length;
+  const skipped = safeRuns.filter(g => g.status === 'SKIPPED_NO_MATCH' || g.status === 'SKIPPED_UNSUPPORTED_PLATFORM').length;
+  const total = safeRuns.length;
 
   let badgeCls = 'border-emerald-200 bg-emerald-50 text-emerald-800';
   let summaryTxt = `门禁 ${passed}/${total} 通过${skipped ? ` (${skipped} 跳过)` : ''}`;
@@ -34989,10 +35037,10 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
     <details data-turn-guards="${turnIndex}" ${isOpen ? 'open' : ''} class="rounded-xl border ${badgeCls} px-3 py-1.5 text-[11px] space-y-1.5">
       <summary class="cursor-pointer font-semibold select-none flex items-center justify-between gap-2">
         <span>🛡 客观门禁证据：${esc(summaryTxt)}</span>
-        <span class="badge-mono text-[10px] opacity-80">${guardRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0)}ms</span>
+        <span class="badge-mono text-[10px] opacity-80">${safeRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0)}ms</span>
       </summary>
       <div class="pt-1.5 border-t border-current/15 space-y-2">
-        ${guardRuns
+        ${safeRuns
           .map(g => {
             const fail = ['FAILED', 'TIMED_OUT', 'ERROR'].includes(g.status);
             const pfMissing = isPreflightMissingGuardRun(g);
@@ -35006,13 +35054,16 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
             const pfPill = pfMissing
               ? '<span class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 text-[10px] font-semibold">依赖预检失败</span>'
               : '';
+            const matchedFiles = Array.isArray(g.matched_files)
+              ? g.matched_files.filter(f => typeof f === 'string' && f).join(', ')
+              : '';
             return `
               <div class="p-2 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-1">
                 <div class="flex flex-wrap items-center justify-between gap-1.5">
                   <span class="badge-mono font-semibold">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>
                   <div class="flex items-center gap-1.5 shrink-0">${pfPill}<span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${esc(g.exit_code)})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span></div>
                 </div>
-                ${Array.isArray(g.matched_files) && g.matched_files.length ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(g.matched_files.join(', '))}</div>` : ''}
+                ${matchedFiles ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(matchedFiles)}</div>` : ''}
                 ${g.output_tail_redacted ? `<pre class="gov-guard-tail">${esc(g.output_tail_redacted)}</pre>` : ''}
               </div>
             `;

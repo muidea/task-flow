@@ -425,9 +425,107 @@ fn enforce_max_payload_bytes(payload: &mut Value) {
     }
 }
 
-/// Compacts oversized `ToolCall` / `ToolCallUpdate` payloads while leaving all other
-/// session update kinds completely untouched.
+fn clip_guard_tail_chars(s: &str, head_chars: usize, tail_chars: usize) -> String {
+    if tail_chars > 0 {
+        let candidate = truncate_chars_head_tail(s, head_chars, tail_chars);
+        if candidate.len() < s.len() {
+            return candidate;
+        }
+    }
+    let total_chars = s.chars().count();
+    let max_chars = head_chars.saturating_add(tail_chars);
+    if max_chars == 0 || total_chars <= max_chars {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "\n... [truncated]";
+    let keep = max_chars.saturating_sub(SUFFIX.chars().count()).max(16);
+    if total_chars <= keep {
+        return s.to_string();
+    }
+    let cut = s
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    format!("{}{}", &s[..cut], SUFFIX)
+}
+
+fn compact_turn_completed_guard_runs(payload: &mut Value) {
+    let Some(map) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(arr)) = map.get_mut("guard_runs") else {
+        return;
+    };
+    let mut did_truncate = false;
+
+    for entry in arr.iter_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::Array(files)) = obj.get_mut("matched_files")
+            && files.len() > 10
+        {
+            files.truncate(10);
+            did_truncate = true;
+        }
+        if let Some(Value::String(tail)) = obj.get_mut("output_tail_redacted")
+            && tail.chars().count() > 1024
+        {
+            let next = truncate_chars_head_tail(tail, 512, 440);
+            if next.len() < tail.len() {
+                *tail = next;
+                did_truncate = true;
+            }
+        }
+    }
+
+    let tighten_steps: &[(usize, usize)] = &[(256, 128), (128, 0), (64, 0), (32, 0)];
+    for &(head_c, tail_c) in tighten_steps {
+        let cur_len = serde_json::to_string(payload).map(|s| s.len()).unwrap_or(0);
+        if cur_len <= MAX_COMPACT_PAYLOAD_BYTES {
+            break;
+        }
+        if let Some(Value::Array(arr)) = payload
+            .as_object_mut()
+            .and_then(|m| m.get_mut("guard_runs"))
+        {
+            for entry in arr.iter_mut() {
+                let Some(obj) = entry.as_object_mut() else {
+                    continue;
+                };
+                if head_c <= 64
+                    && let Some(Value::Array(files)) = obj.get_mut("matched_files")
+                    && !files.is_empty()
+                {
+                    files.clear();
+                    did_truncate = true;
+                }
+                if let Some(Value::String(tail)) = obj.get_mut("output_tail_redacted")
+                    && tail.chars().count() > head_c.saturating_add(tail_c)
+                {
+                    let next = clip_guard_tail_chars(tail, head_c, tail_c);
+                    if next.len() < tail.len() {
+                        *tail = next;
+                        did_truncate = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if did_truncate && let Some(map) = payload.as_object_mut() {
+        map.insert("payload_truncated".to_string(), Value::Bool(true));
+    }
+}
+
+/// Compacts oversized `ToolCall` / `ToolCallUpdate` payloads and large
+/// `TurnCompleted.guard_runs` evidence while leaving all other session update kinds untouched.
 pub fn compact_session_update_payload(kind: SessionUpdateKind, payload: &mut Value) {
+    if kind == SessionUpdateKind::TurnCompleted {
+        compact_turn_completed_guard_runs(payload);
+        return;
+    }
     if !matches!(
         kind,
         SessionUpdateKind::ToolCall | SessionUpdateKind::ToolCallUpdate
@@ -615,5 +713,67 @@ mod tests {
         let truncated = truncate_chars_head_tail(&mixed, 100, 50);
         assert!(truncated.contains("[truncated "));
         assert!(truncated.is_char_boundary(truncated.len()));
+    }
+
+    #[test]
+    fn compacts_oversized_turn_completed_guard_runs_keeping_rules_and_markers() {
+        let mut runs = Vec::new();
+        for i in 0..24 {
+            let tail = if i == 0 {
+                format!(
+                    "[PREFLIGHT_MISSING_DEPENDENCY] tool missing\n{}",
+                    "detail line ".repeat(350)
+                )
+            } else {
+                format!("guard-{i} output: {}", "X".repeat(4000))
+            };
+            runs.push(json!({
+                "rule_id": format!("rule-{i}"),
+                "rule_name": format!("Rule {i}"),
+                "source_profile_slug": "gov-test",
+                "enforcement": "REQUIRED",
+                "status": if i < 2 { "ERROR" } else { "PASSED" },
+                "exit_code": if i == 1 { Value::from(1) } else { Value::Null },
+                "duration_ms": 120 + i,
+                "matched_files": (0..14).map(|f| format!("src/file_{f}.rs")).collect::<Vec<_>>(),
+                "repo_id": if i % 2 == 0 { Value::from("repo-a") } else { Value::Null },
+                "output_tail_redacted": tail,
+                "executed_at": "2026-12-17T00:00:00Z"
+            }));
+        }
+        let mut payload = json!({
+            "stop_reason": "end_turn",
+            "turn_count": 3,
+            "guard_runs": runs,
+        });
+        let raw_len = serde_json::to_string(&payload).unwrap().len();
+        assert!(
+            raw_len > 90_000,
+            "expected >90KB before compact, got {raw_len}"
+        );
+
+        compact_session_update_payload(SessionUpdateKind::TurnCompleted, &mut payload);
+
+        let compact_len = serde_json::to_string(&payload).unwrap().len();
+        assert!(
+            compact_len <= MAX_COMPACT_PAYLOAD_BYTES,
+            "compacted TurnCompleted must fit within {MAX_COMPACT_PAYLOAD_BYTES}, got {compact_len}"
+        );
+        assert_eq!(
+            payload.get("payload_truncated").and_then(Value::as_bool),
+            Some(true)
+        );
+        let arr = payload["guard_runs"].as_array().unwrap();
+        assert_eq!(arr.len(), 24, "must preserve all rule entries");
+        assert!(
+            arr[0]["output_tail_redacted"]
+                .as_str()
+                .unwrap()
+                .starts_with("[PREFLIGHT_MISSING_DEPENDENCY]")
+        );
+        assert_eq!(arr[1]["rule_id"].as_str(), Some("rule-1"));
+        assert_eq!(arr[1]["enforcement"].as_str(), Some("REQUIRED"));
+        assert_eq!(arr[1]["status"].as_str(), Some("ERROR"));
+        assert_eq!(arr[1]["exit_code"].as_i64(), Some(1));
     }
 }

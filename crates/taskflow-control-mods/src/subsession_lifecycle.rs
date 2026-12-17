@@ -1269,6 +1269,7 @@ async fn dispatch_prepared_main_turn_unlocked(
     cfg.prompt = prompt.to_string();
     cfg.system_context = sys_ctx.map(str::to_string);
     cfg.turn_id = turn_id.map(str::to_string);
+    cfg.guard_auto_fix = None;
 
     if reused_idle {
         if taskflow_proto::is_sim_endpoint(ep) {

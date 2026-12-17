@@ -8189,6 +8189,15 @@ async fn post_workspace_input(
         } => Some((session_key.clone(), config_id.clone(), value.clone())),
         _ => None,
     };
+    let send_turn_clear_autofix = match &cmd.payload {
+        WorkspaceInputPayload::SendTurn {
+            session_key,
+            item_id,
+            guard_auto_fix: None,
+            ..
+        } => Some((session_key.clone(), item_id.clone())),
+        _ => None,
+    };
     let handle = s
         .external
         .request::<_, Value>(
@@ -8213,13 +8222,21 @@ async fn post_workspace_input(
     if ack.accepted
         && let Ok(lease) = s.repo_handle.acquire()
     {
-        if let Some((ref sk, purge)) = close_session_info {
-            let _ = lease
-                .complete_session_idle_items_for_session(&ws_id, sk)
-                .await;
-            if purge && is_ephemeral_subsession_key(&sanitize_session_key(sk)) {
+        if close_session_info.is_some() || send_turn_clear_autofix.is_some() {
+            let _dispatch_guard = lease.acquire_workspace_dispatch_lock(&ws_id).await;
+            if let Some((ref sk, purge)) = close_session_info {
                 let _ = lease
-                    .mark_draft_subsession_destroyed_by_session_key(&ws_id, sk)
+                    .complete_session_idle_items_for_session(&ws_id, sk)
+                    .await;
+                if purge && is_ephemeral_subsession_key(&sanitize_session_key(sk)) {
+                    let _ = lease
+                        .mark_draft_subsession_destroyed_by_session_key(&ws_id, sk)
+                        .await;
+                }
+            }
+            if let Some((ref sk, ref iid)) = send_turn_clear_autofix {
+                let _ = lease
+                    .clear_session_item_guard_auto_fix(&ws_id, iid.as_deref(), sk)
                     .await;
             }
         }
@@ -8437,6 +8454,11 @@ fn check_append_active_eligibility<'a>(
                 .to_string(),
         );
     }
+    if active_cfg.guard_auto_fix.is_some() {
+        return Err(
+            "当前正在执行自动化门禁修复轮，暂不可轮中追加，已置顶待本轮结束后优先执行".to_string(),
+        );
+    }
     let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
     let queued_sk = sanitize_session_key(&promoted.session_key);
     if active_sk != queued_sk {
@@ -8519,6 +8541,8 @@ fn map_append_turn_error_reason(err_msg: &str) -> String {
     } else if lower.contains("automated subsession") {
         "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
             .to_string()
+    } else if lower.contains("guard auto-fix") {
+        "当前正在执行自动化门禁修复轮，暂不可轮中追加，已置顶待本轮结束后优先执行".to_string()
     } else if lower.contains("paused") || lower.contains("quiescing") {
         "工作区处于暂停或停机整理中，无法轮中追加，已置顶待恢复后优先执行".to_string()
     } else if lower.contains("does not support mid-turn append")

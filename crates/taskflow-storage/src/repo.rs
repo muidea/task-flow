@@ -65,6 +65,20 @@ pub struct TaskItemRollbackSnapshot {
     pub completed_at: Option<String>,
 }
 
+/// Pre-dispatch snapshot captured atomically when transitioning a `SESSION_IDLE` ACP item
+/// into a `RUNNING` guard auto-fix turn, enabling lossless rollback on transport/HTTP failure.
+#[derive(Debug, Clone)]
+pub struct SessionIdleAutofixPrepareSnapshot {
+    pub marked_runtime_seq: u64,
+    pub prev_driver_config_json: Option<String>,
+    pub prev_exec_command: String,
+    pub prev_structured_outcome_json: Option<String>,
+    pub prev_turn_harvest_json: Option<String>,
+    pub prev_guard_runs_json: Option<String>,
+    pub prev_active_task_id: Option<String>,
+    pub prev_active_item_id: Option<String>,
+}
+
 pub const MAX_QUEUED_TURNS_PER_WORKSPACE: usize = 50;
 
 /// Only restore `worker_nodes.admin_status` when the upgrade job actually reached a
@@ -5814,13 +5828,25 @@ impl TaskFlowRepo {
     }
 
     /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` and returns the workspace's
-    /// updated `runtime_seq` reservation (or `None` if the item was not in `SESSION_IDLE`).
+    /// updated `runtime_seq` reservation (or `None` if the item/workspace is not eligible).
     pub async fn mark_session_idle_item_running_seq(
         &self,
         workspace_id: &str,
         item_id: &str,
     ) -> TaskFlowResult<Option<u64>> {
         let mut tx = self.begin_write().await?;
+        let ws_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((ws_status,)) = ws_row else {
+            return Ok(None);
+        };
+        if !matches!(ws_status.as_str(), "IDLE" | "ACTIVE" | "COMPLETED") {
+            return Ok(None);
+        }
         let cur_item_row: Option<(String, String)> = sqlx::query_as(
             "SELECT status, task_id FROM task_items WHERE item_id = ? AND workspace_id = ?",
         )
@@ -5896,6 +5922,337 @@ impl TaskFlowRepo {
         };
         tx.commit().await.map_err(db_err)?;
         Ok(next_seq)
+    }
+
+    /// Atomically verifies workspace `(epoch, context_revision, runtime_seq, status)` and
+    /// `SESSION_IDLE` item eligibility, snapshots evidence + config columns, and transitions the
+    /// item into `RUNNING` for a `REQUIRED` guard auto-fix turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_session_idle_item_for_guard_autofix(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        expected_epoch: i64,
+        expected_context_revision: i64,
+        expected_min_runtime_seq: u64,
+        next_cfg_json: &str,
+        next_exec_command: &str,
+    ) -> TaskFlowResult<Option<SessionIdleAutofixPrepareSnapshot>> {
+        #[derive(FromRow)]
+        struct WsAutofixGuardRow {
+            current_epoch: i64,
+            context_revision: i64,
+            status: String,
+            runtime_seq: i64,
+            active_task_id: Option<String>,
+            active_item_id: Option<String>,
+        }
+        #[derive(FromRow)]
+        struct ItemAutofixSnapshotRow {
+            status: String,
+            task_id: String,
+            driver_config_json: Option<String>,
+            exec_command: String,
+            structured_outcome_json: Option<String>,
+            turn_harvest_json: Option<String>,
+            guard_runs_json: Option<String>,
+        }
+
+        let mut tx = self.begin_write().await?;
+        let Some(ws_row) = sqlx::query_as::<_, WsAutofixGuardRow>(
+            r#"
+            SELECT current_epoch, context_revision, status, runtime_seq, active_task_id, active_item_id
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        if ws_row.current_epoch != expected_epoch
+            || ws_row.context_revision != expected_context_revision
+            || !matches!(ws_row.status.as_str(), "IDLE" | "ACTIVE")
+            || (expected_min_runtime_seq > 0
+                && expected_min_runtime_seq < (ws_row.runtime_seq.max(0) as u64))
+        {
+            return Ok(None);
+        }
+
+        let Some(cur_item_row) = sqlx::query_as::<_, ItemAutofixSnapshotRow>(
+            r#"
+            SELECT status, task_id, driver_config_json, exec_command,
+                   structured_outcome_json, turn_harvest_json, guard_runs_json
+            FROM task_items
+            WHERE item_id = ? AND workspace_id = ?
+            "#,
+        )
+        .bind(item_id)
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        let prev_active_task_id = ws_row.active_task_id;
+        let prev_active_item_id = ws_row.active_item_id;
+        let task_id = cur_item_row.task_id;
+        let prev_driver_config_json = cur_item_row.driver_config_json;
+        let prev_exec_command = cur_item_row.exec_command;
+        let prev_structured_outcome_json = cur_item_row.structured_outcome_json;
+        let prev_turn_harvest_json = cur_item_row.turn_harvest_json;
+        let prev_guard_runs_json = cur_item_row.guard_runs_json;
+        if !TaskItemStatus::parse(&cur_item_row.status).is_some_and(|st| {
+            st == TaskItemStatus::SessionIdle
+                && crate::fsm::can_transition_task_item_status(
+                    st,
+                    TaskItemStatus::Running,
+                    crate::fsm::ItemTransitionSource::ControlDispatch,
+                )
+        }) {
+            return Ok(None);
+        }
+
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'RUNNING',
+                driver_config_json = ?,
+                exec_command = ?,
+                structured_outcome_json = NULL,
+                turn_harvest_json = NULL,
+                guard_runs_json = '[]',
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status = 'SESSION_IDLE'
+            "#,
+        )
+        .bind(next_cfg_json)
+        .bind(next_exec_command)
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET active_task_id = ?,
+                active_item_id = ?,
+                runtime_seq = CASE WHEN runtime_seq > 0 THEN runtime_seq + 1 ELSE 0 END,
+                updated_at = ?
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&task_id)
+        .bind(item_id)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let (next_seq,): (i64,) =
+            sqlx::query_as("SELECT runtime_seq FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(Some(SessionIdleAutofixPrepareSnapshot {
+            marked_runtime_seq: next_seq.max(0) as u64,
+            prev_driver_config_json,
+            prev_exec_command,
+            prev_structured_outcome_json,
+            prev_turn_harvest_json,
+            prev_guard_runs_json,
+            prev_active_task_id,
+            prev_active_item_id,
+        }))
+    }
+
+    /// Atomically reverts a guard auto-fix `SendTurn` failure back to `SESSION_IDLE`, restoring
+    /// evidence columns (`structured_outcome_json`, `turn_harvest_json`, `guard_runs_json`),
+    /// prior `driver_config_json`/`exec_command`, `runtime_seq`, and `active_task_id`/`active_item_id`.
+    pub async fn revert_guard_autofix_item_to_session_idle(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        snapshot: &SessionIdleAutofixPrepareSnapshot,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let cur_item_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((status_raw,)) = cur_item_row else {
+            return Ok(false);
+        };
+        if !TaskItemStatus::parse(&status_raw).is_some_and(|st| {
+            st == TaskItemStatus::Running
+                && crate::fsm::can_transition_task_item_status(
+                    st,
+                    TaskItemStatus::SessionIdle,
+                    crate::fsm::ItemTransitionSource::ControlDispatch,
+                )
+        }) {
+            return Ok(false);
+        }
+
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'SESSION_IDLE',
+                driver_config_json = ?,
+                exec_command = ?,
+                structured_outcome_json = ?,
+                turn_harvest_json = ?,
+                guard_runs_json = COALESCE(?, '[]'),
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status = 'RUNNING'
+            "#,
+        )
+        .bind(&snapshot.prev_driver_config_json)
+        .bind(&snapshot.prev_exec_command)
+        .bind(&snapshot.prev_structured_outcome_json)
+        .bind(&snapshot.prev_turn_harvest_json)
+        .bind(&snapshot.prev_guard_runs_json)
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let changed = res.rows_affected() == 1;
+        if changed {
+            if snapshot.marked_runtime_seq > 1
+                && let Ok(exp_i64) = i64::try_from(snapshot.marked_runtime_seq)
+            {
+                sqlx::query(
+                    "UPDATE workspaces SET runtime_seq = runtime_seq - 1 WHERE workspace_id = ? AND runtime_seq = ?",
+                )
+                .bind(workspace_id)
+                .bind(exp_i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET active_task_id = ?,
+                    active_item_id = ?,
+                    updated_at = ?
+                WHERE workspace_id = ?
+                  AND active_item_id = ?
+                "#,
+            )
+            .bind(&snapshot.prev_active_task_id)
+            .bind(&snapshot.prev_active_item_id)
+            .bind(&now)
+            .bind(workspace_id)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    /// Clears persisted `guard_auto_fix` metadata on matching `ACP_AGENT` item(s) when a normal
+    /// user or direct `SendTurn` (`guard_auto_fix: None`) is accepted by Agent.
+    pub async fn clear_session_item_guard_auto_fix(
+        &self,
+        workspace_id: &str,
+        item_id: Option<&str>,
+        session_key: &str,
+    ) -> TaskFlowResult<u64> {
+        let clean_sk = sanitize_session_key(session_key);
+        let mut tx = self.begin_write().await?;
+        let rows: Vec<(String, Option<String>)> = if let Some(iid) = item_id {
+            sqlx::query_as(
+                r#"
+                SELECT item_id, driver_config_json
+                FROM task_items
+                WHERE item_id = ?
+                  AND workspace_id = ?
+                  AND driver_mode = 'ACP_AGENT'
+                "#,
+            )
+            .bind(iid)
+            .bind(workspace_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query_as(
+                r#"
+                SELECT item_id, driver_config_json
+                FROM task_items
+                WHERE workspace_id = ?
+                  AND driver_mode = 'ACP_AGENT'
+                  AND status IN ('RUNNING', 'SESSION_IDLE')
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
+        let now = now_utc_str();
+        let mut updated_count = 0u64;
+        for (row_item_id, cfg_raw) in rows {
+            let Some(raw) = cfg_raw else {
+                continue;
+            };
+            let Ok(mut cfg) = serde_json::from_str::<AcpDriverConfig>(&raw) else {
+                continue;
+            };
+            let row_sk = sanitize_session_key(cfg.session_key.as_deref().unwrap_or("main"));
+            if item_id.is_none() && row_sk != clean_sk {
+                continue;
+            }
+            if cfg.guard_auto_fix.take().is_some()
+                && let Ok(next_json) = serde_json::to_string(&cfg)
+            {
+                let res = sqlx::query(
+                    "UPDATE task_items SET driver_config_json = ?, updated_at = ? WHERE item_id = ? AND workspace_id = ?",
+                )
+                .bind(next_json)
+                .bind(&now)
+                .bind(&row_item_id)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                updated_count += res.rows_affected();
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated_count)
     }
 
     /// Reverts a `RUNNING` ACP item back to `SESSION_IDLE` when pre-marked turn dispatch fails

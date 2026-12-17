@@ -499,6 +499,7 @@ struct ActiveAcpTurn {
     client: Option<Arc<AcpProcessClient>>,
     session_mode: SessionMode,
     turn_id: Option<String>,
+    guard_auto_fix: bool,
     stop_tx: Option<tokio::sync::mpsc::UnboundedSender<StopReason>>,
     append_tx: Option<tokio::sync::mpsc::UnboundedSender<PendingAppendTurn>>,
     finished_rx: Option<oneshot::Receiver<()>>,
@@ -5134,6 +5135,7 @@ async fn quiesce_workspace_inner_impl(
                 client: turn.client,
                 session_mode: turn.session_mode,
                 turn_id: turn.turn_id,
+                guard_auto_fix: turn.guard_auto_fix,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -5863,6 +5865,7 @@ async fn stop_active_item_keep_hosted(
                 client: turn.client,
                 session_mode: turn.session_mode,
                 turn_id: turn.turn_id,
+                guard_auto_fix: turn.guard_auto_fix,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -7546,12 +7549,63 @@ pub async fn remove_runtime_state_file(workspace_dir: &Path) {
     let _ = tokio::fs::remove_file(tf.join("runtime_state.json.tmp")).await;
 }
 
+fn sanitize_urls_in_error_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let matched_scheme_len = ["https://", "http://", "wss://", "ws://"]
+            .iter()
+            .find(|p| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p))
+            .map(|p| p.len());
+        if let Some(scheme_len) = matched_scheme_len {
+            let end_rel = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            let raw_url = &rest[..end_rel];
+            let base_url = match raw_url.find(['?', '#']) {
+                Some(q_idx) => &raw_url[..q_idx],
+                None => raw_url,
+            };
+            let clean_base = if base_url[..scheme_len].eq_ignore_ascii_case("ws://")
+                || base_url[..scheme_len].eq_ignore_ascii_case("wss://")
+            {
+                let scheme = &base_url[..scheme_len - 3];
+                let after = &base_url[scheme_len..];
+                let (authority, suffix) = match after.find('/') {
+                    Some(idx) => (&after[..idx], &after[idx..]),
+                    None => (after, ""),
+                };
+                match authority.rsplit_once('@') {
+                    Some((_, host)) => format!("{scheme}://{host}{suffix}"),
+                    None => base_url.to_string(),
+                }
+            } else {
+                sanitize_git_url_for_display(base_url)
+            };
+            out.push_str(&clean_base);
+            if base_url.len() < raw_url.len() {
+                out.push_str("?[REDACTED]");
+            }
+            i += end_rel;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn format_reqwest_error_with_source(e: &reqwest::Error) -> String {
     use std::error::Error as _;
-    let mut msg = e.to_string();
+    let mut msg = sanitize_urls_in_error_text(&e.to_string());
     let mut cur = e.source();
     while let Some(src) = cur {
-        let s = src.to_string();
+        let s = sanitize_urls_in_error_text(&src.to_string());
         if !s.is_empty() && !msg.contains(&s) {
             msg.push_str(": ");
             msg.push_str(&s);
@@ -10313,6 +10367,10 @@ async fn record_turn_completed_update(
     let seq = {
         let mut r = ring.lock().unwrap();
         r.redactor().redact_json_value(&mut done_rec.payload);
+        taskflow_proto::compact_session_update_payload(
+            SessionUpdateKind::TurnCompleted,
+            &mut done_rec.payload,
+        );
         r.push_session_update(done_rec.clone())
     };
     done_rec.seq = seq;
@@ -12342,6 +12400,7 @@ async fn launch_acp_turn(
             client: None,
             session_mode,
             turn_id: resolve_acp_item_config(&item).turn_id,
+            guard_auto_fix: resolve_acp_item_config(&item).guard_auto_fix.is_some(),
             stop_tx: Some(stop_tx),
             append_tx: None,
             finished_rx: Some(finished_rx),
@@ -13215,12 +13274,15 @@ async fn launch_acp_turn(
                     }
                     None
                 } else {
-                    if (item_system_context.is_some() || active_turn_id.is_some())
+                    if (item_system_context.is_some()
+                        || active_turn_id.is_some()
+                        || guard_auto_fix_meta.is_some())
                         && let Some(active_item) = g.active_item.as_mut()
                     {
                         let mut c = resolve_acp_item_config(active_item);
                         let mut changed = c.system_context.take().is_some();
                         changed |= c.turn_id.take().is_some();
+                        changed |= c.guard_auto_fix.take().is_some();
                         if changed && let Ok(val) = serde_json::to_value(&c) {
                             active_item.driver_config = Some(val);
                         }
@@ -14284,7 +14346,7 @@ async fn launch_acp_turn(
                 return Ok(());
             }
 
-            let turn_res = normalize_cancelled_acp_turn_result(
+            let mut turn_res = normalize_cancelled_acp_turn_result(
                 session_mode,
                 cancel_requested,
                 prompt_result.unwrap_or_else(|| {
@@ -14308,7 +14370,10 @@ async fn launch_acp_turn(
             // an active or historical multi-turn "main" chat).
             let close_single_turn_session =
                 session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
-            let acp_turn_succeeded = turn_res.is_ok() && !cancel_requested;
+            let mut acp_turn_succeeded = turn_res
+                .as_deref()
+                .is_ok_and(|sr| !sr.eq_ignore_ascii_case("cancelled"))
+                && !cancel_requested;
             let (acp_guard_runs, acp_changed_paths, acp_pds_snap, acp_changed_files): (
                 Vec<GuardRunEvidence>,
                 RoutingDirtyPaths,
@@ -14368,10 +14433,13 @@ async fn launch_acp_turn(
                         .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
                     let (guard_cancel_tx, guard_cancel_rx) =
                         tokio::sync::watch::channel(false);
+                    let (guard_stop_tx, guard_stop_rx) =
+                        tokio::sync::watch::channel::<Option<StopReason>>(None);
                     let cancel_bridge_app = app_cancel.clone();
                     let guard_cancel_bridge = tokio::spawn(async move {
                         tokio::select! {
                             _ = cancel_bridge_app.cancelled() => {
+                                let _ = guard_stop_tx.send(Some(StopReason::Quiesce));
                                 let _ = guard_cancel_tx.send(true);
                             }
                             maybe_reason = async {
@@ -14381,7 +14449,8 @@ async fn launch_acp_turn(
                                     std::future::pending::<Option<StopReason>>().await
                                 }
                             } => {
-                                if maybe_reason.is_some() {
+                                if let Some(reason) = maybe_reason {
+                                    let _ = guard_stop_tx.send(Some(reason));
                                     let _ = guard_cancel_tx.send(true);
                                 }
                             }
@@ -14403,6 +14472,7 @@ async fn launch_acp_turn(
                         .await;
                     let runs = if let Some(ref gov_pol) = gov_snap
                         && has_auto_run
+                        && guard_stop_rx.borrow().is_none()
                     {
                         run_governance_guards(GuardExecutionContext {
                             policy: gov_pol,
@@ -14423,6 +14493,36 @@ async fn launch_acp_turn(
                         Vec::new()
                     };
                     guard_cancel_bridge.abort();
+                    let post_guard_stop = *guard_stop_rx.borrow();
+                    if matches!(post_guard_stop, Some(StopReason::Fenced)) {
+                        let _ = client.session_cancel(&acp_session_id);
+                        client.terminate().await;
+                        let mut g = rt.lock().await;
+                        g.active_acp_turn.take();
+                        g.apply_pending_redactor_if_idle(None);
+                        for (_, perm) in g.pending_acp_permissions.drain() {
+                            let _ = perm.reply_tx.send(None);
+                        }
+                        let _ = finished_tx.send(());
+                        drop(g);
+                        workspaces.write().await.remove(&ws_id);
+                        return Ok(());
+                    }
+                    if matches!(
+                        post_guard_stop,
+                        Some(StopReason::Quiesce | StopReason::PauseAndUnbind)
+                    ) {
+                        let _ = client.session_cancel(&acp_session_id);
+                        client.terminate().await;
+                        let mut g = rt.lock().await;
+                        g.active_acp_turn.take();
+                        g.apply_pending_redactor_if_idle(Some(&git_handle));
+                        for (_, perm) in g.pending_acp_permissions.drain() {
+                            let _ = perm.reply_tx.send(None);
+                        }
+                        let _ = finished_tx.send(());
+                        return Ok(());
+                    }
                     let (changed_norm, exact_files) = if changed_files_err.is_none() {
                         (
                             normalize_changed_paths_for_routing(
@@ -14442,7 +14542,18 @@ async fn launch_acp_turn(
                     } else {
                         (dirty_paths_snap, Vec::new())
                     };
-                    (runs, changed_norm, pds_snap, exact_files)
+                    if matches!(post_guard_stop, Some(StopReason::Cancel)) {
+                        cancel_requested = true;
+                        acp_turn_succeeded = false;
+                        turn_res = normalize_cancelled_acp_turn_result(
+                            session_mode,
+                            true,
+                            Ok("cancelled".to_string()),
+                        );
+                        (Vec::new(), changed_norm, pds_snap, exact_files)
+                    } else {
+                        (runs, changed_norm, pds_snap, exact_files)
+                    }
                 } else {
                     (Vec::new(), dirty_paths_snap, pds_snap, Vec::new())
                 }
@@ -14532,7 +14643,8 @@ async fn launch_acp_turn(
                     match turn_res {
                         Ok(stop_reason) => {
                             let _ = meta_ver_snap;
-                            if !close_single_turn_session
+                            if acp_turn_succeeded
+                                && !close_single_turn_session
                                 && alive
                                 && let Some(cursor) = next_anchor_cursor
                                 && g.reanchor_generation == reanchor_gen_snap
@@ -14567,7 +14679,8 @@ async fn launch_acp_turn(
                                 harvest.open_items,
                                 p2_as_info,
                             );
-                            if !close_single_turn_session
+                            if acp_turn_succeeded
+                                && !close_single_turn_session
                                 && alive
                                 && g.reanchor_generation == reanchor_gen_snap
                                 && let Some(cursor_mut) =
@@ -14799,8 +14912,10 @@ async fn launch_acp_turn(
                         "stop_reason": stop_reason,
                         "turn_count": turn_count,
                     });
-                    if !acp_guard_runs.is_empty()
+                    if acp_turn_succeeded
+                        && !acp_guard_runs.is_empty()
                         && item_err.is_none()
+                        && !stop_reason.eq_ignore_ascii_case("cancelled")
                         && let Some(obj) = payload.as_object_mut()
                     {
                         obj.insert("guard_runs".to_string(), json!(acp_guard_runs));
@@ -15859,6 +15974,11 @@ async fn handle_acp_append_turn(
         if active_turn.turn_id.is_some() {
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated subsession review/reclaim turn".into(),
+            ));
+        }
+        if active_turn.guard_auto_fix {
+            return Err(TaskFlowError::Conflict(
+                "cannot append into an automated guard auto-fix turn".into(),
             ));
         }
         if active_turn
@@ -17911,10 +18031,20 @@ while True:
     }
 
     fn fast_refuse_control_url() -> String {
-        // Use reserved privileged port 1 (strictly outside 127.0.0.1:0 ephemeral ranges) so
-        // concurrent tests never collide with dropped-then-reassigned mock ports while failing
-        // immediately with ECONNREFUSED.
-        "http://127.0.0.1:1".to_string()
+        static FAST_REFUSE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        FAST_REFUSE_URL
+            .get_or_init(|| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("bind fast_refuse_control_url ephemeral listener");
+                let addr = listener.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    for conn in listener.incoming() {
+                        drop(conn);
+                    }
+                });
+                format!("http://{addr}")
+            })
+            .clone()
     }
 
     #[test]
@@ -21287,7 +21417,11 @@ while True:
             auto_detect_acp_agents: false,
             ..Default::default()
         };
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
 
         let (rt_blocked, workspaces) = make_test_runtime(
             "WS-BLK-UPG",
@@ -26508,6 +26642,7 @@ for raw in sys.stdin:
                 client: None,
                 session_mode: SessionMode::MultiTurn,
                 turn_id: Some("trv_reclaim_1".to_string()),
+                guard_auto_fix: false,
                 stop_tx: None,
                 append_tx: Some(tx),
                 finished_rx: None,
@@ -27630,6 +27765,11 @@ for raw in sys.stdin:
         std::fs::write(
             &script_path,
             r#"import json, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -27939,5 +28079,450 @@ for raw in sys.stdin:
         }
         state_server.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_append_turn_rejects_automated_guard_auto_fix_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-AF-APP");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let (task, item) = make_test_task_and_item(
+            "WS-ACP-AF-APP",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                guard_auto_fix: Some(taskflow_proto::GuardAutoFixMeta {
+                    round: 1,
+                    max_rounds: 2,
+                    failed_rule_ids: vec!["rust-clippy".to_string()],
+                    source_turn_count: Some(1),
+                }),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-AF-APP",
+            &ws_dir,
+            Some(task),
+            Some(item.clone()),
+            WorkspaceStatus::Active,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut g = rt.lock().await;
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".to_string(),
+                acp_session_id: Some("sid-af-app".to_string()),
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: true,
+                stop_tx: None,
+                append_tx: Some(tx),
+                finished_rx: None,
+            });
+        }
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-af-app".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "append-af-1".into(),
+            payload: WorkspaceInputPayload::AppendTurn {
+                session_key: "main".into(),
+                item_id: Some(item.item_id),
+                prompt: "user interruption".into(),
+                attachments: Vec::new(),
+                turn_id: None,
+            },
+        };
+        let err = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-AF-APP",
+            cmd,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::Conflict(ref m) if m.contains("guard auto-fix turn")),
+            "expected Conflict mentioning guard auto-fix turn, got {err:?}"
+        );
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_cancel_during_post_turn_guards_marks_cancelled_and_preserves_failed_guard_cursor()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-G-CANCEL");
+        std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "qa@example.com"],
+            vec!["config", "user.name", "QA"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let bare = tmp.path().join("bare-gc.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare", "-q"])
+                .current_dir(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["remote", "add", "origin", &bare.to_string_lossy()])
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let py_bin = test_python_bin();
+        let acp_script = tmp.path().join("mock_gc_acp.py");
+        std::fs::write(
+            &acp_script,
+            r#"import json, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-gc-1"}})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+
+        let guard_script = ws_dir.join("slow_guard.py");
+        let started_flag = ws_dir.join("artifacts").join("guard_started.flag");
+        std::fs::write(
+            &guard_script,
+            r#"import os, time
+os.makedirs("artifacts", exist_ok=True)
+with open("artifacts/guard_started.flag", "w", encoding="utf-8") as f:
+    f.write("started\n")
+time.sleep(8)
+"#,
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &acp_script, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-G-CANCEL",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-G-CANCEL",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Idle,
+        );
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+            g.session_anchor_cursors.insert(
+                "main".to_string(),
+                super::SessionAnchorCursor {
+                    last_anchored_item_id: Some(item1.item_id.clone()),
+                    last_anchored_turn: 1,
+                    last_anchored_log_bytes: 0,
+                    last_t0_fingerprint: None,
+                    last_matched_feature_keys: Vec::new(),
+                    last_matched_feature_turn: 1,
+                    recent_failed_guard_paths: vec!["src/lib.rs".to_string()],
+                    recent_failed_guard_ids: vec!["rust-clippy".to_string()],
+                },
+            );
+            g.effective_governance_policy = Some(taskflow_proto::EffectiveGovernancePolicy {
+                workspace_id: "WS-ACP-G-CANCEL".to_string(),
+                policy_revision: 1,
+                compiled_hash: "hash-gc-1".to_string(),
+                t0_compiled_anchor: "[T0 Policy] rev=1".to_string(),
+                source_profiles: Vec::new(),
+                charter_rules: Vec::new(),
+                preflight_checklist: Vec::new(),
+                review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
+                guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                    rule_id: "slow-req".to_string(),
+                    name: "Slow Required Guard".to_string(),
+                    source_profile_id: "prof-1".to_string(),
+                    source_profile_slug: "gov-test".to_string(),
+                    file_globs: Vec::new(),
+                    cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: format!("{py_bin} slow_guard.py"),
+                    enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: Vec::new(),
+                    required_tools: Vec::new(),
+                }],
+                materializations: Vec::new(),
+            });
+        }
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        let captured_states: Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let states_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(
+                    |State(st): State<
+                        Arc<StdMutex<Vec<taskflow_proto::CommitWorkspaceStateRequest>>>,
+                    >,
+                     Json(body): Json<taskflow_proto::CommitWorkspaceStateRequest>| async move {
+                        st.lock().unwrap().push(body);
+                        (StatusCode::OK, "{}")
+                    },
+                ),
+            )
+            .with_state(captured_states.clone());
+        let state_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state_addr = state_listener.local_addr().unwrap();
+        let state_server = tokio::spawn(async move {
+            let _ = axum::serve(state_listener, states_router).await;
+        });
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-gc".to_string(),
+            control_url: format!("http://{state_addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let send_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "gc-turn-1".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "main".into(),
+                item_id: Some(item1.item_id.clone()),
+                prompt: "trigger slow post-turn guard".into(),
+                model: None,
+                thought_level: None,
+                attachments: Vec::new(),
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+            },
+        };
+        let ack = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-G-CANCEL",
+            send_cmd,
+        )
+        .await
+        .unwrap();
+        assert!(ack.accepted);
+
+        // Wait until the slow post-turn guard actually starts, then send Interrupt.
+        let flag_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !started_flag.exists() {
+            assert!(
+                tokio::time::Instant::now() < flag_deadline,
+                "timed out waiting for slow post-turn guard to start"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let cancel_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "gc-interrupt-1".into(),
+            payload: WorkspaceInputPayload::Interrupt {
+                item_id: Some(item1.item_id.clone()),
+            },
+        };
+        let int_ack = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-G-CANCEL",
+            cancel_cmd,
+        )
+        .await
+        .unwrap();
+        assert!(int_ack.accepted);
+
+        let mut done_payload = None;
+        let evt_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < evt_deadline {
+            match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+                Ok(Ok(ConsoleStreamEvent::SessionUpdate { update }))
+                    if update.kind == SessionUpdateKind::TurnCompleted =>
+                {
+                    done_payload = Some(update.payload.clone());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let done = done_payload.expect("TurnCompleted must be emitted after guard cancel");
+        assert_eq!(done["stop_reason"], "cancelled");
+        assert!(
+            done.get("guard_runs").is_none(),
+            "cancelled TurnCompleted must not embed [CANCELLED] guard_runs: {done:?}"
+        );
+
+        let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut committed = None;
+        while tokio::time::Instant::now() < commit_deadline {
+            if let Some(c) = captured_states
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.structured_outcome.is_some())
+                .cloned()
+            {
+                committed = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let commit_req = committed.expect("committed state must arrive");
+        assert!(
+            commit_req.guard_runs.is_empty(),
+            "guard cancel must commit empty guard_runs, got {:?}",
+            commit_req.guard_runs
+        );
+        assert_eq!(
+            commit_req
+                .structured_outcome
+                .as_ref()
+                .and_then(|v| v.get("stop_reason"))
+                .and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+
+        {
+            let mut g = rt.lock().await;
+            let cursor = g
+                .session_anchor_cursors
+                .get("main")
+                .expect("session cursor preserved");
+            assert_eq!(
+                cursor.recent_failed_guard_ids,
+                vec!["rust-clippy".to_string()],
+                "cancelling during guard must preserve prior RetryGuards IDs"
+            );
+            assert_eq!(
+                cursor.recent_failed_guard_paths,
+                vec!["src/lib.rs".to_string()]
+            );
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        state_server.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_with_source_sanitizes_embedded_url_secrets() {
+        let sanitized = super::sanitize_urls_in_error_text(
+            "request to https://user:top_secret_pw@ctrl.example.com:8443/internal/states?token=tok_abc#frag and wss://u:p@ws.example.com/tunnel?key=k1 failed",
+        );
+        assert!(!sanitized.contains("top_secret_pw"));
+        assert!(!sanitized.contains("tok_abc"));
+        assert!(!sanitized.contains("u:p@"));
+        assert!(!sanitized.contains("k1"));
+        assert!(sanitized.contains("https://ctrl.example.com:8443/internal/states?[REDACTED]"));
+        assert!(sanitized.contains("wss://ws.example.com/tunnel?[REDACTED]"));
+
+        let refuse_url = fast_refuse_control_url();
+        let secret_url = format!(
+            "{}/internal/v1/workspaces/WS-SEC/states?secret=leaked_tok_xyz",
+            refuse_url.replacen("http://", "http://alice:pw_leaked_123@", 1)
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let err = client.post(&secret_url).send().await.unwrap_err();
+        let formatted = super::format_reqwest_error_with_source(&err);
+        assert!(!formatted.contains("pw_leaked_123"));
+        assert!(!formatted.contains("alice:"));
+        assert!(!formatted.contains("leaked_tok_xyz"));
+        assert!(formatted.contains("127.0.0.1"));
     }
 }

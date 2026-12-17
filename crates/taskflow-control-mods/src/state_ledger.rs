@@ -24,8 +24,8 @@ use taskflow_proto::{
     AgentWorkspaceActionRequest, CommitReason, DraftDispatchMode, DraftStatus,
     EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, ExecutionDriverMode,
     GOVERNANCE_MAX_FIX_ROUNDS_LIMIT, GitRepoSource, GuardAutoFixMeta, GuardEnforcementMode,
-    GuardRunEvidence, MAX_QUEUED_TURN_PROMPT_BYTES, MigrateWorkspaceRequest, MigrationMode,
-    NodeAdminStatus, NodeHealthStatus, PatchTaskItemRequest, SessionMode,
+    GuardRunEvidence, GuardRunStatus, MAX_QUEUED_TURN_PROMPT_BYTES, MigrateWorkspaceRequest,
+    MigrationMode, NodeAdminStatus, NodeHealthStatus, PatchTaskItemRequest, SessionMode,
     SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
     TaskItemAction, TaskItemStatus, TaskStatus, TurnAttachmentRef, UpdateRole, WorkspaceAction,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRuntimeSpec,
@@ -1567,6 +1567,9 @@ impl SerialHandler for StateLedgerHandler {
                     let req_data_repo_commit_sha = msg.req.data_repo_commit_sha.clone();
                     let req_data_repos_snapshot = msg.req.data_repos_snapshot.clone();
                     let req_guard_runs = msg.req.guard_runs.clone();
+                    let req_epoch = msg.req.epoch;
+                    let req_context_revision = msg.req.context_revision;
+                    let req_runtime_seq = msg.req.runtime_seq;
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         if item_done || item_session_idle || deferred_pref.is_some() {
                             const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
@@ -1649,6 +1652,9 @@ impl SerialHandler for StateLedgerHandler {
                                 &transport,
                                 &ws_id,
                                 idle_item_id,
+                                req_epoch,
+                                req_context_revision,
+                                req_runtime_seq,
                                 req_item_status,
                                 req_commit_reason,
                                 &req_guard_runs,
@@ -4110,14 +4116,68 @@ const AUTO_REVIEW_DIFF_STAT_MAX_BYTES: usize = 4096;
 const PREFLIGHT_MISSING_DEP_MARKER: &str = "[PREFLIGHT_MISSING_DEPENDENCY]";
 const MULTITURN_AUTOFIX_TAIL_MAX_CHARS: usize = 600;
 
+fn strip_ansi_and_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek().copied() == Some('\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn clip_guard_output_preview(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
+    let cleaned = strip_ansi_and_control_chars(raw);
+    let trimmed = cleaned.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
     let total_chars = trimmed.chars().count();
-    if total_chars <= max_chars || max_chars < 40 {
+    if total_chars <= max_chars {
         return trimmed.to_string();
     }
-    let head_chars = (max_chars * 6) / 10;
-    let tail_chars = max_chars.saturating_sub(head_chars);
+    if max_chars < 40 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let max_marker_chars = format!("\n... (省略 {total_chars} 字符) ...\n")
+        .chars()
+        .count();
+    let content_budget = max_chars.saturating_sub(max_marker_chars);
+    if content_budget < 2 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let head_chars = (content_budget * 6) / 10;
+    let tail_chars = content_budget.saturating_sub(head_chars);
     let head_end = trimmed
         .char_indices()
         .nth(head_chars)
@@ -4144,6 +4204,20 @@ fn clip_guard_output_preview(raw: &str, max_chars: usize) -> String {
     )
 }
 
+fn is_preflight_missing_guard_evidence(g: &GuardRunEvidence) -> bool {
+    g.output_tail_redacted
+        .trim_start()
+        .starts_with(PREFLIGHT_MISSING_DEP_MARKER)
+        && (g.status == GuardRunStatus::Error || matches!(g.exit_code, Some(127) | Some(9009)))
+}
+
+fn is_cancelled_guard_evidence(g: &GuardRunEvidence) -> bool {
+    g.status == GuardRunStatus::Error
+        && g.output_tail_redacted
+            .trim_start()
+            .starts_with("[CANCELLED]")
+}
+
 fn filter_actionable_required_guard_failures<'a>(
     guard_runs: &'a [GuardRunEvidence],
     policy: &EffectiveGovernancePolicy,
@@ -4161,9 +4235,8 @@ fn filter_actionable_required_guard_failures<'a>(
         .filter(|g| {
             g.enforcement == GuardEnforcementMode::Required
                 && g.status.is_failure()
-                && !g
-                    .output_tail_redacted
-                    .contains(PREFLIGHT_MISSING_DEP_MARKER)
+                && !is_preflight_missing_guard_evidence(g)
+                && !is_cancelled_guard_evidence(g)
                 && active_required_ids.contains(&g.rule_id.trim().to_ascii_lowercase())
         })
         .collect()
@@ -4174,32 +4247,65 @@ fn build_multiturn_guard_autofix_prompt(
     max_rounds: u8,
     failures: &[&GuardRunEvidence],
 ) -> String {
+    const MAX_FAILURES_SHOWN: usize = 6;
+    let mut selected: Vec<&GuardRunEvidence> =
+        Vec::with_capacity(failures.len().min(MAX_FAILURES_SHOWN));
+    let mut selected_indices = vec![false; failures.len()];
+    let mut seen_rule_ids = HashSet::new();
+    for (idx, g) in failures.iter().enumerate() {
+        if selected.len() >= MAX_FAILURES_SHOWN {
+            break;
+        }
+        let key = g.rule_id.trim().to_ascii_lowercase();
+        if seen_rule_ids.insert(key) {
+            selected.push(*g);
+            selected_indices[idx] = true;
+        }
+    }
+    for (idx, g) in failures.iter().enumerate() {
+        if selected.len() >= MAX_FAILURES_SHOWN {
+            break;
+        }
+        if !selected_indices[idx] {
+            selected.push(*g);
+            selected_indices[idx] = true;
+        }
+    }
+
     let mut lines = Vec::new();
-    for g in failures.iter().take(6) {
+    for g in &selected {
         let exit_desc = g
             .exit_code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "none".to_string());
+        let repo_note = g
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rid| format!(" [repo: {rid}]"))
+            .unwrap_or_default();
         let matched_note = if g.matched_files.is_empty() {
             String::new()
         } else {
-            format!(
-                " [matched: {}]",
-                g.matched_files
-                    .iter()
-                    .take(6)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let extra = g.matched_files.len().saturating_sub(6);
+            let mut joined = g
+                .matched_files
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if extra > 0 {
+                joined.push_str(&format!(" (+{extra} more)"));
+            }
+            format!(" [matched: {joined}]")
         };
-        let tail_preview = clip_guard_output_preview(
-            &g.output_tail_redacted.replace('\r', ""),
-            MULTITURN_AUTOFIX_TAIL_MAX_CHARS,
-        );
+        let tail_preview =
+            clip_guard_output_preview(&g.output_tail_redacted, MULTITURN_AUTOFIX_TAIL_MAX_CHARS);
         if tail_preview.is_empty() {
             lines.push(format!(
-                "- `{}` ({}, status={}, exit={}){matched_note}",
+                "- `{}` ({}, status={}, exit={}){repo_note}{matched_note}",
                 g.rule_id,
                 g.rule_name,
                 g.status.as_str(),
@@ -4208,7 +4314,7 @@ fn build_multiturn_guard_autofix_prompt(
         } else {
             let indented_tail = tail_preview.replace('\n', "\n    ");
             lines.push(format!(
-                "- `{}` ({}, status={}, exit={}){matched_note}\n  tail: {}",
+                "- `{}` ({}, status={}, exit={}){repo_note}{matched_note}\n  tail: {}",
                 g.rule_id,
                 g.rule_name,
                 g.status.as_str(),
@@ -4216,6 +4322,13 @@ fn build_multiturn_guard_autofix_prompt(
                 indented_tail
             ));
         }
+    }
+    if failures.len() > selected.len() {
+        lines.push(format!(
+            "- ... 另有 {} 条失败门禁已省略（仅展示前 {} 条，优先覆盖不同规则）。",
+            failures.len() - selected.len(),
+            selected.len()
+        ));
     }
     let prompt = format!(
         "[TaskFlow 门禁自动修复 {round}/{max_rounds}]\n\
@@ -4233,6 +4346,9 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     transport: &AgentTransport,
     workspace_id: &str,
     idle_item_id: &str,
+    req_epoch: i64,
+    req_context_revision: i64,
+    req_runtime_seq: u64,
     req_item_status: Option<TaskItemStatus>,
     req_commit_reason: CommitReason,
     req_guard_runs: &[GuardRunEvidence],
@@ -4274,28 +4390,21 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
         return false;
     }
 
-    let (pre_guard_runs, has_explicit_guards): (Vec<GuardRunEvidence>, bool) =
-        if !req_guard_runs.is_empty() {
-            (req_guard_runs.to_vec(), true)
-        } else if let Some(gv) = outcome_val.get("guard_runs")
-            && gv.is_array()
-        {
-            (
-                serde_json::from_value::<Vec<GuardRunEvidence>>(gv.clone()).unwrap_or_default(),
-                true,
-            )
-        } else {
-            (Vec::new(), false)
-        };
-    if has_explicit_guards
-        && !pre_guard_runs.iter().any(|g| {
-            g.enforcement == GuardEnforcementMode::Required
-                && g.status.is_failure()
-                && !g
-                    .output_tail_redacted
-                    .contains(PREFLIGHT_MISSING_DEP_MARKER)
-        })
+    let pre_guard_runs: Vec<GuardRunEvidence> = if !req_guard_runs.is_empty() {
+        req_guard_runs.to_vec()
+    } else if let Some(gv) = outcome_val.get("guard_runs")
+        && gv.is_array()
     {
+        serde_json::from_value::<Vec<GuardRunEvidence>>(gv.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !pre_guard_runs.iter().any(|g| {
+        g.enforcement == GuardEnforcementMode::Required
+            && g.status.is_failure()
+            && !is_preflight_missing_guard_evidence(g)
+            && !is_cancelled_guard_evidence(g)
+    }) {
         return false;
     }
 
@@ -4308,6 +4417,12 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
         return false;
     };
+    if ws.current_epoch != req_epoch
+        || ws.context_revision != req_context_revision
+        || (req_runtime_seq > 0 && req_runtime_seq < ws.runtime_seq)
+    {
+        return false;
+    }
     if !matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active) {
         return false;
     }
@@ -4355,12 +4470,29 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     let Ok(item) = lease.get_task_item(idle_item_id).await else {
         return false;
     };
-    if item.status != TaskItemStatus::SessionIdle
+    if item.workspace_id != workspace_id
+        || item.status != TaskItemStatus::SessionIdle
         || item.driver_mode != ExecutionDriverMode::AcpAgent
         || !item.is_multiturn_acp()
     {
         return false;
     }
+    let reported_turn_count = outcome_val
+        .get("turn_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let db_turn_count = item
+        .structured_outcome
+        .as_ref()
+        .and_then(|v| v.get("turn_count"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    if let (Some(rep_tc), Some(db_tc)) = (reported_turn_count, db_turn_count)
+        && rep_tc != db_tc
+    {
+        return false;
+    }
+
     let Ok(Some(policy)) = lease
         .compile_effective_governance_policy(workspace_id)
         .await
@@ -4374,20 +4506,11 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
         .review_policy
         .max_fix_rounds
         .min(GOVERNANCE_MAX_FIX_ROUNDS_LIMIT);
-    let effective_guard_runs: &[GuardRunEvidence] = if !pre_guard_runs.is_empty() {
-        &pre_guard_runs
-    } else {
-        &item.guard_runs
-    };
-    let actionable = filter_actionable_required_guard_failures(effective_guard_runs, &policy);
+    let actionable = filter_actionable_required_guard_failures(&pre_guard_runs, &policy);
     if actionable.is_empty() {
         return false;
     }
 
-    let reported_turn_count = outcome_val
-        .get("turn_count")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
     let outcome_meta = outcome_val
         .get("guard_auto_fix")
         .and_then(|v| serde_json::from_value::<GuardAutoFixMeta>(v.clone()).ok());
@@ -4447,8 +4570,6 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     };
     let autofix_prompt = build_multiturn_guard_autofix_prompt(next_round, max_rounds, &actionable);
 
-    let prev_cfg = item.driver_config.clone();
-    let prev_exec = item.exec_command.clone();
     cfg.session_key = Some(session_key.clone());
     cfg.session_mode = SessionMode::MultiTurn;
     cfg.prompt = autofix_prompt.clone();
@@ -4457,41 +4578,40 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     cfg.turn_id = None;
     cfg.guard_auto_fix = Some(auto_fix_meta.clone());
 
-    if let Err(err) = lease
-        .patch_task_item(
+    let Ok(next_cfg_json) = serde_json::to_string(&cfg) else {
+        return false;
+    };
+    let prep_snap = match lease
+        .prepare_session_idle_item_for_guard_autofix(
+            workspace_id,
             &item.item_id,
-            PatchTaskItemRequest {
-                driver_config: serde_json::to_value(&cfg).ok(),
-                exec_command: Some(autofix_prompt.clone()),
-                ..Default::default()
-            },
+            req_epoch,
+            req_context_revision,
+            req_runtime_seq,
+            &next_cfg_json,
+            &autofix_prompt,
         )
         .await
     {
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            item_id = %item.item_id,
-            error = %err,
-            "failed to patch ACP item before multiturn guard auto-fix dispatch"
-        );
-        return false;
-    }
-
-    let marked_running_seq = lease
-        .mark_session_idle_item_running_seq(workspace_id, &item.item_id)
-        .await
-        .ok()
-        .flatten();
-    if marked_running_seq.is_none() {
-        restore_idle_item_after_failed_queued_turn(&lease, &item.item_id, prev_cfg, prev_exec)
-            .await;
-        return false;
-    }
+        Ok(Some(snap)) => snap,
+        Ok(None) => return false,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                item_id = %item.item_id,
+                error = %err,
+                "failed to prepare ACP item for multiturn guard auto-fix dispatch"
+            );
+            return false;
+        }
+    };
+    // Release DB lease before awaiting agent HTTP/tunnel RPC so graceful storage shutdown is never stalled.
+    drop(lease);
 
     let cmd = WorkspaceInputCommand {
         expected_epoch: ws.current_epoch,
         idempotency_key: format!(
-            "guard-autofix-{workspace_id}-{}-{session_key}-t{}-r{next_round}",
+            "guard-autofix-{workspace_id}-{}-{session_key}-rev{req_context_revision}-t{}-r{next_round}",
             item.item_id,
             reported_turn_count.unwrap_or(0)
         ),
@@ -4515,21 +4635,15 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
         Ok(resp) if resp.status().is_success() => {
             let ack: Option<WorkspaceInputAck> = resp.json().await.ok();
             if ack.as_ref().is_some_and(|a| a.deduplicated) {
-                let _ = lease
-                    .revert_running_item_to_session_idle_with_seq(
-                        workspace_id,
-                        &item.item_id,
-                        marked_running_seq,
-                    )
-                    .await;
-                restore_idle_item_after_failed_queued_turn(
-                    &lease,
-                    &item.item_id,
-                    prev_cfg,
-                    prev_exec,
-                )
-                .await;
-                return false;
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    item_id = %item.item_id,
+                    session_key = %session_key,
+                    round = next_round,
+                    context_revision = req_context_revision,
+                    "agent reported deduplicated for revision-scoped guard auto-fix SendTurn; keeping turn active"
+                );
+                return true;
             }
             tracing::info!(
                 workspace_id = %workspace_id,
@@ -4550,17 +4664,17 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                 item_id = %item.item_id,
                 status = %st,
                 body = %body,
-                "agent rejected multiturn guard auto-fix SendTurn; rolled back item state"
+                "agent rejected multiturn guard auto-fix SendTurn; rolled back item state and evidence"
             );
-            let _ = lease
-                .revert_running_item_to_session_idle_with_seq(
-                    workspace_id,
-                    &item.item_id,
-                    marked_running_seq,
-                )
-                .await;
-            restore_idle_item_after_failed_queued_turn(&lease, &item.item_id, prev_cfg, prev_exec)
-                .await;
+            if let Ok(rb_lease) = repo_handle.acquire() {
+                let _ = rb_lease
+                    .revert_guard_autofix_item_to_session_idle(
+                        workspace_id,
+                        &item.item_id,
+                        &prep_snap,
+                    )
+                    .await;
+            }
             false
         }
         Err(err) => {
@@ -4568,17 +4682,17 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                 workspace_id = %workspace_id,
                 item_id = %item.item_id,
                 error = %err,
-                "multiturn guard auto-fix SendTurn transport failed; rolled back item state"
+                "multiturn guard auto-fix SendTurn transport failed; rolled back item state and evidence"
             );
-            let _ = lease
-                .revert_running_item_to_session_idle_with_seq(
-                    workspace_id,
-                    &item.item_id,
-                    marked_running_seq,
-                )
-                .await;
-            restore_idle_item_after_failed_queued_turn(&lease, &item.item_id, prev_cfg, prev_exec)
-                .await;
+            if let Ok(rb_lease) = repo_handle.acquire() {
+                let _ = rb_lease
+                    .revert_guard_autofix_item_to_session_idle(
+                        workspace_id,
+                        &item.item_id,
+                        &prep_snap,
+                    )
+                    .await;
+            }
             false
         }
     }
@@ -4964,6 +5078,31 @@ mod tests {
         let actionable = super::filter_actionable_required_guard_failures(&runs, &policy);
         assert_eq!(actionable.len(), 1);
         assert_eq!(actionable[0].rule_id, "rust-clippy");
+
+        // Substring mention in real test output must NOT suppress REQUIRED failure, while
+        // leading [CANCELLED] error must be excluded.
+        let mut substring_mention = mk_guard_run(
+            "rust-clippy",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Failed,
+            Some(101),
+            vec!["crates/b.rs"],
+            "test failed: output mentioned [PREFLIGHT_MISSING_DEPENDENCY] in assertion",
+        );
+        let cancelled_err = mk_guard_run(
+            "rust-clippy",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Error,
+            None,
+            vec![],
+            "[CANCELLED]\nguard execution cancelled",
+        );
+        substring_mention.repo_id = Some("repo-sub".to_string());
+        let edge_cases = vec![substring_mention, cancelled_err];
+        let actionable_edges =
+            super::filter_actionable_required_guard_failures(&edge_cases, &policy);
+        assert_eq!(actionable_edges.len(), 1);
+        assert_eq!(actionable_edges[0].status, GuardRunStatus::Failed);
     }
 
     #[test]
@@ -4994,5 +5133,66 @@ mod tests {
         assert!(prompt.contains("TAIL_MARKER"));
         assert!(prompt.contains("... (省略"));
         assert!(prompt.len() <= MAX_QUEUED_TURN_PROMPT_BYTES);
+    }
+
+    #[test]
+    fn clip_and_prompt_handle_multisubdir_distinct_rules_omission_and_strict_bounds() {
+        use taskflow_proto::{GuardEnforcementMode, GuardRunStatus};
+
+        // Clip boundary regression: lengths right over max_chars (601..617) must never overshoot,
+        // max_chars < 40 must truncate rather than return verbatim, and ANSI must be stripped.
+        for len in 601usize..=620 {
+            let input = "x".repeat(len);
+            let clipped = super::clip_guard_output_preview(&input, 600);
+            assert!(
+                clipped.chars().count() <= 600,
+                "len={len} clipped to {} chars > 600",
+                clipped.chars().count()
+            );
+        }
+        let tiny = super::clip_guard_output_preview("abcdef0123456789abcdef0123456789", 20);
+        assert_eq!(tiny.chars().count(), 20);
+        let ansi_raw = "\x1b[31merror[E0308]\x1b[0m\r\n  --> src/lib.rs:1:1\x07";
+        let ansi_clean = super::clip_guard_output_preview(ansi_raw, 200);
+        assert!(!ansi_clean.contains('\x1b'));
+        assert!(!ansi_clean.contains('\r'));
+        assert!(ansi_clean.contains("error[E0308]"));
+
+        // MultiSubdir with 6 sub-repos failing rule-a plus 1 sub-repo failing rule-b:
+        // distinct-rule prioritization must ensure rule-b is shown and repo_id + overflow note appear.
+        let mut owned = Vec::new();
+        for idx in 1..=6 {
+            let mut ev = mk_guard_run(
+                "rule-a",
+                GuardEnforcementMode::Required,
+                GuardRunStatus::Failed,
+                Some(1),
+                vec![
+                    "f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs", "f6.rs", "f7.rs",
+                ],
+                "fail a",
+            );
+            ev.repo_id = Some(format!("repo-{idx}"));
+            owned.push(ev);
+        }
+        let mut ev_b = mk_guard_run(
+            "rule-b",
+            GuardEnforcementMode::Required,
+            GuardRunStatus::Failed,
+            Some(2),
+            vec![],
+            "fail b",
+        );
+        ev_b.repo_id = Some("repo-b".into());
+        owned.push(ev_b);
+
+        let refs: Vec<&_> = owned.iter().collect();
+        let prompt = super::build_multiturn_guard_autofix_prompt(1, 3, &refs);
+        assert!(prompt.contains("7 条 REQUIRED 客观门禁未通过"));
+        assert!(prompt.contains("`rule-b`"));
+        assert!(prompt.contains("[repo: repo-1]"));
+        assert!(prompt.contains("[repo: repo-b]"));
+        assert!(prompt.contains("(+1 more)"));
+        assert!(prompt.contains("另有 1 条失败门禁已省略"));
     }
 }

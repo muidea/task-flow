@@ -246,15 +246,25 @@ function createGovernanceHarness(apiOverrides = {}) {
       disabled: false,
       scrollTop: 0,
       options: [],
+      parentNode: null,
       children: [],
       _parsed: [],
       _innerHTML: '',
       _textContent: '',
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      get nextElementSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
+      },
       get innerHTML() {
         return this._innerHTML;
       },
       set innerHTML(v) {
         this._innerHTML = String(v ?? '');
+        this.children = [];
         this._textContent = unescapeHtml(
           this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
         );
@@ -281,6 +291,10 @@ function createGovernanceHarness(apiOverrides = {}) {
         this._textContent = String(v ?? '');
       },
       appendChild(child) {
+        if (child.parentNode && Array.isArray(child.parentNode.children)) {
+          child.parentNode.children = child.parentNode.children.filter(x => x !== child);
+        }
+        child.parentNode = this;
         this.children.push(child);
         if (id === 'toast-box') {
           toasts.push({
@@ -290,12 +304,31 @@ function createGovernanceHarness(apiOverrides = {}) {
         }
         return child;
       },
+      insertBefore(newNode, refNode) {
+        if (!refNode) return this.appendChild(newNode);
+        if (newNode.parentNode && Array.isArray(newNode.parentNode.children)) {
+          newNode.parentNode.children = newNode.parentNode.children.filter(x => x !== newNode);
+        }
+        const idx = this.children.indexOf(refNode);
+        newNode.parentNode = this;
+        if (idx >= 0) {
+          this.children.splice(idx, 0, newNode);
+        } else {
+          this.children.push(newNode);
+        }
+        return newNode;
+      },
       contains(other) {
         if (!other) return false;
         if (other === this) return true;
         return this.children.some(c => c.contains?.(other)) || this._parsed.some(c => c.contains?.(other));
       },
-      remove() {},
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(x => x !== this);
+          this.parentNode = null;
+        }
+      },
       focus() {},
       reset() {},
       click() {
@@ -794,7 +827,7 @@ function createGovernanceHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal };\n'
+      '\n;globalThis.__v27Hooks = { state, api, refreshData, syncHash, applyHashRoute, setResourcesSubTab, renderResourcesPage, renderGovernanceProfilesGrid, openGovernanceProfileModal, buildCwGovBindingsPayload, renderCwGovernanceCard, refreshCwGovernancePreviewNow, resetCreateWorkspaceGovernanceUI, prepareCreateWorkspaceGovernance, openCreateWorkspacePrefill, formatGovHotSyncToast, syncPwGovBindingFromCatalog, openPatchWorkspaceModal, hydratePatchGovernanceState, renderPwGovernanceSection, buildPwGovBindingsPayload, resolveTurnGuardRuns, renderTurnGuardEvidenceHtml, formatMarkdownErrorBlock, computeAcpTurnRenderSig, renderAcpTurnCard, ingestSessionUpdate, ensureSessionBucket, openContextDrawer, renderContextDrawer, renderContextDrawerGovernanceReadOnlyHtml, renderHarvestAuditModal, loadWorkspaceHarvestAudit, openGovPromoteModal, buildGovPromotePayload, openModal, closeModal, requestStopActiveConsoleTurn, submitAcpWorkspaceTurn, getConsoleInputHistoryList, recallActiveAcpTurn, sanitizeGuardAutoFixMeta, sanitizeGuardRunsList };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1970,4 +2003,316 @@ test('Console MultiTurn guard_auto_fix cards, stop action, and TURN_COMPLETED gu
   const preservedT1Html = hooks.renderAcpTurnCard(turn1);
   assert.ok(preservedT1Html.includes('门禁拦截 1 项 REQUIRED 失败'));
   assert.ok(preservedT1Html.includes('error: unused import'));
+});
+
+test('Console MultiTurn guard_auto_fix hardening: sanitizers, authoritative empty guard_runs, stop/interrupt concurrency, retry/recall/history exclusion & overflow pills', async () => {
+  const sentCmds = [];
+  let resolveSlowInterrupt = null;
+  let interruptMode = 'ok';
+  const submittedTurns = [];
+  const wsId = 'WS-AF-HARDEN';
+  const { hooks, toasts, createEl, dispatchDocEvent } = createGovernanceHarness({
+    sendWorkspaceInput: async (targetWsId, cmd) => {
+      sentCmds.push({ targetWsId, cmd });
+      if (interruptMode === 'slow') {
+        await new Promise(resolve => {
+          resolveSlowInterrupt = resolve;
+        });
+      } else if (interruptMode === 'fail') {
+        throw new Error('simulated interrupt transport failure');
+      }
+      return { accepted: true };
+    },
+    submitWorkspaceTurn: async (targetWsId, payload) => {
+      submittedTurns.push({ targetWsId, payload });
+      return {
+        dispatched_action: 'STARTED',
+        item_id: `ITM-${submittedTurns.length}`,
+        epoch: 1,
+      };
+    },
+  });
+
+  // 1. Direct sanitizeGuardAutoFixMeta & sanitizeGuardRunsList boundary checks
+  assert.equal(hooks.sanitizeGuardAutoFixMeta(null), null);
+  assert.equal(hooks.sanitizeGuardAutoFixMeta([]), null);
+  assert.equal(hooks.sanitizeGuardAutoFixMeta({}), null);
+  assert.equal(hooks.sanitizeGuardAutoFixMeta({ round: 0, max_rounds: 1 }), null);
+  assert.equal(hooks.sanitizeGuardAutoFixMeta({ round: 1, max_rounds: 0 }), null);
+  assert.equal(hooks.sanitizeGuardAutoFixMeta({ round: 1.5, max_rounds: 2 }), null);
+  const clampedMeta = hooks.sanitizeGuardAutoFixMeta({
+    round: 2,
+    max_rounds: 1,
+    failed_rule_ids: ['rule-a', null, {}, '', '  rule-b  ', 123],
+    source_turn_count: -1,
+  });
+  assert.equal(clampedMeta.round, 2);
+  assert.equal(clampedMeta.maxRounds, 2, 'maxRounds must clamp to Math.max(round, max_rounds)');
+  assert.deepEqual(plain(clampedMeta.failedRuleIds), ['rule-a', 'rule-b']);
+  assert.equal(clampedMeta.sourceTurnCount, null, 'negative source_turn_count must normalize to null');
+
+  assert.equal(hooks.sanitizeGuardRunsList(null), null);
+  assert.equal(hooks.sanitizeGuardRunsList({ bad: true }), null);
+  assert.deepEqual(plain(hooks.sanitizeGuardRunsList([null, [], 42, 'str', { rule_id: 'r1' }])), [{ rule_id: 'r1' }]);
+
+  // Setup console workspace
+  const staleFailedDetailRuns = [
+    {
+      rule_id: 'stale-rule',
+      rule_name: 'Stale Rule',
+      enforcement: 'REQUIRED',
+      status: 'FAILED',
+      exit_code: 1,
+      duration_ms: 99,
+    },
+  ];
+  hooks.state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Harden Console',
+      work_dir: wsId,
+      status: 'ACTIVE',
+      assigned_node_id: 'node-1',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      process_data_store: { enabled: false },
+    },
+  ];
+  const lc = hooks.state.liveConsole;
+  lc.open = true;
+  lc.wsId = wsId;
+  lc.channel = 'acp';
+  lc.sessionKey = 'main';
+  lc.agentProfile = 'agy';
+  lc.interactive = true;
+  lc.activeItemId = 'ITM-BASE';
+  lc.detail = {
+    workspace: hooks.state.workspaces[0],
+    items: [
+      {
+        item_id: 'ITM-BASE',
+        name: 'ACP 会话 (main)',
+        status: 'RUNNING',
+        driver_mode: 'ACP_AGENT',
+        driver_config: { session_key: 'main', session_mode: 'MULTI_TURN' },
+        structured_outcome: { turn_count: 1, session_key: 'main', guard_runs: staleFailedDetailRuns },
+        guard_runs: staleFailedDetailRuns,
+      },
+    ],
+  };
+
+  // 2. fromHistory: true preserves guardAutoFix + authoritative empty guard_runs: [] does NOT fall back to lc.detail.items
+  hooks.ingestSessionUpdate(
+    {
+      seq: 1,
+      workspace_id: wsId,
+      item_id: 'ITM-BASE',
+      session_key: 'main',
+      turn_index: 1,
+      kind: 'USER_PROMPT',
+      payload: { prompt: 'normal user prompt' },
+      timestamp: '2026-12-17T04:00:00Z',
+    },
+    { fromHistory: true }
+  );
+  hooks.ingestSessionUpdate(
+    {
+      seq: 2,
+      workspace_id: wsId,
+      item_id: 'ITM-BASE',
+      session_key: 'main',
+      turn_index: 1,
+      kind: 'TURN_COMPLETED',
+      payload: { stop_reason: 'end_turn', turn_count: 1, guard_runs: [] },
+      timestamp: '2026-12-17T04:00:05Z',
+    },
+    { fromHistory: true }
+  );
+  const bucket = hooks.ensureSessionBucket('main');
+  const turn1 = bucket.turns[1];
+  assert.deepEqual(
+    plain(hooks.resolveTurnGuardRuns(lc, turn1, bucket, bucket.turnOrder)),
+    [],
+    'authoritative empty guard_runs [] must not fall back to stale detail.items'
+  );
+  // Malformed guard_runs entries must not crash resolveTurnGuardRuns, computeAcpTurnRenderSig, or renderTurnGuardEvidenceHtml
+  hooks.ingestSessionUpdate(
+    {
+      seq: 3,
+      workspace_id: wsId,
+      item_id: 'ITM-BASE',
+      session_key: 'main',
+      turn_index: 1,
+      kind: 'TURN_COMPLETED',
+      payload: { stop_reason: 'end_turn', turn_count: 1, guard_runs: [null, 42, 'bad'] },
+      timestamp: '2026-12-17T04:00:06Z',
+    },
+    { fromHistory: true }
+  );
+  assert.deepEqual(plain(hooks.resolveTurnGuardRuns(lc, turn1, bucket, bucket.turnOrder)), []);
+  assert.ok(hooks.computeAcpTurnRenderSig(turn1, lc, hooks.state.workspaces[0], new Map()));
+  assert.equal(hooks.renderTurnGuardEvidenceHtml([null, 42, 'bad'], 1, lc), '');
+
+  // Malformed guard_auto_fix must sanitize to null on USER_PROMPT
+  hooks.ingestSessionUpdate({
+    seq: 4,
+    workspace_id: wsId,
+    item_id: 'ITM-BAD',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'user prompt with bad meta', guard_auto_fix: { round: 0, max_rounds: 1 } },
+    timestamp: '2026-12-17T04:00:07Z',
+  });
+  assert.equal(bucket.turns[2].guardAutoFix, null);
+  hooks.ingestSessionUpdate({
+    seq: 5,
+    workspace_id: wsId,
+    item_id: 'ITM-BAD',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'TURN_COMPLETED',
+    payload: { stop_reason: 'end_turn', turn_count: 2 },
+    timestamp: '2026-12-17T04:00:08Z',
+  });
+
+  // 3. History replay auto-fix turn with empty prompt, >3 rules, optimisticFailed hiding wc-retry-turn, canStopAutoFix gates & recall exclusion
+  hooks.ingestSessionUpdate(
+    {
+      seq: 6,
+      workspace_id: wsId,
+      item_id: 'ITM-AF',
+      session_key: 'main',
+      turn_index: 3,
+      kind: 'USER_PROMPT',
+      payload: {
+        prompt: '',
+        guard_auto_fix: {
+          round: 1,
+          max_rounds: 3,
+          failed_rule_ids: ['rule-1', 'rule-2', 'rule-3', 'rule-4', 'rule-5'],
+          source_turn_count: 2,
+        },
+      },
+      timestamp: '2026-12-17T04:00:09Z',
+    },
+    { fromHistory: true }
+  );
+  const turn3 = bucket.turns[3];
+  assert.equal(turn3.guardAutoFix?.round, 1);
+  assert.equal(turn3.guardAutoFix?.maxRounds, 3);
+  const t3ActiveHtml = hooks.renderAcpTurnCard(turn3);
+  assert.ok(t3ActiveHtml.includes('🛡 门禁自动修复 1/3'), 'empty-prompt auto-fix card must still render header badge');
+  assert.ok(t3ActiveHtml.includes('min-w-0'), 'auto-fix bubble container must include min-w-0');
+  assert.ok(t3ActiveHtml.includes('break-all'), 'failed rule pills must allow break-all wrapping');
+  assert.ok(t3ActiveHtml.includes('+2'), 'more than 3 failed rules must render +N overflow pill');
+  assert.ok(t3ActiveHtml.includes('title="rule-4, rule-5"'), 'overflow pill title must list hidden rule IDs');
+  assert.ok(t3ActiveHtml.includes('data-action="wc-stop-autofix-turn"'));
+
+  // canStopAutoFix hidden when non-interactive, MIGRATING, or busy_other_session
+  lc.interactive = false;
+  assert.equal(hooks.renderAcpTurnCard(turn3).includes('data-action="wc-stop-autofix-turn"'), false);
+  lc.interactive = true;
+  hooks.state.workspaces[0].status = 'MIGRATING';
+  assert.equal(hooks.renderAcpTurnCard(turn3).includes('data-action="wc-stop-autofix-turn"'), false);
+  hooks.state.workspaces[0].status = 'ACTIVE';
+  lc.snapshot = { sessions: [{ session_key: 'sub-other', status: 'RUNNING' }] };
+  assert.equal(hooks.renderAcpTurnCard(turn3).includes('data-action="wc-stop-autofix-turn"'), false);
+  lc.snapshot = null;
+
+  // recallActiveAcpTurn must ignore auto-fix turn
+  await hooks.recallActiveAcpTurn(3);
+  assert.equal(sentCmds.length, 0, 'recallActiveAcpTurn must be a no-op on auto-fix turn');
+  assert.equal(Boolean(turn3._recalling), false);
+
+  // getConsoleInputHistoryList must exclude auto-fix turns even if it has prompt text
+  turn3.userText = '[TaskFlow 门禁自动修复 1/3]\ninternal autofix text';
+  assert.deepEqual(
+    plain(hooks.getConsoleInputHistoryList(wsId)),
+    ['normal user prompt', 'user prompt with bad meta'],
+    'input history seed must exclude auto-fix turns'
+  );
+
+  // Failed auto-fix turn must NOT show wc-retry-turn, and assistant header must include flex-wrap & shrink-0
+  turn3.optimisticFailed = true;
+  turn3.assistantText = 'partial fail output';
+  const t3FailedHtml = hooks.renderAcpTurnCard(turn3);
+  assert.equal(t3FailedHtml.includes('data-action="wc-retry-turn"'), false, 'failed auto-fix must hide wc-retry-turn');
+  assert.ok(t3FailedHtml.includes('flex-wrap items-center justify-between'));
+  assert.ok(t3FailedHtml.includes('shrink-0'));
+
+  // 4. submitAcpWorkspaceTurn must NEVER reuse failed auto-fix slot, and MUST clear stale guardAutoFix/guardRuns/systemContext when reusing normal optimisticFailed slot
+  turn3.completed = true;
+  lc.turnStreaming = false;
+  lc.detail.items[0].status = 'SESSION_IDLE';
+  await hooks.submitAcpWorkspaceTurn('follow up normal msg');
+  assert.equal(submittedTurns.length, 1);
+  assert.equal(bucket.turnOrder.at(-1), 4, 'must allocate new slot instead of reusing failed auto-fix slot 3');
+  const turn4 = bucket.turns[4];
+  assert.equal(turn4.guardAutoFix, null);
+  assert.equal(turn4.guardRuns, null);
+
+  // Prepare normal optimisticFailed slot (as catch block sets completed=true, optimisticFailed=true, turnStreaming=false) with leftover stale metadata and verify slot reuse resets it
+  turn4.completed = true;
+  turn4.optimisticFailed = true;
+  turn4.guardRuns = [{ rule_id: 'old', status: 'PASSED' }];
+  turn4.systemContext = 'stale ctx';
+  lc.turnStreaming = false;
+  await hooks.submitAcpWorkspaceTurn('retried normal msg');
+  assert.equal(submittedTurns.length, 2);
+  assert.equal(bucket.turnOrder.at(-1), 4, 'normal optimisticFailed slot must be reused');
+  assert.equal(bucket.turns[4].userText, 'retried normal msg');
+  assert.equal(bucket.turns[4].guardRuns, null);
+  assert.equal(bucket.turns[4].guardAutoFix, null);
+  assert.equal(bucket.turns[4].systemContext, '');
+
+  // 5. requestStopActiveConsoleTurn + wc-interrupt-turn concurrency, workspace/session switch guard, busy_other_session/migrating rejection, and error catching
+  lc.sse = null;
+  lc.turnStreaming = true;
+  lc.interactive = true;
+  lc.activeItemId = 'ITM-MAIN';
+
+  // busy_other_session toast rejection
+  lc.snapshot = { sessions: [{ session_key: 'sub-9', status: 'RUNNING' }] };
+  const prevToastCount = toasts.length;
+  await hooks.requestStopActiveConsoleTurn();
+  assert.equal(sentCmds.length, 0);
+  assert.ok(toasts.length > prevToastCount && toasts.at(-1).isError === true);
+  lc.snapshot = null;
+
+  // migrating toast rejection
+  hooks.state.workspaces[0].status = 'MIGRATING';
+  const prevMigrCount = toasts.length;
+  await hooks.requestStopActiveConsoleTurn();
+  assert.equal(sentCmds.length, 0);
+  assert.ok(toasts.length > prevMigrCount && toasts.at(-1).isError === true);
+  hooks.state.workspaces[0].status = 'ACTIVE';
+
+  // Single-flight dedup on rapid double invocation & cross-workspace switch guard
+  interruptMode = 'slow';
+  const p1 = hooks.requestStopActiveConsoleTurn();
+  const p2 = hooks.requestStopActiveConsoleTurn();
+  assert.equal(sentCmds.length, 1, 'rapid double stop must send only 1 INTERRUPT while in-flight');
+  // Simulate user switching workspace while slow interrupt is in flight
+  lc.wsId = 'WS-OTHER';
+  lc.turnStreaming = true;
+  resolveSlowInterrupt();
+  await Promise.all([p1, p2]);
+  assert.equal(lc.turnStreaming, true, 'stale interrupt completion must NOT clobber turnStreaming on switched workspace');
+  assert.equal(lc._interruptInFlight, false);
+
+  // Switch back and verify wc-interrupt-turn catches failure without throwing, then succeeds and resets !lc.sse turnStreaming
+  lc.wsId = wsId;
+  interruptMode = 'fail';
+  const intBtn = createEl('button');
+  intBtn.setAttribute('data-action', 'wc-interrupt-turn');
+  intBtn.dataset.action = 'wc-interrupt-turn';
+  await dispatchDocEvent({ type: 'click', target: intBtn });
+  assert.equal(toasts.at(-1).isError, true);
+  assert.equal(lc.turnStreaming, true);
+  assert.equal(lc._interruptInFlight, false);
+
+  interruptMode = 'ok';
+  await dispatchDocEvent({ type: 'click', target: intBtn });
+  assert.equal(sentCmds.length, 3);
+  assert.equal(lc.turnStreaming, false, 'wc-interrupt-turn on !lc.sse must clear turnStreaming via unified handler');
 });

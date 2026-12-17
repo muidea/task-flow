@@ -3397,6 +3397,7 @@ impl TaskFlowRepo {
             cfg.attachments = input.attachments.clone();
             cfg.system_context = input.main_system_context.clone();
             cfg.turn_id = None;
+            cfg.guard_auto_fix = None;
             if let Some(ref m) = input.model {
                 cfg.model = Some(m.clone());
                 if m.to_ascii_lowercase().contains("orchestrator") && input.thought_level.is_none()
