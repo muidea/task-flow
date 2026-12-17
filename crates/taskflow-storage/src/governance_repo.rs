@@ -226,7 +226,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         rule_id: "fe-syntax-and-tests".to_string(),
                         name: "前端语法与单元测试".to_string(),
                         file_globs: vec!["frontend/**".to_string()],
-                        cwd_scope: GuardCwdScope::DataRoot,
+                        cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         command: "node --check frontend/src/api.js && node --check frontend/src/drafts.js && node --check frontend/src/app.js && node frontend/tests/run.mjs".to_string(),
                         enforcement: GuardEnforcementMode::Required,
@@ -242,7 +242,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                             "frontend/**/*.html".to_string(),
                             "frontend/src/**/*.js".to_string(),
                         ],
-                        cwd_scope: GuardCwdScope::DataRoot,
+                        cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         command: csp_scan_cmd.to_string(),
                         enforcement: GuardEnforcementMode::Required,
@@ -283,7 +283,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         rule_id: "rust-fmt".to_string(),
                         name: "Rust 代码格式检查".to_string(),
                         file_globs: vec!["**/*.rs".to_string()],
-                        cwd_scope: GuardCwdScope::DataRoot,
+                        cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         command: "cargo fmt --all -- --check".to_string(),
                         enforcement: GuardEnforcementMode::Required,
@@ -296,7 +296,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         rule_id: "rust-clippy".to_string(),
                         name: "Rust Clippy 严格零告警检查".to_string(),
                         file_globs: vec!["**/*.rs".to_string(), "**/Cargo.toml".to_string()],
-                        cwd_scope: GuardCwdScope::DataRoot,
+                        cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         command: "cargo clippy --workspace --all-targets --locked -- -D warnings".to_string(),
                         enforcement: GuardEnforcementMode::Required,
@@ -309,7 +309,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         rule_id: "rust-lib-unit".to_string(),
                         name: "Rust 核心库单元测试".to_string(),
                         file_globs: vec!["**/*.rs".to_string(), "**/Cargo.toml".to_string()],
-                        cwd_scope: GuardCwdScope::DataRoot,
+                        cwd_scope: GuardCwdScope::DataRepo,
                         repo_selector: None,
                         command: "cargo test --workspace --lib --locked -- --test-threads=4".to_string(),
                         enforcement: GuardEnforcementMode::Advisory,
@@ -330,6 +330,45 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
     ]
 }
 
+const BUILTIN_DATA_REPO_RULE_IDS: [&str; 5] = [
+    "fe-syntax-and-tests",
+    "fe-csp-inline-scan",
+    "rust-fmt",
+    "rust-clippy",
+    "rust-lib-unit",
+];
+
+fn repair_builtin_profile_spec(
+    profile_id: &str,
+    clean_csp_cmd: Option<&str>,
+    raw_spec_json: &str,
+) -> Option<String> {
+    let mut spec = serde_json::from_str::<GovernanceProfileSpec>(raw_spec_json).ok()?;
+    let mut changed = false;
+    for rule in &mut spec.guard_rules {
+        if profile_id == "gov-frontend-web"
+            && rule.rule_id == "fe-csp-inline-scan"
+            && rule.command.contains("\\\\bon[a-z]+\\\\s*=")
+            && let Some(clean_cmd) = clean_csp_cmd
+        {
+            rule.command = clean_cmd.to_string();
+            changed = true;
+        }
+        if BUILTIN_DATA_REPO_RULE_IDS.contains(&rule.rule_id.as_str())
+            && rule.cwd_scope == GuardCwdScope::DataRoot
+            && rule.repo_selector.is_none()
+        {
+            rule.cwd_scope = GuardCwdScope::DataRepo;
+            changed = true;
+        }
+    }
+    if changed {
+        serde_json::to_string(&spec).ok()
+    } else {
+        None
+    }
+}
+
 impl TaskFlowRepo {
     pub(crate) async fn seed_builtin_governance_profiles(&self) -> TaskFlowResult<()> {
         let seeds = builtin_governance_seeds();
@@ -347,26 +386,19 @@ impl TaskFlowRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
-            if let Some((_existing_rev, existing_spec_json)) = exists {
-                if seed.profile_id == "gov-frontend-web"
-                    && let Some(clean_rule) = seed
+            if let Some((existing_rev, existing_spec_json)) = exists {
+                if matches!(seed.profile_id, "gov-frontend-web" | "gov-rust-workspace") {
+                    let clean_csp_cmd = seed
                         .spec
                         .guard_rules
                         .iter()
                         .find(|r| r.rule_id == "fe-csp-inline-scan")
-                    && let Ok(mut cur_spec) =
-                        serde_json::from_str::<GovernanceProfileSpec>(&existing_spec_json)
-                {
-                    let mut changed = false;
-                    for rule in &mut cur_spec.guard_rules {
-                        if rule.rule_id == "fe-csp-inline-scan"
-                            && rule.command.contains("\\\\bon[a-z]+\\\\s*=")
-                        {
-                            rule.command = clean_rule.command.clone();
-                            changed = true;
-                        }
-                    }
-                    if changed && let Ok(next_json) = serde_json::to_string(&cur_spec) {
+                        .map(|r| r.command.as_str());
+                    if let Some(next_json) = repair_builtin_profile_spec(
+                        seed.profile_id,
+                        clean_csp_cmd,
+                        &existing_spec_json,
+                    ) {
                         sqlx::query(
                             "UPDATE governance_profiles SET spec_json = ?, updated_at = ? WHERE profile_id = ?",
                         )
@@ -377,30 +409,24 @@ impl TaskFlowRepo {
                         .await
                         .map_err(db_err)?;
                     }
-                    if let Ok(Some((rev1_raw,))) = sqlx::query_as::<_, (String,)>(
-                        "SELECT spec_json FROM governance_profile_revisions WHERE profile_id = ? AND revision = 1",
+                    let rev_rows: Vec<(i64, String)> = sqlx::query_as(
+                        "SELECT revision, spec_json FROM governance_profile_revisions WHERE profile_id = ? AND revision IN (1, ?)",
                     )
                     .bind(seed.profile_id)
-                    .fetch_optional(&mut *tx)
+                    .bind(existing_rev)
+                    .fetch_all(&mut *tx)
                     .await
-                        && let Ok(mut rev1_spec) =
-                            serde_json::from_str::<GovernanceProfileSpec>(&rev1_raw)
-                    {
-                        let mut rev1_changed = false;
-                        for rule in &mut rev1_spec.guard_rules {
-                            if rule.rule_id == "fe-csp-inline-scan"
-                                && rule.command.contains("\\\\bon[a-z]+\\\\s*=")
-                            {
-                                rule.command = clean_rule.command.clone();
-                                rev1_changed = true;
-                            }
-                        }
-                        if rev1_changed && let Ok(rev1_next) = serde_json::to_string(&rev1_spec) {
+                    .unwrap_or_default();
+                    for (rev_num, rev_raw) in rev_rows {
+                        if let Some(rev_next) =
+                            repair_builtin_profile_spec(seed.profile_id, clean_csp_cmd, &rev_raw)
+                        {
                             sqlx::query(
-                                "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = ? AND revision = 1",
+                                "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = ? AND revision = ?",
                             )
-                            .bind(&rev1_next)
+                            .bind(&rev_next)
                             .bind(seed.profile_id)
+                            .bind(rev_num)
                             .execute(&mut *tx)
                             .await
                             .map_err(db_err)?;
@@ -2180,9 +2206,32 @@ mod tests {
             .unwrap();
         assert!(!csp_rule.command.contains("\\\\bon"));
         assert!(csp_rule.command.contains("String.fromCharCode(9,10,13)"));
+        assert!(
+            fe_prof
+                .spec
+                .guard_rules
+                .iter()
+                .all(|r| r.cwd_scope == GuardCwdScope::DataRepo)
+        );
+        let rust_prof = repo
+            .get_governance_profile_detail("gov-rust-workspace")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        assert!(
+            rust_prof
+                .spec
+                .guard_rules
+                .iter()
+                .all(|r| r.cwd_scope == GuardCwdScope::DataRepo)
+        );
 
-        // Inject legacy broken regex into DB row & verify seed_builtin_governance_profiles repairs it.
+        // Inject legacy broken regex & DataRoot cwd_scope into DB rows & verify seed_builtin_governance_profiles repairs both.
         let mut legacy_spec = fe_prof.spec.clone();
+        for r in &mut legacy_spec.guard_rules {
+            r.cwd_scope = GuardCwdScope::DataRoot;
+        }
         legacy_spec.guard_rules[1].command =
             "node -e \"const re=new RegExp('\\\\bon[a-z]+\\\\s*=','i');\"".to_string();
         let legacy_json = serde_json::to_string(&legacy_spec).unwrap();
@@ -2193,6 +2242,34 @@ mod tests {
         .execute(&repo.pool)
         .await
         .unwrap();
+        sqlx::query(
+            "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = 'gov-frontend-web' AND revision = 1",
+        )
+        .bind(&legacy_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let mut legacy_rust_spec = rust_prof.spec.clone();
+        for r in &mut legacy_rust_spec.guard_rules {
+            r.cwd_scope = GuardCwdScope::DataRoot;
+        }
+        let legacy_rust_json = serde_json::to_string(&legacy_rust_spec).unwrap();
+        sqlx::query(
+            "UPDATE governance_profiles SET spec_json = ? WHERE profile_id = 'gov-rust-workspace'",
+        )
+        .bind(&legacy_rust_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE governance_profile_revisions SET spec_json = ? WHERE profile_id = 'gov-rust-workspace' AND revision = 1",
+        )
+        .bind(&legacy_rust_json)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
         repo.seed_builtin_governance_profiles().await.unwrap();
         let repaired = repo
             .get_governance_profile_detail("gov-frontend-web")
@@ -2204,6 +2281,39 @@ mod tests {
             repaired.spec.guard_rules[1]
                 .command
                 .contains("String.fromCharCode(9,10,13)")
+        );
+        assert!(
+            repaired
+                .spec
+                .guard_rules
+                .iter()
+                .all(|r| r.cwd_scope == GuardCwdScope::DataRepo)
+        );
+        let repaired_rust = repo
+            .get_governance_profile_detail("gov-rust-workspace")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        assert!(
+            repaired_rust
+                .spec
+                .guard_rules
+                .iter()
+                .all(|r| r.cwd_scope == GuardCwdScope::DataRepo)
+        );
+        let rev1_rust: (String,) = sqlx::query_as(
+            "SELECT spec_json FROM governance_profile_revisions WHERE profile_id = 'gov-rust-workspace' AND revision = 1",
+        )
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
+        let rev1_rust_spec: GovernanceProfileSpec = serde_json::from_str(&rev1_rust.0).unwrap();
+        assert!(
+            rev1_rust_spec
+                .guard_rules
+                .iter()
+                .all(|r| r.cwd_scope == GuardCwdScope::DataRepo)
         );
 
         // P2-2: Built-in profiles cannot be deleted even when unbound.

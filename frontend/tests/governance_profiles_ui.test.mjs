@@ -1026,6 +1026,7 @@ test('Scene 1: 工程规程库 sub-tab routing, filtering, CRUD modal, toggle & 
   assert.equal(calls.createGovernanceProfile[0].slug, 'rust-workspace');
   assert.deepEqual(plain(calls.createGovernanceProfile[0].spec.charter_rules), ['禁止 unwrap()', '提交前通过 clippy']);
   assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].command, 'cargo test --lib');
+  assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].cwd_scope, 'DATA_REPO');
   assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].timeout_secs, 600);
   assert.equal(calls.createGovernanceProfile[0].spec.guard_rules[0].repo_selector, 'api');
   assert.deepEqual(plain(calls.createGovernanceProfile[0].spec.guard_rules[0].platforms), ['linux', 'macos']);
@@ -2315,4 +2316,121 @@ test('Console MultiTurn guard_auto_fix hardening: sanitizers, authoritative empt
   await dispatchDocEvent({ type: 'click', target: intBtn });
   assert.equal(sentCmds.length, 3);
   assert.equal(lc.turnStreaming, false, 'wc-interrupt-turn on !lc.sse must clear turnStreaming via unified handler');
+});
+
+test('MULTI_SUBDIR Guard defaults to DATA_REPO and renders escaped repo_id badge in turn & harvest cards', async () => {
+  const { hooks, domById } = createGovernanceHarness({
+    getWorkspaces: async () => [
+      {
+        workspace_id: 'WS-MULTI',
+        name: 'Multi Repo WS',
+        work_dir: 'WS-MULTI',
+        retention_policy: { mode: 'CONTEXT_ONLY' },
+        process_data_store: { enabled: true, layout_mode: 'MULTI_SUBDIR' },
+      },
+    ],
+  });
+  await hooks.refreshData();
+
+  // 1. index.html places DATA_REPO first inside #gpm-guard-cwd
+  const gpmMatch = /<select[^>]*id="gpm-guard-cwd"[^>]*>([\s\S]*?)<\/select>/i.exec(indexHtmlRaw);
+  assert.ok(gpmMatch, '#gpm-guard-cwd select must exist in index.html');
+  const firstOpt = /<option[^>]*value="([^"]+)"/i.exec(gpmMatch[1]);
+  assert.equal(firstOpt?.[1], 'DATA_REPO', '#gpm-guard-cwd must list DATA_REPO first');
+
+  // 2. openGovPromoteModal & gp-add-guard-btn both default cwd_scope to DATA_REPO
+  hooks.openGovPromoteModal('WS-MULTI');
+  assert.equal(domById.get('gpm-guard-cwd').value, 'DATA_REPO');
+  domById.get('gpm-section-select').value = 'guard_rules';
+  domById.get('gpm-guard-id').value = 'go-fmt-check';
+  domById.get('gpm-guard-cmd').value = 'make fmt-check';
+  const builtPromote = hooks.buildGovPromotePayload(true);
+  assert.equal(builtPromote.payload.guard_rule.cwd_scope, 'DATA_REPO');
+
+  await hooks.openGovernanceProfileModal(null);
+  await domById.get('gp-add-guard-btn').click();
+  assert.equal(hooks.state.govEditorState.guards[0].cwd_scope, 'DATA_REPO');
+
+  // 3. Console turn guard card renders escaped repo:<repo_id> when present and omits when absent
+  const turnCardHtml = hooks.renderAcpTurnCard({
+    turnIndex: 1,
+    completed: true,
+    assistantText: 'ok',
+    guardRuns: [
+      {
+        rule_id: 'go-fmt-check',
+        rule_name: 'Go fmt',
+        enforcement: 'REQUIRED',
+        status: 'PASSED',
+        exit_code: 0,
+        duration_ms: 120,
+        repo_id: 'magiclicense',
+        matched_files: [],
+        output_tail_redacted: '',
+      },
+      {
+        rule_id: 'xss-repo-guard',
+        rule_name: 'XSS Check',
+        enforcement: 'ADVISORY',
+        status: 'PASSED',
+        exit_code: 0,
+        duration_ms: 10,
+        repo_id: '<script>alert(1)</script>',
+        matched_files: [],
+        output_tail_redacted: '',
+      },
+      {
+        rule_id: 'ws-no-repo',
+        rule_name: 'Workspace Check',
+        enforcement: 'ADVISORY',
+        status: 'PASSED',
+        exit_code: 0,
+        duration_ms: 5,
+        repo_id: null,
+        matched_files: [],
+        output_tail_redacted: '',
+      },
+    ],
+  });
+  assert.ok(turnCardHtml.includes('repo: magiclicense'));
+  assert.equal(turnCardHtml.includes('<script>alert(1)</script>'), false);
+  assert.ok(turnCardHtml.includes('repo: &lt;script&gt;alert(1)&lt;/script&gt;'));
+  const repoBadgeCountTurn = (turnCardHtml.match(/repo: /g) || []).length;
+  assert.equal(repoBadgeCountTurn, 2, 'must omit repo badge when repo_id is null');
+
+  // 4. Harvest-audit modal renders escaped repo:<repo_id> badge too
+  hooks.openModal('harvest-audit-modal');
+  hooks.state.wsHarvestAuditModalWsId = 'WS-MULTI';
+  hooks.state.wsHarvestAuditById['WS-MULTI'] = await hooks.api.getWorkspaceHarvestAudit('WS-MULTI');
+  hooks.state.wsGovernanceById['WS-MULTI'] = {
+    latest_guard_runs: [
+      {
+        rule_id: 'web-node-check-test',
+        rule_name: 'Web Node Check',
+        enforcement: 'REQUIRED',
+        status: 'PASSED',
+        exit_code: 0,
+        duration_ms: 200,
+        repo_id: 'magiclicense',
+        matched_files: [],
+        output_tail_redacted: '',
+      },
+      {
+        rule_id: 'xss-modal-guard',
+        rule_name: 'Modal XSS',
+        enforcement: 'REQUIRED',
+        status: 'FAILED',
+        exit_code: 1,
+        duration_ms: 5,
+        repo_id: '<img src=x onerror=alert(2)>',
+        matched_files: [],
+        output_tail_redacted: 'fail',
+      },
+    ],
+  };
+  hooks.renderHarvestAuditModal('WS-MULTI');
+  const modalHtml = domById.get('harvest-audit-modal-body').innerHTML;
+  assert.ok(modalHtml.includes('repo: magiclicense'));
+  assert.equal(modalHtml.includes('<img src=x'), false);
+  assert.ok(modalHtml.includes('repo: &lt;img src=x onerror=alert(2)&gt;'));
 });

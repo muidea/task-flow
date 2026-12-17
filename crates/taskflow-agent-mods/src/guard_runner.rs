@@ -263,6 +263,39 @@ struct TargetInvocation {
     extra_env: BTreeMap<String, String>,
 }
 
+fn validate_data_store_for_guard<'a>(
+    ctx: &'a GuardExecutionContext<'_>,
+    globset: Option<&GlobSet>,
+    scope_label: &str,
+    mk_skip: &dyn Fn(&str) -> Box<GuardRunEvidence>,
+    mk_err: &dyn Fn(String) -> Box<GuardRunEvidence>,
+) -> Result<(&'a Path, &'a ProcessDataStoreConfig), Box<GuardRunEvidence>> {
+    let Some(ddir) = ctx.data_dir else {
+        if globset.is_some() && !ctx.manual_run {
+            return Err(mk_skip("no data_dir configured"));
+        }
+        return Err(mk_err(format!(
+            "process_data_store is not configured for {scope_label} guard"
+        )));
+    };
+    if !ddir.exists() {
+        if globset.is_some() && !ctx.manual_run {
+            return Err(mk_skip("data_dir does not exist"));
+        }
+        return Err(mk_err(format!(
+            "data_dir '{}' does not exist",
+            ddir.display()
+        )));
+    }
+    let Some(cfg) = ctx.process_data_store.filter(|c| c.enabled) else {
+        if globset.is_some() && !ctx.manual_run {
+            return Err(mk_skip("process_data_store is disabled"));
+        }
+        return Err(mk_err("process_data_store is disabled".to_string()));
+    };
+    Ok((ddir, cfg))
+}
+
 fn resolve_rule_targets(
     rule: &EffectiveGuardRule,
     globset: Option<&GlobSet>,
@@ -337,74 +370,60 @@ fn resolve_rule_targets(
             }])
         }
         GuardCwdScope::DataRoot => {
-            let Some(ddir) = ctx.data_dir else {
-                if globset.is_some() && !ctx.manual_run {
-                    return Err(mk_skip("no data_dir configured"));
+            let (ddir, cfg) =
+                validate_data_store_for_guard(ctx, globset, "DATA_ROOT", &mk_skip, &mk_err)?;
+            let matched: Vec<String> = match cfg.layout_mode {
+                DataStoreLayoutMode::SingleRoot => {
+                    if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                        return Err(mk_skip("single-root data store is READ_ONLY_PULL"));
+                    }
+                    match globset {
+                        None => ctx
+                            .data_changed_files
+                            .iter()
+                            .map(|(_, p)| p.clone())
+                            .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                            .collect(),
+                        Some(gs) => ctx
+                            .data_changed_files
+                            .iter()
+                            .filter(|(_, p)| gs.is_match(p.as_str()))
+                            .map(|(_, p)| p.clone())
+                            .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                            .collect(),
+                    }
                 }
-                return Err(mk_err(
-                    "process_data_store is not configured for DATA_ROOT guard".to_string(),
-                ));
-            };
-            if !ddir.exists() {
-                if globset.is_some() && !ctx.manual_run {
-                    return Err(mk_skip("data_dir does not exist"));
-                }
-                return Err(mk_err(format!(
-                    "data_dir '{}' does not exist",
-                    ddir.display()
-                )));
-            }
-            let Some(cfg) = ctx.process_data_store.filter(|c| c.enabled) else {
-                if globset.is_some() && !ctx.manual_run {
-                    return Err(mk_skip("process_data_store is disabled"));
-                }
-                return Err(mk_err("process_data_store is disabled".to_string()));
-            };
-            match cfg.layout_mode {
-                DataStoreLayoutMode::SingleRoot
-                    if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull =>
-                {
-                    return Err(mk_skip("single-root data store is READ_ONLY_PULL"));
-                }
-                DataStoreLayoutMode::MultiSubdir
-                    if !cfg
-                        .effective_repos()
+                DataStoreLayoutMode::MultiSubdir => {
+                    let repos = cfg.effective_repos();
+                    if !repos
                         .iter()
-                        .any(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull) =>
-                {
-                    return Err(mk_skip("all multi-subdir data repos are READ_ONLY_PULL"));
-                }
-                _ => {}
-            }
-            let matched: Vec<String> = match globset {
-                None => ctx
-                    .data_changed_files
-                    .iter()
-                    .map(|(_, p)| p.clone())
-                    .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
-                    .collect(),
-                Some(gs) => ctx
-                    .data_changed_files
-                    .iter()
-                    .filter_map(|(rid_opt, rel)| {
-                        if gs.is_match(rel.as_str()) {
-                            return Some(rel.clone());
-                        }
-                        if let Some(rid) = rid_opt
-                            && let Some(repo) = cfg
-                                .effective_repos()
-                                .into_iter()
-                                .find(|r| r.repo_id.eq_ignore_ascii_case(rid))
-                        {
-                            let prefixed = format!("{}/{}", repo.effective_mount_path(), rel);
-                            if gs.is_match(prefixed.as_str()) {
-                                return Some(prefixed);
+                        .any(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                    {
+                        return Err(mk_skip("all multi-subdir data repos are READ_ONLY_PULL"));
+                    }
+                    // In MULTI_SUBDIR layout, DATA_ROOT runs in the top-level container directory (which has no
+                    // sub-repo root files like Makefile/Cargo.toml), so globs must match container-relative paths
+                    // (`<mount_path>/<rel>`) on writable repos only; repo-relative guards must use DATA_REPO.
+                    ctx.data_changed_files
+                        .iter()
+                        .filter_map(|(rid_opt, rel)| {
+                            let rid = rid_opt.as_deref()?;
+                            let repo = repos.iter().find(|r| {
+                                r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                                    && r.repo_id.eq_ignore_ascii_case(rid)
+                            })?;
+                            let container_rel = format!("{}/{}", repo.effective_mount_path(), rel);
+                            match globset {
+                                None => Some(container_rel),
+                                Some(gs) if gs.is_match(container_rel.as_str()) => {
+                                    Some(container_rel)
+                                }
+                                Some(_) => None,
                             }
-                        }
-                        None
-                    })
-                    .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
-                    .collect(),
+                        })
+                        .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                        .collect()
+                }
             };
             if globset.is_some() && matched.is_empty() && !ctx.manual_run {
                 return Err(mk_skip("no data files matched file_globs"));
@@ -418,14 +437,8 @@ fn resolve_rule_targets(
             }])
         }
         GuardCwdScope::DataRepo => {
-            let Some(ddir) = ctx.data_dir else {
-                return Err(mk_err(
-                    "process_data_store is not configured for DATA_REPO guard".to_string(),
-                ));
-            };
-            let Some(cfg) = ctx.process_data_store.filter(|c| c.enabled) else {
-                return Err(mk_err("process_data_store is disabled".to_string()));
-            };
+            let (ddir, cfg) =
+                validate_data_store_for_guard(ctx, globset, "DATA_REPO", &mk_skip, &mk_err)?;
             if cfg.layout_mode == DataStoreLayoutMode::SingleRoot {
                 if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                     return Err(mk_skip("single-root data repo is READ_ONLY_PULL"));
@@ -1695,6 +1708,228 @@ mod tests {
                 .contains("error: test failed"),
             "stderr summary must survive truncation: {}",
             results[0].output_tail_redacted
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_subdir_data_repo_runs_in_each_matched_writable_subrepo_and_skips_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        let primary_repo = data.join("magiclicense");
+        let dep_repo = data.join("magiccommon");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&primary_repo).unwrap();
+        std::fs::create_dir_all(&dep_repo).unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "magiclicense".to_string(),
+                    display_name: Some("magicLicense".to_string()),
+                    mount_path: "magiclicense".to_string(),
+                    git_repo_url: "file:///tmp/magiclicense.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Primary,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "magiccommon".to_string(),
+                    display_name: Some("magicCommon".to_string()),
+                    mount_path: "magiccommon".to_string(),
+                    git_repo_url: "file:///tmp/magiccommon.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    clone_depth: None,
+                    role: DataRepoRole::Component,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        #[cfg(windows)]
+        let cwd_cmd = "python -c \"import os,pathlib; print('CWD_LEAF=' + pathlib.Path(os.getcwd()).name + ' REPO_ID=' + os.environ.get('TASKFLOW_REPO_ID','') + ' MOUNT=' + os.environ.get('TASKFLOW_REPO_MOUNT_PATH',''))\"";
+        #[cfg(not(windows))]
+        let cwd_cmd = "python3 -c \"import os,pathlib; print('CWD_LEAF=' + pathlib.Path(os.getcwd()).name + ' REPO_ID=' + os.environ.get('TASKFLOW_REPO_ID','') + ' MOUNT=' + os.environ.get('TASKFLOW_REPO_MOUNT_PATH',''))\"";
+
+        let policy = mk_policy(vec![mk_rule(
+            "go-fmt-check",
+            vec!["**/*.go"],
+            GuardCwdScope::DataRepo,
+            cwd_cmd,
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
+        let changed = vec![
+            (Some("magiccommon".to_string()), "pkg/util.go".to_string()),
+            (
+                Some("magiclicense".to_string()),
+                "cmd/license-signer/main.go".to_string(),
+            ),
+        ];
+
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, GuardRunStatus::Passed);
+        assert_eq!(results[0].repo_id.as_deref(), Some("magiclicense"));
+        assert_eq!(
+            results[0].matched_files,
+            vec!["cmd/license-signer/main.go".to_string()]
+        );
+        assert!(
+            results[0]
+                .output_tail_redacted
+                .contains("CWD_LEAF=magiclicense REPO_ID=magiclicense MOUNT=magiclicense"),
+            "unexpected output: {}",
+            results[0].output_tail_redacted
+        );
+
+        // Disabled/missing PDS gracefully skips glob rules on auto-run instead of emitting Error.
+        let skipped = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: None,
+            ws_changed_files: &[],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].status, GuardRunStatus::SkippedNoMatch);
+    }
+
+    #[tokio::test]
+    async fn multi_subdir_data_root_matches_container_relative_paths_only_and_skips_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(data.join("magiclicense")).unwrap();
+        std::fs::create_dir_all(data.join("magiccommon")).unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "magiclicense".to_string(),
+                    display_name: None,
+                    mount_path: "magiclicense".to_string(),
+                    git_repo_url: "file:///tmp/magiclicense.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Primary,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "magiccommon".to_string(),
+                    display_name: None,
+                    mount_path: "magiccommon".to_string(),
+                    git_repo_url: "file:///tmp/magiccommon.git".to_string(),
+                    base_ref: "master".to_string(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    clone_depth: None,
+                    role: DataRepoRole::Component,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let bare_globs_policy = mk_policy(vec![
+            mk_rule(
+                "bare-makefile",
+                vec!["Makefile", "web/**"],
+                GuardCwdScope::DataRoot,
+                "exit 1",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "ro-prefixed",
+                vec!["magiccommon/**"],
+                GuardCwdScope::DataRoot,
+                "exit 1",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "container-prefixed",
+                vec!["magiclicense/web/**"],
+                GuardCwdScope::DataRoot,
+                "echo CONTAINER_OK",
+                GuardEnforcementMode::Required,
+            ),
+        ]);
+        let redactor = SecretRedactor::empty();
+        let changed = vec![
+            (Some("magiclicense".to_string()), "Makefile".to_string()),
+            (
+                Some("magiclicense".to_string()),
+                "web/assets/app.js".to_string(),
+            ),
+            (Some("magiccommon".to_string()), "web/lib.js".to_string()),
+        ];
+
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &bare_globs_policy,
+            workspace_dir: &ws,
+            data_dir: Some(&data),
+            process_data_store: Some(&pds),
+            ws_changed_files: &[],
+            data_changed_files: &changed,
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+        })
+        .await;
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].rule_id, "bare-makefile");
+        assert_eq!(results[0].status, GuardRunStatus::SkippedNoMatch);
+        assert_eq!(results[1].rule_id, "ro-prefixed");
+        assert_eq!(results[1].status, GuardRunStatus::SkippedNoMatch);
+        assert_eq!(results[2].rule_id, "container-prefixed");
+        assert_eq!(results[2].status, GuardRunStatus::Passed);
+        assert_eq!(
+            results[2].matched_files,
+            vec!["magiclicense/web/assets/app.js".to_string()]
         );
     }
 }

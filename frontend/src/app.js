@@ -6956,7 +6956,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
                 const tailHtml = r.output_tail_redacted
                   ? `<details${isPreflightMissing ? ' open' : ''} class="mt-1"><summary class="cursor-pointer text-[10px] text-slate-500">${isPreflightMissing ? '使用前依赖预检失败详情与排查指引' : '查看命令输出尾日志'}</summary><pre class="gov-guard-tail mt-1">${esc(r.output_tail_redacted)}</pre></details>`
                   : '';
-                return `<div class="p-2 rounded-lg border border-slate-200 bg-white text-[10.5px] space-y-0.5"><div class="flex flex-wrap items-center justify-between gap-1.5"><span class="badge-mono font-semibold text-slate-800">${esc(r.rule_name || r.rule_id)} <span class="text-slate-400">(${esc(r.rule_id)} · ${esc(r.enforcement || 'REQUIRED')})</span></span><span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${rBadge}">${esc(r.status)}${r.exit_code != null ? ` (exit=${esc(r.exit_code)})` : ''} · ${esc(r.duration_ms ?? 0)}ms</span></div>${Array.isArray(r.matched_files) && r.matched_files.length ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(r.matched_files.join(', '))}</div>` : ''}${tailHtml}</div>`;
+                return `<div class="p-2 rounded-lg border border-slate-200 bg-white text-[10.5px] space-y-0.5"><div class="flex flex-wrap items-center justify-between gap-1.5"><span class="badge-mono font-semibold text-slate-800">${esc(r.rule_name || r.rule_id)} <span class="text-slate-400">(${esc(r.rule_id)} · ${esc(r.enforcement || 'REQUIRED')})</span> ${renderGuardRepoBadgeHtml(r)}</span><span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${rBadge}">${esc(r.status)}${r.exit_code != null ? ` (exit=${esc(r.exit_code)})` : ''} · ${esc(r.duration_ms ?? 0)}ms</span></div>${Array.isArray(r.matched_files) && r.matched_files.length ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(r.matched_files.join(', '))}</div>` : ''}${tailHtml}</div>`;
               })
               .join('')}</div>`
           : '';
@@ -34973,7 +34973,7 @@ function syncPwGovBindingFromCatalog(row, nextRev = null) {
         enforcement: g.enforcement,
         auto_run: g.auto_run,
         file_globs: Array.isArray(g.file_globs) ? [...g.file_globs] : [],
-        cwd_scope: g.cwd_scope || 'DATA_ROOT',
+        cwd_scope: g.cwd_scope || 'DATA_REPO',
         repo_selector: g.repo_selector ?? null,
         timeout_secs: g.timeout_secs ?? 120,
         platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],
@@ -35075,9 +35075,9 @@ function renderGovEditorGuardRows() {
           <input data-gp-g-field="rule_id" data-gp-g-idx="${idx}" value="${esc(g.rule_id || '')}" placeholder="rule_id (如 cargo-test)" class="px-2 py-1 border border-slate-200 rounded font-mono text-[11px]" />
           <input data-gp-g-field="name" data-gp-g-idx="${idx}" value="${esc(g.name || '')}" placeholder="显示名称" class="px-2 py-1 border border-slate-200 rounded text-[11px]" />
           <select data-gp-g-field="cwd_scope" data-gp-g-idx="${idx}" class="px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
-            <option value="DATA_ROOT" ${g.cwd_scope === 'DATA_ROOT' ? 'selected' : ''}>DATA_ROOT</option>
-            <option value="DATA_REPO" ${g.cwd_scope === 'DATA_REPO' ? 'selected' : ''}>DATA_REPO</option>
-            <option value="WORKSPACE" ${g.cwd_scope === 'WORKSPACE' ? 'selected' : ''}>WORKSPACE</option>
+            <option value="DATA_REPO" ${g.cwd_scope === 'DATA_REPO' ? 'selected' : ''}>DATA_REPO（按可写代码仓）</option>
+            <option value="DATA_ROOT" ${g.cwd_scope === 'DATA_ROOT' ? 'selected' : ''}>DATA_ROOT（过程数据容器根）</option>
+            <option value="WORKSPACE" ${g.cwd_scope === 'WORKSPACE' ? 'selected' : ''}>WORKSPACE（工作区目录）</option>
           </select>
           <select data-gp-g-field="enforcement" data-gp-g-idx="${idx}" class="px-2 py-1 border border-slate-200 rounded bg-white text-[11px]">
             <option value="REQUIRED" ${g.enforcement !== 'ADVISORY' ? 'selected' : ''}>REQUIRED (硬否决)</option>
@@ -35651,6 +35651,13 @@ function parseReviewPolicyIntInput(elId, defaultVal, minVal, maxVal) {
   return val;
 }
 
+function renderGuardRepoBadgeHtml(guard) {
+  const repoId = typeof guard?.repo_id === 'string' ? guard.repo_id.trim() : '';
+  return repoId
+    ? `<span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-800 text-[10px] badge-mono">${esc(`repo: ${repoId}`)}</span>`
+    : '';
+}
+
 function sanitizeGuardRunsList(raw) {
   if (!Array.isArray(raw)) return null;
   return raw.filter(g => g && typeof g === 'object' && !Array.isArray(g));
@@ -35768,7 +35775,7 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {
             return `
               <div class="p-2 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-1">
                 <div class="flex flex-wrap items-center justify-between gap-1.5">
-                  <span class="badge-mono font-semibold">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span></span>
+                  <span class="badge-mono font-semibold">${esc(g.rule_name || g.rule_id)} <span class="text-slate-400">(${esc(g.rule_id)} · ${esc(g.enforcement)})</span> ${renderGuardRepoBadgeHtml(g)}</span>
                   <div class="flex items-center gap-1.5 shrink-0">${pfPill}<span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${stCls}">${esc(g.status)}${g.exit_code != null ? ` (exit=${esc(g.exit_code)})` : ''} · ${esc(g.duration_ms ?? 0)}ms</span></div>
                 </div>
                 ${matchedFiles ? `<div class="text-[10px] text-slate-500 badge-mono truncate">命中文件: ${esc(matchedFiles)}</div>` : ''}
@@ -35850,7 +35857,7 @@ async function openGovPromoteModal(wsId) {
   document.getElementById('gpm-guard-name').value = '';
   document.getElementById('gpm-guard-globs').value = '';
   const cwdEl = document.getElementById('gpm-guard-cwd');
-  if (cwdEl) cwdEl.value = 'DATA_ROOT';
+  if (cwdEl) cwdEl.value = 'DATA_REPO';
   const enfEl = document.getElementById('gpm-guard-enf');
   if (enfEl) enfEl.value = 'REQUIRED';
   document.getElementById('gpm-guard-cmd').value = '';
@@ -35885,7 +35892,7 @@ function buildGovPromotePayload(dryRun) {
               document.getElementById('gpm-guard-id')?.value.trim() ||
               '',
             file_globs: splitCsv(document.getElementById('gpm-guard-globs')?.value),
-            cwd_scope: document.getElementById('gpm-guard-cwd')?.value || 'DATA_ROOT',
+            cwd_scope: document.getElementById('gpm-guard-cwd')?.value || 'DATA_REPO',
             repo_selector: null,
             command: document.getElementById('gpm-guard-cmd')?.value.trim() || '',
             enforcement: document.getElementById('gpm-guard-enf')?.value || 'REQUIRED',
@@ -35974,7 +35981,7 @@ document.getElementById('gp-add-guard-btn')?.addEventListener('click', () => {
     rule_id: `guard-${seq}`,
     name: '自定义门禁检查',
     file_globs: [],
-    cwd_scope: 'DATA_ROOT',
+    cwd_scope: 'DATA_REPO',
     repo_selector: null,
     command: '',
     enforcement: 'REQUIRED',
@@ -36138,7 +36145,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
       rule_id: String(g.rule_id || '').trim(),
       name: String(g.name || g.rule_id || '').trim(),
       file_globs: Array.isArray(g.file_globs) ? g.file_globs : [],
-      cwd_scope: g.cwd_scope || 'DATA_ROOT',
+      cwd_scope: g.cwd_scope || 'DATA_REPO',
       repo_selector: String(g.repo_selector || '').trim() || null,
       command: String(g.command || '').trim(),
       enforcement: g.enforcement || 'REQUIRED',
@@ -36286,7 +36293,7 @@ document.getElementById('pw-gov-add-btn')?.addEventListener('click', () => {
       enforcement: g.enforcement,
       auto_run: g.auto_run,
       file_globs: Array.isArray(g.file_globs) ? [...g.file_globs] : [],
-      cwd_scope: g.cwd_scope || 'DATA_ROOT',
+      cwd_scope: g.cwd_scope || 'DATA_REPO',
       repo_selector: g.repo_selector ?? null,
       timeout_secs: g.timeout_secs ?? 120,
       platforms: Array.isArray(g.platforms) ? [...g.platforms] : [],

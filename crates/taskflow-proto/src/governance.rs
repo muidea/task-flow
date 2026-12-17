@@ -76,7 +76,7 @@ pub fn default_sensitive_path_globs() -> Vec<String> {
 }
 
 fn default_guard_cwd() -> GuardCwdScope {
-    GuardCwdScope::DataRoot
+    GuardCwdScope::DataRepo
 }
 
 fn default_required() -> GuardEnforcementMode {
@@ -2718,6 +2718,15 @@ mod tests {
             AutoRemediateMode::AllFindings
         );
         assert_eq!(overridden.review_model.as_deref(), Some("claude-sonnet-4"));
+
+        // Omitting cwd_scope on deserialization defaults to DATA_REPO (works on single & multi-repo layouts).
+        let guard_json = r#"{
+            "rule_id": "go-fmt",
+            "name": "Go fmt",
+            "command": "make fmt-check"
+        }"#;
+        let parsed_guard: GovernanceGuardRule = serde_json::from_str(guard_json).unwrap();
+        assert_eq!(parsed_guard.cwd_scope, GuardCwdScope::DataRepo);
         assert_eq!(overridden.max_review_fix_rounds, 2);
         assert_eq!(overridden.max_total_auto_rounds, 4);
         assert_eq!(overridden.diff_lines_threshold, 80);
