@@ -1561,6 +1561,8 @@ impl SerialHandler for StateLedgerHandler {
                     let req_item_error = msg.req.item_error.clone();
                     let req_commit_reason = msg.req.commit_reason;
                     let req_turn_changed_files = msg.req.turn_changed_files.clone();
+                    let req_data_repo_commit_sha = msg.req.data_repo_commit_sha.clone();
+                    let req_data_repos_snapshot = msg.req.data_repos_snapshot.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         if item_done || item_session_idle || deferred_pref.is_some() {
                             const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
@@ -1680,6 +1682,38 @@ impl SerialHandler for StateLedgerHandler {
                                     && item_session_idle));
                         let should_trigger_idle_milestone =
                             can_flush_delivery_md && (item_done || item_session_idle);
+                        if !was_explicitly_destroyed
+                            && !triggered_followup
+                            && !is_synthetic_session_close
+                            && (item_done || item_session_idle)
+                            && let Some(ref trigger_item_id) = req_trigger_item_id
+                        {
+                            let auto_bindings =
+                                crate::subsession_lifecycle::collect_auto_draft_delivery_bindings(
+                                    &repo_handle,
+                                    &ws_id,
+                                    trigger_item_id,
+                                    req_data_repo_commit_sha.as_deref(),
+                                    &req_data_repos_snapshot,
+                                    req_structured_outcome.as_ref(),
+                                )
+                                .await;
+                            for (draft_id, mutation) in auto_bindings {
+                                let _ = event_hub.command(
+                                    CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+                                    Destination::Component(ComponentRef::module("state-ledger")),
+                                    WorkspaceFlushDeliveryMdMsg {
+                                        workspace_id: ws_id.clone(),
+                                        draft_ids: Some(vec![draft_id]),
+                                        mutation: Some(mutation),
+                                    },
+                                    MessageOptions {
+                                        lane_key: Some(format!("delivery-flush:{ws_id}")),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
                         if can_flush_delivery_md {
                             let _ = event_hub.command(
                                 CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,

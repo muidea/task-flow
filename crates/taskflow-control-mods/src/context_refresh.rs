@@ -1344,11 +1344,19 @@ fn guess_best_feature_for_doc<'a>(
     features: &'a [FeatureContextEntry],
 ) -> Option<&'a FeatureContextEntry> {
     let lower = doc_path.to_lowercase();
+    let lower_dashed = lower.replace('_', "-");
+    let unique_slug_idx = match_unique_feature_idx_by_doc_slug(doc_path, features);
     let mut best: Option<(usize, &FeatureContextEntry)> = None;
-    for f in features {
+    for (idx, f) in features.iter().enumerate() {
         let mut score = 0usize;
         let fk = f.feature_key.trim();
-        if !fk.is_empty() && taskflow_proto::keyword_matches_text(&lower, fk) {
+        if unique_slug_idx == Some(idx) {
+            score += 6;
+        }
+        if !fk.is_empty()
+            && (taskflow_proto::keyword_matches_text(&lower, fk)
+                || taskflow_proto::keyword_matches_text(&lower_dashed, fk))
+        {
             score += 5;
         }
         if f.path_prefixes
@@ -1361,7 +1369,8 @@ fn guess_best_feature_for_doc<'a>(
             let trimmed = kw.trim();
             if trimmed.chars().count() >= 2
                 && !taskflow_proto::is_noisy_generic_feature_keyword(trimmed)
-                && taskflow_proto::keyword_matches_text(&lower, trimmed)
+                && (taskflow_proto::keyword_matches_text(&lower, trimmed)
+                    || taskflow_proto::keyword_matches_text(&lower_dashed, trimmed))
             {
                 score += 2;
             }
@@ -1677,6 +1686,80 @@ fn is_standalone_new_design_doc(doc: &ContextRefreshFileSignal) -> bool {
     norm.starts_with("artifacts/design_")
         || norm.starts_with("docs/design_")
         || norm.contains("/docs/design_")
+}
+
+fn normalize_feature_slug_token(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn derive_full_doc_slug(doc_path: &str) -> Option<String> {
+    let norm = normalize_scan_rel_path(doc_path).to_ascii_lowercase();
+    let stem = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .trim_end_matches(".markdown")
+        .trim_end_matches(".md");
+    let mut rest = stem.strip_prefix("design_").unwrap_or(stem);
+    if let Some(after_ver) = rest.strip_prefix('v')
+        && let Some(idx) = after_ver.find('_')
+    {
+        let ver_part = &after_ver[..idx];
+        if !ver_part.is_empty() && ver_part.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            rest = &after_ver[idx + 1..];
+            if let Some(idx2) = rest.find('_') {
+                let minor_part = &rest[..idx2];
+                if !minor_part.is_empty() && minor_part.bytes().all(|b| b.is_ascii_digit()) {
+                    rest = &rest[idx2 + 1..];
+                }
+            }
+        }
+    }
+    let clean = normalize_feature_slug_token(rest);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn match_unique_feature_idx_by_doc_slug(
+    doc_path: &str,
+    features: &[FeatureContextEntry],
+) -> Option<usize> {
+    let slug = derive_full_doc_slug(doc_path)?;
+    let mut best_len = 0usize;
+    let mut best_idx: Option<usize> = None;
+    let mut tied = false;
+    for (idx, f) in features.iter().enumerate() {
+        let fk = normalize_feature_slug_token(&f.feature_key);
+        if fk.is_empty() {
+            continue;
+        }
+        let matches = slug == fk
+            || (fk.len() >= 3
+                && slug.len() > fk.len()
+                && slug.starts_with(&fk)
+                && slug.as_bytes().get(fk.len()) == Some(&b'-'));
+        if !matches {
+            continue;
+        }
+        if fk.len() > best_len {
+            best_len = fk.len();
+            best_idx = Some(idx);
+            tied = false;
+        } else if fk.len() == best_len {
+            tied = true;
+        }
+    }
+    if tied { None } else { best_idx }
 }
 
 fn derive_feature_slug_from_doc_path(doc_path: &str) -> Option<String> {
@@ -4388,6 +4471,7 @@ pub(crate) enum AutoCalibrateTrigger {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AutoCalibrateSummary {
     pub archived_t3_count: usize,
+    pub attached_specs_count: usize,
     pub adjusted_weights_count: usize,
     pub pruned_specs_count: usize,
     pub drift_hints_count: usize,
@@ -4727,6 +4811,79 @@ fn attach_single_match_dir_prefixes(entry: &mut FeatureContextEntry, norm_change
     }
 }
 
+fn reconcile_idle_workspace_design_docs_and_hints(
+    next_manifest: &mut WorkspaceContextManifest,
+    ws_files: &BTreeMap<String, u64>,
+    locked_set: &HashSet<String>,
+    summary: &mut AutoCalibrateSummary,
+    next_hints: &mut Vec<String>,
+) {
+    let mut tracked_paths = HashSet::new();
+    let mut tracked_prefixes = Vec::new();
+    for p in next_manifest
+        .tier0_charter_files
+        .iter()
+        .chain(next_manifest.tier2_index_files.iter())
+        .chain(next_manifest.tier3_archive_files.iter())
+        .chain(
+            next_manifest
+                .feature_context_map
+                .iter()
+                .flat_map(|f| f.spec_files.iter()),
+        )
+    {
+        track_manifest_entry(p, &mut tracked_paths, &mut tracked_prefixes);
+    }
+    for path in ws_files.keys() {
+        if is_path_tracked(path, &tracked_paths, &tracked_prefixes) {
+            continue;
+        }
+        let low = path.to_ascii_lowercase();
+        let is_design = (low.starts_with("artifacts/design_") || low.starts_with("docs/design_"))
+            && (low.ends_with(".md") || low.ends_with(".markdown"))
+            && !is_legacy_v1_design_doc(&low);
+        if is_design
+            && is_valid_safe_manifest_path(path)
+            && !is_locked_or_dir_locked(path, locked_set)
+            && let Some(target_idx) =
+                match_unique_feature_idx_by_doc_slug(path, &next_manifest.feature_context_map)
+        {
+            let entry = &mut next_manifest.feature_context_map[target_idx];
+            let dkey = normalize_manifest_rel_key(path);
+            if !entry.locked
+                && entry.spec_files.len() < 16
+                && !entry
+                    .spec_files
+                    .iter()
+                    .any(|e| normalize_manifest_rel_key(e) == dkey)
+            {
+                entry.spec_files.push(path.clone());
+                summary.attached_specs_count += 1;
+                track_manifest_entry(path, &mut tracked_paths, &mut tracked_prefixes);
+            }
+        }
+    }
+    for path in ws_files.keys() {
+        if is_path_tracked(path, &tracked_paths, &tracked_prefixes) {
+            continue;
+        }
+        let low = path.to_ascii_lowercase();
+        if (low.starts_with("artifacts/design_") || low.starts_with("docs/design_"))
+            && (low.ends_with(".md") || low.ends_with(".markdown"))
+            && !is_legacy_v1_design_doc(&low)
+            && guess_best_feature_for_doc(path, &next_manifest.feature_context_map).is_none()
+        {
+            push_bounded_drift_hint(
+                next_hints,
+                format!("发现未分级设计文档 {path}，建议通过「强制刷新上下文」归类或建特性"),
+            );
+            if next_hints.len() >= 3 {
+                break;
+            }
+        }
+    }
+}
+
 fn apply_turn_completed_delta_to_manifest(
     next_manifest: &mut WorkspaceContextManifest,
     ctx: &TurnCompletedApplyCtx<'_>,
@@ -4873,6 +5030,25 @@ fn apply_turn_completed_delta_to_manifest(
                 {
                     track_manifest_entry(p, &mut higher_t3_paths, &mut higher_t3_prefixes);
                 }
+                let mut slug_targets: HashMap<String, usize> = HashMap::new();
+                for doc in ctx.all_paths {
+                    let clean_doc = normalize_scan_rel_path(doc);
+                    let low = clean_doc.to_ascii_lowercase();
+                    let is_design = (low.starts_with("artifacts/design_")
+                        || low.starts_with("docs/design_"))
+                        && (low.ends_with(".md") || low.ends_with(".markdown"))
+                        && !is_legacy_v1_design_doc(&low);
+                    if is_design
+                        && !slug_targets.contains_key(&clean_doc)
+                        && let Some(target_idx) = match_unique_feature_idx_by_doc_slug(
+                            &clean_doc,
+                            &next_manifest.feature_context_map,
+                        )
+                    {
+                        slug_targets.insert(clean_doc, target_idx);
+                    }
+                }
+                let mut attached_design_keys = HashSet::new();
                 for idx in matched_indices {
                     let entry = &mut next_manifest.feature_context_map[idx];
                     if entry.locked {
@@ -4903,6 +5079,10 @@ fn apply_turn_completed_delta_to_manifest(
                             && (low.ends_with(".md") || low.ends_with(".markdown"))
                             && !is_legacy_v1_design_doc(&low);
                         let dkey = normalize_manifest_rel_key(&clean_doc);
+                        let targets_this_entry = match slug_targets.get(&clean_doc).copied() {
+                            Some(target_idx) => target_idx == idx,
+                            None => matched_count == 1,
+                        };
                         if is_design
                             && is_valid_safe_manifest_path(&clean_doc)
                             && !is_locked_or_dir_locked(&clean_doc, &locked_set)
@@ -4911,16 +5091,25 @@ fn apply_turn_completed_delta_to_manifest(
                                 .spec_files
                                 .iter()
                                 .any(|e| normalize_manifest_rel_key(e) == dkey)
-                            && (matched_count == 1
-                                || derive_feature_slug_from_doc_path(&clean_doc)
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(&entry.feature_key)))
+                            && targets_this_entry
                         {
                             entry.spec_files.push(clean_doc);
+                            summary.attached_specs_count += 1;
+                            attached_design_keys.insert(dkey);
                         }
                     }
                     if matched_count == 1 {
                         attach_single_match_dir_prefixes(entry, ctx.norm_changed);
                     }
+                }
+                if !attached_design_keys.is_empty() {
+                    next_manifest.drift_hints.retain(|h| {
+                        let Some(rest) = h.strip_prefix("发现未分级设计文档 ") else {
+                            return true;
+                        };
+                        let doc_part = rest.split('，').next().unwrap_or(rest).trim();
+                        !attached_design_keys.contains(&normalize_manifest_rel_key(doc_part))
+                    });
                 }
             } else if let Some(prop) = ctx.pending_proposal_opt
                 && next_manifest.pending_feature_proposals.len() < 6
@@ -5448,47 +5637,18 @@ pub(crate) async fn maybe_auto_calibrate_workspace_context_with_repo(
                 }
             }
 
-            // Layer 2B: Compute non-destructive structural drift hints (never auto-adds/removes features).
+            // Layer 2A/2B: Safely auto-attach untracked non-legacy design docs that uniquely match
+            // an existing unlocked feature by slug word-boundary prefix, then emit non-destructive
+            // drift hints for remaining untracked docs.
             let mut next_hints = Vec::new();
             if let Some((ref ws_files, true)) = scan_opt {
-                let mut tracked_paths = HashSet::new();
-                let mut tracked_prefixes = Vec::new();
-                for p in next_manifest
-                    .tier0_charter_files
-                    .iter()
-                    .chain(next_manifest.tier2_index_files.iter())
-                    .chain(next_manifest.tier3_archive_files.iter())
-                    .chain(
-                        next_manifest
-                            .feature_context_map
-                            .iter()
-                            .flat_map(|f| f.spec_files.iter()),
-                    )
-                {
-                    track_manifest_entry(p, &mut tracked_paths, &mut tracked_prefixes);
-                }
-                for path in ws_files.keys() {
-                    if is_path_tracked(path, &tracked_paths, &tracked_prefixes) {
-                        continue;
-                    }
-                    let low = path.to_ascii_lowercase();
-                    if (low.starts_with("artifacts/design_") || low.starts_with("docs/design_"))
-                        && (low.ends_with(".md") || low.ends_with(".markdown"))
-                        && !is_legacy_v1_design_doc(&low)
-                        && guess_best_feature_for_doc(path, &next_manifest.feature_context_map)
-                            .is_none()
-                    {
-                        push_bounded_drift_hint(
-                            &mut next_hints,
-                            format!(
-                                "发现未分级设计文档 {path}，建议通过「强制刷新上下文」归类或建特性"
-                            ),
-                        );
-                        if next_hints.len() >= 3 {
-                            break;
-                        }
-                    }
-                }
+                reconcile_idle_workspace_design_docs_and_hints(
+                    &mut next_manifest,
+                    ws_files,
+                    &locked_set,
+                    &mut summary,
+                    &mut next_hints,
+                );
             } else {
                 for prev_hint in &orig_manifest.drift_hints {
                     if prev_hint.starts_with("发现未分级设计文档 ") {
@@ -7550,5 +7710,143 @@ mod tests {
         )
         .await;
         assert!(off_res.is_none());
+    }
+
+    #[tokio::test]
+    async fn design_doc_slug_prefix_auto_attaches_in_multi_match_turn_and_idle_milestone() {
+        let feat_online = FeatureContextEntry {
+            feature_key: "online".into(),
+            ..Default::default()
+        };
+        let feat_online_update = FeatureContextEntry {
+            feature_key: "online-update".into(),
+            match_keywords: vec!["updater".into()],
+            weight: 88,
+            ..Default::default()
+        };
+        let feat_console = FeatureContextEntry {
+            feature_key: "console-ui".into(),
+            match_keywords: vec!["console".into()],
+            weight: 90,
+            ..Default::default()
+        };
+        let doc_resilience = "artifacts/design_v2.11_online_update_resilience_and_rollout.md";
+        assert_eq!(
+            super::derive_full_doc_slug(doc_resilience).as_deref(),
+            Some("online-update-resilience-and-rollout")
+        );
+        assert_eq!(
+            super::derive_full_doc_slug("artifacts/design_video_player.md").as_deref(),
+            Some("video-player")
+        );
+        let feats = vec![
+            feat_online,
+            feat_online_update.clone(),
+            feat_console.clone(),
+        ];
+        assert_eq!(
+            super::match_unique_feature_idx_by_doc_slug(doc_resilience, &feats),
+            Some(1),
+            "longest word-boundary prefix `online-update` must uniquely beat shorter `online`"
+        );
+        assert_eq!(
+            super::guess_best_feature_for_doc(doc_resilience, &feats)
+                .map(|f| f.feature_key.as_str()),
+            Some("online-update")
+        );
+
+        // 1. Multi-match TurnCompleted attaches doc_resilience ONLY to `online-update` and clears stale hint.
+        let mut manifest_turn = WorkspaceContextManifest {
+            feature_context_map: vec![feat_online_update.clone(), feat_console.clone()],
+            drift_hints: vec![format!(
+                "发现未分级设计文档 {doc_resilience}，建议通过「强制刷新上下文」归类或建特性"
+            )],
+            ..Default::default()
+        };
+        let all_paths = vec![doc_resilience.to_string()];
+        let ctx = super::TurnCompletedApplyCtx {
+            kind: TurnChangeKind::Feature,
+            text_lower: "improved updater and console flows",
+            norm_changed: &all_paths,
+            all_paths: &all_paths,
+            pending_proposal_opt: None,
+        };
+        let delta = super::apply_turn_completed_delta_to_manifest(&mut manifest_turn, &ctx);
+        assert_eq!(delta.attached_specs_count, 1);
+        assert_eq!(
+            manifest_turn.feature_context_map[0].spec_files,
+            vec![doc_resilience.to_string()]
+        );
+        assert!(
+            manifest_turn.feature_context_map[1].spec_files.is_empty(),
+            "unrelated matched feature console-ui must not receive online-update doc"
+        );
+        assert!(
+            manifest_turn.drift_hints.is_empty(),
+            "stale drift hint must be pruned once auto-attached"
+        );
+
+        // 2. WorkspaceIdleMilestone scan reconciliation attaches doc_resilience to unlocked `online-update`,
+        // keeps genuinely unrelated doc as a drift hint, and respects locked features.
+        let ws_files = BTreeMap::from([
+            ("README.md".to_string(), 10u64),
+            (doc_resilience.to_string(), 200u64),
+            (
+                "artifacts/design_v2.12_brand_new_module.md".to_string(),
+                150u64,
+            ),
+        ]);
+        let mut manifest_idle = WorkspaceContextManifest {
+            auto_refresh_policy: ContextAutoRefreshPolicy::Deterministic,
+            feature_context_map: vec![feat_online_update.clone(), feat_console],
+            ..Default::default()
+        };
+        let mut summary_idle = super::AutoCalibrateSummary::default();
+        let mut hints_idle = Vec::new();
+        let locked_set = HashSet::new();
+        super::reconcile_idle_workspace_design_docs_and_hints(
+            &mut manifest_idle,
+            &ws_files,
+            &locked_set,
+            &mut summary_idle,
+            &mut hints_idle,
+        );
+        assert_eq!(summary_idle.attached_specs_count, 1);
+        assert!(
+            manifest_idle.feature_context_map[0]
+                .spec_files
+                .contains(&doc_resilience.to_string())
+        );
+        assert!(
+            !hints_idle.iter().any(|h| h.contains(doc_resilience)),
+            "attached doc hint must not be emitted: {hints_idle:?}"
+        );
+        assert!(
+            hints_idle
+                .iter()
+                .any(|h| h.contains("design_v2.12_brand_new_module.md")),
+            "unrelated untracked doc must still emit drift hint: {hints_idle:?}"
+        );
+
+        // Locked feature must NOT auto-attach
+        let mut locked_manifest = WorkspaceContextManifest {
+            auto_refresh_policy: ContextAutoRefreshPolicy::Deterministic,
+            feature_context_map: vec![FeatureContextEntry {
+                locked: true,
+                ..feat_online_update
+            }],
+            ..Default::default()
+        };
+        let mut summary_locked = super::AutoCalibrateSummary::default();
+        let mut hints_locked = Vec::new();
+        super::reconcile_idle_workspace_design_docs_and_hints(
+            &mut locked_manifest,
+            &ws_files,
+            &locked_set,
+            &mut summary_locked,
+            &mut hints_locked,
+        );
+        assert_eq!(summary_locked.attached_specs_count, 0);
+        assert!(locked_manifest.feature_context_map[0].spec_files.is_empty());
     }
 }

@@ -5970,6 +5970,7 @@ async fn post_sync_workspace_delivery_state(
                     commit_shas: commit_shas.clone(),
                     release_tag: release_tag.clone(),
                     note: note_checked,
+                    only_if_unbound: false,
                 }),
             },
             MessageOptions {
@@ -6247,22 +6248,29 @@ fn completed_draft_has_unsynced_own_data_delivery(
                     })
                 });
         let harvest_delivery = it.turn_harvest.as_ref().is_some_and(|th| {
-            base_sha_opt.is_some_and(|base_sha| {
+            let is_research_only =
+                th.change_kind == Some(taskflow_proto::TurnChangeKind::ResearchQa);
+            let single_commit_advanced = base_sha_opt.is_some_and(|base_sha| {
                 th.deliverables
                     .data_repo_commit
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| is_non_placeholder_delivery_token(s))
                     .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
-            }) || th.deliverables.data_repo_commits.iter().any(|(rid, sha)| {
-                let s = sha.trim();
-                is_non_placeholder_delivery_token(s) && head_advanced_for(rid, s)
-            }) || th
-                .deliverables
-                .release_tag
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(is_non_placeholder_delivery_token)
+            });
+            let multi_commit_advanced =
+                th.deliverables.data_repo_commits.iter().any(|(rid, sha)| {
+                    let s = sha.trim();
+                    is_non_placeholder_delivery_token(s) && head_advanced_for(rid, s)
+                });
+            let tag_delivery = !is_research_only
+                && th
+                    .deliverables
+                    .release_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(is_non_placeholder_delivery_token);
+            single_commit_advanced || multi_commit_advanced || tag_delivery
         });
         outcome_advanced || multi_outcome_advanced || harvest_delivery
     })
@@ -6274,6 +6282,11 @@ fn evaluate_outcome_integrity_check(
     level: &mut HarvestAuditLevel,
 ) -> HarvestAuditCheckItem {
     let mut latest_by_task: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
+        std::collections::HashMap::new();
+    // Tracks any newer structured/active item (including active multi-turn Running/AwaitingInput
+    // or a newer PARTIAL/open_items turn) so legacy pre-v2.5 items lacking outcome/harvest do not
+    // resurface as zombie DRIFT when the task has clearly moved on.
+    let mut latest_successor_by_task: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
         std::collections::HashMap::new();
     for it in items {
         if it.turn_harvest.is_none()
@@ -6289,6 +6302,37 @@ fn evaluate_outcome_integrity_check(
                 && it.is_multiturn_acp());
         if eligible_done_or_idle {
             latest_by_task
+                .entry(it.task_id.as_str())
+                .and_modify(|cur| {
+                    if (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
+                        > (
+                            cur.updated_at.as_str(),
+                            cur.step_index,
+                            cur.item_id.as_str(),
+                        )
+                    {
+                        *cur = it;
+                    }
+                })
+                .or_insert(it);
+        }
+        let eligible_successor = (it.status == TaskItemStatus::Completed
+            || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                && it.is_multiturn_acp()
+                && matches!(
+                    it.status,
+                    TaskItemStatus::SessionIdle
+                        | TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                )))
+            && (it.turn_harvest.is_some()
+                || it.structured_outcome.is_some()
+                || matches!(
+                    it.status,
+                    TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                ));
+        if eligible_successor {
+            latest_successor_by_task
                 .entry(it.task_id.as_str())
                 .and_modify(|cur| {
                     if (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
@@ -6395,12 +6439,23 @@ fn evaluate_outcome_integrity_check(
                     if ga.is_empty() { "UNSET" } else { ga.as_str() },
                 ));
             }
-        } else if !is_superseded && it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
-        {
-            if it.structured_outcome.is_none() {
-                completed_missing_outcome.push(it.item_id.clone());
-            } else {
-                completed_missing_harvest.push(it.item_id.clone());
+        } else if it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent {
+            let is_legacy_superseded = is_superseded
+                || latest_successor_by_task
+                    .get(it.task_id.as_str())
+                    .is_some_and(|succ| {
+                        (
+                            succ.updated_at.as_str(),
+                            succ.step_index,
+                            succ.item_id.as_str(),
+                        ) > (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
+                    });
+            if !is_legacy_superseded {
+                if it.structured_outcome.is_none() {
+                    completed_missing_outcome.push(it.item_id.clone());
+                } else {
+                    completed_missing_harvest.push(it.item_id.clone());
+                }
             }
         }
     }
@@ -13234,6 +13289,98 @@ mod tests {
         );
         assert_eq!(lvl_e, HarvestAuditLevel::Healthy);
         assert_eq!(chk_e.status, "OK");
+
+        // Case E: legacy pre-v2.5 item missing structured_outcome & turn_harvest is superseded by
+        // a newer Running multi-turn ACP item OR a newer PARTIAL SessionIdle item (no zombie DRIFT),
+        // while standalone or Failed-only successor still escalates to DRIFT.
+        let mut legacy_no_outcome =
+            mk_item("ITM-LEGACY-NONE", "TSK-MAIN", TaskItemStatus::Completed);
+        legacy_no_outcome.step_index = 1;
+        legacy_no_outcome.updated_at = "2026-12-14T01:00:00Z".into();
+
+        let mut active_multiturn = mk_item("ITM-ACTIVE", "TSK-MAIN", TaskItemStatus::Running);
+        active_multiturn.step_index = 2;
+        active_multiturn.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        active_multiturn.updated_at = "2026-12-16T02:00:00Z".into();
+        let mut lvl_e1 = HarvestAuditLevel::Healthy;
+        let chk_e1 = super::evaluate_outcome_integrity_check(
+            &[legacy_no_outcome.clone(), active_multiturn],
+            false,
+            &mut lvl_e1,
+        );
+        assert_eq!(lvl_e1, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_e1.status, "OK");
+
+        let mut newer_partial = mk_item("ITM-PARTIAL-CUR", "TSK-MAIN", TaskItemStatus::SessionIdle);
+        newer_partial.step_index = 2;
+        newer_partial.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        newer_partial.updated_at = "2026-12-16T03:00:00Z".into();
+        newer_partial.structured_outcome = Some(serde_json::json!({"ok": true}));
+        newer_partial.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-MAIN".into()),
+            goal_alignment: Some("PARTIAL".into()),
+            open_items: vec!["follow-up review".into()],
+            ..Default::default()
+        });
+        let mut lvl_e2 = HarvestAuditLevel::Healthy;
+        let chk_e2 = super::evaluate_outcome_integrity_check(
+            &[legacy_no_outcome.clone(), newer_partial],
+            false,
+            &mut lvl_e2,
+        );
+        assert_eq!(lvl_e2, HarvestAuditLevel::Attention);
+        assert!(chk_e2.details.iter().any(|d| d.contains("ITM-PARTIAL-CUR")));
+        assert!(!chk_e2.details.iter().any(|d| d.contains("ITM-LEGACY-NONE")));
+
+        let mut failed_successor = mk_item("ITM-FAIL-CUR", "TSK-MAIN", TaskItemStatus::Failed);
+        failed_successor.step_index = 2;
+        failed_successor.updated_at = "2026-12-16T04:00:00Z".into();
+        let mut lvl_e3 = HarvestAuditLevel::Healthy;
+        let chk_e3 = super::evaluate_outcome_integrity_check(
+            &[legacy_no_outcome, failed_successor],
+            false,
+            &mut lvl_e3,
+        );
+        assert_eq!(lvl_e3, HarvestAuditLevel::Drift);
+        assert!(chk_e3.details.iter().any(|d| d.contains("ITM-LEGACY-NONE")));
+
+        // Case F: RESEARCH_QA completed draft mentioning pre-existing release_tag without advancing
+        // commit SHA must NOT be flagged as unsynced delivery, unlike FEATURE/BUGFIX drafts.
+        let mut research_it = mk_item("ITM-RES-QA", "TSK-RES", TaskItemStatus::Completed);
+        research_it.structured_outcome = Some(serde_json::json!({"data_repo_head_sha": "b0f2b67"}));
+        research_it.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-RES".into()),
+            goal_alignment: Some("PASS".into()),
+            change_kind: Some(taskflow_proto::TurnChangeKind::ResearchQa),
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                data_repo_commit: Some("b0f2b67".into()),
+                release_tag: Some("v0.2.0-rc.71".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut completed_research_draft = mk_draft(
+            "DRF-RES-QA",
+            Some("ITM-RES-QA"),
+            Some("TSK-RES"),
+            Some("b0f2b67"),
+            None,
+            None,
+        );
+        completed_research_draft.status = taskflow_proto::DraftStatus::Completed;
+        let empty_ro = std::collections::HashSet::new();
+        assert!(!super::completed_draft_has_unsynced_own_data_delivery(
+            &completed_research_draft,
+            std::slice::from_ref(&research_it),
+            &empty_ro,
+        ));
+        research_it.turn_harvest.as_mut().unwrap().change_kind =
+            Some(taskflow_proto::TurnChangeKind::Feature);
+        assert!(super::completed_draft_has_unsynced_own_data_delivery(
+            &completed_research_draft,
+            &[research_it],
+            &empty_ro,
+        ));
     }
 
     #[test]

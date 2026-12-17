@@ -131,6 +131,7 @@ pub struct DeliveryStateMutation {
     pub commit_shas: std::collections::BTreeMap<String, String>,
     pub release_tag: Option<String>,
     pub note: Option<String>,
+    pub only_if_unbound: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use modorch::ServiceHandle;
@@ -2120,10 +2120,42 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
 
     let _dispatch_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
     if let Some(mut_req) = mutation {
+        let filtered_ids_opt: Option<Vec<String>> = if mut_req.only_if_unbound {
+            let current_drafts = lease
+                .list_workspace_drafts_for_delivery_sync(workspace_id, draft_ids)
+                .await?;
+            let kept: Vec<String> = current_drafts
+                .into_iter()
+                .filter(|d| {
+                    d.status == DraftStatus::Dispatched
+                        && d.delivered_commit_sha
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                        && d.delivered_commits.is_empty()
+                        && d.delivered_release_tag
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                })
+                .map(|d| d.draft_id)
+                .collect();
+            if kept.is_empty() {
+                return Ok((Vec::new(), Vec::new(), false));
+            }
+            Some(kept)
+        } else {
+            None
+        };
+        let target_ids_slice = filtered_ids_opt
+            .as_deref()
+            .unwrap_or_else(|| draft_ids.unwrap_or(&[]));
         let updated_drafts = lease
             .record_drafts_delivery_state_ex(
                 workspace_id,
-                draft_ids.unwrap_or(&[]),
+                target_ids_slice,
                 mut_req.commit_sha.as_deref(),
                 (!mut_req.commit_shas.is_empty()).then_some(&mut_req.commit_shas),
                 mut_req.release_tag.as_deref(),
@@ -2889,5 +2921,581 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
             },
         )
         .await;
+    }
+}
+
+fn sanitize_delivery_sha(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Computes automatic delivery commit binding metadata when an archived `$DATA` commit
+/// advances beyond a `DISPATCHED` draft's baseline. Strictly preserves `DraftStatus::Dispatched`
+/// and refuses to overwrite already-bound delivery metadata.
+pub(crate) fn compute_auto_draft_delivery_mutation(
+    ws: &taskflow_proto::Workspace,
+    draft: &DraftEntry,
+    item: &taskflow_proto::TaskItem,
+    req_data_repo_commit_sha: Option<&str>,
+    req_data_repos_snapshot: &[taskflow_proto::DataRepoAnchor],
+    req_structured_outcome: Option<&Value>,
+) -> Option<crate::messages::DeliveryStateMutation> {
+    if draft.status != DraftStatus::Dispatched {
+        return None;
+    }
+    let has_bound_commit = draft
+        .delivered_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_bound_tag = draft
+        .delivered_release_tag
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_bound_commit || !draft.delivered_commits.is_empty() || has_bound_tag {
+        return None;
+    }
+    if draft.last_review_status.as_deref() == Some("GAPS_FOUND") {
+        return None;
+    }
+    if let Some(ref th) = item.turn_harvest {
+        let ga = taskflow_proto::reconcile_harvest_goal_alignment(
+            th.goal_alignment.as_deref(),
+            th.review_verdict.as_deref(),
+            th.severity_counts,
+        );
+        if ga.as_deref() == Some("BLOCKED") {
+            return None;
+        }
+    }
+    let pds = ws.process_data_store.as_ref().filter(|p| p.enabled)?;
+
+    if pds.is_multi_repo() {
+        let effective_repos = pds.effective_repos();
+        let writable_repos: HashMap<String, String> = effective_repos
+            .iter()
+            .filter(|r| r.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull)
+            .map(|r| (r.repo_id.trim().to_ascii_lowercase(), r.repo_id.clone()))
+            .collect();
+        if writable_repos.is_empty() {
+            return None;
+        }
+        let mut observed_heads: HashMap<String, String> = HashMap::new();
+        let mut record_head = |rid: &str, sha_opt: Option<&str>| {
+            let key = rid.trim().to_ascii_lowercase();
+            let Some(canonical_rid) = writable_repos.get(&key) else {
+                return;
+            };
+            if observed_heads.contains_key(canonical_rid) {
+                return;
+            }
+            if let Some(clean_sha) = sanitize_delivery_sha(sha_opt) {
+                observed_heads.insert(canonical_rid.clone(), clean_sha);
+            }
+        };
+        for anchor in req_data_repos_snapshot {
+            record_head(&anchor.repo_id, anchor.head_sha.as_deref());
+        }
+        for outcome in [req_structured_outcome, item.structured_outcome.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(arr) = outcome.get("data_repos_snapshot").and_then(Value::as_array) {
+                for entry in arr {
+                    let rid = entry.get("repo_id").and_then(Value::as_str).unwrap_or("");
+                    let sha = entry.get("head_sha").and_then(Value::as_str);
+                    record_head(rid, sha);
+                }
+            }
+        }
+        for outcome in [req_structured_outcome, item.structured_outcome.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(obj) = outcome.get("data_repo_heads").and_then(Value::as_object) {
+                for (rid, val) in obj {
+                    record_head(rid, val.as_str());
+                }
+            }
+        }
+
+        let mut advanced_commits: BTreeMap<String, String> = BTreeMap::new();
+        for (canonical_rid, cur_sha) in observed_heads {
+            let Some(base_sha) = draft
+                .dispatched_data_repo_heads
+                .iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(&canonical_rid))
+                .and_then(|(_, v)| sanitize_delivery_sha(Some(v.as_str())))
+            else {
+                continue;
+            };
+            if !base_sha.eq_ignore_ascii_case(&cur_sha) {
+                advanced_commits.insert(canonical_rid, cur_sha);
+            }
+        }
+        if advanced_commits.is_empty() {
+            return None;
+        }
+        let primary_id = effective_repos
+            .iter()
+            .find(|r| r.role == taskflow_proto::DataRepoRole::Primary)
+            .or_else(|| effective_repos.first())
+            .map(|r| r.repo_id.as_str());
+        let primary_sha = primary_id
+            .and_then(|pid| {
+                advanced_commits
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(pid))
+                    .map(|(_, v)| v.clone())
+            })
+            .or_else(|| advanced_commits.values().next().cloned());
+        return Some(crate::messages::DeliveryStateMutation {
+            commit_sha: primary_sha,
+            commit_shas: advanced_commits,
+            release_tag: None,
+            note: Some("自动归档提交绑定（保持 DISPATCHED 待人工终验）".into()),
+            only_if_unbound: true,
+        });
+    }
+
+    if pds.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
+        return None;
+    }
+    let base_sha = sanitize_delivery_sha(draft.dispatched_data_repo_head_sha.as_deref())?;
+    let cur_sha = sanitize_delivery_sha(req_data_repo_commit_sha)
+        .or_else(|| {
+            sanitize_delivery_sha(
+                req_structured_outcome
+                    .and_then(|v| v.get("data_repo_head_sha"))
+                    .and_then(Value::as_str),
+            )
+        })
+        .or_else(|| {
+            sanitize_delivery_sha(
+                item.structured_outcome
+                    .as_ref()
+                    .and_then(|v| v.get("data_repo_head_sha"))
+                    .and_then(Value::as_str),
+            )
+        })?;
+    if cur_sha.eq_ignore_ascii_case(&base_sha) {
+        return None;
+    }
+    Some(crate::messages::DeliveryStateMutation {
+        commit_sha: Some(cur_sha),
+        commit_shas: BTreeMap::new(),
+        release_tag: None,
+        note: Some("自动归档提交绑定（保持 DISPATCHED 待人工终验）".into()),
+        only_if_unbound: true,
+    })
+}
+
+pub(crate) async fn collect_auto_draft_delivery_bindings(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    workspace_id: &str,
+    trigger_item_id: &str,
+    req_data_repo_commit_sha: Option<&str>,
+    req_data_repos_snapshot: &[taskflow_proto::DataRepoAnchor],
+    req_structured_outcome: Option<&Value>,
+) -> Vec<(String, crate::messages::DeliveryStateMutation)> {
+    let Ok(lease) = repo_handle.acquire() else {
+        return Vec::new();
+    };
+    let Ok(ws) = lease.get_workspace(workspace_id).await else {
+        return Vec::new();
+    };
+    let Ok(item) = lease.get_task_item(trigger_item_id).await else {
+        return Vec::new();
+    };
+    let drafts = lease
+        .list_workspace_drafts_for_delivery_sync(workspace_id, None)
+        .await
+        .unwrap_or_default();
+    let mut bindings = Vec::new();
+    for d in drafts {
+        if d.status != DraftStatus::Dispatched {
+            continue;
+        }
+        let linked = d.dispatched_item_id.as_deref() == Some(trigger_item_id)
+            || (d.dispatched_mode == Some(DraftDispatchMode::WorkTask)
+                && d.dispatched_task_id.as_deref() == Some(item.task_id.as_str()));
+        if !linked {
+            continue;
+        }
+        if let Some(mutation) = compute_auto_draft_delivery_mutation(
+            &ws,
+            &d,
+            &item,
+            req_data_repo_commit_sha,
+            req_data_repos_snapshot,
+            req_structured_outcome,
+        ) {
+            bindings.push((d.draft_id, mutation));
+        }
+    }
+    bindings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_auto_draft_delivery_mutation;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use taskflow_proto::{
+        DataRepoAnchor, DataRepoConfig, DataRepoRole, DataRepoSyncPolicy, DataStoreLayoutMode,
+        DraftDispatchMode, DraftEntry, DraftSource, DraftStatus, DraftTriageStatus,
+        ExecutionDriverMode, GitRepoSource, InteractionTimeoutPolicy, ProcessDataStoreConfig,
+        TaskItem, TaskItemStatus, TaskPriority, TurnHarvestRecord, Workspace,
+        WorkspaceRetentionPolicy, WorkspaceStatus,
+    };
+
+    fn mk_ws(pds: Option<ProcessDataStoreConfig>) -> Workspace {
+        Workspace {
+            workspace_id: "WS-TEST".into(),
+            name: "test".into(),
+            work_dir: "WS-TEST".into(),
+            owner_group: "core".into(),
+            common_goal: String::new(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 128,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: None,
+            current_epoch: 1,
+            instance_token: None,
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: pds,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: vec![],
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            metadata_version: 1,
+            context_manifest: None,
+            governance_policy_revision: 1,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            version: 1,
+            created_at: "2026-12-17T00:00:00Z".into(),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+        }
+    }
+
+    fn mk_draft() -> DraftEntry {
+        DraftEntry {
+            draft_id: "DRF-TEST-1".into(),
+            raw_content: "test".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            status: DraftStatus::Dispatched,
+            title: None,
+            organized_summary: None,
+            action_items: vec![],
+            action_items_done: vec![],
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            user_locked_fields: vec![],
+            triage_status: DraftTriageStatus::Done,
+            triage_provider: None,
+            triage_error: None,
+            triaged_at: None,
+            matched_workspace_id: Some("WS-TEST".into()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            suggested_dispatch_mode: None,
+            matched_catalog_rev: 1,
+            match_stale: false,
+            merged_from_ids: vec![],
+            merged_into_draft_id: None,
+            dispatched_mode: Some(DraftDispatchMode::WorkTask),
+            dispatched_workspace_id: Some("WS-TEST".into()),
+            dispatched_task_id: Some("TSK-1".into()),
+            dispatched_item_id: Some("ITM-1".into()),
+            dispatched_session_key: Some("main".into()),
+            dispatched_commit_sha: None,
+            dispatched_data_repo_head_sha: Some("aaaa1111".into()),
+            dispatched_data_repo_heads: BTreeMap::new(),
+            dispatched_at: None,
+            dispatch_history: vec![],
+            completed_at: None,
+            completed_by: None,
+            resolution_summary: None,
+            reopen_count: 0,
+            followup_count: 0,
+            last_review_status: None,
+            last_review_note: None,
+            last_reviewed_at: None,
+            subsession_reclaim_status: None,
+            subsession_reclaimed_at: None,
+            subsession_destroyed_at: None,
+            main_review_item_id: None,
+            main_review_turn_id: None,
+            main_review_summary: None,
+            delivered_commit_sha: None,
+            delivered_commits: BTreeMap::new(),
+            delivered_release_tag: None,
+            delivery_md_pending: false,
+            delivery_sync_note: None,
+            execution: None,
+            submit_notice: None,
+            attachments: vec![],
+            created_at: "2026-12-17T00:00:00Z".into(),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+        }
+    }
+
+    fn mk_item() -> TaskItem {
+        TaskItem {
+            item_id: "ITM-1".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-TEST".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "test item".into(),
+            exec_type: "ACP_AGENT".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: false,
+            status: TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![],
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-17T00:00:00Z".into(),
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn compute_auto_draft_delivery_mutation_covers_single_and_multi_repo_guards() {
+        let ws_single = mk_ws(Some(ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        }));
+        let draft = mk_draft();
+        let item = mk_item();
+
+        // 1. Single-root advance produces only_if_unbound mutation with primary SHA
+        let m1 = compute_auto_draft_delivery_mutation(
+            &ws_single,
+            &draft,
+            &item,
+            Some("bbbb2222"),
+            &[],
+            None,
+        )
+        .expect("single-root SHA advance must bind");
+        assert_eq!(m1.commit_sha.as_deref(), Some("bbbb2222"));
+        assert!(m1.commit_shas.is_empty());
+        assert!(m1.release_tag.is_none());
+        assert!(m1.only_if_unbound);
+
+        // 2. Unchanged SHA (case-insensitive) -> None
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &item,
+                Some("AAAA1111"),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+
+        // 3. Already bound commit or release_tag -> None
+        let mut bound_draft = draft.clone();
+        bound_draft.delivered_commit_sha = Some("cccc3333".into());
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &bound_draft,
+                &item,
+                Some("bbbb2222"),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+
+        // 4. COMPLETED draft or GAPS_FOUND or BLOCKED -> None
+        let mut completed_draft = draft.clone();
+        completed_draft.status = DraftStatus::Completed;
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &completed_draft,
+                &item,
+                Some("bbbb2222"),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+        let mut gaps_draft = draft.clone();
+        gaps_draft.last_review_status = Some("GAPS_FOUND".into());
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &gaps_draft,
+                &item,
+                Some("bbbb2222"),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+        let mut blocked_item = item.clone();
+        blocked_item.turn_harvest = Some(TurnHarvestRecord {
+            goal_alignment: Some("BLOCKED".into()),
+            ..Default::default()
+        });
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_single,
+                &draft,
+                &blocked_item,
+                Some("bbbb2222"),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+
+        // 5. Single-root READ_ONLY_PULL -> None
+        let ws_ro = mk_ws(Some(ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+            ..Default::default()
+        }));
+        assert!(
+            compute_auto_draft_delivery_mutation(
+                &ws_ro,
+                &draft,
+                &item,
+                Some("bbbb2222"),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+
+        // 6. Multi-repo excludes READ_ONLY_PULL and binds advanced writable repos only
+        let ws_multi = mk_ws(Some(ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "app-main".into(),
+                    mount_path: "app-main".into(),
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "svc-b".into(),
+                    mount_path: "services/svc-b".into(),
+                    role: DataRepoRole::Component,
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "ro-dep".into(),
+                    mount_path: "deps/ro".into(),
+                    role: DataRepoRole::Dependency,
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+        let mut multi_draft = mk_draft();
+        multi_draft.dispatched_data_repo_head_sha = None;
+        multi_draft.dispatched_data_repo_heads = BTreeMap::from([
+            ("app-main".into(), "1111aaaa".into()),
+            ("svc-b".into(), "2222bbbb".into()),
+            ("ro-dep".into(), "3333cccc".into()),
+        ]);
+        let anchors = vec![
+            DataRepoAnchor {
+                repo_id: "app-main".into(),
+                mount_path: "app-main".into(),
+                git_repo_url: String::new(),
+                branch: "master".into(),
+                head_sha: Some("1111aaaa".into()),
+            },
+            DataRepoAnchor {
+                repo_id: "svc-b".into(),
+                mount_path: "services/svc-b".into(),
+                git_repo_url: String::new(),
+                branch: "master".into(),
+                head_sha: Some("9999ffff".into()),
+            },
+            DataRepoAnchor {
+                repo_id: "ro-dep".into(),
+                mount_path: "deps/ro".into(),
+                git_repo_url: String::new(),
+                branch: "master".into(),
+                head_sha: Some("8888eeee".into()),
+            },
+        ];
+        let outcome = json!({"data_repo_heads": {"ro-dep": "8888eeee", "svc-b": "9999ffff"}});
+        let m_multi = compute_auto_draft_delivery_mutation(
+            &ws_multi,
+            &multi_draft,
+            &item,
+            None,
+            &anchors,
+            Some(&outcome),
+        )
+        .expect("multi-repo writable advance must bind");
+        assert_eq!(m_multi.commit_sha.as_deref(), Some("9999ffff"));
+        assert_eq!(
+            m_multi.commit_shas,
+            BTreeMap::from([("svc-b".into(), "9999ffff".into())])
+        );
+        assert!(!m_multi.commit_shas.contains_key("ro-dep"));
+        assert!(!m_multi.commit_shas.contains_key("app-main"));
+        assert!(m_multi.only_if_unbound);
     }
 }

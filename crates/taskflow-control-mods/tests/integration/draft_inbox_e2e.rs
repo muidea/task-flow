@@ -12593,6 +12593,88 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         "multi-commit diff_stat_summary must contain BOTH alpha_impl.rs and beta_impl.rs (proving dispatched_data_repo_head_sha base_sha is used instead of git show -n 1 HEAD): {stat_summary}"
     );
 
+    // Control must automatically bind delivered_commit_sha to the archived $DATA HEAD,
+    // flush DRAFT.md cleanly, keep DraftStatus::Dispatched (never auto-complete), and yield
+    // draft_action_sync == OK on harvest-audit without any manual sync-delivery-state call.
+    let new_data_head = gs_clean.data_repo.head_sha.clone().unwrap();
+    let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let bound_draft: DraftEntry = loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url_b}/api/v1/drafts/{}", draft_b.draft_id))
+            .bearer_auth(adm_b)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.delivered_commit_sha.as_deref() == Some(new_data_head.as_str())
+            && !cur.delivery_md_pending
+        {
+            assert_eq!(
+                cur.status,
+                DraftStatus::Dispatched,
+                "auto delivery commit binding must NEVER auto-complete a DISPATCHED draft"
+            );
+            break cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < bind_deadline,
+            "timed out waiting for auto-bound delivered_commit_sha={new_data_head}: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert_eq!(
+        bound_draft.delivered_commit_sha.as_deref(),
+        Some(new_data_head.as_str())
+    );
+    let md_rel_path = format!("drafts/{}/DRAFT.md", draft_b.draft_id);
+    let md_file: taskflow_proto::WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url_b}/api/v1/workspaces/{}/files/content",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(adm_b)
+        .query(&[("scope", "workspace"), ("path", md_rel_path.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let md_body = md_file.content.unwrap_or_default();
+    assert!(
+        md_body.contains(&format!("- 交付版本：commit={new_data_head}")),
+        "DRAFT.md must be flushed with auto-bound commit SHA: {md_body}"
+    );
+    let auto_audit: taskflow_proto::WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url_b}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws_b.workspace_id
+        ))
+        .bearer_auth(adm_b)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sync_chk = auto_audit
+        .checks
+        .iter()
+        .find(|c| c.key == "draft_action_sync")
+        .expect("draft_action_sync check missing");
+    assert_eq!(
+        sync_chk.status, "OK",
+        "draft_action_sync must become OK automatically on archived $DATA advance: {sync_chk:?}"
+    );
+
     llm_srv.abort();
     shutdown_app(agent_h_b).await;
     shutdown_app(ctrl_h_b).await;
