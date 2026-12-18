@@ -3146,6 +3146,7 @@ fn build_control_cache_workspace_git_status(
         diff_stat_summary: None,
         error,
         dirty_fingerprint: None,
+        cargo_manifest_version_bump_only: None,
     }
 }
 
@@ -3199,6 +3200,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
             diff_stat_summary: None,
             error,
             dirty_fingerprint: None,
+            cargo_manifest_version_bump_only: None,
         };
     }
     let branch = ws
@@ -3237,6 +3239,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
         diff_stat_summary: None,
         error,
         dirty_fingerprint: None,
+        cargo_manifest_version_bump_only: None,
     }
 }
 
@@ -3310,6 +3313,7 @@ fn build_control_cache_data_repos_git_status(
                     diff_stat_summary: None,
                     error: error.clone(),
                     dirty_fingerprint: None,
+                    cargo_manifest_version_bump_only: None,
                 },
             }
         })
@@ -8797,6 +8801,7 @@ async fn promote_workspace_queued_turn(
                                 cycle_id,
                                 kind: crate::messages::WorkspaceReviewCycleActionKind::Skip {
                                     reason: Some("interrupted by user queued-turn promote".into()),
+                                    advance_baseline: false,
                                 },
                             },
                         )
@@ -9965,15 +9970,25 @@ async fn skip_workspace_review_cycle(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path((ws_id, cycle_id)): Path<(String, String)>,
+    body: Option<Json<taskflow_proto::SkipReviewCycleRequest>>,
 ) -> Result<Json<taskflow_proto::ReviewCycleActionResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "skipped by user".to_string());
     let res = dispatch_review_cycle_action_command(
         &s,
         crate::messages::WorkspaceReviewCycleActionMsg {
             workspace_id: ws_id,
             cycle_id,
             kind: crate::messages::WorkspaceReviewCycleActionKind::Skip {
-                reason: Some("skipped by user".to_string()),
+                reason: Some(reason),
+                advance_baseline: req.advance_baseline,
             },
         },
     )

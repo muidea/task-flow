@@ -1432,5 +1432,105 @@ button.ws-switcher-opt:focus-visible {
   }
 }
 
+.acp-status-bar-active-cmd {
+  background-color: #ecfdf5;
+  border-top-color: #a7f3d0;
+  color: #065f46;
+}
+
+.wc-review-card {
+  border-radius: 0.9rem;
+  border: 1px solid #e2e8f0;
+  background-color: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
+}
+
+.wc-review-card-amber {
+  border-color: #fcd34d;
+  background-color: #fffbeb;
+}
+
+.wc-review-card-cyan {
+  border-color: #67e8f9;
+  background-color: #ecfeff;
+}
+
+.wc-review-card-indigo {
+  border-color: #a5b4fc;
+  background-color: #eef2ff;
+}
+
+.wc-review-card-rose {
+  border-color: #fda4af;
+  background-color: #fff1f2;
+}
+
+.wc-review-card-emerald {
+  border-color: #a7f3d0;
+  background-color: #ecfdf5;
+}
+
+.wc-pipeline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.wc-stage-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.wc-stage-node-active {
+  border-color: #6366f1;
+  background-color: #e0e7ff;
+  color: #3730a3;
+}
+
+.wc-stage-node-done {
+  border-color: #6ee7b7;
+  background-color: #d1fae5;
+  color: #065f46;
+}
+
+.wc-stage-node-failed {
+  border-color: #fda4af;
+  background-color: #ffe4e6;
+  color: #9f1239;
+}
+
+.wc-review-exemption-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 9999px;
+  border: 1px solid #cbd5e1;
+  background-color: #f8fafc;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.wc-remediate-compact {
+  border-radius: 0.75rem;
+  border: 1px solid #c7d2fe;
+  background-color: #eef2ff;
+  padding: 0.5rem 0.75rem;
+  color: #1e1b4b;
+}
+
+
 
 

@@ -1086,6 +1086,8 @@ pub struct WorkspaceReviewCycle {
     pub findings: Vec<ReviewFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
     #[serde(default)]
     pub barrier_released: bool,
     #[serde(default = "default_expected_epoch")]
@@ -1143,7 +1145,7 @@ pub struct AcpDriverConfig {
     pub review_auto_fix: Option<ReviewAutoFixMeta>,
 }
 
-fn default_acp_profile_id() -> String {
+pub fn default_acp_profile_id() -> String {
     "agy".to_string()
 }
 

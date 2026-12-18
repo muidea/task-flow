@@ -162,6 +162,7 @@ pub struct WorkspaceRecoverReviewCyclesMsg;
 pub enum WorkspaceReviewCycleActionKind {
     Skip {
         reason: Option<String>,
+        advance_baseline: bool,
     },
     Remediate {
         scope: Option<taskflow_proto::AutoRemediateMode>,

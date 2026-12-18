@@ -417,6 +417,9 @@ const state = {
     _queuedItemActionInFlight: new Set(),
     _reviewCycleActionInFlight: new Set(),
     _openReviewCycles: {},
+    _openReviewDetails: {},
+    _reviewNotesByCycle: {},
+    _hydratedReviewSessions: new Set(),
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -8610,8 +8613,8 @@ async function recallActiveAcpTurn(turnNum) {
   }
 
   const preSt = deriveAcpExecutionStatus();
-  if (['busy_other_session', 'busy_other_item', 'migrating'].includes(preSt.code)) {
-    toast('当前正在运行其他会话或迁移中，暂无法撤回本轮', true);
+  if (['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(preSt.code)) {
+    toast('当前正在运行其他会话、独立评审或迁移中，暂无法撤回本轮', true);
     return;
   }
 
@@ -8923,19 +8926,36 @@ async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) 
 }
 
 const ACP_STALLED_SILENCE_SEC = 180;
+const ACP_STALLED_ACTIVE_TOOL_SILENCE_SEC = 600;
 
 function isCurrentSessionStalled(st) {
+  if (
+    !st?.isBusy ||
+    [
+      'busy_other_session',
+      'busy_other_item',
+      'migrating',
+      'awaiting_approval',
+      'review_barrier',
+    ].includes(st.code) ||
+    st.silentSec == null
+  ) {
+    return false;
+  }
+  const threshold =
+    st.code === 'running_tools' && st.runningToolsCount > 0
+      ? ACP_STALLED_ACTIVE_TOOL_SILENCE_SEC
+      : ACP_STALLED_SILENCE_SEC;
+  return st.silentSec >= threshold;
+}
+
+function isActiveLongToolCommand(st) {
   return Boolean(
-    st?.isBusy &&
-      ![
-        'busy_other_session',
-        'busy_other_item',
-        'migrating',
-        'awaiting_approval',
-        'review_barrier',
-      ].includes(st.code) &&
+    st?.code === 'running_tools' &&
+      st.runningToolsCount > 0 &&
       st.silentSec != null &&
-      st.silentSec >= ACP_STALLED_SILENCE_SEC
+      st.silentSec >= ACP_STALLED_SILENCE_SEC &&
+      st.silentSec < ACP_STALLED_ACTIVE_TOOL_SILENCE_SEC
   );
 }
 
@@ -8954,6 +8974,7 @@ function shouldShowConditionalAcpBar(lc, st, isStalled, sseWarn) {
       st.code === 'migrating' ||
       st.code === 'blocked' ||
       st.code === 'awaiting_approval' ||
+      isActiveLongToolCommand(st) ||
       isStalled ||
       sseWarn
   );
@@ -9103,8 +9124,9 @@ function updateAcpClockDomOnly() {
   }
   const st = deriveAcpExecutionStatus();
   const isStalled = isCurrentSessionStalled(st);
+  const isLongCmd = isActiveLongToolCommand(st);
   const stalledMins = isStalled ? Math.floor((st.silentSec || 180) / 60) : 0;
-  const sig = `${st.code}:${st.isLongSilence}:${isStalled}:${stalledMins}:${st.tone}`;
+  const sig = `${st.code}:${st.isLongSilence}:${isLongCmd}:${isStalled}:${stalledMins}:${st.tone}`;
   if (lc._lastStatusSig && sig !== lc._lastStatusSig) {
     renderAcpStatusIndicators();
   }
@@ -9171,10 +9193,96 @@ function ensureSessionBucket(sessionKey) {
       currentThoughtLevelName: null,
     };
   }
-  if (!lc.sessionKeys.includes(key)) {
+  if (!lc.sessionKeys.includes(key) && !isReviewSubsessionKey(key)) {
     lc.sessionKeys.push(key);
   }
   return lc.turnsBySession[key];
+}
+
+function formatAcpCommandPreview(rawCmd) {
+  let s = String(rawCmd || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const shellWrap = /^(?:bash|sh|zsh)\s+-(?:l?c|c)\s+(['"])([\s\S]*)\1$/.exec(s);
+  if (shellWrap) {
+    s = shellWrap[2].trim();
+  }
+  for (let i = 0; i < 6; i++) {
+    const next = s
+      .replace(/^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)\s*/, '')
+      .replace(/^set\s+-[A-Za-z]+\s*(?:;|&&)\s*/, '')
+      .replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/, '');
+    if (next === s) break;
+    s = next.trim();
+  }
+  return s || String(rawCmd || '').replace(/\s+/g, ' ').trim();
+}
+
+function parseRemediationPromptMeta(rawText, reviewFixMeta) {
+  const raw = String(rawText || '').trim();
+  if (!raw && !reviewFixMeta) return null;
+  const hdr = /^#\s*\[自动评审受控收口\s+([A-Za-z0-9_-]+)\s*\((\d+)\s*\/\s*(\d+)\)\]/.exec(raw);
+  if (!reviewFixMeta && !hdr) return null;
+  const cycleId = reviewFixMeta?.cycleId || hdr?.[1] || '';
+  const round = Number(reviewFixMeta?.round || hdr?.[2] || 1);
+  const maxRounds = Number(reviewFixMeta?.maxRounds || hdr?.[3] || Math.max(1, round));
+  const findingIds =
+    Array.isArray(reviewFixMeta?.blockingFindingIds) && reviewFixMeta.blockingFindingIds.length
+      ? [...reviewFixMeta.blockingFindingIds]
+      : Array.from(raw.matchAll(/^###\s*\[([A-Za-z0-9_-]+)\]/gm)).map(m => m[1]);
+  const titles = Array.from(raw.matchAll(/^###\s*\[[^\]]+\](?:\[[^\]]+\])*\s*(.+)$/gm)).map(m =>
+    m[1].trim()
+  );
+  return {
+    cycleId,
+    round,
+    maxRounds,
+    findingIds,
+    titles,
+    rawPrompt: raw,
+  };
+}
+
+function findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder) {
+  if (!turn || !lc) return null;
+  const direct = turn.structuredOutcome?.review_exemption;
+  if (direct && typeof direct === 'object') return direct;
+  const items = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
+  if (!items.length) return null;
+  const sk = lc.sessionKey || 'main';
+  const sessionItems = items.filter(
+    it =>
+      it.driver_mode === 'ACP_AGENT' &&
+      !isAutoReviewItem(it) &&
+      (it.driver_config?.session_key || 'main') === sk &&
+      it.structured_outcome?.review_exemption &&
+      typeof it.structured_outcome.review_exemption === 'object'
+  );
+  if (!sessionItems.length) return null;
+  const ordered =
+    Array.isArray(visibleOrder) && visibleOrder.length
+      ? visibleOrder
+      : Array.isArray(bucketForTurn?.turnOrder)
+        ? bucketForTurn.turnOrder
+        : [];
+  const latestCompletedSlot = ordered
+    .filter(k => bucketForTurn?.turns?.[k]?.completed)
+    .at(-1);
+  const turnCardKey = turn.slotKey ?? turn.turnIndex;
+  const isLatestCompleted = Boolean(turn.completed && latestCompletedSlot != null && turnCardKey === latestCompletedSlot);
+  const preferredList = turn.itemId
+    ? sessionItems.filter(it => it.item_id === turn.itemId).concat(sessionItems.filter(it => it.item_id !== turn.itemId))
+    : sessionItems;
+  for (let i = preferredList.length - 1; i >= 0; i--) {
+    const ex = preferredList[i].structured_outcome.review_exemption;
+    if (ex.turn_count != null) {
+      if (Number(ex.turn_count) === Number(turn.turnIndex)) {
+        return ex;
+      }
+    } else if (isLatestCompleted) {
+      return ex;
+    }
+  }
+  return null;
 }
 
 function selectBestNodeForPty(ws) {
@@ -10546,7 +10654,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && !recallInfoForAppend && skey === lc.sessionKey && rec.seq > 0) {
       lc.turnStreaming = true;
     }
-    if (!fromHistory && skey !== 'main') {
+    if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
       renderConsoleSubSessionsBar();
       if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
@@ -10670,7 +10778,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       lc.turnStreaming = true;
       lc.activeTurnStartedAt = turn.startedAt || new Date().toISOString();
     }
-    if (!fromHistory && skey !== 'main') {
+    if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
       renderConsoleSubSessionsBar();
       if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
@@ -10830,7 +10938,7 @@ function ingestSessionUpdate(rec, opts = {}) {
         itemStatus: isEffectiveError ? 'FAILED' : 'SESSION_IDLE',
       });
     }
-    if (!fromHistory && skey !== 'main') {
+    if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
       renderConsoleSubSessionsBar();
       if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
@@ -11113,6 +11221,25 @@ function deriveAcpExecutionStatus() {
 
   if (reviewRunningSess || reviewActiveItem) {
     const activeReviewCycle = lc.detail?.active_review_cycle || null;
+    const reviewSk =
+      reviewRunningSess?.session_key ||
+      reviewActiveItem?.driver_config?.session_key ||
+      activeReviewCycle?.current_review_session_key ||
+      '';
+    const revBucket = reviewSk ? lc.turnsBySession?.[reviewSk] || null : null;
+    const revTurnIdx = revBucket?.turnOrder?.at(-1);
+    const revLastTurn = revTurnIdx ? revBucket.turns[revTurnIdx] : null;
+    const revExecs = reviewSk
+      ? (lc.executions || []).filter(
+          ex => ex.session_key === reviewSk && (!revTurnIdx || ex.turn === revTurnIdx)
+        )
+      : [];
+    const revRunningExecs = revExecs.filter(ex => ex.status === 'running');
+    const revRunningToolsCount = revRunningExecs.length;
+    const revCompletedToolsCount = revExecs.filter(ex => ex.status === 'completed').length;
+    const revCmdPreview = revRunningExecs[0]
+      ? formatAcpCommandPreview(revRunningExecs[0].target || revRunningExecs[0].name || '')
+      : '';
     const reviewStartedMs = parseTimestampMs(
       reviewActiveItem?.started_at ||
         activeReviewCycle?.updated_at ||
@@ -11120,7 +11247,8 @@ function deriveAcpExecutionStatus() {
         reviewActiveItem?.updated_at
     );
     const reviewLastEvMs = parseTimestampMs(
-      reviewRunningSess?.last_activity_at ||
+      revLastTurn?.lastEventAt ||
+        reviewRunningSess?.last_activity_at ||
         reviewActiveItem?.updated_at ||
         reviewStartedMs
     );
@@ -11130,19 +11258,27 @@ function deriveAcpExecutionStatus() {
     const reviewSilentSec = reviewLastEvMs
       ? Math.max(0, Math.floor((nowMs - reviewLastEvMs) / 1000))
       : null;
+    const dynamicDetail =
+      revRunningToolsCount > 0
+        ? `独立只读评审执行中：${revCmdPreview || `${revRunningToolsCount} 项工具`}（已完成 ${revCompletedToolsCount} 项）`
+        : revCompletedToolsCount > 0
+          ? `独立只读评审已运行 ${revCompletedToolsCount} 项核查，正在汇总评审意见（新指令将加入排队队列）`
+          : '独立只读评审子会话正在核查改动（新指令将加入排队队列）';
     return {
       code: 'review_barrier',
       isBusy: true,
-      label: '独立只读评审执行中',
-      shortLabel: '只读评审中',
-      detail: '独立只读评审子会话正在核查改动（新指令将加入排队队列）',
+      label: revRunningToolsCount > 0 ? `独立只读评审执行中 (${revRunningToolsCount} 项工具)` : '独立只读评审执行中',
+      shortLabel: revRunningToolsCount > 0 ? `只读评审中 · 工具 ${revRunningToolsCount}` : '只读评审中',
+      detail: dynamicDetail,
       tone: 'amber',
       pulsing: true,
       itemId: reviewActiveItem?.item_id || reviewRunningSess?.active_item_id || activeItemId,
       runningSessionKey: lc.sessionKey,
+      reviewSessionKey: reviewSk,
       turnIndex: lastIdx || 0,
-      runningToolsCount: 0,
-      completedToolsCount,
+      runningToolsCount: revRunningToolsCount,
+      completedToolsCount: revCompletedToolsCount,
+      activeCommandPreview: revCmdPreview,
       elapsedSec: reviewElapsedSec,
       silentSec: reviewSilentSec,
       isLongSilence: false,
@@ -11199,12 +11335,19 @@ function deriveAcpExecutionStatus() {
   if (isRunningHere) {
     const lk = String(lastTurn?.lastEventKind || lc.lastEventKind || '');
     if (runningToolsCount > 0) {
+      const runningExec = curExecs.find(ex => ex.status === 'running') || null;
+      const activeCommandPreview = runningExec
+        ? formatAcpCommandPreview(runningExec.target || runningExec.name || '')
+        : '';
       return {
         code: 'running_tools',
         isBusy: true,
         label: `正在调用工具/命令 (${runningToolsCount} 项进行中)`,
         shortLabel: `工具执行中 (${runningToolsCount})`,
-        detail: `${runningToolsCount} 项工具运行中 · 已完成 ${completedToolsCount} 项`,
+        detail: activeCommandPreview
+          ? `${activeCommandPreview} · 已完成 ${completedToolsCount} 项`
+          : `${runningToolsCount} 项工具运行中 · 已完成 ${completedToolsCount} 项`,
+        activeCommandPreview,
         tone: 'emerald',
         pulsing: true,
         itemId: activeItemId,
@@ -11634,6 +11777,10 @@ function applyFetchedConsoleState(wsId, detail, snap) {
       syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns);
     }
     renderConsoleReviewBarrierBar();
+    hydrateActiveReviewSessionsForConsole(wsId, lc);
+    if (detail.active_review_cycle || (Array.isArray(detail.review_cycles) && detail.review_cycles.length > 0)) {
+      scheduleConsoleRender();
+    }
   }
   if (snap) {
     lc.snapshot = snap;
@@ -12695,6 +12842,7 @@ function renderAcpStatusIndicators() {
     if (!showBar) {
       setInnerHtmlIfChanged(bar, '');
     } else {
+      const isLongCmd = isActiveLongToolCommand(st) && !isStalled && !sseWarn;
       const barToneCls =
         st.code === 'blocked' || lc.sseTone === 'rose'
           ? 'acp-status-bar-error'
@@ -12702,7 +12850,9 @@ function renderAcpStatusIndicators() {
             ? 'acp-status-bar-other-session'
             : st.code === 'awaiting_approval'
               ? 'acp-status-bar-waiting'
-              : 'acp-status-bar-silent';
+              : isLongCmd
+                ? 'acp-status-bar-active-cmd'
+                : 'acp-status-bar-silent';
       const barCls = `px-4 py-2 border-t flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0 ${barToneCls}`;
       if (bar.className !== barCls) bar.className = barCls;
 
@@ -12741,10 +12891,15 @@ function renderAcpStatusIndicators() {
           ? `⚠ ${lc.sseLabel || '实时流已断开'}`
           : isStalled
             ? `已等待超过 ${stalledMins} 分钟无新事件`
-            : st.label;
-      const summaryDetail = sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
-        ? '当前展示控制面快照，建议重连实时流或手动刷新'
-        : st.detail;
+            : isLongCmd
+              ? `正在执行耗时命令（${st.runningToolsCount} 项进行中）`
+              : st.label;
+      const summaryDetail =
+        sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
+          ? '当前展示控制面快照，建议重连实时流或手动刷新'
+          : isLongCmd && st.activeCommandPreview
+            ? `命令: ${st.activeCommandPreview} · 已完成 ${st.completedToolsCount} 项`
+            : st.detail;
 
       setInnerHtmlIfChanged(
         bar,
@@ -12752,7 +12907,7 @@ function renderAcpStatusIndicators() {
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           ${st.pulsing ? '<span class="w-2 h-2 rounded-full bg-current acp-pulse-dot shrink-0"></span>' : ''}
           <span class="font-bold"${isStalled ? ' data-acp-stalled-headline' : ''}>${esc(headline)}</span>
-          ${st.code === 'busy_other_session' && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-90">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}
+          ${(st.code === 'busy_other_session' || isLongCmd) && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-90">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}
           ${isStalled && st.silentSec != null ? `<span data-acp-silent class="badge-mono text-[10px] opacity-85">${esc(formatAcpSilentStatusText(st))}</span>` : ''}
           ${sseWarn && st.isBusy ? `<span class="px-1.5 py-0.5 rounded bg-white/85 border border-rose-200 text-rose-700 font-semibold text-[10px]">${esc(lc.sseLabel)}</span>` : ''}
           <span class="truncate opacity-85">${esc(summaryDetail)}</span>
@@ -13271,6 +13426,10 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
   const reviewAutoFixSig = turn.reviewAutoFix
     ? `${turn.reviewAutoFix.cycleId}:${turn.reviewAutoFix.round}/${turn.reviewAutoFix.maxRounds}:${turn.reviewAutoFix.p0Count}/${turn.reviewAutoFix.p1Count}/${turn.reviewAutoFix.p2Count}:${(turn.reviewAutoFix.blockingFindingIds || []).join(',')}`
     : '';
+  const revEx = findTurnReviewExemption(lc, turn, bucketForSig, visibleOrderForSig);
+  const revExSig = revEx
+    ? `${revEx.reason || ''}:${revEx.baseline_advanced ? 1 : 0}:${revEx.backlog_preserved ? 1 : 0}:${revEx.turn_count ?? ''}`
+    : '';
   return [
     lc.wsId || '',
     lc.sessionKey || '',
@@ -13281,6 +13440,8 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     turn.optimisticFailed ? 1 : 0,
     autoFixSig,
     reviewAutoFixSig,
+    revExSig,
+    lc._openReviewDetails?.[`rem-prompt-${turn.turnIndex}`] ? 1 : 0,
     isTurnRecallCommitted(getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex)) ? 1 : 0,
     turn.stopReason || '',
     turn.timestamp || '',
@@ -13399,15 +13560,17 @@ function renderAcpTurnCard(turn) {
     !turn._recalling &&
     !turn.optimisticFailed &&
     lc.channel === 'acp' &&
-    !['busy_other_session', 'busy_other_item', 'migrating'].includes(recallStatus?.code || '') &&
+    !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(recallStatus?.code || '') &&
     (lc.interactive || lc._sendingTurn);
   const canStopAutoFix =
     isAnyAutoFix &&
     isLatestOpenTurn &&
     !turn.optimisticFailed &&
     lc.channel === 'acp' &&
-    !['busy_other_session', 'busy_other_item', 'migrating'].includes(recallStatus?.code || '') &&
+    !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(recallStatus?.code || '') &&
     lc.interactive;
+  const remPromptMeta = parseRemediationPromptMeta(cleanUserText, reviewFixMeta);
+  const isRemPromptOpen = Boolean(lc._openReviewDetails?.[`rem-prompt-${turn.turnIndex}`]);
   const userHeaderHtml = autoFixMeta
     ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
           <span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">🛡 门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>
@@ -13416,12 +13579,12 @@ function renderAcpTurnCard(turn) {
           <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
           ${canStopAutoFix ? '<button type="button" data-action="wc-stop-autofix-turn" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="立即中断本轮门禁自动修复">⏹ 中止修复</button>' : ''}
         </div>`
-    : reviewFixMeta
+    : reviewFixMeta || remPromptMeta
       ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
-            <span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-semibold">🔧 自动评审收口 ${esc(String(reviewFixMeta.round))}/${esc(String(reviewFixMeta.maxRounds))}</span>
-            ${reviewFixMeta.p0Count > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-800 font-semibold">P0:${esc(String(reviewFixMeta.p0Count))}</span>` : ''}
-            ${reviewFixMeta.p1Count > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 font-semibold">P1:${esc(String(reviewFixMeta.p1Count))}</span>` : ''}
-            ${reviewFixMeta.p2Count > 0 ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-semibold">P2:${esc(String(reviewFixMeta.p2Count))}</span>` : ''}
+            <span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-semibold">🔧 自动评审收口 ${esc(String((reviewFixMeta || remPromptMeta).round))}/${esc(String((reviewFixMeta || remPromptMeta).maxRounds))}</span>
+            ${(reviewFixMeta?.p0Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-800 font-semibold">P0:${esc(String(reviewFixMeta.p0Count))}</span>` : ''}
+            ${(reviewFixMeta?.p1Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 font-semibold">P1:${esc(String(reviewFixMeta.p1Count))}</span>` : ''}
+            ${(reviewFixMeta?.p2Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-semibold">P2:${esc(String(reviewFixMeta.p2Count))}</span>` : ''}
             ${visibleReviewFindings.map(fid => `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold break-all">${esc(fid)}</span>`).join('')}
             ${overflowReviewFindings > 0 ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold" title="${esc(reviewFindingIds.slice(3).join(', '))}">+${overflowReviewFindings}</span>` : ''}
             <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
@@ -13432,11 +13595,21 @@ function renderAcpTurnCard(turn) {
             ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
             ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
           </div>`;
+  const remSummaryParts = [];
+  if (remPromptMeta?.cycleId) remSummaryParts.push(`周期 ${remPromptMeta.cycleId}`);
+  if (remPromptMeta?.findingIds?.length) remSummaryParts.push(`待修 ${remPromptMeta.findingIds.length} 项 (${remPromptMeta.findingIds.slice(0, 4).join(', ')})`);
+  if (remPromptMeta?.titles?.length) remSummaryParts.push(remPromptMeta.titles.slice(0, 2).join('；'));
   const userBubbleHtml = cleanUserText
     ? autoFixMeta
       ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-amber-50 border border-amber-200 text-amber-950 shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
-      : reviewFixMeta
-        ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-50 border border-indigo-200 text-indigo-950 shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
+      : remPromptMeta
+        ? `<div class="wc-remediate-compact px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-50 border border-indigo-200 text-indigo-950 shadow-sm text-[11.5px] space-y-1">
+             <div class="font-medium text-indigo-950">${esc(remSummaryParts.join(' · ') || '已派发独立评审受控收口指令')}</div>
+             <details data-review-detail="rem-prompt-${turn.turnIndex}" ${isRemPromptOpen ? 'open' : ''}>
+               <summary class="cursor-pointer select-none text-[10.5px] font-medium text-indigo-700 hover:underline">查看完整收口指令</summary>
+               <div class="mt-1.5 pt-1.5 border-t border-indigo-200/70 leading-relaxed whitespace-pre-wrap break-words text-[11px] text-indigo-950">${esc(cleanUserText)}</div>
+             </details>
+           </div>`
         : `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
     : '';
   const userHtml = cleanUserText || turnAtts.length || isAnyAutoFix ? `
@@ -13549,14 +13722,18 @@ function renderAcpTurnCard(turn) {
                   : ex.status === 'stopped'
                     ? '<span class="text-slate-500 font-semibold">已中止</span>'
                     : '<span class="text-emerald-700 font-semibold">已完成</span>';
+          const previewName =
+            ex.kind === 'command'
+              ? formatAcpCommandPreview(ex.name || '') || ex.name
+              : ex.name;
           const shortTarget =
             ex.kind === 'command'
-              ? String(ex.target || '').trim()
+              ? formatAcpCommandPreview(String(ex.target || '').trim())
               : formatAcpExecTarget(ex.target, wsCtx);
           return `
-            <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition">
+            <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition" title="${esc(ex.target || ex.name || '')}">
               <span class="badge-mono text-[10px] text-slate-500">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
-              <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(ex.name)}</span>
+              <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(previewName)}</span>
               ${shortTarget ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(ex.target)}">${esc(shortTarget)}</code>` : ''}
               ${stBadge}
             </button>
@@ -13604,6 +13781,10 @@ function renderAcpTurnCard(turn) {
     (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
   const guardRuns = resolveTurnGuardRuns(lc, turn, bucketForTurn, visibleOrder);
   const guardEvidenceHtml = renderTurnGuardEvidenceHtml(guardRuns, turn.turnIndex, lc);
+  const reviewExemption = findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder);
+  const reviewExemptionHtml = reviewExemption
+    ? `<div class="wc-review-exemption-pill"><span>🛡 已豁免独立评审</span><span class="text-slate-600">${reviewExemption.baseline_advanced ? '纯文档 / 内部版本升版 · 评审基线已自动推进' : reviewExemption.backlog_preserved ? '纯文档 / 内部版本升版（保留既有代码待审积压）' : '无新增代码阻塞变更'}</span></div>`
+    : '';
   const proseHtml = trimmedAssistantBody
     ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
     : lastHarvest
@@ -13631,6 +13812,7 @@ function renderAcpTurnCard(turn) {
       trimmedAssistantBody ||
       lastHarvest ||
       guardEvidenceHtml ||
+      reviewExemptionHtml ||
       recallInfo ||
       !turn.completed
   );
@@ -13663,6 +13845,7 @@ function renderAcpTurnCard(turn) {
           ${execHtml}
           ${proseHtml ? `<div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>` : ''}
           ${guardEvidenceHtml}
+          ${reviewExemptionHtml}
           ${recallSideFxNotice}
           ${activeFooterHtml}
         </div>
@@ -13929,6 +14112,21 @@ function renderConsoleOutput() {
       vp.querySelectorAll('details[data-turn-guards]').forEach(d => {
         lc._openTurnGuards[d.getAttribute('data-turn-guards')] = d.open;
       });
+      lc._openReviewCycles = lc._openReviewCycles || {};
+      vp.querySelectorAll('details[data-review-cycle]').forEach(d => {
+        const cid = d.getAttribute('data-review-cycle') || d.dataset?.reviewCycle;
+        if (cid) lc._openReviewCycles[cid] = Boolean(d.open);
+      });
+      lc._openReviewDetails = lc._openReviewDetails || {};
+      vp.querySelectorAll('details[data-review-detail]').forEach(d => {
+        const dk = d.getAttribute('data-review-detail') || d.dataset?.reviewDetail;
+        if (dk) lc._openReviewDetails[dk] = Boolean(d.open);
+      });
+      lc._reviewNotesByCycle = lc._reviewNotesByCycle || {};
+      vp.querySelectorAll('input[data-review-note-for]').forEach(inp => {
+        const cid = inp.getAttribute('data-review-note-for') || inp.dataset?.reviewNoteFor;
+        if (cid) lc._reviewNotesByCycle[cid] = String(inp.value || '');
+      });
     }
     const prevScrollHeight = vp.scrollHeight;
     const prevScrollTop = vp.scrollTop;
@@ -13962,6 +14160,7 @@ function renderConsoleOutput() {
       const visibleTurnOrder = bucket.turnOrder.filter(
         idx => !isTurnHiddenAsEmptyRecall(bucket.turns[idx], lc, lc.sessionKey)
       );
+      const visibleReviewCycles = getVisibleInlineReviewCycles(lc);
       const queuedList = getVisibleConsoleQueuedItems(lc);
       const pendingBuf =
         lc._pendingSubmit &&
@@ -13969,7 +14168,11 @@ function renderConsoleOutput() {
         lc._pendingSubmit.sessionKey === lc.sessionKey
           ? lc._pendingSubmit
           : null;
-      const hasContent = visibleTurnOrder.length > 0 || Boolean(pendingBuf) || queuedList.length > 0;
+      const hasContent =
+        visibleTurnOrder.length > 0 ||
+        visibleReviewCycles.length > 0 ||
+        Boolean(pendingBuf) ||
+        queuedList.length > 0;
       if (!hasContent) {
         vp.dataset.renderMode = 'acp';
         vp.dataset.wsId = String(lc.wsId || '');
@@ -13996,6 +14199,13 @@ function renderConsoleOutput() {
           vp.dataset.wsId = String(lc.wsId || '');
           vp.dataset.sessionKey = lc.sessionKey;
           vp.dataset.emptyState = '0';
+        }
+        let revHost = vp.querySelector(':scope > [data-review-cycles-host="1"]');
+        if (!revHost) {
+          revHost = document.createElement('div');
+          revHost.setAttribute('data-review-cycles-host', '1');
+          revHost.className = 'space-y-3';
+          vp.appendChild(revHost);
         }
         let qHost = vp.querySelector(':scope > [data-queued-prompts-host="1"]');
         if (!qHost) {
@@ -14038,10 +14248,17 @@ function renderConsoleOutput() {
             hydrateWorkspaceInlineImages(node);
           }
         }
-        const expectedQueuePos = prevNode ? prevNode.nextElementSibling : vp.firstElementChild;
-        if (qHost !== expectedQueuePos) {
-          vp.appendChild(qHost);
+        const expectedRevPos = prevNode ? prevNode.nextElementSibling : vp.firstElementChild;
+        if (revHost !== expectedRevPos) {
+          vp.insertBefore(revHost, expectedRevPos);
         }
+        const expectedQueuePos = revHost.nextElementSibling;
+        if (qHost !== expectedQueuePos) {
+          vp.insertBefore(qHost, expectedQueuePos);
+        }
+        const revHostHtml = visibleReviewCycles.map(c => renderInlineReviewCycleCard(c, lc)).join('');
+        revHost.classList.toggle('hidden', !revHostHtml);
+        setInnerHtmlIfChanged(revHost, revHostHtml);
         let pendingBufHtml = '';
         if (pendingBuf) {
           const attChipsHtml =
@@ -14444,13 +14661,28 @@ function pruneDestroyedEphemeralSubSessions(lc) {
     (lc.queuedPrompts || []).map(q => normalizeQueuedPromptItem(q).sessionKey).filter(Boolean)
   );
 
+  const activeReviewSkSet = new Set();
+  if (lc.detail?.active_review_cycle?.current_review_session_key) {
+    activeReviewSkSet.add(lc.detail.active_review_cycle.current_review_session_key);
+  }
+  (Array.isArray(lc.detail?.review_cycles) ? lc.detail.review_cycles : []).forEach(c => {
+    if (c?.current_review_session_key) activeReviewSkSet.add(c.current_review_session_key);
+  });
+  items.forEach(it => {
+    const sk = it?.driver_config?.session_key;
+    if (sk && isReviewSubsessionKey(sk)) activeReviewSkSet.add(sk);
+  });
+  liveSessions.forEach(s => {
+    if (s?.session_key && isReviewSubsessionKey(s.session_key)) activeReviewSkSet.add(s.session_key);
+  });
+
   const nextKeys = [];
   let activeWasDestroyed = false;
   const currentKeys = Array.isArray(lc.sessionKeys) ? lc.sessionKeys : ['main'];
   currentKeys.forEach(sk => {
     if (!sk) return;
     if (isReviewSubsessionKey(sk)) {
-      if (lc.turnsBySession && lc.turnsBySession[sk]) {
+      if (!activeReviewSkSet.has(sk) && lc.turnsBySession && lc.turnsBySession[sk]) {
         delete lc.turnsBySession[sk];
       }
       if (lc.sessionKey === sk) {
@@ -14479,6 +14711,11 @@ function pruneDestroyedEphemeralSubSessions(lc) {
       return;
     }
     if (!nextKeys.includes(sk)) nextKeys.push(sk);
+  });
+  Object.keys(lc.turnsBySession || {}).forEach(sk => {
+    if (isReviewSubsessionKey(sk) && !activeReviewSkSet.has(sk)) {
+      delete lc.turnsBySession[sk];
+    }
   });
   if (!nextKeys.includes('main')) nextKeys.unshift('main');
   lc.sessionKeys = nextKeys;
@@ -15021,6 +15258,320 @@ function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = fal
     </details>`;
 }
 
+async function ensureReviewSessionHydrated(wsId, reviewSk) {
+  const lc = state.liveConsole;
+  const sk = String(reviewSk || '').trim();
+  if (!lc || !lc.open || lc.wsId !== wsId || !sk || !isReviewSubsessionKey(sk)) return null;
+  lc._hydratedReviewSessions = lc._hydratedReviewSessions || new Set();
+  if (lc._hydratedReviewSessions.has(sk)) return null;
+  lc._hydratedReviewSessions.add(sk);
+  if (typeof api.getWorkspaceSessionHistory !== 'function') return null;
+  const hist = await loadSessionHistoryIntoConsole(wsId, sk);
+  if (!hist) {
+    if (state.liveConsole === lc && lc.wsId === wsId) {
+      lc._hydratedReviewSessions.delete(sk);
+    }
+    return null;
+  }
+  if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+    renderConsoleOutput();
+    renderAcpStatusIndicators();
+  }
+  return hist;
+}
+
+function hydrateActiveReviewSessionsForConsole(wsId, lc) {
+  if (!lc || !lc.open || lc.wsId !== wsId) return;
+  const keys = new Set();
+  const activeCy = lc.detail?.active_review_cycle;
+  if (activeCy?.current_review_session_key) keys.add(activeCy.current_review_session_key);
+  const recentCy = Array.isArray(lc.detail?.review_cycles) ? lc.detail.review_cycles[0] : null;
+  if (recentCy?.current_review_session_key) keys.add(recentCy.current_review_session_key);
+  (lc.detail?.items || []).forEach(it => {
+    if (['RUNNING', 'AWAITING_INPUT'].includes(it.status)) {
+      const sk = it.driver_config?.session_key;
+      if (sk && isReviewSubsessionKey(sk)) keys.add(sk);
+    }
+  });
+  (lc.snapshot?.sessions || []).forEach(s => {
+    if (s?.session_key && isReviewSubsessionKey(s.session_key)) keys.add(s.session_key);
+  });
+  keys.forEach(sk => {
+    void ensureReviewSessionHydrated(wsId, sk);
+  });
+}
+
+function getVisibleInlineReviewCycles(lc) {
+  if (!lc?.open || !lc.detail) return [];
+  const byId = new Map();
+  const recent = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
+  recent.forEach(c => {
+    if (c && c.cycle_id && !byId.has(c.cycle_id)) {
+      byId.set(c.cycle_id, c);
+    }
+  });
+  const active = lc.detail.active_review_cycle;
+  if (active && active.cycle_id) {
+    byId.set(active.cycle_id, active);
+  }
+  const all = Array.from(byId.values());
+  const important = all.filter(c => {
+    const st = String(c.status || '').toUpperCase();
+    return isReviewCycleBlocking(c) || st === 'AWAITING_HUMAN' || st === 'FAILED';
+  });
+  const terminal = all.filter(c => !important.includes(c)).slice(0, 6);
+  const combined = [...terminal, ...important];
+  const uniq = Array.from(new Map(combined.map(c => [c.cycle_id, c])).values());
+  uniq.sort((a, b) => {
+    const ta = parseTimestampMs(a.created_at) || 0;
+    const tb = parseTimestampMs(b.created_at) || 0;
+    if (ta !== tb) return ta - tb;
+    const ab = isReviewCycleBlocking(a) ? 1 : 0;
+    const bb = isReviewCycleBlocking(b) ? 1 : 0;
+    return ab - bb;
+  });
+  return uniq;
+}
+
+function renderInlineReviewPipelineHtml(statusUpper, cycle) {
+  const stepDone = idx => `<span class="wc-stage-node wc-stage-node-done">✓ ${esc(idx)}</span>`;
+  const stepAct = idx => `<span class="wc-stage-node wc-stage-node-active">● ${esc(idx)}</span>`;
+  const stepFail = idx => `<span class="wc-stage-node wc-stage-node-failed">⚠ ${esc(idx)}</span>`;
+  const stepPend = idx => `<span class="wc-stage-node">○ ${esc(idx)}</span>`;
+
+  const s1 = stepDone('1. 变更核对');
+  let s2 = stepPend('2. 独立评审');
+  let s3 = stepPend('3. 意见收口');
+  let s4 = stepPend('4. 复核放行');
+
+  if (statusUpper === 'PENDING_REVIEW' || statusUpper === 'REVIEWING') {
+    s2 = stepAct('2. 独立评审');
+  } else if (statusUpper === 'PENDING_REMEDIATE' || statusUpper === 'REMEDIATING') {
+    s2 = stepDone('2. 独立评审');
+    s3 = stepAct('3. 意见收口');
+  } else if (statusUpper === 'REVERIFYING') {
+    s2 = stepDone('2. 独立评审');
+    s3 = Number(cycle?.remediate_round || 0) > 0 ? stepDone('3. 意见收口') : stepPend('3. 意见收口');
+    s4 = stepAct('4. 复核放行');
+  } else if (statusUpper === 'AWAITING_HUMAN' || statusUpper === 'FAILED') {
+    s2 = stepDone('2. 独立评审');
+    if (Number(cycle?.remediate_round || 0) > 0) s3 = stepDone('3. 意见收口');
+    s4 = stepFail(statusUpper === 'FAILED' ? '4. 评审异常' : '4. 待人工裁决');
+  } else if (statusUpper === 'PASSED') {
+    s2 = stepDone('2. 独立评审');
+    s3 = Number(cycle?.remediate_round || 0) > 0 ? stepDone('3. 意见收口') : stepDone('3. 无需收口');
+    s4 = stepDone('4. 已放行');
+  } else if (statusUpper === 'CANCELLED_BY_USER') {
+    s2 = stepDone('2. 已跳过');
+  }
+  return `<div class="wc-pipeline">${s1}<span class="text-slate-300">→</span>${s2}<span class="text-slate-300">→</span>${s3}<span class="text-slate-300">→</span>${s4}</div>`;
+}
+
+function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
+  if (!reviewSk) return '';
+  const bucket = lc.turnsBySession?.[reviewSk] || null;
+  const turnIdx = bucket?.turnOrder?.at(-1);
+  const turn = turnIdx ? bucket.turns[turnIdx] : null;
+  const execs = (lc.executions || []).filter(
+    ex => ex.session_key === reviewSk && (!turnIdx || ex.turn === turnIdx)
+  );
+  if (!turn && execs.length === 0) return '';
+
+  const planHtml =
+    turn?.planEntries && turn.planEntries.length
+      ? `<div class="rounded-lg border border-slate-200/90 bg-white/85 px-2.5 py-1.5 text-[11px] space-y-1">
+           <div class="font-semibold text-slate-700">评审子会话计划 (${esc(reviewSk)})</div>
+           ${turn.planEntries
+             .map(p => {
+               const st = String(p.status || '').toLowerCase();
+               const mark =
+                 st === 'completed'
+                   ? '<span class="text-emerald-600">✓</span>'
+                   : st === 'in_progress'
+                     ? '<span class="text-indigo-600">●</span>'
+                     : '<span class="text-amber-600">○</span>';
+               return `<div class="flex items-center gap-1.5">${mark}<span>${esc(p.content || p.title || '')}</span></div>`;
+             })
+             .join('')}
+         </div>`
+      : '';
+
+  const execChipsHtml = execs.length
+    ? `<div class="flex flex-wrap gap-1.5 items-center">
+         ${execs
+           .slice(-6)
+           .map(ex => {
+             const preview =
+               ex.kind === 'command'
+                 ? formatAcpCommandPreview(ex.target || ex.name || '') || ex.name
+                 : ex.target || ex.name;
+             const isGuardRunner =
+               String(ex.name || '').includes('Guard Runner') ||
+               String(ex.name || '').includes('客观门禁校验');
+             const badge =
+               ex.status === 'running'
+                 ? '<span class="text-emerald-700 font-semibold">● 进行中</span>'
+                 : ex.status === 'failed'
+                   ? '<span class="text-rose-700 font-semibold">失败</span>'
+                   : '<span class="text-slate-600">已完成</span>';
+             return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded border ${isGuardRunner ? 'border-indigo-200 bg-indigo-50 text-indigo-900' : 'border-slate-200 bg-white/90 text-slate-700'} text-[10.5px]" title="${esc(ex.target || ex.name || '')}">
+               <span class="badge-mono font-semibold">${esc(isGuardRunner ? '🛡 Guard Runner' : ex.name)}</span>
+               ${preview && preview !== ex.name ? `<code class="badge-mono text-slate-500 max-w-[180px] truncate">${esc(preview)}</code>` : ''}
+               ${badge}
+             </span>`;
+           })
+           .join('')}
+       </div>`
+    : '';
+
+  const isThoughtOpen = Boolean(lc._openReviewDetails?.[`thought-${cid}`]);
+  const thoughtHtml = turn?.thoughtText
+    ? `<details data-review-detail="thought-${esc(cid)}" ${isThoughtOpen ? 'open' : ''} class="rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1 text-[10.5px] text-slate-600">
+         <summary class="cursor-pointer font-medium select-none text-slate-700">评审推理过程</summary>
+         <div class="mt-1 pt-1 border-t border-slate-200 whitespace-pre-wrap leading-relaxed">${esc(turn.thoughtText)}</div>
+       </details>`
+    : '';
+
+  const ansText = String(turn?.assistantText || '').trim();
+  const ansHtml = ansText
+    ? `<div class="rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-2 text-[11px] text-slate-800 leading-relaxed whitespace-pre-wrap break-words max-h-48 overflow-y-auto">${esc(ansText)}</div>`
+    : '';
+
+  if (!planHtml && !execChipsHtml && !thoughtHtml && !ansHtml) return '';
+  return `<div class="space-y-1.5">${planHtml}${execChipsHtml}${thoughtHtml}${ansHtml}</div>`;
+}
+
+function renderInlineReviewCycleCard(cycle, lc) {
+  if (!cycle || !cycle.cycle_id) return '';
+  const cid = String(cycle.cycle_id);
+  const statusUpper = String(cycle.status || '').toUpperCase();
+  const tier = String(cycle.trigger_tier || 'TIER1');
+  const inFlight = isReviewCycleActionInFlight(lc.wsId, cid);
+  const openMap = lc?._openReviewCycles || {};
+
+  if (statusUpper === 'PASSED' || statusUpper === 'CANCELLED_BY_USER') {
+    const isPassed = statusUpper === 'PASSED';
+    const isOpen = Boolean(openMap[cid]);
+    const p0 = Number(cycle.last_p0_count || 0);
+    const p1 = Number(cycle.last_p1_count || 0);
+    const p2 = Number(cycle.last_p2_count || 0);
+    const fallbackSummary = isPassed
+      ? `结论 ${cycle.last_verdict || 'LGTM'} · P0:${p0} P1:${p1} P2:${p2}`
+      : cycle.escalation_reason || '用户已跳过本轮独立评审';
+    const summaryText = String(cycle.last_summary || '').trim() || fallbackSummary;
+    const reasons = Array.isArray(cycle.trigger_reasons)
+      ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
+      : [];
+    return `
+      <div id="wc-inline-review-card-${esc(cid)}" data-review-card="${esc(cid)}" class="wc-review-card ${isPassed ? 'wc-review-card-emerald' : 'bg-white border-slate-200'} px-3 py-2 text-[11px]">
+        <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''}>
+          <summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="px-2 py-0.5 rounded-full ${isPassed ? 'bg-emerald-100 border border-emerald-300 text-emerald-900' : 'bg-slate-100 border border-slate-300 text-slate-700'} font-semibold">${isPassed ? '✓ 独立评审通过' : '✕ 已跳过评审'}</span>
+              <span class="badge-mono text-[10px] text-slate-600">${esc(cid)} · ${esc(tier)}</span>
+              <span class="text-slate-700 truncate max-w-[480px]" title="${esc(summaryText)}">${esc(summaryText)}</span>
+            </div>
+            <span class="badge-mono text-[10px] text-slate-500 shrink-0">P0:${esc(String(p0))} P1:${esc(String(p1))} P2:${esc(String(p2))}</span>
+          </summary>
+          <div class="mt-2 pt-2 border-t border-slate-200/70 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-[10px] font-semibold text-slate-500">基线范围：</span>
+              ${formatReviewCommitRangesHtml(cycle)}
+            </div>
+            ${reasons.length ? `<div class="text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
+          </div>
+        </details>
+      </div>`;
+  }
+
+  const toneCls =
+    statusUpper === 'REVERIFYING'
+      ? 'wc-review-card-cyan'
+      : ['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper)
+        ? 'wc-review-card-indigo'
+        : ['AWAITING_HUMAN', 'FAILED'].includes(statusUpper)
+          ? 'wc-review-card-rose'
+          : 'wc-review-card-amber';
+
+  const rDisp = Math.max(1, Number(cycle.remediate_round || 0));
+  const maxRem = Math.max(rDisp, Number(cycle.max_remediate_rounds || 1));
+  const badgeLabel =
+    statusUpper === 'REVERIFYING'
+      ? '🔁 正在增量复核评审问题'
+      : ['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper)
+        ? `🔧 正在按评审意见自动收口阻断问题 ${rDisp}/${maxRem}`
+        : statusUpper === 'AWAITING_HUMAN'
+          ? cycle.barrier_released
+            ? '⚠ 自动评审已暂缓（队列已释放，待人工处理）'
+            : '⚠ 自动评审发现待人工决策项，队列已暂停保护工作树'
+          : statusUpper === 'FAILED'
+            ? '⚠ 自动独立评审异常中止'
+            : '🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）';
+
+  const govPolicy = state.wsGovernanceById?.[lc.wsId]?.effective?.review_policy || null;
+  const scopeFrozen =
+    statusUpper === 'REVERIFYING' &&
+    cycle.recheck_scope_freeze !== false &&
+    govPolicy?.recheck_scope_freeze !== false;
+  const activeReviewItem = (Array.isArray(lc.detail?.items) ? lc.detail.items : []).find(
+    it => it.item_id === cycle.current_review_item_id
+  );
+  const reviewSk =
+    cycle.current_review_session_key ||
+    activeReviewItem?.driver_config?.session_key ||
+    '';
+  const streamHtml = renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid);
+  const reasons = Array.isArray(cycle.trigger_reasons)
+    ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
+    : [];
+  const hasFindings = Array.isArray(cycle.findings) && cycle.findings.length > 0;
+  const evidenceHtml = renderConsoleReviewEvidenceDetailsHtml(lc, cycle, {
+    openByDefault: statusUpper === 'AWAITING_HUMAN' && !cycle.barrier_released,
+  });
+
+  const savedNote = lc._reviewNotesByCycle?.[cid] || '';
+  const actionsHtml =
+    statusUpper === 'AWAITING_HUMAN'
+      ? `<div class="pt-2 border-t border-rose-200/70 space-y-2">
+           <div class="flex flex-wrap items-center gap-2">
+             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="${esc(savedNote)}" placeholder="输入附加修复说明给受控收口智能体（可选）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cid)}" ${inFlight || !hasFindings ? 'disabled' : ''}${!hasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             ${!cycle.barrier_released ? `<button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>` : ''}
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+           </div>
+         </div>`
+      : ['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING', 'PENDING_REMEDIATE', 'REMEDIATING'].includes(
+            statusUpper
+          )
+        ? `<div class="pt-1.5 border-t border-slate-200/70 flex flex-wrap items-center justify-end gap-1.5">
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+           </div>`
+        : '';
+
+  return `
+    <div id="wc-inline-review-card-${esc(cid)}" data-review-card="${esc(cid)}" class="wc-review-card ${toneCls} p-3 space-y-2 text-[11px]">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span class="px-2 py-0.5 rounded-full bg-white/90 border border-slate-300 font-semibold text-slate-900">${esc(badgeLabel)}</span>
+          <span class="badge-mono text-[10px] text-slate-600">${esc(cid)} · ${esc(tier)}</span>
+          ${scopeFrozen ? '<span class="px-1.5 py-0.5 rounded bg-cyan-100 border border-cyan-300 text-cyan-900 font-semibold text-[10px]">🔒 复核范围冻结</span>' : ''}
+        </div>
+        ${renderInlineReviewPipelineHtml(statusUpper, cycle)}
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-slate-600">
+        <span class="text-[10px] font-semibold text-slate-500">基线范围：</span>
+        ${formatReviewCommitRangesHtml(cycle)}
+        ${reasons.length ? `<span class="text-[11px] text-slate-600">· 触发：${esc(reasons.join('、'))}</span>` : ''}
+      </div>
+      ${cycle.last_summary ? `<div class="px-2.5 py-1.5 rounded-lg bg-white/80 border border-slate-200 text-slate-700">${esc(String(cycle.last_summary))}</div>` : ''}
+      ${streamHtml}
+      ${evidenceHtml}
+      ${actionsHtml}
+    </div>`;
+}
+
 function renderConsoleReviewBarrierBar() {
   const bar = document.getElementById('wc-review-barrier-bar');
   if (!bar) return;
@@ -15030,12 +15581,6 @@ function renderConsoleReviewBarrierBar() {
     setInnerHtmlIfChanged(bar, '');
     return;
   }
-
-  lc._openReviewCycles = lc._openReviewCycles || {};
-  bar.querySelectorAll?.('details[data-review-cycle]')?.forEach?.(d => {
-    const cid = d.getAttribute?.('data-review-cycle') || d.dataset?.reviewCycle;
-    if (cid) lc._openReviewCycles[cid] = Boolean(d.open);
-  });
 
   const activeCycle = lc.detail?.active_review_cycle || null;
   const recentCycles = Array.isArray(lc.detail?.review_cycles) ? lc.detail.review_cycles : [];
@@ -15058,27 +15603,29 @@ function renderConsoleReviewBarrierBar() {
     const diagHasFindings = Array.isArray(latestCycle.findings) && latestCycle.findings.length > 0;
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
-    const headerHtml = isFailedDiag
+    const jumpBtn = `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(diagId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`;
+    const diagHtml = isFailedDiag
       ? `<div class="flex flex-wrap items-center justify-between gap-2 text-rose-900">
            <div class="flex flex-wrap items-center gap-2 min-w-0">
              <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 font-semibold">⚠ 自动独立评审异常中止 (${esc(diagId)})</span>
-             ${reasonText ? `<span class="text-rose-800 truncate max-w-[460px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
+             ${reasonText ? `<span class="text-rose-800 truncate max-w-[360px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
            </div>
+           <div class="flex items-center gap-1.5 shrink-0">${jumpBtn}</div>
          </div>`
       : `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
            <div class="flex flex-wrap items-center gap-2 min-w-0">
              <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">⚠ 自动评审已暂缓（队列已释放，待人工处理）</span>
-             ${reasonText ? `<span class="text-amber-900 truncate max-w-[460px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
+             <span class="badge-mono text-[10px] text-amber-900">${esc(diagId)}</span>
+             ${reasonText ? `<span class="text-amber-900 truncate max-w-[300px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
            </div>
-           <div class="flex items-center gap-1.5 shrink-0">
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagHasFindings ? 'disabled' : ''}${!diagHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '关闭/忽略评审记录'}</button>
+           <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+             ${jumpBtn}
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagHasFindings ? 'disabled' : ''}${!diagHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
            </div>
          </div>`;
-    setInnerHtmlIfChanged(
-      bar,
-      `<div class="space-y-1">${headerHtml}${renderConsoleReviewEvidenceDetailsHtml(lc, latestCycle, { openByDefault: false })}</div>`
-    );
+    setInnerHtmlIfChanged(bar, diagHtml);
     return;
   }
 
@@ -15101,19 +15648,22 @@ function renderConsoleReviewBarrierBar() {
     queuedTotal > 0
       ? `<span class="px-2 py-0.5 rounded-full bg-white/90 border border-slate-300 text-slate-700 font-medium">已挂起 ${esc(String(queuedTotal))} 项待办防插队</span>`
       : '';
+  const jumpBtn = `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(cycleId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`;
 
   let bannerHtml = '';
-  let openDetailsByDefault = false;
   if (['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING'].includes(statusUpper)) {
     const revNote = statusUpper === 'REVERIFYING' ? ' · 增量复核中' : '';
     bannerHtml = `
       <div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）${revNote}</span>
+          <span class="badge-mono text-[10px] text-amber-900">${esc(cycleId)}</span>
           ${queuedPillHtml}
         </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '⏹ 跳过评审并执行下一项'}</button>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          ${jumpBtn}
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
         </div>
       </div>`;
   } else if (['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper)) {
@@ -15123,36 +15673,38 @@ function renderConsoleReviewBarrierBar() {
       <div class="flex flex-wrap items-center justify-between gap-2 text-indigo-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 font-semibold">🔧 正在按评审意见自动收口阻断问题 ${esc(String(rDisp))}/${esc(String(maxRem))}</span>
+          <span class="badge-mono text-[10px] text-indigo-900">${esc(cycleId)}</span>
           ${queuedPillHtml}
         </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '⏹ 跳过收口并执行下一项'}</button>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          ${jumpBtn}
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
         </div>
       </div>`;
   } else {
-    openDetailsByDefault = true;
     const reasonText = String(blocking.escalation_reason || '').trim();
     const blockingHasFindings = Array.isArray(blocking.findings) && blocking.findings.length > 0;
     bannerHtml = `
       <div class="flex flex-wrap items-center justify-between gap-2 text-rose-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 font-semibold">⚠ 自动评审发现待人工决策项，队列已暂停保护工作树</span>
+          <span class="badge-mono text-[10px] text-rose-900">${esc(cycleId)}</span>
           ${queuedPillHtml}
-          ${reasonText ? `<span class="text-rose-800 truncate max-w-[460px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
+          ${reasonText ? `<span class="text-rose-800 truncate max-w-[300px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
         </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingHasFindings ? 'disabled' : ''}${!blockingHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
-          <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 跳过/关闭评审'}</button>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          ${jumpBtn}
+          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingHasFindings ? 'disabled' : ''}${!blockingHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+          <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
         </div>
       </div>`;
   }
 
   bar.classList.remove('hidden');
-  setInnerHtmlIfChanged(
-    bar,
-    `<div class="space-y-1">${bannerHtml}${renderConsoleReviewEvidenceDetailsHtml(lc, blocking, { openByDefault: openDetailsByDefault })}</div>`
-  );
+  setInnerHtmlIfChanged(bar, bannerHtml);
 }
 
 function renderConsoleInteraction() {
@@ -15502,6 +16054,8 @@ async function connectConsoleSse(isRetry = false) {
           }
           renderConsoleReviewBarrierBar();
           renderConsoleQueuedItemsBar();
+          hydrateActiveReviewSessionsForConsole(wsId, lc);
+          scheduleConsoleRender();
           scheduleConsoleDetailRefresh(wsId, 200);
         }
         const patchedItem = patchConsoleItemStatusInMemory(
@@ -15771,6 +16325,9 @@ async function openLiveConsole(wsId, opts = {}) {
     _queuedItemActionInFlight: new Set(),
     _reviewCycleActionInFlight: new Set(),
     _openReviewCycles: {},
+    _openReviewDetails: {},
+    _reviewNotesByCycle: {},
+    _hydratedReviewSessions: new Set(),
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -15977,6 +16534,7 @@ async function openLiveConsole(wsId, opts = {}) {
         acpItems.some(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
         hasHistory ||
         hasQueuedTurns ||
+        Boolean(detail?.active_review_cycle || (Array.isArray(detail?.review_cycles) && detail.review_cycles.length > 0)) ||
         (prevOpenSameWs && prevChannel === 'acp')
       ) {
         lc.channel = 'acp';
@@ -15986,6 +16544,7 @@ async function openLiveConsole(wsId, opts = {}) {
     }
 
     lc._opening = false;
+    hydrateActiveReviewSessionsForConsole(wsId, lc);
     syncLiveConsoleInteractiveState();
     renderConsoleOutput();
     renderConsoleInteraction();
@@ -16031,6 +16590,9 @@ function closeLiveConsole() {
   state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
   state.liveConsole._detailReqSeq = (state.liveConsole._detailReqSeq || 0) + 1;
   state.liveConsole._openReviewCycles = {};
+  state.liveConsole._openReviewDetails = {};
+  state.liveConsole._reviewNotesByCycle = {};
+  state.liveConsole._hydratedReviewSessions = new Set();
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
   renderConsoleReviewBarrierBar();
@@ -21816,6 +22378,17 @@ document.addEventListener('click', async e => {
           onConfirm: doSkip,
         });
       }
+    } else if (action === 'wc-jump-review-card') {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const lc = state.liveConsole;
+      if (!cycleId || !lc) return;
+      lc.autoFollow = false;
+      const card = Array.from(document.querySelectorAll('[data-review-card]') || []).find(
+        el => el.getAttribute('data-review-card') === cycleId
+      );
+      if (card && typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     } else if (
       action === 'wc-skip-review-cycle' ||
       action === 'wc-remediate-review-cycle' ||
@@ -21828,16 +22401,34 @@ document.addEventListener('click', async e => {
       const globalInFlight = getReviewCycleActionInFlightSet();
       const flightKey = `${wsId}:${cycleId}`;
       if (globalInFlight.has(flightKey)) return;
+      const rawAdv = btn.dataset.advanceBaseline;
+      const hasAdvAttr = rawAdv === '1' || rawAdv === 'true' || rawAdv === '0' || rawAdv === 'false';
+      const skipPayload = hasAdvAttr ? { advance_baseline: rawAdv === '1' || rawAdv === 'true' } : undefined;
+      const noteEl =
+        action === 'wc-remediate-review-cycle'
+          ? Array.from(document.querySelectorAll('[data-review-note-for]') || []).find(
+              el => el.getAttribute('data-review-note-for') === cycleId
+            )
+          : null;
+      const remNote =
+        action === 'wc-remediate-review-cycle'
+          ? String(noteEl?.value ?? lc._reviewNotesByCycle?.[cycleId] ?? '').trim()
+          : '';
       const meta =
         action === 'wc-skip-review-cycle'
           ? {
-              call: () => api.skipWorkspaceReviewCycle(wsId, cycleId),
-              okMsg: '已跳过当前评审周期并尝试继续执行待办队列',
+              call: () => api.skipWorkspaceReviewCycle(wsId, cycleId, skipPayload),
+              okMsg:
+                skipPayload?.advance_baseline === true
+                  ? '已跳过当前评审周期并确认推进基线，继续执行待办队列'
+                  : skipPayload?.advance_baseline === false
+                    ? '已仅跳过本次评审周期（保留评审基线），继续执行待办队列'
+                    : '已跳过当前评审周期并尝试继续执行待办队列',
               errLabel: '跳过评审周期失败',
             }
           : action === 'wc-remediate-review-cycle'
             ? {
-                call: () => api.remediateWorkspaceReviewCycle(wsId, cycleId, {}),
+                call: () => api.remediateWorkspaceReviewCycle(wsId, cycleId, remNote ? { note: remNote } : {}),
                 okMsg: '已触发一键按评审意见自动收口',
                 errLabel: '触发一键收口失败',
               }
@@ -21851,9 +22442,13 @@ document.addEventListener('click', async e => {
       btn.disabled = true;
       btn.textContent = '处理中...';
       renderConsoleReviewBarrierBar();
+      renderConsoleOutput();
       try {
         const res = await meta.call();
         if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+        if (action === 'wc-remediate-review-cycle' && lc._reviewNotesByCycle) {
+          delete lc._reviewNotesByCycle[cycleId];
+        }
         if (res?.cycle && lc.detail) {
           lc.detail.active_review_cycle = isReviewCycleBlocking(res.cycle) ? res.cycle : null;
           const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
@@ -21905,7 +22500,11 @@ document.addEventListener('click', async e => {
           }
         }
         scheduleRefreshData(200);
-        toastForConsoleWorkspace(wsId, lc, meta.okMsg);
+        const toastMsg =
+          action === 'wc-skip-review-cycle' && res?.baseline_advanced === true
+            ? '已跳过当前评审周期并推进评审基线'
+            : meta.okMsg;
+        toastForConsoleWorkspace(wsId, lc, toastMsg);
       } catch (err) {
         if (state.liveConsole === lc && lc.wsId === wsId) {
           toastForConsoleWorkspace(wsId, lc, `${meta.errLabel}: ${err?.message || err}`, true);
@@ -21917,6 +22516,7 @@ document.addEventListener('click', async e => {
         if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
           renderConsoleReviewBarrierBar();
           renderConsoleQueuedItemsBar();
+          renderConsoleOutput();
         }
       }
     } else if (action === 'item-act') {

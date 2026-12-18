@@ -1481,6 +1481,8 @@ pub struct RepoGitStatus {
     pub diff_stat_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_manifest_version_bump_only: Option<bool>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -1516,6 +1518,7 @@ impl RepoGitStatus {
             remote_checked_at: None,
             diff_stat_summary: None,
             dirty_fingerprint: None,
+            cargo_manifest_version_bump_only: None,
             error: None,
         }
     }
@@ -1529,6 +1532,14 @@ pub struct ListWorkspaceReviewCyclesResponse {
     #[serde(default)]
     pub review_cycles: Vec<WorkspaceReviewCycle>,
     pub effective_review_policy: crate::governance::GovernanceReviewPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkipReviewCycleRequest {
+    #[serde(default)]
+    pub advance_baseline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1546,6 +1557,8 @@ pub struct ReviewCycleActionResponse {
     pub action: String,
     #[serde(default)]
     pub dispatched_next: bool,
+    #[serde(default)]
+    pub baseline_advanced: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

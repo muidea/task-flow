@@ -1136,12 +1136,16 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/review-cycles`);
   }
 
-  skipWorkspaceReviewCycle(wsId, cycleId) {
+  skipWorkspaceReviewCycle(wsId, cycleId, payload) {
+    const opts = {
+      method: 'POST',
+    };
+    if (payload !== undefined) {
+      opts.body = JSON.stringify(payload);
+    }
     return this._request(
       `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/skip`,
-      {
-        method: 'POST',
-      }
+      opts
     );
   }
 

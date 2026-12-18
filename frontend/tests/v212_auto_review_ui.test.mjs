@@ -159,6 +159,18 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
       options: [],
       parentNode: null,
       children: [],
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      get nextElementSibling() {
+        const siblings = this.parentNode?.children;
+        if (!Array.isArray(siblings)) return null;
+        const idx = siblings.indexOf(this);
+        return idx >= 0 ? siblings[idx + 1] || null : null;
+      },
+      scrollHeight: 0,
+      clientHeight: 0,
+      scrollIntoView() {},
       _parsed: [],
       _innerHTML: '',
       _textContent: '',
@@ -525,7 +537,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, renderInlineReviewCycleCard, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -707,6 +719,8 @@ test('v2.12 sanitizeReviewAutoFixMeta and reviewAutoFix turn card rendering + in
   assert.ok(activeHtml.includes('+2'));
   assert.ok(activeHtml.includes('⏹ 中止收口'));
   assert.ok(activeHtml.includes('data-action="wc-stop-autofix-turn"'));
+  assert.ok(activeHtml.includes('wc-remediate-compact'));
+  assert.ok(activeHtml.includes('查看完整收口指令'));
   assert.ok(activeHtml.includes('bg-indigo-50 border border-indigo-200 text-indigo-950'));
   assert.ok(!activeHtml.includes('data-action="wc-recall-turn"'));
   assert.ok(activeHtml.includes('自动评审收口 1/2'));
@@ -794,35 +808,40 @@ test('v2.12 renderConsoleReviewBarrierBar states, XSS escaping, details preserva
     },
   });
 
-  // 1. REVIEWING barrier renders and blocks drainQueuedAcpPromptIfReady()
-  hooks.renderConsoleReviewBarrierBar();
+  // 1. REVIEWING slim barrier bar + inline card renders and blocks drainQueuedAcpPromptIfReady()
+  hooks.renderConsoleOutput();
   const bar = domById.get('wc-review-barrier-bar');
+  const vp = domById.get('wc-primary-viewport');
+  const revHost = vp.querySelector('[data-review-cycles-host="1"]');
   assert.equal(bar.classList.contains('hidden'), false);
   assert.ok(bar.innerHTML.includes('🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）'));
   assert.ok(bar.innerHTML.includes('已挂起 2 项待办防插队'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-jump-review-card"'));
   assert.ok(bar.innerHTML.includes('data-action="wc-skip-review-cycle"'));
-  assert.ok(bar.innerHTML.includes('⏹ 跳过评审并执行下一项'));
+  assert.ok(bar.innerHTML.includes('✓ 跳过并确认基线'));
+  assert.ok(bar.innerHTML.includes('✕ 仅跳过本次'));
+  assert.ok(revHost && revHost.innerHTML.includes('id="wc-inline-review-card-CYC-REV-1"'));
 
   hooks.drainQueuedAcpPromptIfReady();
   assert.equal(timers.filter(t => t.ms === 120 || t.ms === 80).length, 0);
   assert.equal(state.liveConsole.queuedPrompts.length, 1);
 
-  // 2. Preserve manually opened <details data-review-cycle="CYC-REV-1"> across re-renders
-  const detailsEl = bar.querySelectorAll('details[data-review-cycle]')[0];
+  // 2. Preserve manually opened <details data-review-cycle="CYC-REV-1"> inside inline card across re-renders
+  const detailsEl = vp.querySelectorAll('details[data-review-cycle]')[0];
   assert.ok(detailsEl);
   detailsEl.open = true;
 
-  // Transition to REMEDIATING -> keeps details open
+  // Transition to REMEDIATING -> keeps details open in inline card
   state.liveConsole.detail.active_review_cycle.status = 'REMEDIATING';
   state.liveConsole.detail.active_review_cycle.remediate_round = 1;
   state.liveConsole.detail.active_review_cycle.max_remediate_rounds = 2;
-  hooks.renderConsoleReviewBarrierBar();
+  hooks.renderConsoleOutput();
   assert.ok(bar.innerHTML.includes('🔧 正在按评审意见自动收口阻断问题 1/2'));
-  assert.ok(bar.innerHTML.includes('⏹ 跳过收口并执行下一项'));
+  assert.ok(bar.innerHTML.includes('data-advance-baseline="1"'));
   assert.equal(state.liveConsole._openReviewCycles['CYC-REV-1'], true);
-  assert.ok(bar.innerHTML.includes('<details data-review-cycle="CYC-REV-1" open'));
+  assert.ok(revHost.innerHTML.includes('<details data-review-cycle="CYC-REV-1" open'));
 
-  // 3. AWAITING_HUMAN renders escalation + XSS-escaped findings + both escape actions
+  // 3. AWAITING_HUMAN renders escalation + XSS-escaped findings inline + slim top bar actions
   state.liveConsole.detail.active_review_cycle = {
     cycle_id: 'CYC-HUM-<svg>',
     status: 'AWAITING_HUMAN',
@@ -852,7 +871,7 @@ test('v2.12 renderConsoleReviewBarrierBar states, XSS escaping, details preserva
       },
     ],
   };
-  hooks.renderConsoleReviewBarrierBar();
+  hooks.renderConsoleOutput();
   assert.ok(bar.innerHTML.includes('⚠ 自动评审发现待人工决策项，队列已暂停保护工作树'));
   assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle"'));
   assert.ok(bar.innerHTML.includes('🔧 一键按评审收口'));
@@ -860,7 +879,9 @@ test('v2.12 renderConsoleReviewBarrierBar states, XSS escaping, details preserva
   assert.ok(bar.innerHTML.includes('⏭ 暂缓并释放队列'));
   assert.ok(!bar.innerHTML.includes('<script>'));
   assert.ok(!bar.innerHTML.includes('<img '));
-  assert.ok(bar.innerHTML.includes('&lt;script&gt;bad()&lt;/script&gt;'));
+  assert.ok(!revHost.innerHTML.includes('<script>'));
+  assert.ok(!revHost.innerHTML.includes('<img '));
+  assert.ok(revHost.innerHTML.includes('&lt;script&gt;bad()&lt;/script&gt;'));
 
   // 4. Clicking wc-release-review-queue calls API, prevents double-click while in flight & clears barrier
   const releaseBtn = createEl('button');
@@ -1436,7 +1457,8 @@ test('v2.12 review_barrier clock uses review timestamps, suppresses stall/stop c
   assert.ok(barrierBar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-AH-EMPTY" disabled'));
   assert.ok(barrierBar.innerHTML.includes('data-action="wc-release-review-queue" data-cycle-id="RCY-AH-EMPTY"'));
   assert.ok(barrierBar.innerHTML.includes('data-action="wc-skip-review-cycle" data-cycle-id="RCY-AH-EMPTY"'));
-  assert.ok(barrierBar.innerHTML.includes('✕ 跳过/关闭评审'));
+  assert.ok(barrierBar.innerHTML.includes('✓ 跳过并确认基线'));
+  assert.ok(barrierBar.innerHTML.includes('✕ 仅跳过本次'));
 
   const directSkipBtn = createEl('button');
   directSkipBtn.setAttribute('data-action', 'wc-skip-review-cycle');
@@ -1445,4 +1467,377 @@ test('v2.12 review_barrier clock uses review timestamps, suppresses stall/stop c
   assert.equal(calls.skipWorkspaceReviewCycle.length, 1);
   assert.deepEqual(calls.skipWorkspaceReviewCycle[0], { wsId, cycleId: 'RCY-AH-EMPTY' });
   assert.equal(state.liveConsole.detail.active_review_cycle, null);
+});
+
+test('v2.12 F-15 review_barrier suppresses recallActiveAcpTurn & turn card recall/stop buttons', async () => {
+  const { hooks, calls, toasts } = createV212Harness();
+  const { state } = hooks;
+  const wsId = 'WS-F15';
+  state.workspaces = [{ workspace_id: wsId, status: 'ACTIVE', assigned_node_id: 'N1' }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    activeItemId: 'ITM-MAIN',
+    detail: {
+      workspace: state.workspaces[0],
+      items: [
+        { item_id: 'ITM-MAIN', exec_type: 'ACP', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'main' } },
+        { item_id: 'ITM-REV', exec_type: 'ACP_REVIEW', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'review-cyc1' } },
+      ],
+      active_review_cycle: {
+        cycle_id: 'CYC-F15',
+        status: 'REVIEWING',
+        barrier_released: false,
+        current_review_item_id: 'ITM-REV',
+        current_review_session_key: 'review-cyc1',
+      },
+      review_cycles: [],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [
+        { session_key: 'main', status: 'IDLE' },
+        { session_key: 'review-cyc1', status: 'RUNNING', active_item_id: 'ITM-REV' },
+      ],
+    },
+  });
+
+  hooks.ingestSessionUpdate({
+    seq: 1,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'user prompt before review' },
+    timestamp: '2026-12-18T00:00:00Z',
+  });
+  const bucket = hooks.ensureSessionBucket('main');
+  const openTurn = bucket.turns[1];
+  openTurn.completed = false;
+  assert.equal(hooks.deriveAcpExecutionStatus().code, 'review_barrier');
+
+  const cardHtml = hooks.renderAcpTurnCard(openTurn);
+  assert.equal(cardHtml.includes('data-action="wc-recall-turn"'), false);
+  assert.equal(cardHtml.includes('data-action="wc-stop-autofix-turn"'), false);
+
+  await hooks.recallActiveAcpTurn(1);
+  assert.equal(calls.sendWorkspaceInput.length, 0);
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('独立评审')));
+});
+
+test('v2.12 inline review cards stream live review-*, hydrate once on reload, support split skip/note & 600s calm bar + exemption pills', async () => {
+  const historyCalls = [];
+  const skipPayloads = [];
+  const remediatePayloads = [];
+  const nowMs = Date.now();
+  const { hooks, domById, dispatchDocEvent, createEl } = createV212Harness({
+    apiOverrides: {
+      getWorkspaceSessionHistory: async (wsId, sk) => {
+        historyCalls.push({ wsId, sk });
+        return {
+          meta: { turn_count: 1 },
+          events: [
+            {
+              seq: 1,
+              workspace_id: wsId,
+              session_key: sk,
+              turn_index: 1,
+              kind: 'PLAN',
+              payload: { entries: [{ status: 'completed', content: '检查架构隔离' }, { status: 'in_progress', content: '核查并发锁序' }] },
+              timestamp: new Date(nowMs - 10_000).toISOString(),
+            },
+            {
+              seq: 2,
+              workspace_id: wsId,
+              session_key: sk,
+              turn_index: 1,
+              kind: 'TOOL_CALL',
+              payload: {
+                toolCallId: 'TC-GR-1',
+                kind: 'execute',
+                title: '客观门禁校验 (Guard Runner)',
+                rawInput: { cmd: 'DATA="/home/rangh/.taskflow/ws"; cd "$DATA" && cargo clippy --workspace' },
+                status: 'in_progress',
+              },
+              timestamp: new Date(nowMs - 5_000).toISOString(),
+            },
+            {
+              seq: 3,
+              workspace_id: wsId,
+              session_key: sk,
+              turn_index: 1,
+              kind: 'AGENT_MESSAGE_CHUNK',
+              payload: { text: '正在逐条检查锁获取顺序与原子提交边界。' },
+              timestamp: new Date(nowMs - 2_000).toISOString(),
+            },
+          ],
+        };
+      },
+      skipWorkspaceReviewCycle: async (wsId, cycleId, payload) => {
+        skipPayloads.push({ wsId, cycleId, payload });
+        return {
+          workspace_id: wsId,
+          action: 'SKIPPED',
+          baseline_advanced: Boolean(payload?.advance_baseline),
+          cycle: {
+            cycle_id: cycleId,
+            status: 'CANCELLED_BY_USER',
+            barrier_released: true,
+            last_summary: payload?.advance_baseline ? '用户已跳过并确认基线' : '用户已仅跳过本轮',
+          },
+        };
+      },
+      remediateWorkspaceReviewCycle: async (wsId, cycleId, payload) => {
+        remediatePayloads.push({ wsId, cycleId, payload });
+        return {
+          workspace_id: wsId,
+          action: 'REMEDIATE_DISPATCHED',
+          cycle: { cycle_id: cycleId, status: 'REMEDIATING', barrier_released: false, findings: [] },
+        };
+      },
+    },
+  });
+  const { state } = hooks;
+  const wsId = 'WS-INLINE-1';
+  state.workspaces = [{ workspace_id: wsId, work_dir: 'w-inline', status: 'ACTIVE', assigned_node_id: 'N1' }];
+  state.wsGovernanceById[wsId] = {
+    effective: { review_policy: { recheck_scope_freeze: true } },
+  };
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    _hydratedReviewSessions: new Set(),
+    _openReviewCycles: {},
+    _openReviewDetails: {},
+    _reviewNotesByCycle: {},
+    detail: {
+      workspace: state.workspaces[0],
+      items: [
+        {
+          item_id: 'ITM-MAIN-EX',
+          exec_type: 'ACP',
+          driver_mode: 'ACP_AGENT',
+          status: 'SESSION_IDLE',
+          driver_config: { session_key: 'main' },
+          structured_outcome: {
+            review_exemption: {
+              reason: 'docs_or_release_bump_only',
+              baseline_advanced: true,
+              turn_count: 1,
+            },
+          },
+        },
+        {
+          item_id: 'ITM-REV-LIVE',
+          exec_type: 'ACP_REVIEW',
+          driver_mode: 'ACP_AGENT',
+          status: 'RUNNING',
+          started_at: new Date(nowMs - 20_000).toISOString(),
+          driver_config: { session_key: 'review-rcy-live-r2' },
+        },
+      ],
+      active_review_cycle: {
+        cycle_id: 'RCY-LIVE-1',
+        status: 'REVERIFYING',
+        barrier_released: false,
+        trigger_tier: 'TIER1',
+        trigger_reasons: ['敏感路径 Cargo.toml'],
+        current_review_item_id: 'ITM-REV-LIVE',
+        current_review_session_key: 'review-rcy-live-r2',
+        created_at: new Date(nowMs - 25_000).toISOString(),
+        findings: [],
+      },
+      review_cycles: [
+        {
+          cycle_id: 'RCY-PASSED-OLD',
+          status: 'PASSED',
+          trigger_tier: 'TIER2',
+          last_verdict: 'LGTM',
+          last_summary: '全部 4 项门禁与架构检查已通过',
+          last_p0_count: 0,
+          last_p1_count: 0,
+          last_p2_count: 1,
+          created_at: new Date(nowMs - 120_000).toISOString(),
+          findings: [],
+        },
+      ],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [
+        { session_key: 'main', status: 'IDLE' },
+        { session_key: 'review-rcy-live-r2', status: 'RUNNING', active_item_id: 'ITM-REV-LIVE' },
+      ],
+    },
+  });
+
+  // Ingest main Turn #1 (matches review_exemption.turn_count === 1) & Turn #2 (no exemption pill)
+  hooks.ingestSessionUpdate({
+    seq: 10,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-EX',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'bump version rc.82' },
+    timestamp: new Date(nowMs - 90_000).toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 11,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-EX',
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'TURN_COMPLETED',
+    payload: { stop_reason: 'end_turn', turn_count: 1 },
+    timestamp: new Date(nowMs - 85_000).toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 12,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-EX',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'second turn' },
+    timestamp: new Date(nowMs - 70_000).toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 13,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-EX',
+    session_key: 'main',
+    turn_index: 2,
+    kind: 'TURN_COMPLETED',
+    payload: { stop_reason: 'end_turn', turn_count: 2 },
+    timestamp: new Date(nowMs - 65_000).toISOString(),
+  });
+
+  // 1. Hydrate review-* once & prune keeps referenced review bucket while omitting from sessionKeys
+  await hooks.ensureReviewSessionHydrated(wsId, 'review-rcy-live-r2');
+  await hooks.ensureReviewSessionHydrated(wsId, 'review-rcy-live-r2');
+  assert.equal(historyCalls.length, 1);
+  assert.equal(state.liveConsole.sessionKeys.includes('review-rcy-live-r2'), false);
+  hooks.pruneDestroyedEphemeralSubSessions(state.liveConsole);
+  assert.ok(state.liveConsole.turnsBySession['review-rcy-live-r2']);
+
+  hooks.renderConsoleOutput();
+  const vp = domById.get('wc-primary-viewport');
+  const vpTurnHtml = vp.querySelectorAll('[data-turn-card]').map(n => n.innerHTML).join('\n');
+  const revHostHtml = vp.querySelector('[data-review-cycles-host="1"]')?.innerHTML || '';
+  assert.ok(vpTurnHtml.includes('wc-review-exemption-pill'));
+  assert.ok(vpTurnHtml.includes('评审基线已自动推进'));
+  const bucketMain = hooks.ensureSessionBucket('main');
+  assert.equal(hooks.renderAcpTurnCard(bucketMain.turns[2]).includes('wc-review-exemption-pill'), false);
+  assert.ok(revHostHtml.includes('全部 4 项门禁与架构检查已通过'));
+  assert.ok(revHostHtml.includes('复核范围冻结'));
+  assert.ok(revHostHtml.includes('检查架构隔离'));
+  assert.ok(revHostHtml.includes('Guard Runner'));
+  assert.ok(revHostHtml.includes('cargo clippy --workspace'));
+  assert.ok(revHostHtml.includes('正在逐条检查锁获取顺序与原子提交边界'));
+
+  // Calm .acp-status-bar-active-cmd renders when non-review main session runs a 240s command (180s <= silentSec < 600s)
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.items = [
+    { item_id: 'ITM-MAIN-RUN', exec_type: 'ACP', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'main' } },
+  ];
+  state.liveConsole.snapshot.sessions = [{ session_key: 'main', status: 'RUNNING', active_item_id: 'ITM-MAIN-RUN' }];
+  state.liveConsole.executions.push({
+    exec_id: 'EX-LONG-1',
+    session_key: 'main',
+    kind: 'command',
+    name: 'CargoTest',
+    target: 'DATA="/tmp/d"; cd "$DATA" && cargo test --workspace --locked',
+    status: 'running',
+    turn: 3,
+  });
+  hooks.ingestSessionUpdate({
+    seq: 14,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-RUN',
+    session_key: 'main',
+    turn_index: 3,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'run long workspace tests' },
+    timestamp: new Date(nowMs - 260_000).toISOString(),
+  });
+  bucketMain.turns[3].lastEventAt = new Date(nowMs - 240_000).toISOString();
+  state.liveConsole.lastEventAt = new Date(nowMs - 240_000).toISOString();
+  hooks.renderAcpStatusIndicators();
+  const statusBar = domById.get('wc-acp-status-bar');
+  assert.equal(statusBar.classList.contains('hidden'), false);
+  assert.ok(statusBar.className.includes('acp-status-bar-active-cmd'));
+  assert.ok(statusBar.innerHTML.includes('cargo test --workspace --locked'));
+  assert.equal(statusBar.innerHTML.includes('已等待超过'), false);
+  bucketMain.turns[3].completed = true;
+  state.liveConsole.detail.items = [];
+  state.liveConsole.snapshot.sessions = [{ session_key: 'main', status: 'IDLE' }];
+  state.liveConsole.executions = state.liveConsole.executions.filter(e => e.exec_id !== 'EX-LONG-1');
+
+  // 2. formatAcpCommandPreview strips boilerplate & retains meaningful env prefixes
+  assert.equal(
+    hooks.formatAcpCommandPreview('DATA="/tmp/d"; WS="/tmp/w"; cd "$DATA" && RUST_MIN_STACK=1048576 cargo test --locked'),
+    'RUST_MIN_STACK=1048576 cargo test --locked'
+  );
+
+  // 3. 600s active tool stall threshold & calm bar
+  const runningToolStMid = {
+    code: 'running_tools',
+    isBusy: true,
+    runningToolsCount: 1,
+    completedToolsCount: 2,
+    activeCommandPreview: 'cargo test --workspace',
+    silentSec: 240,
+    elapsedSec: 260,
+    label: '正在调用工具/命令',
+    detail: 'cargo test --workspace',
+    tone: 'emerald',
+    pulsing: true,
+  };
+  assert.equal(hooks.isCurrentSessionStalled(runningToolStMid), false);
+  assert.equal(hooks.isActiveLongToolCommand(runningToolStMid), true);
+  assert.equal(hooks.isCurrentSessionStalled({ ...runningToolStMid, silentSec: 605 }), true);
+
+  // 4. Split skip buttons send explicit advance_baseline flags & remediate forwards inline note
+  const skipAdvBtn = createEl('button');
+  skipAdvBtn.setAttribute('data-action', 'wc-skip-review-cycle');
+  skipAdvBtn.setAttribute('data-cycle-id', 'RCY-LIVE-1');
+  skipAdvBtn.setAttribute('data-advance-baseline', '1');
+  await dispatchDocEvent({ type: 'click', target: skipAdvBtn });
+  assert.deepEqual(JSON.parse(JSON.stringify(skipPayloads.at(-1))), {
+    wsId,
+    cycleId: 'RCY-LIVE-1',
+    payload: { advance_baseline: true },
+  });
+
+  const skipOnlyBtn = createEl('button');
+  skipOnlyBtn.setAttribute('data-action', 'wc-skip-review-cycle');
+  skipOnlyBtn.setAttribute('data-cycle-id', 'RCY-AH-NOTE');
+  skipOnlyBtn.setAttribute('data-advance-baseline', '0');
+  await dispatchDocEvent({ type: 'click', target: skipOnlyBtn });
+  assert.deepEqual(JSON.parse(JSON.stringify(skipPayloads.at(-1))), {
+    wsId,
+    cycleId: 'RCY-AH-NOTE',
+    payload: { advance_baseline: false },
+  });
+
+  state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'] = '请重点核查 F-01 并发锁';
+  const remBtn = createEl('button');
+  remBtn.setAttribute('data-action', 'wc-remediate-review-cycle');
+  remBtn.setAttribute('data-cycle-id', 'RCY-AH-NOTE');
+  await dispatchDocEvent({ type: 'click', target: remBtn });
+  assert.deepEqual(JSON.parse(JSON.stringify(remediatePayloads.at(-1))), {
+    wsId,
+    cycleId: 'RCY-AH-NOTE',
+    payload: { note: '请重点核查 F-01 并发锁' },
+  });
 });

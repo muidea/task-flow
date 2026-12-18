@@ -770,6 +770,10 @@ impl HostedWorkspaceRuntime {
         self.is_busy_for_new_execution()
             || self.pending_interaction.is_some()
             || !self.pending_acp_permissions.is_empty()
+            || self
+                .pending_idle_data_archives
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
             || matches!(
                 self.status,
                 WorkspaceStatus::Active
@@ -777,7 +781,65 @@ impl HostedWorkspaceRuntime {
                     | WorkspaceStatus::Migrating
             )
     }
+}
 
+fn can_report_item_commit_failure(
+    g: &HostedWorkspaceRuntime,
+    expected_epoch: i64,
+    expected_token: &str,
+    item_id: &str,
+    expected_item_seq: u64,
+) -> bool {
+    let another_item_advanced = g.item_transition_seqs.iter().any(|(other_id, &seq)| {
+        other_id != item_id
+            && seq > expected_item_seq
+            && !matches!(
+                g.items_runtime_summary.get(other_id).map(|(st, _)| *st),
+                Some(TaskItemStatus::Completed | TaskItemStatus::Skipped)
+            )
+    });
+    g.epoch == expected_epoch
+        && g.instance_token == expected_token
+        && !g.fenced
+        && !g.quiescing
+        && !another_item_advanced
+        && g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq)
+        && g.active_run.is_none()
+        && g.active_acp_turn.is_none()
+        && g.active_item.as_ref().is_none_or(|a| a.item_id == item_id)
+}
+
+async fn remove_workspace_runtime_if_same(
+    workspaces: &WorkspaceMap,
+    workspace_id: &str,
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+) {
+    let mut map = workspaces.write().await;
+    if map
+        .get(workspace_id)
+        .is_some_and(|cur| Arc::ptr_eq(cur, rt))
+    {
+        map.remove(workspace_id);
+    }
+}
+
+fn validate_and_sanitize_session_key(raw: &str) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("main".to_string());
+    }
+    let has_valid = trimmed
+        .chars()
+        .any(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !has_valid {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "session_key '{trimmed}' must contain at least one alphanumeric, '-' or '_' character"
+        )));
+    }
+    Ok(sanitize_session_key(trimmed))
+}
+
+impl HostedWorkspaceRuntime {
     fn snapshot(&self, node_id: &str, tail_lines: usize) -> HostedWorkspaceSnapshot {
         let (oldest_buffered_seq, latest_output_seq, recent_output_tail) =
             self.ring.lock().unwrap().tail_chunks(tail_lines);
@@ -1554,7 +1616,8 @@ async fn activate_workspace_session(
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     req: &ActivateWorkspaceRequest,
 ) -> TaskFlowResult<taskflow_proto::ActivateWorkspaceResponse> {
-    if let Some(existing_rt) = workspaces.read().await.get(&req.workspace_id).cloned() {
+    let existing_rt = workspaces.read().await.get(&req.workspace_id).cloned();
+    if let Some(existing_rt) = existing_rt {
         let mut guard = existing_rt.lock().await;
         if guard.epoch == req.new_epoch && guard.instance_token == req.instance_token {
             guard.runtime_seq = guard.runtime_seq.max(req.initial_runtime_seq);
@@ -1587,7 +1650,8 @@ async fn activate_workspace_session(
                 data_repos_state: guard.data_repos_state.clone(),
             });
         }
-        // Replacing an older epoch hosted previously on this node -> terminate local run first!
+        // Replacing an older epoch hosted previously on this node -> fence and terminate local run first!
+        guard.fenced = true;
         stop_active_run(&mut guard, StopReason::Fenced).await;
     }
 
@@ -3470,6 +3534,43 @@ async fn build_running_safepoint_report(
     })
 }
 
+async fn wait_for_pending_idle_data_archives(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    workspace_id: &str,
+    expected_epoch: i64,
+    expected_token: Option<&str>,
+    max_wait: Duration,
+) -> TaskFlowResult<()> {
+    let (idle_cnt, idle_notify) = {
+        let guard = rt.lock().await;
+        if guard.epoch != expected_epoch
+            || expected_token.is_some_and(|tok| guard.instance_token != tok)
+        {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch/token mismatch"
+            )));
+        }
+        (
+            guard.pending_idle_data_archives.clone(),
+            guard.idle_data_archive_notify.clone(),
+        )
+    };
+    let drain_deadline = tokio::time::Instant::now() + max_wait;
+    while idle_cnt.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        let notified = idle_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if idle_cnt.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            break;
+        }
+        let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn wait_for_outcome_commit_grace(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     workspace_id: &str,
@@ -3480,7 +3581,7 @@ async fn wait_for_outcome_commit_grace(
 ) -> TaskFlowResult<()> {
     let deadline = tokio::time::Instant::now() + max_wait;
     loop {
-        let (active_exec, committing_item, notify) = {
+        let (active_exec, committing_item, notify, idle_cnt, idle_notify) = {
             let guard = rt.lock().await;
             if guard.epoch != expected_epoch
                 || expected_token.is_some_and(|tok| guard.instance_token != tok)
@@ -3493,6 +3594,8 @@ async fn wait_for_outcome_commit_grace(
                 guard.has_active_execution(),
                 guard.committing_outcome_item_id(),
                 guard.committing_outcome_notify.clone(),
+                guard.pending_idle_data_archives.clone(),
+                guard.idle_data_archive_notify.clone(),
             )
         };
         if active_exec {
@@ -3503,22 +3606,39 @@ async fn wait_for_outcome_commit_grace(
             }
             return Ok(());
         }
-        let Some(committing_item_id) = committing_item else {
+        let idle_pending = idle_cnt.load(std::sync::atomic::Ordering::Acquire) > 0;
+        if committing_item.is_none() && !idle_pending {
             return Ok(());
-        };
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            if let Some(committing_item_id) = committing_item {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} is finalizing checkpoint commit for item {committing_item_id}"
+                )));
+            }
             return Err(TaskFlowError::Conflict(format!(
-                "workspace {workspace_id} is finalizing checkpoint commit for item {committing_item_id}"
+                "workspace {workspace_id} is draining pending SessionIdle data archive"
             )));
         }
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if rt.lock().await.committing_outcome_item_id().is_none() {
-            return Ok(());
+        let rem = deadline - now;
+        if let Some(_committing_item_id) = committing_item {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if rt.lock().await.committing_outcome_item_id().is_none() {
+                continue;
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        } else {
+            let notified = idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if idle_cnt.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                continue;
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
         }
-        let _ = tokio::time::timeout(deadline - now, notified).await;
     }
 }
 
@@ -3554,6 +3674,17 @@ async fn execute_workspace_item(
         Duration::from_millis(2500),
     )
     .await?;
+
+    if item.driver_mode != ExecutionDriverMode::AcpAgent {
+        wait_for_pending_idle_data_archives(
+            &rt,
+            workspace_id,
+            epoch,
+            Some(instance_token),
+            Duration::from_secs(10),
+        )
+        .await?;
+    }
 
     {
         let g = rt.lock().await;
@@ -4018,7 +4149,7 @@ async fn spawn_item_into_runtime(
             g.apply_pending_redactor_if_idle(None);
             let _ = finished_tx.send(());
             drop(g);
-            let _ = ws_map.write().await.remove(&ws_id);
+            remove_workspace_runtime_if_same(&ws_map, &ws_id, &rt_clone).await;
             return Ok(());
         }
 
@@ -4135,14 +4266,18 @@ async fn spawn_item_into_runtime(
                     .as_ref()
                     .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
                 let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
+                let (guard_stop_tx, guard_stop_rx) =
+                    tokio::sync::watch::channel::<Option<StopReason>>(None);
                 let cancel_bridge_app = app_cancel.clone();
                 let guard_cancel_bridge = tokio::spawn(async move {
                     tokio::select! {
                         _ = cancel_bridge_app.cancelled() => {
+                            let _ = guard_stop_tx.send(Some(StopReason::Quiesce));
                             let _ = guard_cancel_tx.send(true);
                         }
                         res = stop_rx => {
-                            if res.is_ok() {
+                            if let Ok(reason) = res {
+                                let _ = guard_stop_tx.send(Some(reason));
                                 let _ = guard_cancel_tx.send(true);
                             }
                         }
@@ -4196,6 +4331,7 @@ async fn spawn_item_into_runtime(
                 }
                 if let Some(ref gov_pol) = gov_pty_snap
                     && has_auto_run
+                    && guard_stop_rx.borrow().is_none()
                 {
                     let pty_guard_runs = run_governance_guards(GuardExecutionContext {
                         policy: gov_pol,
@@ -4221,6 +4357,26 @@ async fn spawn_item_into_runtime(
                     }
                 }
                 guard_cancel_bridge.abort();
+                let post_guard_stop = *guard_stop_rx.borrow();
+                if matches!(post_guard_stop, Some(StopReason::Fenced)) {
+                    let mut g = rt_clone.lock().await;
+                    g.active_run.take();
+                    g.apply_pending_redactor_if_idle(None);
+                    let _ = finished_tx.send(());
+                    drop(g);
+                    remove_workspace_runtime_if_same(&ws_map, &ws_id, &rt_clone).await;
+                    return Ok(());
+                }
+                if matches!(
+                    post_guard_stop,
+                    Some(StopReason::Quiesce | StopReason::PauseAndUnbind)
+                ) {
+                    let mut g = rt_clone.lock().await;
+                    g.active_run.take();
+                    g.apply_pending_redactor_if_idle(Some(&git_handle_redactor));
+                    let _ = finished_tx.send(());
+                    return Ok(());
+                }
             } else {
                 pty_changed_files_err = true;
             }
@@ -4244,9 +4400,19 @@ async fn spawn_item_into_runtime(
 
         let (ckpt_lock, end_runtime_seq, outcome_commit_guard) = {
             let mut g = rt_clone.lock().await;
-            if g.quiescing {
+            if g.quiescing || g.fenced || g.epoch != epoch || g.instance_token != instance_token {
+                let was_fenced = g.fenced;
                 g.active_run.take();
+                g.apply_pending_redactor_if_idle(if was_fenced {
+                    None
+                } else {
+                    Some(&git_handle_redactor)
+                });
                 let _ = finished_tx.send(());
+                drop(g);
+                if was_fenced {
+                    remove_workspace_runtime_if_same(&ws_map, &ws_id, &rt_clone).await;
+                }
                 return Ok(());
             }
             let outcome_guard = OutcomeCommitGuard::acquire(
@@ -4350,7 +4516,7 @@ async fn spawn_item_into_runtime(
             for commit_attempt in 0..2usize {
                 let checkpoint_res = {
                     let mut g = rt_clone.lock().await;
-                    if g.epoch != epoch || g.instance_token != instance_token {
+                    if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
                         break;
                     }
                     g.context_revision += 1;
@@ -4396,28 +4562,35 @@ async fn spawn_item_into_runtime(
                 };
 
                 if let Ok(ckpt) = checkpoint_res {
-                    let mut g = rt_clone.lock().await;
-                    if g.epoch != epoch || g.instance_token != instance_token {
-                        break;
-                    }
-                    g.local_head_sha = Some(ckpt.git_commit_sha.clone());
-                    g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
-                    g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
-                    let item_still_at_expected_seq = g.item_transition_seqs.get(&item.item_id).copied()
-                        == Some(expected_item_seq);
-                    let workspace_still_at_expected_seq = g.runtime_seq == expected_item_seq;
-                    let commit_seq =
-                        if item_still_at_expected_seq && workspace_still_at_expected_seq {
-                            let s = g.next_item_runtime_seq(&item.item_id);
-                            expected_item_seq = s;
-                            s
-                        } else {
-                            expected_item_seq
-                        };
-                    let cursor = g.session_cursor.clone();
-                    let dbranch = g.data_repo_branch.clone();
-                    let dsha = g.data_repo_head_sha.clone();
-                    drop(g);
+                    let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
+                        let mut g = rt_clone.lock().await;
+                        if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+                            break;
+                        }
+                        g.local_head_sha = Some(ckpt.git_commit_sha.clone());
+                        g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
+                        g.context_revision =
+                            g.context_revision.max(ckpt.context_file.context_revision);
+                        let item_still_at_expected_seq =
+                            g.item_transition_seqs.get(&item.item_id).copied()
+                                == Some(expected_item_seq);
+                        let workspace_still_at_expected_seq = g.runtime_seq == expected_item_seq;
+                        let commit_seq =
+                            if item_still_at_expected_seq && workspace_still_at_expected_seq {
+                                let s = g.next_item_runtime_seq(&item.item_id);
+                                expected_item_seq = s;
+                                s
+                            } else {
+                                expected_item_seq
+                            };
+                        (
+                            g.session_cursor.clone(),
+                            g.data_repo_branch.clone(),
+                            g.data_repo_head_sha.clone(),
+                            commit_seq,
+                            item_still_at_expected_seq,
+                        )
+                    };
 
                     match post_workspace_state_commit(
                         &http,
@@ -4432,14 +4605,26 @@ async fn spawn_item_into_runtime(
                         cursor,
                         CommitReason::TaskOutcome,
                         &ckpt,
-                        Some(item_status),
-                        Some(final_pct),
-                        outcome_val.clone(),
-                        item_err.clone(),
+                        item_still_at_expected_seq.then_some(item_status),
+                        item_still_at_expected_seq.then_some(final_pct),
+                        if item_still_at_expected_seq {
+                            outcome_val.clone()
+                        } else {
+                            None
+                        },
+                        if item_still_at_expected_seq {
+                            item_err.clone()
+                        } else {
+                            None
+                        },
                         dbranch,
                         dsha,
                         false,
-                        pty_changed_files.clone(),
+                        if item_still_at_expected_seq {
+                            pty_changed_files.clone()
+                        } else {
+                            Vec::new()
+                        },
                     )
                     .await
                     {
@@ -4465,13 +4650,13 @@ async fn spawn_item_into_runtime(
                             if !matches!(err, TaskFlowError::EpochFenced(_)) {
                                 let fail_seq_opt = {
                                     let mut g = rt_clone.lock().await;
-                                    if g.epoch == epoch
-                                        && g.instance_token == instance_token
-                                        && !g.quiescing
-                                        && g.item_transition_seqs.get(&item.item_id).copied()
-                                            == Some(expected_item_seq)
-                                        && g.runtime_seq == expected_item_seq
-                                    {
+                                    if can_report_item_commit_failure(
+                                        &g,
+                                        epoch,
+                                        &instance_token,
+                                        &item.item_id,
+                                        expected_item_seq,
+                                    ) {
                                         g.status = WorkspaceStatus::Blocked;
                                         g.items_runtime_summary.insert(
                                             item.item_id.clone(),
@@ -4522,13 +4707,18 @@ async fn spawn_item_into_runtime(
                         .push_system_note(format!("checkpoint_push failed: {e}"));
                     let fail_seq_opt = {
                         let mut g = rt_clone.lock().await;
-                        if g.epoch == epoch
-                            && g.instance_token == instance_token
-                            && !g.quiescing
-                            && g.item_transition_seqs.get(&item.item_id).copied()
-                                == Some(expected_item_seq)
-                            && g.runtime_seq == expected_item_seq
-                        {
+                        if can_report_item_commit_failure(
+                            &g,
+                            epoch,
+                            &instance_token,
+                            &item.item_id,
+                            expected_item_seq,
+                        ) {
+                            g.status = WorkspaceStatus::Blocked;
+                            g.items_runtime_summary.insert(
+                                item.item_id.clone(),
+                                (TaskItemStatus::Failed, final_pct),
+                            );
                             Some(g.next_item_runtime_seq(&item.item_id))
                         } else {
                             None
@@ -5232,7 +5422,8 @@ async fn quiesce_workspace_inner(
     )
     .await;
 
-    if let Some(rt) = workspaces.read().await.get(workspace_id).cloned() {
+    let rt_after_res = workspaces.read().await.get(workspace_id).cloned();
+    if let Some(rt) = rt_after_res {
         let mut g = rt.lock().await;
         let epoch_ok = expected_epoch.is_none_or(|ep| g.epoch == ep);
         let tok_ok = expected_token.is_none_or(|tok| g.instance_token == tok);
@@ -5971,7 +6162,7 @@ async fn quiesce_workspace_inner_impl(
     })?;
 
     if reason == CommitReason::PreMigrateFinal {
-        workspaces.write().await.remove(workspace_id);
+        remove_workspace_runtime_if_same(workspaces, workspace_id, &rt).await;
         git_lease.remove_workspace_redactor(workspace_id, Some(epoch));
     }
 
@@ -6014,10 +6205,10 @@ async fn fence_kill_workspace(
             let fs_lock = g.runtime_fs_lock.clone();
             let ws_dir = g.workspace_dir.clone();
             let tmp_dir = g.tmp_dir.clone();
-            workspaces.write().await.remove(workspace_id);
             stop_active_run(&mut g, StopReason::Fenced).await;
             (io_lock, fs_lock, ws_dir, tmp_dir)
         };
+        remove_workspace_runtime_if_same(workspaces, workspace_id, &rt).await;
         let _io_guard = io_lock.lock().await;
         let _fs_guard = fs_lock.lock().await;
         wipe_legacy_workspace_runtime_resources(&ws_dir);
@@ -6269,25 +6460,26 @@ async fn handle_workspace_action(
             .await
         }
         WorkspaceAction::Pause => {
-            if !req.keep_workspace_active
-                && let Some(rt) = workspaces.read().await.get(workspace_id).cloned()
-            {
-                let mut g = rt.lock().await;
-                if g.epoch != req.epoch || g.instance_token != req.instance_token {
-                    return Err(TaskFlowError::EpochFenced(format!(
-                        "workspace {workspace_id} epoch/token mismatch"
-                    )));
-                }
-                if let Some(av) = req.action_version {
-                    if av < g.last_action_version {
-                        return Ok(AgentWorkspaceActionResponse {
-                            workspace_id: workspace_id.to_string(),
-                            status: g.status,
-                            commit_sha: g.local_head_sha.clone(),
-                            context_digest_sha256: None,
-                        });
+            if !req.keep_workspace_active {
+                let pause_rt = workspaces.read().await.get(workspace_id).cloned();
+                if let Some(rt) = pause_rt {
+                    let mut g = rt.lock().await;
+                    if g.epoch != req.epoch || g.instance_token != req.instance_token {
+                        return Err(TaskFlowError::EpochFenced(format!(
+                            "workspace {workspace_id} epoch/token mismatch"
+                        )));
                     }
-                    g.last_action_version = av;
+                    if let Some(av) = req.action_version {
+                        if av < g.last_action_version {
+                            return Ok(AgentWorkspaceActionResponse {
+                                workspace_id: workspace_id.to_string(),
+                                status: g.status,
+                                commit_sha: g.local_head_sha.clone(),
+                                context_digest_sha256: None,
+                            });
+                        }
+                        g.last_action_version = av;
+                    }
                 }
             }
             let q = match quiesce_workspace_inner(
@@ -6317,7 +6509,8 @@ async fn handle_workspace_action(
             {
                 Ok(q) => q,
                 Err(TaskFlowError::Conflict(_)) if req.action_version.is_some() => {
-                    if let Some(rt) = workspaces.read().await.get(workspace_id).cloned() {
+                    let fallback_rt = workspaces.read().await.get(workspace_id).cloned();
+                    if let Some(rt) = fallback_rt {
                         let g = rt.lock().await;
                         return Ok(AgentWorkspaceActionResponse {
                             workspace_id: workspace_id.to_string(),
@@ -6754,6 +6947,24 @@ async fn handle_workspace_input_inner(
                 let pct = g.live_progress_pct;
                 g.items_runtime_summary
                     .insert(item_id.clone(), (TaskItemStatus::Running, pct));
+                let target_sk = g
+                    .active_acp_turn
+                    .as_ref()
+                    .map(|t| t.session_key.clone())
+                    .or_else(|| {
+                        g.active_item
+                            .as_ref()
+                            .filter(|i| i.driver_mode == ExecutionDriverMode::AcpAgent)
+                            .map(|i| {
+                                resolve_effective_session_key(
+                                    &resolve_acp_item_config(i),
+                                    &i.item_id,
+                                )
+                            })
+                    });
+                if let Some(ref sk) = target_sk {
+                    touch_active_session_activity(&mut g, sk, Utc::now());
+                }
                 let epoch = g.epoch;
                 let tok = g.instance_token.clone();
                 let tid = g.active_task.as_ref().map(|t| t.task_id.clone());
@@ -6826,6 +7037,25 @@ async fn handle_workspace_input_inner(
         }
         WorkspaceInputPayload::Interrupt { item_id } => {
             let active_item_id = g.active_item.as_ref().map(|i| i.item_id.as_str());
+            let requested_trimmed = item_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(req_id) = requested_trimmed
+                && active_item_id != Some(req_id)
+            {
+                tracing::info!(
+                    workspace_id = %workspace_id,
+                    idempotency_key = %idempotency_key,
+                    requested_item_id = %req_id,
+                    active_item_id = ?active_item_id,
+                    "ignoring Interrupt for non-active item_id"
+                );
+                commit_dedup_key(&mut g, &idempotency_key, dedup_sig);
+                return Ok(WorkspaceInputAck {
+                    accepted: false,
+                    deduplicated: false,
+                    epoch: g.epoch,
+                    created_item_ids: Vec::new(),
+                });
+            }
             tracing::info!(
                 workspace_id = %workspace_id,
                 idempotency_key = %idempotency_key,
@@ -8115,12 +8345,16 @@ fn resolve_acp_item_config(item: &TaskItem) -> AcpDriverConfig {
     if cfg.agent_profile.trim().is_empty() {
         cfg.agent_profile = "agy".to_string();
     }
-    if cfg
-        .session_key
-        .as_deref()
-        .is_some_and(is_review_subsession_key)
-    {
-        cfg.permission_mode = AcpPermissionMode::ReadOnly;
+    if let Some(raw_sk) = cfg.session_key.take() {
+        if let Ok(clean_sk) = validate_and_sanitize_session_key(&raw_sk) {
+            if is_review_subsession_key(&clean_sk) {
+                cfg.permission_mode = AcpPermissionMode::ReadOnly;
+            }
+            cfg.session_key = Some(clean_sk);
+        } else {
+            // Preserve invalid-only marker only if needed; fallback avoids "main" aliasing.
+            cfg.session_key = None;
+        }
     }
     cfg
 }
@@ -8131,7 +8365,7 @@ fn resolve_effective_session_key(acp_cfg: &AcpDriverConfig, item_id: &str) -> St
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .and_then(|s| validate_and_sanitize_session_key(s).ok())
         .unwrap_or_else(|| format!("session-{item_id}"))
 }
 
@@ -13376,7 +13610,7 @@ async fn launch_acp_turn(
                     }
                     let _ = finished_tx.send(());
                     drop(g);
-                    workspaces.write().await.remove(&ws_id);
+                    remove_workspace_runtime_if_same(&workspaces, &ws_id, &rt).await;
                     return Ok(());
                 }
                 AcpStartupOutcome::Stopped(
@@ -13704,26 +13938,14 @@ async fn launch_acp_turn(
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
-            {
-                let (idle_cnt, idle_notify) = {
-                    let g = rt.lock().await;
-                    (
-                        g.pending_idle_data_archives.clone(),
-                        g.idle_data_archive_notify.clone(),
-                    )
-                };
-                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                while idle_cnt.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    let notified = idle_notify.notified();
-                    if idle_cnt.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                        break;
-                    }
-                    let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
-                        break;
-                    }
-                }
-            }
+            let _ = wait_for_pending_idle_data_archives(
+                &rt,
+                &ws_id,
+                epoch,
+                Some(&instance_token),
+                Duration::from_secs(10),
+            )
+            .await;
             let (
                 manifest_snap,
                 goal_snap,
@@ -15208,7 +15430,7 @@ async fn launch_acp_turn(
                 }
                 let _ = finished_tx.send(());
                 drop(g);
-                workspaces.write().await.remove(&ws_id);
+                remove_workspace_runtime_if_same(&workspaces, &ws_id, &rt).await;
                 return Ok(());
             }
 
@@ -15325,6 +15547,51 @@ async fn launch_acp_turn(
                             }
                         }
                     });
+                    let guard_tool_call_id = format!("guard-runner-turn-{turn_index}");
+                    if has_auto_run {
+                        let mut payload = json!({
+                            "toolCallId": guard_tool_call_id,
+                            "title": "客观门禁校验 (Guard Runner)",
+                            "kind": "execute",
+                            "status": "in_progress",
+                        });
+                        taskflow_proto::compact_session_update_payload(
+                            SessionUpdateKind::ToolCall,
+                            &mut payload,
+                        );
+                        let mut rec = SessionUpdateRecord {
+                            seq: 0,
+                            workspace_id: ws_id.clone(),
+                            task_id: task.task_id.clone(),
+                            item_id: item.item_id.clone(),
+                            session_key: session_key.clone(),
+                            turn_index,
+                            kind: SessionUpdateKind::ToolCall,
+                            payload,
+                            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        };
+                        let seq = ring
+                            .lock()
+                            .unwrap()
+                            .push_session_update_preredacted(rec.clone());
+                        rec.seq = seq;
+                        if let Ok(val) = serde_json::to_value(&rec) {
+                            jsonl_batcher.push(&val);
+                            jsonl_batcher.flush().await;
+                        }
+                    }
+                    let keepalive_rt = rt.clone();
+                    let keepalive_sk = session_key.clone();
+                    let guard_keepalive_task = tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(30));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        tick.tick().await;
+                        loop {
+                            tick.tick().await;
+                            let mut g = keepalive_rt.lock().await;
+                            touch_active_session_activity(&mut g, &keepalive_sk, Utc::now());
+                        }
+                    });
                     let (ws_changed, data_changed, changed_files_err) =
                         await_changed_files_with_cancel(
                             git_lease_acp.list_changed_files_for_guards(
@@ -15361,6 +15628,7 @@ async fn launch_acp_turn(
                     } else {
                         Vec::new()
                     };
+                    guard_keepalive_task.abort();
                     guard_cancel_bridge.abort();
                     let post_guard_stop = *guard_stop_rx.borrow();
                     if matches!(post_guard_stop, Some(StopReason::Fenced)) {
@@ -15374,7 +15642,7 @@ async fn launch_acp_turn(
                         }
                         let _ = finished_tx.send(());
                         drop(g);
-                        workspaces.write().await.remove(&ws_id);
+                        remove_workspace_runtime_if_same(&workspaces, &ws_id, &rt).await;
                         return Ok(());
                     }
                     if matches!(
@@ -15391,6 +15659,84 @@ async fn launch_acp_turn(
                         }
                         let _ = finished_tx.send(());
                         return Ok(());
+                    }
+                    {
+                        let mut g = rt.lock().await;
+                        touch_active_session_activity(&mut g, &session_key, Utc::now());
+                    }
+                    if has_auto_run {
+                        let has_failed = runs.iter().any(|r| {
+                            matches!(
+                                r.status,
+                                taskflow_proto::GuardRunStatus::Failed
+                                    | taskflow_proto::GuardRunStatus::TimedOut
+                                    | taskflow_proto::GuardRunStatus::Error
+                            )
+                        }) || matches!(post_guard_stop, Some(StopReason::Cancel));
+                        let passed_cnt = runs
+                            .iter()
+                            .filter(|r| r.status == taskflow_proto::GuardRunStatus::Passed)
+                            .count();
+                        let skipped_cnt = runs
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.status,
+                                    taskflow_proto::GuardRunStatus::SkippedNoMatch
+                                        | taskflow_proto::GuardRunStatus::SkippedUnsupportedPlatform
+                                )
+                            })
+                            .count();
+                        let failed_cnt = runs
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.status,
+                                    taskflow_proto::GuardRunStatus::Failed
+                                        | taskflow_proto::GuardRunStatus::TimedOut
+                                        | taskflow_proto::GuardRunStatus::Error
+                                )
+                            })
+                            .count();
+                        let summary_text = if matches!(post_guard_stop, Some(StopReason::Cancel)) {
+                            "客观门禁校验已中断 (cancelled)".to_string()
+                        } else {
+                            format!(
+                                "客观门禁完成: passed={passed_cnt}, failed={failed_cnt}, skipped={skipped_cnt} (total={})",
+                                runs.len()
+                            )
+                        };
+                        let mut payload = json!({
+                            "toolCallId": guard_tool_call_id,
+                            "title": "客观门禁校验 (Guard Runner)",
+                            "kind": "execute",
+                            "status": if has_failed { "failed" } else { "completed" },
+                            "rawOutput": summary_text,
+                        });
+                        taskflow_proto::compact_session_update_payload(
+                            SessionUpdateKind::ToolCallUpdate,
+                            &mut payload,
+                        );
+                        let mut rec = SessionUpdateRecord {
+                            seq: 0,
+                            workspace_id: ws_id.clone(),
+                            task_id: task.task_id.clone(),
+                            item_id: item.item_id.clone(),
+                            session_key: session_key.clone(),
+                            turn_index,
+                            kind: SessionUpdateKind::ToolCallUpdate,
+                            payload,
+                            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        };
+                        let seq = ring
+                            .lock()
+                            .unwrap()
+                            .push_session_update_preredacted(rec.clone());
+                        rec.seq = seq;
+                        if let Ok(val) = serde_json::to_value(&rec) {
+                            jsonl_batcher.push(&val);
+                            jsonl_batcher.flush().await;
+                        }
                     }
                     let (changed_norm, exact_files, deleted_files, had_changed_err) =
                         if changed_files_err.is_none() {
@@ -16269,6 +16615,14 @@ async fn commit_acp_turn_outcome(
 
     {
         let _ckpt_guard = ckpt_lock.lock_owned().await;
+        {
+            let g = rt.lock().await;
+            if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+                drop(g);
+                drop(idle_data_archive_guard.take());
+                return;
+            }
+        }
         let reason = if item_status == TaskItemStatus::SessionIdle {
             CommitReason::IdleSuspend
         } else {
@@ -16362,7 +16716,7 @@ async fn commit_acp_turn_outcome(
         for commit_attempt in 0..2usize {
             let checkpoint_res = {
                 let mut g = rt.lock().await;
-                if g.epoch != epoch || g.instance_token != instance_token {
+                if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
                     drop(g);
                     drop(idle_data_archive_guard.take());
                     break;
@@ -16431,7 +16785,7 @@ async fn commit_acp_turn_outcome(
             if let Ok((ckpt, reason)) = checkpoint_res {
                 let (cursor, dbranch, dsha, commit_seq, item_still_at_expected_seq) = {
                     let mut g = rt.lock().await;
-                    if g.epoch != epoch || g.instance_token != instance_token {
+                    if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
                         break;
                     }
                     g.local_head_sha = Some(ckpt.git_commit_sha.clone());
@@ -16520,12 +16874,13 @@ async fn commit_acp_turn_outcome(
                         {
                             let fail_seq_opt = {
                                 let mut g = rt.lock().await;
-                                if g.epoch == epoch
-                                    && g.instance_token == instance_token
-                                    && g.item_transition_seqs.get(item_id).copied()
-                                        == Some(expected_item_seq)
-                                    && g.runtime_seq == expected_item_seq
-                                {
+                                if can_report_item_commit_failure(
+                                    &g,
+                                    epoch,
+                                    instance_token,
+                                    item_id,
+                                    expected_item_seq,
+                                ) {
                                     g.status = WorkspaceStatus::Blocked;
                                     g.items_runtime_summary.insert(
                                         item_id.to_string(),
@@ -16567,11 +16922,13 @@ async fn commit_acp_turn_outcome(
                 tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %e, "ACP checkpoint_push failed");
                 let fail_seq_opt = {
                     let mut g = rt.lock().await;
-                    if g.epoch == epoch
-                        && g.instance_token == instance_token
-                        && g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq)
-                        && g.runtime_seq == expected_item_seq
-                    {
+                    if can_report_item_commit_failure(
+                        &g,
+                        epoch,
+                        instance_token,
+                        item_id,
+                        expected_item_seq,
+                    ) {
                         g.status = WorkspaceStatus::Blocked;
                         g.items_runtime_summary
                             .insert(item_id.to_string(), (TaskItemStatus::Failed, final_pct));
@@ -16779,6 +17136,7 @@ async fn handle_acp_send_turn(
     guard_auto_fix: Option<&GuardAutoFixMeta>,
     review_auto_fix: Option<&ReviewAutoFixMeta>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
+    let clean_session_key = validate_and_sanitize_session_key(session_key)?;
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
             "SendTurn requires a non-empty prompt or at least one attachment".into(),
@@ -16839,7 +17197,7 @@ async fn handle_acp_send_turn(
             )));
         }
         let mut cfg = resolve_acp_item_config(&item);
-        cfg.session_key = Some(session_key.to_string());
+        cfg.session_key = Some(clean_session_key.clone());
         cfg.session_mode = SessionMode::MultiTurn;
         if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
             cfg.model = Some(m.to_string());
@@ -16891,7 +17249,7 @@ async fn handle_acp_send_turn(
 
     item.driver_config = Some(serde_json::to_value(&acp_cfg).unwrap_or(Value::Null));
 
-    let eff_permission_mode = if is_review_subsession_key(session_key) {
+    let eff_permission_mode = if is_review_subsession_key(&clean_session_key) {
         AcpPermissionMode::ReadOnly
     } else {
         acp_cfg.permission_mode
@@ -16907,7 +17265,7 @@ async fn handle_acp_send_turn(
         profile_registry.clone(),
         task,
         item,
-        session_key.to_string(),
+        clean_session_key,
         acp_cfg.agent_profile,
         eff_permission_mode,
         SessionMode::MultiTurn,
@@ -17213,16 +17571,6 @@ async fn handle_acp_complete_session_turn(
             return Ok(ack);
         }
     }
-    wait_for_outcome_commit_grace(
-        rt,
-        workspace_id,
-        cmd.expected_epoch,
-        None,
-        true,
-        Duration::from_millis(2500),
-    )
-    .await?;
-
     let (
         epoch,
         instance_token,
@@ -17235,10 +17583,37 @@ async fn handle_acp_complete_session_turn(
         reclaimed_sess,
         complete_seq,
         outcome_commit_guard,
-    ) = {
+        prev_ckpt_guard,
+    ) = loop {
+        wait_for_outcome_commit_grace(
+            rt,
+            workspace_id,
+            cmd.expected_epoch,
+            None,
+            true,
+            Duration::from_millis(2500),
+        )
+        .await?;
+        let ckpt_lock = {
+            let g = rt.lock().await;
+            if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
+                return Ok(ack);
+            }
+            g.checkpoint_commit_lock.clone()
+        };
+        let prev_ckpt_guard = ckpt_lock.lock_owned().await;
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
             return Ok(ack);
+        }
+        if g.pending_idle_data_archives
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || g.committing_outcome_item_id().is_some()
+        {
+            drop(g);
+            drop(prev_ckpt_guard);
+            continue;
         }
         if g.is_busy_for_new_execution() {
             return Err(TaskFlowError::Conflict(format!(
@@ -17292,7 +17667,7 @@ async fn handle_acp_complete_session_turn(
             &g.committing_outcome_notify,
             item_id,
         );
-        (
+        break (
             g.epoch,
             g.instance_token.clone(),
             task.task_id,
@@ -17304,7 +17679,8 @@ async fn handle_acp_complete_session_turn(
             reclaimed_sess,
             complete_seq,
             outcome_commit_guard,
-        )
+            prev_ckpt_guard,
+        );
     };
 
     if reclaim_session_now {
@@ -17323,6 +17699,7 @@ async fn handle_acp_complete_session_turn(
         )
         .await;
     }
+    drop(prev_ckpt_guard);
 
     commit_acp_turn_outcome(
         rt,
@@ -17997,16 +18374,6 @@ async fn handle_acp_close_session(
             return Ok(ack);
         }
     }
-    wait_for_outcome_commit_grace(
-        rt,
-        workspace_id,
-        cmd.expected_epoch,
-        None,
-        false,
-        Duration::from_millis(2500),
-    )
-    .await?;
-
     let (
         epoch,
         instance_token,
@@ -18020,10 +18387,37 @@ async fn handle_acp_close_session(
         has_git_repo,
         close_seq,
         close_outcome_guard,
-    ) = {
+        prev_ckpt_guard,
+    ) = loop {
+        wait_for_outcome_commit_grace(
+            rt,
+            workspace_id,
+            cmd.expected_epoch,
+            None,
+            false,
+            Duration::from_millis(2500),
+        )
+        .await?;
+        let ckpt_lock = {
+            let g = rt.lock().await;
+            if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
+                return Ok(ack);
+            }
+            g.checkpoint_commit_lock.clone()
+        };
+        let prev_ckpt_guard = ckpt_lock.lock_owned().await;
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
             return Ok(ack);
+        }
+        if g.pending_idle_data_archives
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || g.committing_outcome_item_id().is_some()
+        {
+            drop(g);
+            drop(prev_ckpt_guard);
+            continue;
         }
         if g.active_acp_turn
             .as_ref()
@@ -18038,7 +18432,7 @@ async fn handle_acp_close_session(
         g.session_anchor_cursors.remove(&clean_sk);
         let reclaimed_sess = g.sessions.remove(&clean_sk);
 
-        let facts_changed = if purge && let Some(mut rec) = reclaim_record {
+        let facts_changed = if purge && let Some(mut rec) = reclaim_record.clone() {
             let redactor = g.ring.lock().unwrap().redactor();
             redactor.redact_json_value(&mut rec);
             merge_reclaimed_subsession_fact(&mut g.shared_facts_pending, &clean_sk, rec)
@@ -18108,7 +18502,7 @@ async fn handle_acp_close_session(
         } else {
             (g.runtime_seq, None)
         };
-        (
+        break (
             g.epoch,
             g.instance_token.clone(),
             g.workspace_dir.clone(),
@@ -18121,7 +18515,8 @@ async fn handle_acp_close_session(
             has_git_repo,
             close_seq,
             close_outcome_guard,
-        )
+            prev_ckpt_guard,
+        );
     };
 
     let (evt_task_id, evt_item_id) = closed_active_item
@@ -18154,6 +18549,7 @@ async fn handle_acp_close_session(
             g.pending_ephemeral_purge_commit = true;
         }
     }
+    drop(prev_ckpt_guard);
 
     if let Some((task_id, item_id, outcome_val)) = closed_active_item {
         commit_acp_turn_outcome(
@@ -31591,5 +31987,257 @@ time.sleep(8)
 
         server_task.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn validate_and_sanitize_session_key_normalizes_review_alias_and_rejects_empty_invalid() {
+        use super::{
+            resolve_acp_item_config, resolve_effective_session_key,
+            validate_and_sanitize_session_key,
+        };
+        use taskflow_proto::is_review_subsession_key;
+
+        assert_eq!(
+            validate_and_sanitize_session_key("!review-cyc1").unwrap(),
+            "review-cyc1"
+        );
+        assert!(is_review_subsession_key(
+            &validate_and_sanitize_session_key("!review-cyc1").unwrap()
+        ));
+        let invalid = validate_and_sanitize_session_key("!!!");
+        assert!(matches!(invalid, Err(TaskFlowError::InvalidRequest(_))));
+
+        let (_, item) = make_test_task_and_item(
+            "WS-F09",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some("!review-cyc9".into()),
+                session_mode: SessionMode::SingleTurn,
+                prompt: "review".into(),
+                permission_mode: AcpPermissionMode::AutoInWorkspace,
+                ..Default::default()
+            },
+        );
+        let resolved_cfg = resolve_acp_item_config(&item);
+        assert_eq!(resolved_cfg.session_key.as_deref(), Some("review-cyc9"));
+        assert_eq!(resolved_cfg.permission_mode, AcpPermissionMode::ReadOnly);
+        assert_eq!(
+            resolve_effective_session_key(&resolved_cfg, &item.item_id),
+            "review-cyc9"
+        );
+
+        let raw_invalid_cfg = AcpDriverConfig {
+            agent_profile: "mock-acp".into(),
+            session_key: Some("!!!".into()),
+            session_mode: SessionMode::MultiTurn,
+            prompt: "x".into(),
+            ..Default::default()
+        };
+        assert_ne!(
+            resolve_effective_session_key(&raw_invalid_cfg, &item.item_id),
+            "main",
+            "invalid-only session_key must not alias main"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_report_guard_allows_non_item_seq_drift_and_blocks_fenced_and_busy() {
+        use super::{IdleDataArchiveGuard, can_report_item_commit_failure};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-f05");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (rt, _) = make_test_runtime("WS-F05", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let (expected_seq, idle_guard) = {
+            let mut g = rt.lock().await;
+            let seq = g.next_item_runtime_seq("ITM-1");
+            // Simulate non-item runtime_seq bump (e.g., idle reaper or Start action).
+            let _ = g.next_runtime_seq();
+            assert_ne!(g.runtime_seq, seq);
+            assert!(can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-1",
+                seq
+            ));
+            // Acquire IdleDataArchiveGuard to verify is_busy_for_upgrade tracks it (F-06).
+            let ig = IdleDataArchiveGuard::acquire(
+                &g.pending_idle_data_archives,
+                &g.idle_data_archive_notify,
+            );
+            assert!(g.is_busy_for_upgrade());
+            (seq, ig)
+        };
+        drop(idle_guard);
+        {
+            let mut g = rt.lock().await;
+            assert!(!g.is_busy_for_upgrade());
+            // Another active item blocks failure report
+            let (_, other_item) = make_test_task_and_item("WS-F05", AcpDriverConfig::default());
+            g.active_item = Some(other_item);
+            assert!(!can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-1",
+                expected_seq
+            ));
+            g.active_item = None;
+            // Fenced blocks failure report (F-01)
+            g.fenced = true;
+            assert!(!can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-1",
+                expected_seq
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_item_id_mismatch_and_answer_interaction_activity_refresh() {
+        use super::{ActiveAcpTurn, PendingAcpPermission, handle_workspace_input_inner};
+        use taskflow_proto::{HostedSessionSummary, InteractionPromptKind, PendingInteraction};
+        use tokio::sync::oneshot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-f11-f07");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (rt, _) = make_test_runtime(
+            "WS-F11",
+            &ws_dir,
+            None,
+            None,
+            WorkspaceStatus::AwaitingInput,
+        );
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-f11".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+
+        let (task, item) = make_test_task_and_item(
+            "WS-F11",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "work".into(),
+                ..Default::default()
+            },
+        );
+        let (perm_tx, perm_rx) = oneshot::channel();
+        let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut g = rt.lock().await;
+            g.active_task = Some(task.clone());
+            g.active_item = Some(item.clone());
+            g.session_summaries.insert(
+                "main".into(),
+                HostedSessionSummary {
+                    session_key: "main".into(),
+                    agent_profile: "mock-acp".into(),
+                    status: "AWAITING_INPUT".into(),
+                    active_item_id: Some(item.item_id.clone()),
+                    turn_count: 1,
+                    last_activity_at: "2020-01-01T00:00:00Z".into(),
+                    ..Default::default()
+                },
+            );
+            g.pending_interaction = Some(PendingInteraction {
+                interaction_id: "INT-1".into(),
+                workspace_id: "WS-F11".into(),
+                task_id: task.task_id.clone(),
+                item_id: item.item_id.clone(),
+                prompt_message: "Approve?".into(),
+                prompt_kind: InteractionPromptKind::ConfirmChoice {
+                    options: vec!["allow_once".into()],
+                    default_option: Some("allow_once".into()),
+                },
+                timeout_policy: InteractionTimeoutPolicy::default(),
+                requested_at: "2026-12-18T00:00:00Z".into(),
+                deadline_at: None,
+            });
+            g.pending_acp_permissions.insert(
+                "INT-1".into(),
+                PendingAcpPermission {
+                    options: vec![("allow_once".into(), "opt-1".into())],
+                    reply_tx: perm_tx,
+                },
+            );
+            g.active_acp_turn = Some(ActiveAcpTurn {
+                session_key: "main".into(),
+                client: None,
+                acp_session_id: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                stop_tx: Some(stop_tx),
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+
+        // F-11: Mismatched item_id must NOT cancel active_acp_turn
+        let ack_mismatch = handle_workspace_input_inner(
+            &rt,
+            &http,
+            &cfg,
+            "WS-F11",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "int-mismatch".into(),
+                payload: WorkspaceInputPayload::Interrupt {
+                    item_id: Some("ITM-UNRELATED".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!ack_mismatch.accepted);
+        assert!(stop_rx.try_recv().is_err());
+
+        // F-07: AnswerInteraction updates target session_summaries["main"].last_activity_at
+        let ack_ans = handle_workspace_input_inner(
+            &rt,
+            &http,
+            &cfg,
+            "WS-F11",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "ans-int-1".into(),
+                payload: WorkspaceInputPayload::AnswerInteraction {
+                    item_id: item.item_id.clone(),
+                    interaction_id: "INT-1".into(),
+                    response: json!("allow_once"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ack_ans.accepted);
+        assert_eq!(perm_rx.await.unwrap().as_deref(), Some("allow_once"));
+        let summary_ts = rt
+            .lock()
+            .await
+            .session_summaries
+            .get("main")
+            .unwrap()
+            .last_activity_at
+            .clone();
+        assert_ne!(
+            summary_ts, "2020-01-01T00:00:00Z",
+            "F-07: AnswerInteraction must refresh session_summaries.last_activity_at"
+        );
     }
 }

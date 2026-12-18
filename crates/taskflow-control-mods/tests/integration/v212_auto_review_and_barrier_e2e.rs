@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use taskflow_agent_mods::agent_tunnel_client::{AgentTunnelClientConfig, run_tunnel_client_loop};
@@ -36,9 +39,9 @@ use taskflow_proto::{
     PromoteWorkspaceQueuedTurnDeliveryMode, PromoteWorkspaceQueuedTurnRequest,
     PromoteWorkspaceQueuedTurnResponse, RemediateReviewCycleRequest, RepoGitStatus,
     ReportWorkspaceStatusRequest, ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict,
-    SessionMode, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem, TaskItemAction,
-    TaskItemActionRequest, TaskItemStatus, TaskPriority, WorkerNodeView, Workspace,
-    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
+    SessionMode, SkipReviewCycleRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+    TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority, WorkerNodeView,
+    Workspace, WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
     WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
     WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
@@ -188,6 +191,7 @@ struct MockGitSnapshot {
     head_sha: String,
     dirty_fingerprint: String,
     diff_stat_summary: Option<String>,
+    cargo_manifest_version_bump_only: Option<bool>,
 }
 
 impl Default for MockGitSnapshot {
@@ -196,6 +200,7 @@ impl Default for MockGitSnapshot {
             head_sha: "a".repeat(40),
             dirty_fingerprint: "fp-initial".to_string(),
             diff_stat_summary: None,
+            cargo_manifest_version_bump_only: None,
         }
     }
 }
@@ -215,16 +220,28 @@ struct MockAgentState {
     input_deduplicated_once: Arc<Mutex<bool>>,
     activate_status_transition_once: Arc<Mutex<Option<(TaskItemStatus, WorkspaceStatus)>>>,
     activate_error_after_report_once: Arc<Mutex<Option<StatusCode>>>,
+    activate_error_sent_count: Arc<AtomicUsize>,
     control_base_url: Arc<Mutex<Option<String>>>,
     http_client: Arc<Mutex<Option<reqwest::Client>>>,
 }
 
 impl MockAgentState {
     fn set_git(&self, head_sha: &str, fp: &str, diff_stat: Option<&str>) {
+        self.set_git_with_cargo_bump(head_sha, fp, diff_stat, None);
+    }
+
+    fn set_git_with_cargo_bump(
+        &self,
+        head_sha: &str,
+        fp: &str,
+        diff_stat: Option<&str>,
+        cargo_bump_only: Option<bool>,
+    ) {
         let mut g = self.git_snapshot.lock().unwrap();
         g.head_sha = head_sha.to_string();
         g.dirty_fingerprint = fp.to_string();
         g.diff_stat_summary = diff_stat.map(str::to_string);
+        g.cargo_manifest_version_bump_only = cargo_bump_only;
     }
 
     fn executed_review_items(&self) -> Vec<ExecuteWorkspaceItemRequest> {
@@ -324,6 +341,7 @@ async fn spawn_mock_agent_tunnel(
                 .unwrap();
         }
         if let Some(err_st) = err_after_opt {
+            st.activate_error_sent_count.fetch_add(1, Ordering::SeqCst);
             return (
                 err_st,
                 "injected activate error after live transition".to_string(),
@@ -485,6 +503,7 @@ async fn spawn_mock_agent_tunnel(
             remote_checked_at: None,
             diff_stat_summary: g.diff_stat_summary,
             dirty_fingerprint: Some(g.dirty_fingerprint),
+            cargo_manifest_version_bump_only: g.cargo_manifest_version_bump_only,
             error: None,
         };
         Json(WorkspaceGitStatusResponse {
@@ -681,7 +700,7 @@ async fn wait_for_cycle_status(
     ws_id: &str,
     expected: WorkspaceReviewCycleStatus,
 ) -> WorkspaceReviewCycle {
-    for _ in 0..100 {
+    for _ in 0..240 {
         let resp: ListWorkspaceReviewCyclesResponse = client
             .get(format!(
                 "{ctrl_url}/api/v1/workspaces/{ws_id}/review-cycles"
@@ -704,6 +723,21 @@ async fn wait_for_cycle_status(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("timed out waiting for review cycle status {expected:?} in {ws_id}");
+}
+
+async fn wait_for_review_recovery_cycle_scan(cycle_id: &str, before: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        if taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(cycle_id)
+            > before
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "timed out waiting for recover_stalled_review_cycles to scan {cycle_id} (before={before})"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2000,6 +2034,7 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
         total_auto_rounds_used: 0,
         max_total_auto_rounds: 3,
         last_verdict: None,
+        last_summary: None,
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
@@ -2600,6 +2635,10 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
 
     // P0-1a: pre_checkpoint fast status report sets ACP_REVIEW to SessionIdle while BuiltinGit pushes checkpoint.
     // AutoScheduler (scan_secs = 1) runs recover_stalled_review_cycles and MUST spare it during handoff grace.
+    let scans_before_pre_ckpt =
+        taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(
+            &cyc1.cycle_id,
+        );
     client
         .post(format!(
             "{ctrl_url}/internal/v1/workspaces/{}/report",
@@ -2626,7 +2665,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
         .error_for_status()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    wait_for_review_recovery_cycle_scan(&cyc1.cycle_id, scans_before_pre_ckpt).await;
     let cycles_during_grace: ListWorkspaceReviewCyclesResponse = client
         .get(format!(
             "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
@@ -3017,11 +3056,15 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
     );
     repo.close().await;
 
+    let scans_before_cyc3 =
+        taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(
+            &cyc3.cycle_id,
+        );
     let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
 
     // P1-1: AutoScheduler runs while agent tunnel is transiently reconnecting (!node_ok).
     // Must defer Completed replay instead of downgrading valid LGTM into AwaitingHuman.
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    wait_for_review_recovery_cycle_scan(&cyc3.cycle_id, scans_before_cyc3).await;
     let during_reconnect: ListWorkspaceReviewCyclesResponse = client
         .get(format!(
             "{ctrl_url2}/api/v1/workspaces/{}/review-cycles",
@@ -3509,6 +3552,10 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
         .unwrap();
     repo2.close().await;
 
+    let scans_before_cyc2_ah =
+        taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(
+            &cyc2_ah.cycle_id,
+        );
     let (handle3, ctrl_url3, _) = start_control(tmp.path(), 1).await;
     // Keep node Healthy via heartbeat while leaving WebSocket tunnel disconnected (TUNNEL_OFFLINE).
     client
@@ -3528,7 +3575,7 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
         .error_for_status()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    wait_for_review_recovery_cycle_scan(&cyc2_ah.cycle_id, scans_before_cyc2_ah).await;
     let cyc2_spared: ListWorkspaceReviewCyclesResponse = client
         .get(format!(
             "{ctrl_url3}/api/v1/workspaces/{}/review-cycles",
@@ -3966,6 +4013,10 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
         .unwrap();
     repo.close().await;
 
+    let scans_before_cyc1_rem =
+        taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(
+            &cyc1_rem.cycle_id,
+        );
     let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
     client
         .post(format!("{ctrl_url2}/internal/v1/nodes/{node_id}/heartbeat"))
@@ -3984,7 +4035,7 @@ async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_complete
         .error_for_status()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    wait_for_review_recovery_cycle_scan(&cyc1_rem.cycle_id, scans_before_cyc1_rem).await;
     let spared_cyc: ListWorkspaceReviewCyclesResponse = client
         .get(format!(
             "{ctrl_url2}/api/v1/workspaces/{}/review-cycles",
@@ -4700,6 +4751,11 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
         *st.activate_error_after_report_once.lock().unwrap() =
             Some(StatusCode::INTERNAL_SERVER_ERROR);
 
+        let err_sent_before_p3 = st.activate_error_sent_count.load(Ordering::SeqCst);
+        let eval_done_before_p3 =
+            taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                &ws.workspace_id,
+            );
         commit_item_state(
             &client,
             &ctrl_url,
@@ -4718,33 +4774,41 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
         .await;
 
         let mut healed_live_remediating = false;
-        for _ in 0..80 {
-            let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
-            let cycs_resp: ListWorkspaceReviewCyclesResponse = client
-                .get(format!(
-                    "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
-                    ws.workspace_id
-                ))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if let Some(c) = cycs_resp.review_cycles.first()
-                && c.status == WorkspaceReviewCycleStatus::Remediating
-                && det.workspace.status == WorkspaceStatus::Idle
-                && det.workspace.last_error.is_none()
-                && det
-                    .items
-                    .iter()
-                    .find(|i| i.item_id == m1.item_id)
-                    .is_some_and(|i| i.status == TaskItemStatus::SessionIdle)
-            {
-                healed_live_remediating = true;
-                break;
+        for _ in 0..160 {
+            let err_sent_after =
+                st.activate_error_sent_count.load(Ordering::SeqCst) > err_sent_before_p3;
+            let eval_done_after =
+                taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                    &ws.workspace_id,
+                ) > eval_done_before_p3;
+            if err_sent_after && eval_done_after {
+                let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+                let cycs_resp: ListWorkspaceReviewCyclesResponse = client
+                    .get(format!(
+                        "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                        ws.workspace_id
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(c) = cycs_resp.review_cycles.first()
+                    && c.status == WorkspaceReviewCycleStatus::Remediating
+                    && det.workspace.status == WorkspaceStatus::Idle
+                    && det.workspace.last_error.is_none()
+                    && det
+                        .items
+                        .iter()
+                        .find(|i| i.item_id == m1.item_id)
+                        .is_some_and(|i| i.status == TaskItemStatus::SessionIdle)
+                {
+                    healed_live_remediating = true;
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -4969,6 +5033,11 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             repo_id: None,
             executed_at: "2026-12-18T00:00:00Z".into(),
         };
+        let err_sent_before_stage0 = st.activate_error_sent_count.load(Ordering::SeqCst);
+        let eval_done_before_stage0 =
+            taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                &ws.workspace_id,
+            );
         commit_item_state(
             &client,
             &ctrl_url,
@@ -4988,10 +5057,16 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
         .await;
 
         let mut stage0_healed_running = false;
-        for _ in 0..80 {
+        for _ in 0..160 {
             let act_seen = st.activated_items.lock().unwrap().len() > act_before_stage0;
             let err_consumed = st.activate_error_after_report_once.lock().unwrap().is_none();
-            if act_seen && err_consumed {
+            let err_sent_after =
+                st.activate_error_sent_count.load(Ordering::SeqCst) > err_sent_before_stage0;
+            let eval_done_after =
+                taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                    &ws.workspace_id,
+                ) > eval_done_before_stage0;
+            if act_seen && err_consumed && err_sent_after && eval_done_after {
                 let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
                 if det.workspace.status == WorkspaceStatus::Active
                     && det.workspace.last_error.is_none()
@@ -5071,6 +5146,11 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
         *st.activate_error_after_report_once.lock().unwrap() =
             Some(StatusCode::INTERNAL_SERVER_ERROR);
 
+        let err_sent_before_rem = st.activate_error_sent_count.load(Ordering::SeqCst);
+        let eval_done_before_rem =
+            taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                &ws.workspace_id,
+            );
         commit_item_state(
             &client,
             &ctrl_url,
@@ -5089,10 +5169,16 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
         .await;
 
         let mut remediate_healed_running = false;
-        for _ in 0..80 {
+        for _ in 0..160 {
             let act_seen = st.activated_items.lock().unwrap().len() > act_before_remediate;
             let err_consumed = st.activate_error_after_report_once.lock().unwrap().is_none();
-            if act_seen && err_consumed {
+            let err_sent_after =
+                st.activate_error_sent_count.load(Ordering::SeqCst) > err_sent_before_rem;
+            let eval_done_after =
+                taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                    &ws.workspace_id,
+                ) > eval_done_before_rem;
+            if act_seen && err_consumed && err_sent_after && eval_done_after {
                 let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
                 let cycs_resp: ListWorkspaceReviewCyclesResponse = client
                     .get(format!(
@@ -5771,4 +5857,593 @@ async fn v212_e2e_rc80_stale_state_commit_guards_stage1_trigger_and_active_remed
         let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary() {
+    Box::pin(async {
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_inner(),
+        )
+        .await
+        .expect("scheme A E2E timed out")
+    })
+    .await;
+}
+
+async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 5).await;
+    let client = no_proxy_client();
+    let node_id = "node-v212-scheme-a";
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+    let prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .json(&CreateGovernanceProfileRequest {
+            slug: "v212-scheme-a-prof".into(),
+            name: "v2.12 Scheme A".into(),
+            category: GovernanceProfileCategory::Core,
+            owner_group: "qa".into(),
+            tags: vec![],
+            enabled: true,
+            description: "Scheme A E2E profile".into(),
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 2,
+                    recheck_scope_freeze: true,
+                    auto_review_mode: AutoReviewMode::Adaptive,
+                    auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                    max_review_fix_rounds: 2,
+                    max_total_auto_rounds: 3,
+                    ..Default::default()
+                },
+                guard_rules: vec![],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "WS Scheme A".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify Scheme A anti-retrigger and summary persistence".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: prof.profile_id.clone(),
+                version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Turn 1: Initial code commit -> Cycle 1 Passed (sets last_reviewed_commits["workspace"] = sha1 + last_summary).
+    let sha1 = "1".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-sa-1",
+        Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)\n"),
+    );
+    let _t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement initial feature".into(),
+            target_node_id: Some(node_id.into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 1,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files_error": true,
+        })),
+        vec![],
+    )
+    .await;
+    let cyc1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    let eval_before_rev1 =
+        taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+            &ws.workspace_id,
+        );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"初始基线通过\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    let passed1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    assert_eq!(passed1.cycle_id, cyc1.cycle_id);
+    assert_eq!(passed1.last_summary.as_deref(), Some("初始基线通过"));
+    for _ in 0..160 {
+        if taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+            &ws.workspace_id,
+        ) > eval_before_rev1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Turn 2: Pure Cargo internal version bump (no unreviewed code backlog) -> skips review AND auto-advances baseline to sha2!
+    let sha2 = "2".repeat(40);
+    st.set_git_with_cargo_bump(
+        &sha2,
+        "fp-sa-2-bump",
+        Some(" Cargo.toml | 2 +-\n Cargo.lock | 14 +++++++-------\n README.md | 2 +-\n 3 files changed, 9 insertions(+), 9 deletions(-)\n"),
+        Some(true),
+    );
+    let eval_before_bump =
+        taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+            &ws.workspace_id,
+        );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 2,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files": ["Cargo.toml", "Cargo.lock", "README.md"],
+            "turn_harvest": { "change_kind": "REFACTOR_OPS", "summary": "release bump" }
+        })),
+        vec![],
+    )
+    .await;
+    for _ in 0..160 {
+        if taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+            &ws.workspace_id,
+        ) > eval_before_bump
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let det_after_bump = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_after_bump
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha2.as_str()),
+        "pure Cargo internal version bump must auto-advance last_reviewed_commits"
+    );
+    let cycs_after_bump: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cycs_after_bump.review_cycles.len(),
+        1,
+        "pure Cargo internal version bump must NOT trigger a new review cycle"
+    );
+    let m1_after_bump = det_after_bump
+        .items
+        .iter()
+        .find(|i| i.item_id == m1.item_id)
+        .unwrap();
+    assert_eq!(
+        m1_after_bump
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("review_exemption"))
+            .and_then(|ex| ex.get("baseline_advanced"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Turn 3: Non-bump Cargo dependency change (cargo_manifest_version_bump_only: Some(false)) -> triggers TIER2 review.
+    let sha3 = "3".repeat(40);
+    st.set_git_with_cargo_bump(
+        &sha3,
+        "fp-sa-3-dep",
+        Some(" Cargo.toml | 2 +-\n Cargo.lock | 24 +++++++++++-------------\n 2 files changed, 13 insertions(+), 13 deletions(-)\n"),
+        Some(false),
+    );
+    let revs_before_c2 = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha3,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 3,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files_error": true,
+        })),
+        vec![],
+    )
+    .await;
+    let cyc2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    assert_ne!(cyc2.cycle_id, cyc1.cycle_id);
+    assert_eq!(cyc2.trigger_tier, ReviewTriggerTier::Tier2);
+    for _ in 0..80 {
+        if st.executed_review_items().len() > revs_before_c2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Split skip with advance_baseline: false keeps last_reviewed_commits at sha2.
+    let skip_no_adv: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
+            ws.workspace_id, cyc2.cycle_id
+        ))
+        .json(&SkipReviewCycleRequest {
+            reason: None,
+            advance_baseline: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!skip_no_adv.baseline_advanced);
+    let det_no_adv = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_no_adv
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha2.as_str())
+    );
+
+    // Turn 4: New code commit sha4 triggers Cycle 3 -> split skip with advance_baseline: true advances baseline to sha4.
+    let sha4 = "4".repeat(40);
+    st.set_git(
+        &sha4,
+        "fp-sa-4",
+        Some(" crates/a/src/lib.rs | 150 ++++++\n 1 file changed, 150 insertions(+)\n"),
+    );
+    let revs_before_c3 = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha4,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 4,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files_error": true,
+        })),
+        vec![],
+    )
+    .await;
+    let cyc3 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    for _ in 0..80 {
+        if st.executed_review_items().len() > revs_before_c3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let skip_adv: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
+            ws.workspace_id, cyc3.cycle_id
+        ))
+        .json(&SkipReviewCycleRequest {
+            reason: Some("confirmed ok".into()),
+            advance_baseline: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(skip_adv.baseline_advanced);
+    let det_adv = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_adv
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha4.as_str())
+    );
+
+    // Turn 5: Code commit sha5 -> NEEDS_FIX -> remediation -> REVERIFYING checks [SCOPE_FREEZE=true] + last_summary.
+    let sha5 = "5".repeat(40);
+    st.set_git(
+        &sha5,
+        "fp-sa-5",
+        Some(" crates/b/src/lib.rs | 140 ++++++\n 1 file changed, 140 insertions(+)\n"),
+    );
+    let revs_before_c4 = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha5,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 5,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files_error": true,
+        })),
+        vec![],
+    )
+    .await;
+    let cyc4 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let mut c4_exec = None;
+    for _ in 0..80 {
+        let execs = st.executed_review_items();
+        if execs.len() > revs_before_c4 {
+            c4_exec = execs.last().cloned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let c4_exec = c4_exec.expect("expected Cycle 4 ACP_REVIEW execution");
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &c4_exec.item.item_id,
+        &c4_exec.item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha5,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 边界问题\",\"findings\":[{\"id\":\"F-SA1\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/b/src/lib.rs\",\"line_start\":12,\"title\":\"Handle edge\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    let revs_before_reverify = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha5,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 6,
+            "review_auto_fix": {
+                "cycle_id": cyc4.cycle_id,
+                "round": 1,
+                "max_rounds": 2,
+                "blocking_finding_ids": ["F-SA1"],
+                "p0_count": 0,
+                "p1_count": 1,
+                "p2_count": 0
+            }
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let mut reverify_req = None;
+    for _ in 0..80 {
+        let execs = st.executed_review_items();
+        if execs.len() > revs_before_reverify {
+            reverify_req = execs.last().cloned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let reverify_req = reverify_req.expect("expected Reverifying ACP_REVIEW item execution");
+    let reverify_prompt = reverify_req
+        .item
+        .acp_driver_config()
+        .map(|c| c.prompt)
+        .unwrap_or_default();
+    assert!(
+        reverify_prompt.contains("[SCOPE_FREEZE=true]"),
+        "Reverifying prompt must enforce recheck_scope_freeze when enabled: {reverify_prompt}"
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &reverify_req.item.item_id,
+        &reverify_req.item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha5,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"复核全部修复通过\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    let cycs_final: ListWorkspaceReviewCyclesResponse = {
+        let mut found = None;
+        for _ in 0..100 {
+            let r: ListWorkspaceReviewCyclesResponse = client
+                .get(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                    ws.workspace_id
+                ))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if r.review_cycles.iter().any(|c| {
+                c.cycle_id == cyc4.cycle_id && c.status == WorkspaceReviewCycleStatus::Passed
+            }) {
+                found = Some(r);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        found.expect("cyc4 should transition to Passed")
+    };
+    let final_c4 = cycs_final
+        .review_cycles
+        .iter()
+        .find(|c| c.cycle_id == cyc4.cycle_id)
+        .unwrap();
+    assert_eq!(final_c4.last_summary.as_deref(), Some("复核全部修复通过"));
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }

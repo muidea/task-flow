@@ -940,6 +940,7 @@ mod tests {
             last_p2_count: 0,
             findings: vec![],
             escalation_reason: None,
+            last_summary: None,
             barrier_released: true,
             expected_epoch: 1,
             context_revision: 1,

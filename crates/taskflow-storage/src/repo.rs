@@ -5828,6 +5828,17 @@ impl TaskFlowRepo {
         item_id: &str,
         expected_epoch: i64,
     ) -> TaskFlowResult<bool> {
+        self.mark_item_dispatched_running_with_options(workspace_id, item_id, expected_epoch, false)
+            .await
+    }
+
+    pub async fn mark_item_dispatched_running_with_options(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        expected_epoch: i64,
+        allow_blocked: bool,
+    ) -> TaskFlowResult<bool> {
         let mut tx = self.begin_write().await?;
         let ws_row: Option<(i64, String)> =
             sqlx::query_as("SELECT current_epoch, status FROM workspaces WHERE workspace_id = ?")
@@ -5838,7 +5849,9 @@ impl TaskFlowRepo {
         let Some((cur_epoch, ws_status)) = ws_row else {
             return Ok(false);
         };
-        if cur_epoch != expected_epoch || !matches!(ws_status.as_str(), "IDLE" | "ACTIVE") {
+        let ws_status_allowed = matches!(ws_status.as_str(), "IDLE" | "ACTIVE")
+            || (allow_blocked && ws_status == "BLOCKED");
+        if cur_epoch != expected_epoch || !ws_status_allowed {
             return Ok(false);
         }
         let cur_item_row: Option<(String,)> =
@@ -7477,6 +7490,17 @@ impl TaskFlowRepo {
         workspace_id: &str,
         req: CommitWorkspaceStateRequest,
     ) -> TaskFlowResult<AuthoritativeWorkspaceState> {
+        let (state, _) = self
+            .commit_authoritative_state_with_item_applied(workspace_id, req)
+            .await?;
+        Ok(state)
+    }
+
+    pub async fn commit_authoritative_state_with_item_applied(
+        &self,
+        workspace_id: &str,
+        req: CommitWorkspaceStateRequest,
+    ) -> TaskFlowResult<(AuthoritativeWorkspaceState, bool)> {
         if req.git_commit_sha.len() != 40 {
             return Err(TaskFlowError::InvalidRequest(
                 "git_commit_sha must be a 40-char hex hash".into(),
@@ -7684,6 +7708,7 @@ impl TaskFlowRepo {
 
         let mut trigger_item_cur_status: Option<TaskItemStatus> = None;
         let mut trigger_item_allow_status_update = true;
+        let mut trigger_item_update_applied = false;
         if let Some(ref item_id) = req.trigger_item_id {
             let cur_item_row: Option<(String,)> = sqlx::query_as(
                 "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
@@ -7905,7 +7930,7 @@ impl TaskFlowRepo {
                     } else {
                         None
                     };
-                sqlx::query(
+                let item_res = sqlx::query(
                     r#"
                     UPDATE task_items
                     SET status = COALESCE(?, status),
@@ -7936,6 +7961,9 @@ impl TaskFlowRepo {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+                trigger_item_update_applied = item_res.rows_affected() == 1
+                    && (allow_status_update
+                        || (req.item_status.is_none() && allow_meta_enrichment));
                 if allow_meta_enrichment && !stale_runtime_seq && !is_synthetic_session_close {
                     Self::preserve_workspace_latest_guard_runs_if_newer_tx(
                         &mut tx,
@@ -8040,7 +8068,8 @@ impl TaskFlowRepo {
         self.recompute_rollup_tx_with_options(&mut tx, workspace_id, allow_ws_completed)
             .await?;
         tx.commit().await.map_err(db_err)?;
-        self.get_state(&state_id).await
+        let state = self.get_state(&state_id).await?;
+        Ok((state, trigger_item_update_applied))
     }
 
     #[allow(clippy::too_many_arguments)]

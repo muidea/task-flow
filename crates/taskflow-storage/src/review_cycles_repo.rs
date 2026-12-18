@@ -18,7 +18,7 @@ const REVIEW_CYCLE_SELECT: &str = r#"
            current_remediate_item_id, remediate_round, max_remediate_rounds,
            total_auto_rounds_used, max_total_auto_rounds, last_verdict,
            last_p0_count, last_p1_count, last_p2_count, findings_json,
-           escalation_reason, barrier_released, expected_epoch, context_revision,
+           escalation_reason, last_summary, barrier_released, expected_epoch, context_revision,
            created_at, updated_at, finished_at
     FROM workspace_review_cycles
 "#;
@@ -51,6 +51,7 @@ struct ReviewCycleRow {
     last_p2_count: i64,
     findings_json: String,
     escalation_reason: Option<String>,
+    last_summary: Option<String>,
     barrier_released: i64,
     expected_epoch: i64,
     context_revision: i64,
@@ -126,6 +127,7 @@ impl ReviewCycleRow {
             last_p2_count: self.last_p2_count.max(0) as u32,
             findings,
             escalation_reason: self.escalation_reason,
+            last_summary: self.last_summary,
             barrier_released: self.barrier_released != 0,
             expected_epoch: self.expected_epoch,
             context_revision: self.context_revision,
@@ -150,6 +152,7 @@ pub struct ReviewCycleTransitionPatch {
     pub last_p2_count: Option<u32>,
     pub findings: Option<Vec<ReviewFinding>>,
     pub escalation_reason: Option<Option<String>>,
+    pub last_summary: Option<Option<String>>,
     pub dirty_fingerprint_before: Option<Option<String>>,
     pub review_target_commits: Option<BTreeMap<String, String>>,
     pub barrier_released: Option<bool>,
@@ -336,10 +339,10 @@ impl TaskFlowRepo {
                 current_remediate_item_id, remediate_round, max_remediate_rounds,
                 total_auto_rounds_used, max_total_auto_rounds, last_verdict,
                 last_p0_count, last_p1_count, last_p2_count, findings_json,
-                escalation_reason, barrier_released, expected_epoch, context_revision,
+                escalation_reason, last_summary, barrier_released, expected_epoch, context_revision,
                 created_at, updated_at, finished_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             "#,
         )
@@ -369,6 +372,7 @@ impl TaskFlowRepo {
         .bind(cycle.last_p2_count as i64)
         .bind(findings_json)
         .bind(&cycle.escalation_reason)
+        .bind(&cycle.last_summary)
         .bind(if cycle.barrier_released { 1 } else { 0 })
         .bind(cycle.expected_epoch)
         .bind(cycle.context_revision)
@@ -565,6 +569,7 @@ impl TaskFlowRepo {
         let last_p2_count = patch.last_p2_count.unwrap_or(current.last_p2_count);
         let findings = patch.findings.unwrap_or(current.findings);
         let escalation_reason = patch.escalation_reason.unwrap_or(current.escalation_reason);
+        let last_summary = patch.last_summary.unwrap_or(current.last_summary);
         let dirty_fingerprint_before = patch
             .dirty_fingerprint_before
             .unwrap_or(current.dirty_fingerprint_before);
@@ -606,6 +611,7 @@ impl TaskFlowRepo {
                 last_p2_count = ?,
                 findings_json = ?,
                 escalation_reason = ?,
+                last_summary = ?,
                 dirty_fingerprint_before = ?,
                 review_target_commits_json = ?,
                 barrier_released = ?,
@@ -628,6 +634,7 @@ impl TaskFlowRepo {
         .bind(last_p2_count as i64)
         .bind(findings_json)
         .bind(escalation_reason)
+        .bind(last_summary)
         .bind(dirty_fingerprint_before)
         .bind(target_commits_json)
         .bind(if barrier_released { 1 } else { 0 })
@@ -662,6 +669,76 @@ impl TaskFlowRepo {
         Ok(updated)
     }
 
+    async fn merge_workspace_reviewed_commits_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        target_commits: &BTreeMap<String, String>,
+        now: &str,
+    ) -> TaskFlowResult<bool> {
+        let has_valid = target_commits.values().any(|s| !s.trim().is_empty());
+        if !has_valid {
+            return Ok(false);
+        }
+        let ws_row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT last_reviewed_commits_json FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((raw_existing,)) = ws_row else {
+            return Ok(false);
+        };
+        let mut merged_commits: BTreeMap<String, String> = raw_existing
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for (repo_id, sha) in target_commits {
+            let clean = sha.trim();
+            if !clean.is_empty() && merged_commits.get(repo_id).map(String::as_str) != Some(clean) {
+                merged_commits.insert(repo_id.clone(), clean.to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let merged_json = serde_json::to_string(&merged_commits).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "UPDATE workspaces SET last_reviewed_commits_json = ?, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(merged_json)
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE constraint failed") {
+                TaskFlowError::Conflict(format!(
+                    "workspace '{workspace_id}' already holds another blocking review cycle"
+                ))
+            } else {
+                db_err(err)
+            }
+        })?;
+        Ok(true)
+    }
+
+    pub async fn advance_workspace_reviewed_commits(
+        &self,
+        workspace_id: &str,
+        target_commits: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let changed =
+            Self::merge_workspace_reviewed_commits_tx(&mut tx, workspace_id, target_commits, &now)
+                .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
     /// Atomically marks `cycle_id` as `PASSED`, releases queue barrier, and advances
     /// `workspaces.last_reviewed_commits_json` with `target_commits` inside one transaction.
     #[allow(clippy::too_many_arguments)]
@@ -674,6 +751,33 @@ impl TaskFlowRepo {
         p1_count: u32,
         p2_count: u32,
         findings: Vec<ReviewFinding>,
+        target_commits: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        self.complete_review_cycle_passed_and_advance_commits_with_summary(
+            workspace_id,
+            cycle_id,
+            verdict,
+            p0_count,
+            p1_count,
+            p2_count,
+            findings,
+            None,
+            target_commits,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_review_cycle_passed_and_advance_commits_with_summary(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        verdict: ReviewVerdict,
+        p0_count: u32,
+        p1_count: u32,
+        p2_count: u32,
+        findings: Vec<ReviewFinding>,
+        last_summary: Option<&str>,
         target_commits: &BTreeMap<String, String>,
     ) -> TaskFlowResult<WorkspaceReviewCycle> {
         if verdict != ReviewVerdict::Lgtm || p0_count > 0 || p1_count > 0 {
@@ -709,6 +813,11 @@ impl TaskFlowRepo {
         let findings_json = serde_json::to_string(&findings).unwrap_or_else(|_| "[]".into());
         let target_commits_json =
             serde_json::to_string(target_commits).unwrap_or_else(|_| "{}".into());
+        let eff_summary = last_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(current.last_summary);
 
         let res = sqlx::query(
             r#"
@@ -721,6 +830,7 @@ impl TaskFlowRepo {
                 findings_json = ?,
                 review_target_commits_json = ?,
                 escalation_reason = NULL,
+                last_summary = ?,
                 barrier_released = 1,
                 updated_at = ?,
                 finished_at = ?
@@ -735,6 +845,7 @@ impl TaskFlowRepo {
         .bind(p2_count as i64)
         .bind(findings_json)
         .bind(target_commits_json)
+        .bind(eff_summary)
         .bind(&now)
         .bind(&now)
         .bind(workspace_id)
@@ -757,42 +868,9 @@ impl TaskFlowRepo {
             )));
         }
 
-        let ws_row: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT last_reviewed_commits_json FROM workspaces WHERE workspace_id = ?",
-        )
-        .bind(workspace_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let mut merged_commits: BTreeMap<String, String> = ws_row
-            .and_then(|(raw,)| raw)
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        for (repo_id, sha) in target_commits {
-            let clean = sha.trim();
-            if !clean.is_empty() {
-                merged_commits.insert(repo_id.clone(), clean.to_string());
-            }
-        }
-        let merged_json = serde_json::to_string(&merged_commits).unwrap_or_else(|_| "{}".into());
-        sqlx::query(
-            "UPDATE workspaces SET last_reviewed_commits_json = ?, updated_at = ? WHERE workspace_id = ?",
-        )
-        .bind(merged_json)
-        .bind(&now)
-        .bind(workspace_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("UNIQUE constraint failed") {
-                TaskFlowError::Conflict(format!(
-                    "workspace '{workspace_id}' already holds another blocking review cycle"
-                ))
-            } else {
-                db_err(err)
-            }
-        })?;
+        let _ =
+            Self::merge_workspace_reviewed_commits_tx(&mut tx, workspace_id, target_commits, &now)
+                .await?;
 
         let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
         let notice =
@@ -815,6 +893,39 @@ impl TaskFlowRepo {
         p2_count: u32,
         findings: Vec<ReviewFinding>,
     ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        self.mark_review_cycle_awaiting_human_with_summary_from(
+            workspace_id,
+            cycle_id,
+            allowed_from,
+            reason,
+            verdict,
+            p0_count,
+            p1_count,
+            p2_count,
+            findings,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_review_cycle_awaiting_human_with_summary_from(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        allowed_from: &[WorkspaceReviewCycleStatus],
+        reason: &str,
+        verdict: Option<ReviewVerdict>,
+        p0_count: u32,
+        p1_count: u32,
+        p2_count: u32,
+        findings: Vec<ReviewFinding>,
+        last_summary: Option<&str>,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        let clean_summary = last_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.transition_review_cycle_status_checked(
             workspace_id,
             cycle_id,
@@ -827,6 +938,7 @@ impl TaskFlowRepo {
                 last_p2_count: Some(p2_count),
                 findings: Some(findings),
                 escalation_reason: Some(Some(reason.trim().to_string())),
+                last_summary: clean_summary.map(Some),
                 barrier_released: Some(false),
                 ..Default::default()
             },
@@ -884,18 +996,70 @@ impl TaskFlowRepo {
         cycle_id: &str,
         reason: Option<&str>,
     ) -> TaskFlowResult<WorkspaceReviewCycle> {
-        self.transition_review_cycle_status_checked(
-            workspace_id,
-            cycle_id,
-            &[],
-            ReviewCycleTransitionPatch {
-                next_status: Some(WorkspaceReviewCycleStatus::CancelledByUser),
-                escalation_reason: reason.map(|r| Some(r.trim().to_string())),
-                barrier_released: Some(true),
-                ..Default::default()
-            },
+        let (cycle, _) = self
+            .cancel_review_cycle_by_user_with_baseline_commits(workspace_id, cycle_id, reason, None)
+            .await?;
+        Ok(cycle)
+    }
+
+    pub async fn cancel_review_cycle_by_user_with_baseline_commits(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        reason: Option<&str>,
+        advance_commits: Option<&BTreeMap<String, String>>,
+    ) -> TaskFlowResult<(WorkspaceReviewCycle, bool)> {
+        let mut tx = self.begin_write().await?;
+        let current = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        if current.status.is_terminal() {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is already terminal ({})",
+                current.status.as_str()
+            )));
+        }
+        let now = now_utc_str();
+        let escalation_reason = reason
+            .map(|r| Some(r.trim().to_string()))
+            .unwrap_or(current.escalation_reason);
+        let res = sqlx::query(
+            r#"
+            UPDATE workspace_review_cycles
+            SET status = 'CANCELLED_BY_USER',
+                escalation_reason = ?,
+                barrier_released = 1,
+                updated_at = ?,
+                finished_at = ?
+            WHERE workspace_id = ?
+              AND cycle_id = ?
+              AND status = ?
+            "#,
         )
+        .bind(escalation_reason)
+        .bind(&now)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .bind(current.status.as_str())
+        .execute(&mut *tx)
         .await
+        .map_err(db_err)?;
+        if res.rows_affected() != 1 {
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent update on review cycle '{cycle_id}'"
+            )));
+        }
+        let baseline_advanced = if let Some(commits) = advance_commits {
+            Self::merge_workspace_reviewed_commits_tx(&mut tx, workspace_id, commits, &now).await?
+                || commits.values().any(|s| !s.trim().is_empty())
+        } else {
+            false
+        };
+        let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
+        Ok((updated, baseline_advanced))
     }
 
     pub async fn fail_review_cycle_from(
@@ -1024,6 +1188,49 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         self.emit_review_cycle_notice(notice);
         Ok(Some(updated))
+    }
+
+    pub async fn patch_task_item_structured_outcome_field(
+        &self,
+        item_id: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> TaskFlowResult<bool> {
+        let clean_key = key.trim();
+        if clean_key.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "structured_outcome field key cannot be empty".into(),
+            ));
+        }
+        let mut tx = self.begin_write().await?;
+        let existing: Option<Option<String>> =
+            sqlx::query_scalar("SELECT structured_outcome_json FROM task_items WHERE item_id = ?")
+                .bind(item_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some(existing_json) = existing else {
+            return Ok(false);
+        };
+        let mut map = match existing_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        {
+            Some(serde_json::Value::Object(obj)) => obj,
+            _ => serde_json::Map::new(),
+        };
+        map.insert(clean_key.to_string(), value);
+        let serialized = serde_json::to_string(&serde_json::Value::Object(map))
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let res =
+            sqlx::query("UPDATE task_items SET structured_outcome_json = ? WHERE item_id = ?")
+                .bind(&serialized)
+                .bind(item_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
     }
 
     #[doc(hidden)]

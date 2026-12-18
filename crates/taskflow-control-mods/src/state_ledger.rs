@@ -51,6 +51,29 @@ pub const CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES: &str =
 pub const CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION: &str =
     "control/workspaces/review-cycle-action/v1";
 
+static STATE_COMMIT_EVAL_DONE_BY_WS: std::sync::OnceLock<Mutex<HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn state_commit_eval_done_count_for_workspace(workspace_id: &str) -> u64 {
+    STATE_COMMIT_EVAL_DONE_BY_WS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(workspace_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn record_state_commit_eval_done(workspace_id: &str) {
+    let mut guard = STATE_COMMIT_EVAL_DONE_BY_WS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(workspace_id.to_string()).or_insert(0);
+    *entry = entry.saturating_add(1);
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StateLedgerConfig {
     #[serde(default)]
@@ -1460,10 +1483,17 @@ impl StateLedgerHandler {
             } else {
                 (false, false, None, None)
             };
-        let res = lease
-            .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
-            .await;
-        if res.is_ok() && (item_done || item_session_idle || item_terminal_fail) {
+        let (res, item_update_applied) = match lease
+            .commit_authoritative_state_with_item_applied(&msg.workspace_id, msg.req.clone())
+            .await
+        {
+            Ok((st, applied)) => (Ok(st), applied),
+            Err(err) => (Err(err), false),
+        };
+        if res.is_ok()
+            && item_update_applied
+            && (item_done || item_session_idle || item_terminal_fail)
+        {
             let mut reclaimed_main_review = false;
             if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
                 if item_done || item_session_idle {
@@ -1678,6 +1708,7 @@ impl StateLedgerHandler {
                         crate::review_orchestrator::ReviewCommitDisposition::NotHandled
                     };
                     drop(eval_gate_guard.take());
+                    let ws_id_done = ws_id.clone();
 
                     Box::pin(finish_state_commit_post_review(StateCommitPostReviewArgs {
                         repo_handle,
@@ -1708,6 +1739,7 @@ impl StateLedgerHandler {
                         req_data_repos_snapshot,
                     }))
                     .await;
+                    record_state_commit_eval_done(&ws_id_done);
                     Ok(())
                 })
             });
@@ -1976,6 +2008,19 @@ impl StateLedgerHandler {
                 })));
             }
         }
+        let only_preferred_for_dispatch = if let Some(ref pref_id) = msg.preferred_item_id {
+            lease
+                .get_blocking_review_cycle(&msg.workspace_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    c.current_review_item_id.as_deref() == Some(pref_id.as_str())
+                        || c.current_remediate_item_id.as_deref() == Some(pref_id.as_str())
+                })
+        } else {
+            false
+        };
         let res = Box::pin(dispatch_next_runnable_item_inner(
             &self.repo_handle,
             self.git_handle.as_ref(),
@@ -1984,7 +2029,7 @@ impl StateLedgerHandler {
             self.config.control_advertise_url.as_deref(),
             &msg.workspace_id,
             msg.preferred_item_id.as_deref(),
-            false,
+            only_preferred_for_dispatch,
         ))
         .await;
         if let Some(ref pref_id) = msg.preferred_item_id
@@ -2080,7 +2125,10 @@ impl StateLedgerHandler {
         let msg = extract_payload::<crate::messages::WorkspaceReviewCycleActionMsg>(&message)?;
         drop(lease);
         let res = match msg.kind.clone() {
-            crate::messages::WorkspaceReviewCycleActionKind::Skip { reason } => {
+            crate::messages::WorkspaceReviewCycleActionKind::Skip {
+                reason,
+                advance_baseline,
+            } => {
                 let action = "SKIPPED".to_string();
                 crate::review_orchestrator::skip_review_cycle(
                     &self.repo_handle,
@@ -2091,14 +2139,16 @@ impl StateLedgerHandler {
                     &msg.workspace_id,
                     &msg.cycle_id,
                     reason.as_deref(),
+                    advance_baseline,
                 )
                 .await
-                .map(|(cycle, dispatched_next)| {
+                .map(|(cycle, dispatched_next, baseline_advanced)| {
                     taskflow_proto::ReviewCycleActionResponse {
                         workspace_id: msg.workspace_id.clone(),
                         cycle,
                         action,
                         dispatched_next,
+                        baseline_advanced,
                     }
                 })
             }
@@ -2122,6 +2172,7 @@ impl StateLedgerHandler {
                         cycle,
                         action,
                         dispatched_next,
+                        baseline_advanced: false,
                     }
                 })
             }
@@ -2143,6 +2194,7 @@ impl StateLedgerHandler {
                         cycle,
                         action,
                         dispatched_next,
+                        baseline_advanced: false,
                     }
                 })
             }
@@ -2417,6 +2469,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
             &dispatch_locks,
             &transport,
             advertise_url.as_deref(),
+            Some(&inflight_reclaims),
             &ws_id,
             rev_item_id,
             reclaimed_main_review,
@@ -2468,6 +2521,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         );
     }
     if !triggered_followup
+        && !review_holding
         && let (Some(st), Some(trigger_item_id)) = (req_item_status, req_trigger_item_id.as_ref())
     {
         Box::pin(
@@ -2801,8 +2855,13 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     if let Some(ref cycle) = blocking_review {
         let allowed = only_preferred
             && preferred_item_id.is_some_and(|pid| {
-                cycle.current_review_item_id.as_deref() == Some(pid)
-                    || cycle.current_remediate_item_id.as_deref() == Some(pid)
+                (matches!(
+                    cycle.status,
+                    taskflow_proto::WorkspaceReviewCycleStatus::Reviewing
+                        | taskflow_proto::WorkspaceReviewCycleStatus::Reverifying
+                ) && cycle.current_review_item_id.as_deref() == Some(pid))
+                    || (cycle.status == taskflow_proto::WorkspaceReviewCycleStatus::Remediating
+                        && cycle.current_remediate_item_id.as_deref() == Some(pid))
             });
         if !allowed {
             return Ok(DispatchAttempt::Busy);
@@ -2846,6 +2905,36 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         || fresh_ws.instance_token != ws.instance_token
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+    let post_blocking_review = lease
+        .get_blocking_review_cycle(workspace_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(ref cycle) = post_blocking_review {
+        let allowed = only_preferred
+            && preferred_item_id.is_some_and(|pid| {
+                (matches!(
+                    cycle.status,
+                    taskflow_proto::WorkspaceReviewCycleStatus::Reviewing
+                        | taskflow_proto::WorkspaceReviewCycleStatus::Reverifying
+                ) && cycle.current_review_item_id.as_deref() == Some(pid))
+                    || (cycle.status == taskflow_proto::WorkspaceReviewCycleStatus::Remediating
+                        && cycle.current_remediate_item_id.as_deref() == Some(pid))
+            });
+        if !allowed {
+            return Ok(DispatchAttempt::Busy);
+        }
+    } else if lease.is_review_eval_in_flight(workspace_id) {
+        return Ok(DispatchAttempt::Busy);
+    }
+    let post_has_blocking_item = lease
+        .list_workspace_items(workspace_id)
+        .await
+        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+        .unwrap_or(true);
+    if post_has_blocking_item {
+        return Ok(DispatchAttempt::Busy);
     }
     let ep = node.node.endpoint.trim_end_matches('/').to_string();
     if taskflow_proto::is_sim_endpoint(&ep) {
@@ -2948,10 +3037,11 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     {
         Ok(resp) if resp.status().is_success() => {
             let marked_running = lease
-                .mark_item_dispatched_running(
+                .mark_item_dispatched_running_with_options(
                     workspace_id,
                     &req.item.item_id,
                     fresh_ws.current_epoch,
+                    true,
                 )
                 .await
                 .unwrap_or(false);
@@ -3181,15 +3271,34 @@ async fn dispatch_next_queued_turn_unlocked(
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
-    if lease
-        .get_blocking_review_cycle(workspace_id)
-        .await?
-        .is_some()
+    if lease.is_review_eval_in_flight(workspace_id)
+        || lease
+            .get_blocking_review_cycle(workspace_id)
+            .await?
+            .is_some()
+        || lease
+            .list_workspace_items(workspace_id)
+            .await
+            .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+            .unwrap_or(true)
     {
         return Ok(DispatchAttempt::Busy);
     }
 
     for _ in 0..MAX_QUEUED_TURNS_PER_WORKSPACE {
+        if lease.is_review_eval_in_flight(workspace_id)
+            || lease
+                .get_blocking_review_cycle(workspace_id)
+                .await?
+                .is_some()
+            || lease
+                .list_workspace_items(workspace_id)
+                .await
+                .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+                .unwrap_or(true)
+        {
+            return Ok(DispatchAttempt::Busy);
+        }
         let Some(qt) = lease
             .claim_next_workspace_queued_turn(workspace_id, urgent_only)
             .await?
@@ -3525,8 +3634,40 @@ async fn dispatch_next_queued_turn_unlocked(
                         .await
                         {
                             Ok(true) => {
-                                let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                                return Ok(DispatchAttempt::Dispatched);
+                                let verified_started = lease
+                                    .get_task_item(&updated_item.item_id)
+                                    .await
+                                    .ok()
+                                    .is_some_and(|it| {
+                                        matches!(
+                                            it.status,
+                                            TaskItemStatus::Running
+                                                | TaskItemStatus::AwaitingInput
+                                                | TaskItemStatus::SessionIdle
+                                                | TaskItemStatus::Completed
+                                                | TaskItemStatus::Failed
+                                        )
+                                    });
+                                if verified_started {
+                                    let _ =
+                                        lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                                    return Ok(DispatchAttempt::Dispatched);
+                                }
+                                let _ = lease
+                                    .restore_session_idle_item_after_failed_turn(
+                                        workspace_id,
+                                        &updated_item.item_id,
+                                        prev_cfg,
+                                        prev_exec,
+                                    )
+                                    .await;
+                                let _ = lease
+                                    .release_workspace_queued_turn(
+                                        &qt.queue_id,
+                                        Some("reactivation dispatched another item"),
+                                    )
+                                    .await;
+                                return Ok(DispatchAttempt::Busy);
                             }
                             Ok(false) => {
                                 let _ = lease
@@ -3665,8 +3806,39 @@ async fn dispatch_next_queued_turn_unlocked(
                 .await
                 {
                     Ok(true) => {
-                        let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
-                        return Ok(DispatchAttempt::Dispatched);
+                        let verified_started = lease
+                            .get_task_item(&item.item_id)
+                            .await
+                            .ok()
+                            .is_some_and(|it| {
+                                matches!(
+                                    it.status,
+                                    TaskItemStatus::Running
+                                        | TaskItemStatus::AwaitingInput
+                                        | TaskItemStatus::SessionIdle
+                                        | TaskItemStatus::Completed
+                                        | TaskItemStatus::Failed
+                                )
+                            });
+                        if verified_started {
+                            let _ = lease.complete_workspace_queued_turn(&qt.queue_id).await;
+                            return Ok(DispatchAttempt::Dispatched);
+                        }
+                        let _ = lease
+                            .rollback_queued_turn_item_prep(
+                                workspace_id,
+                                &item.item_id,
+                                created_new,
+                                prev_state,
+                            )
+                            .await;
+                        let _ = lease
+                            .release_workspace_queued_turn(
+                                &qt.queue_id,
+                                Some("reactivation dispatched another item"),
+                            )
+                            .await;
+                        return Ok(DispatchAttempt::Busy);
                     }
                     Ok(false) => {
                         let _ = lease
@@ -3753,6 +3925,7 @@ pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
     dispatch_locks: &WorkspaceDispatchLocks,
     transport: &AgentTransport,
     control_advertise_url: Option<&str>,
+    inflight_reclaims: Option<&crate::subsession_lifecycle::WorkspaceReclaimLocks>,
     ws_id: &str,
     rev_item_id: &str,
     reclaimed_main_review: bool,
@@ -3831,6 +4004,25 @@ pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
         ),
     )
     .await;
+    if let Some(reclaims) = inflight_reclaims {
+        Box::pin(
+            crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
+                repo_handle,
+                git_handle,
+                transport,
+                control_advertise_url,
+                reclaims,
+                dispatch_locks,
+                ws_id,
+                &src_item.item_id,
+                src_item.status,
+                src_item.structured_outcome.as_ref(),
+                src_item.last_error.as_deref(),
+                reclaimed_main_review,
+            ),
+        )
+        .await;
+    }
 }
 
 pub(crate) async fn resolve_activation_runnable_item(
@@ -4342,7 +4534,12 @@ async fn reactivate_fenced_workspace_with_rollback(
             }
             if let Some(ref iid) = active_item_id {
                 let _ = lease
-                    .mark_item_dispatched_running(workspace_id, iid, expected_epoch)
+                    .mark_item_dispatched_running_with_options(
+                        workspace_id,
+                        iid,
+                        expected_epoch,
+                        true,
+                    )
                     .await;
             }
             if !has_active_item

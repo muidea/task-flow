@@ -20530,6 +20530,7 @@ async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override
         last_p2_count: 0,
         findings: vec![],
         escalation_reason: None,
+        last_summary: None,
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -20934,6 +20935,7 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
             last_p2_count: 0,
             findings: vec![],
             escalation_reason: None,
+            last_summary: None,
             barrier_released: true,
             expected_epoch: ws_cur.current_epoch,
             context_revision: ws_cur.context_revision,
@@ -21406,6 +21408,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
         last_p2_count: 0,
         findings: vec![],
         escalation_reason: None,
+        last_summary: None,
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 2,
@@ -22308,5 +22311,399 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
     assert_eq!(
         repo.get_task_item(&pty2.item_id).await.unwrap().status,
         TaskItemStatus::Skipped
+    );
+}
+
+#[tokio::test]
+async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
+    use taskflow_proto::{
+        ReviewTriggerTier, ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+        WorkspaceReviewSourceKind,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-v212-summary".into()),
+                name: "Summary WS".into(),
+                owner_group: "default".into(),
+                common_goal: "Verify 0027 last_summary & skip baseline advance".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Summary & Skip Baseline".into(),
+                goal_description: "Verify 0027 last_summary & skip baseline advance".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Main ACP".into(),
+                exec_type: "ACP_AGENT".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "prompt": "run main",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. AWAITING_HUMAN preserves last_summary and skip(advance_baseline=true) updates last_reviewed_commits atomically.
+    let now = "2026-12-18T12:00:00Z".to_string();
+    let mut base_map = BTreeMap::new();
+    base_map.insert("default".to_string(), sha1_hex('a'));
+    let mut tgt_map = BTreeMap::new();
+    tgt_map.insert("default".to_string(), sha1_hex('b'));
+
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-SUM-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reviewing,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["changed_lines=200 >= 120".into()],
+        review_base_commits: base_map,
+        review_target_commits: tgt_map.clone(),
+        dirty_fingerprint_before: Some("fp-sum-1".into()),
+        current_review_item_id: Some(item.item_id.clone()),
+        current_review_session_key: Some("review-rcysum1".into()),
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now.clone(),
+        updated_at: now,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+
+    let awaiting = repo
+        .mark_review_cycle_awaiting_human_with_summary_from(
+            &ws.workspace_id,
+            "RCY-SUM-1",
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            "needs schema confirmation",
+            Some(ReviewVerdict::NeedsFix),
+            1,
+            0,
+            0,
+            vec![],
+            Some("初评发现 1 项 P0 迁移约束问题"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        awaiting.last_summary.as_deref(),
+        Some("初评发现 1 项 P0 迁移约束问题")
+    );
+
+    let (skipped, advanced) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws.workspace_id,
+            "RCY-SUM-1",
+            Some("user confirmed baseline"),
+            Some(&tgt_map),
+        )
+        .await
+        .unwrap();
+    assert!(advanced);
+    assert_eq!(skipped.status, WorkspaceReviewCycleStatus::CancelledByUser);
+    assert_eq!(
+        skipped.last_summary.as_deref(),
+        Some("初评发现 1 项 P0 迁移约束问题")
+    );
+    let ws_after_skip = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after_skip.last_reviewed_commits, tgt_map);
+
+    // 2. PASSED with summary & advance_workspace_reviewed_commits for pure release bump.
+    let mut tgt2 = BTreeMap::new();
+    tgt2.insert("default".to_string(), sha1_hex('c'));
+    let now2 = "2026-12-18T12:05:00Z".to_string();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-SUM-2".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reverifying,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec![],
+        review_base_commits: tgt_map,
+        review_target_commits: tgt2.clone(),
+        dirty_fingerprint_before: Some("fp-sum-2".into()),
+        current_review_item_id: Some(item.item_id.clone()),
+        current_review_session_key: Some("review-rcysum2".into()),
+        current_remediate_item_id: None,
+        remediate_round: 1,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now2.clone(),
+        updated_at: now2,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    let passed = repo
+        .complete_review_cycle_passed_and_advance_commits_with_summary(
+            &ws.workspace_id,
+            "RCY-SUM-2",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            1,
+            vec![],
+            Some("增量复核确认全部阻断项闭合"),
+            &tgt2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(passed.status, WorkspaceReviewCycleStatus::Passed);
+    assert_eq!(
+        passed.last_summary.as_deref(),
+        Some("增量复核确认全部阻断项闭合")
+    );
+    let mut tgt3 = BTreeMap::new();
+    tgt3.insert("default".to_string(), sha1_hex('d'));
+    assert!(
+        repo.advance_workspace_reviewed_commits(&ws.workspace_id, &tgt3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits,
+        tgt3
+    );
+
+    // 3. commit_authoritative_state_with_item_applied returns false on stale runtime_seq or Skipped -> Completed.
+    let node_id = "node-item-applied".to_string();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some(node_id.clone()),
+        name: "Item Applied Node".into(),
+        endpoint: "tunnel://node-item-applied".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some(node_id.clone()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_act, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some(&node_id),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_act.instance_token.unwrap();
+    repo.mark_item_dispatched_running(&ws.workspace_id, &item.item_id, ws_act.current_epoch)
+        .await
+        .unwrap();
+    // Push DB runtime_seq to 5
+    let (_, applied_ok) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_act.current_epoch,
+                context_revision: ws_act.context_revision + 1,
+                instance_token: tok.clone(),
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_act.current_epoch),
+                git_commit_sha: sha1_hex('1'),
+                context_digest_sha256: sha256_hex('1'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                committed_by_node: Some(node_id.clone()),
+                commit_reason: CommitReason::IdleSuspend,
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({"turn_count": 1})),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 5,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        applied_ok,
+        "non-stale commit must report item_update_applied=true"
+    );
+
+    // Stale runtime_seq = 3 on the same item must report item_update_applied=false
+    let (_, applied_stale) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_act.current_epoch,
+                context_revision: ws_act.context_revision + 2,
+                instance_token: tok.clone(),
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_act.current_epoch),
+                git_commit_sha: sha1_hex('2'),
+                context_digest_sha256: sha256_hex('2'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                committed_by_node: Some(node_id.clone()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({"turn_count": 2})),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 3,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !applied_stale,
+        "stale runtime_seq rejected item update must return item_update_applied=false"
+    );
+
+    // Skip item, then commit Completed -> FSM rejects -> item_update_applied=false
+    repo.apply_task_item_action(&item.item_id, TaskItemAction::Skip, Some("skip"))
+        .await
+        .unwrap();
+    let (_, applied_skipped) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_act.current_epoch,
+                context_revision: ws_act.context_revision + 3,
+                instance_token: tok,
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_act.current_epoch),
+                git_commit_sha: sha1_hex('3'),
+                context_digest_sha256: sha256_hex('3'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                committed_by_node: Some(node_id),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({"late": true})),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 6,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !applied_skipped,
+        "FSM-rejected Skipped -> Completed must return item_update_applied=false"
     );
 }
