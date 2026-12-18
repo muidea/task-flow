@@ -2648,50 +2648,52 @@ async fn fallback_execute_or_reactivate_console_remediation(
     prev_total_auto_rounds: u8,
     prev_remediate_item_id: Option<String>,
 ) -> TaskFlowResult<bool> {
+    let _dispatch_guard =
+        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
     let mut reactivate_ok = false;
+    let mut paused_for_reactivate = false;
     let mut reason = format!("发送自动收口轮失败 ({st}): /items/execute 返回 404 后重激活失败");
-    {
-        let _dispatch_guard =
-            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
-        let prepared = if let Ok(lease) = repo_handle.acquire() {
-            match lease.get_task_item(source_item_id).await {
-                Ok(it)
-                    if matches!(
-                        it.status,
-                        TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
-                    ) =>
-                {
-                    tracing::info!(
-                        workspace_id = %workspace_id,
-                        cycle_id = %cycle_id,
-                        item_id = %source_item_id,
-                        item_status = ?it.status,
-                        "skipping remediation Pause/Resume reactivation because source item already advanced"
-                    );
-                    reactivate_ok = true;
-                    None
-                }
-                Ok(it) if it.status != TaskItemStatus::Running => {
-                    reason = format!(
-                        "发送自动收口轮失败 ({st}): 重激活前源项状态为 {:?}（非 RUNNING）",
-                        it.status
-                    );
-                    None
-                }
-                Err(err) => {
-                    reason = format!("发送自动收口轮失败 ({st}): 读取源项失败 {err}");
-                    None
-                }
-                Ok(_) => {
-                    let node_res = lease.get_node(node_id).await;
-                    if let Ok(node_view) = node_res {
+    let prepared = if let Ok(lease) = repo_handle.acquire() {
+        match lease.get_task_item(source_item_id).await {
+            Ok(it)
+                if matches!(
+                    it.status,
+                    TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                ) =>
+            {
+                tracing::info!(
+                    workspace_id = %workspace_id,
+                    cycle_id = %cycle_id,
+                    item_id = %source_item_id,
+                    item_status = ?it.status,
+                    "skipping remediation Pause/Resume reactivation because source item already advanced"
+                );
+                reactivate_ok = true;
+                None
+            }
+            Ok(it) if it.status != TaskItemStatus::Running => {
+                reason = format!(
+                    "发送自动收口轮失败 ({st}): 重激活前源项状态为 {:?}（非 RUNNING）",
+                    it.status
+                );
+                None
+            }
+            Err(err) => {
+                reason = format!("发送自动收口轮失败 ({st}): 读取源项失败 {err}");
+                None
+            }
+            Ok(_) => {
+                let node_res = lease.get_node(node_id).await;
+                if let Ok(node_view) = node_res {
+                    if let Err(err) = lease
+                        .apply_task_item_action(source_item_id, TaskItemAction::Pause, None)
+                        .await
+                    {
+                        reason = format!("发送自动收口轮失败 ({st}): Pause 回退项失败 {err}");
+                        None
+                    } else {
+                        paused_for_reactivate = true;
                         if let Err(err) = lease
-                            .apply_task_item_action(source_item_id, TaskItemAction::Pause, None)
-                            .await
-                        {
-                            reason = format!("发送自动收口轮失败 ({st}): Pause 回退项失败 {err}");
-                            None
-                        } else if let Err(err) = lease
                             .apply_task_item_action(source_item_id, TaskItemAction::Resume, None)
                             .await
                         {
@@ -2702,92 +2704,90 @@ async fn fallback_execute_or_reactivate_console_remediation(
                         } else {
                             None
                         }
-                    } else {
-                        None
                     }
+                } else {
+                    None
                 }
             }
-        } else {
-            None
-        };
-        if let Some((fresh_ws, ep)) = prepared {
-            let effective_adv = transport
-                .resolve_control_base_for_node(control_advertise_url, node_id)
-                .await;
-            let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
-                git_handle,
-                &fresh_ws.git_source,
-                workspace_id,
-                node_id,
-                fresh_ws.current_epoch,
-                effective_adv.as_deref(),
-            )
+        }
+    } else {
+        None
+    };
+    if let Some((fresh_ws, ep)) = prepared {
+        let effective_adv = transport
+            .resolve_control_base_for_node(control_advertise_url, node_id)
             .await;
-            match reactivate_fenced_workspace(
-                repo_handle,
-                transport,
-                effective_adv.as_deref(),
-                &ep,
-                workspace_id,
-                node_id,
-                fresh_ws.current_epoch,
-                fresh_ws.instance_token.as_deref(),
-                repo_url,
-                base_ref,
-                scoped_tok,
-                Some(source_item_id),
-            )
-            .await
-            {
-                Ok(true) => {
-                    let confirmed_launched = if let Ok(lease) = repo_handle.acquire() {
-                        lease
-                            .get_task_item(source_item_id)
-                            .await
-                            .ok()
-                            .is_some_and(|it| {
-                                matches!(
-                                    it.status,
-                                    TaskItemStatus::Running
-                                        | TaskItemStatus::AwaitingInput
-                                        | TaskItemStatus::SessionIdle
-                                )
-                            })
-                    } else {
-                        false
-                    };
-                    if confirmed_launched {
-                        reactivate_ok = true;
-                    } else {
-                        reason =
-                            format!("发送自动收口轮失败 ({st}): 节点重激活后收口项未进入运行态");
-                    }
+        let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
+            git_handle,
+            &fresh_ws.git_source,
+            workspace_id,
+            node_id,
+            fresh_ws.current_epoch,
+            effective_adv.as_deref(),
+        )
+        .await;
+        match Box::pin(reactivate_fenced_workspace(
+            repo_handle,
+            transport,
+            effective_adv.as_deref(),
+            &ep,
+            workspace_id,
+            node_id,
+            fresh_ws.current_epoch,
+            fresh_ws.instance_token.as_deref(),
+            repo_url,
+            base_ref,
+            scoped_tok,
+            Some(source_item_id),
+        ))
+        .await
+        {
+            Ok(true) => {
+                let confirmed_launched = if let Ok(lease) = repo_handle.acquire() {
+                    lease
+                        .get_task_item(source_item_id)
+                        .await
+                        .ok()
+                        .is_some_and(|it| {
+                            matches!(
+                                it.status,
+                                TaskItemStatus::Running
+                                    | TaskItemStatus::AwaitingInput
+                                    | TaskItemStatus::SessionIdle
+                            )
+                        })
+                } else {
+                    false
+                };
+                if confirmed_launched {
+                    reactivate_ok = true;
+                } else {
+                    reason = format!("发送自动收口轮失败 ({st}): 节点重激活后收口项未进入运行态");
                 }
-                Ok(false) => {
-                    reason = format!("发送自动收口轮失败 ({st}): 节点重激活未接收收口项");
-                }
-                Err(err) => {
-                    reason = format!("发送自动收口轮失败 ({st}): 节点重激活异常 {err}");
-                }
+            }
+            Ok(false) => {
+                reason = format!("发送自动收口轮失败 ({st}): 节点重激活未接收收口项");
+            }
+            Err(err) => {
+                reason = format!("发送自动收口轮失败 ({st}): 节点重激活异常 {err}");
             }
         }
     }
     if reactivate_ok {
         return Ok(true);
     }
-    let rolled_back = revert_console_remediate(
+    let rolled_back = Box::pin(revert_console_remediate_unlocked(
         repo_handle,
-        dispatch_locks,
         workspace_id,
         source_item_id,
         cycle_id,
         snapshot,
-        true,
+        paused_for_reactivate,
         prev_remediate_round,
         prev_total_auto_rounds,
         prev_remediate_item_id,
         &reason,
-    )
+    ))
     .await?;
     Ok(!rolled_back)
 }
@@ -2859,6 +2859,34 @@ async fn revert_console_remediate(
 ) -> TaskFlowResult<bool> {
     let _dispatch_guard =
         acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+    Box::pin(revert_console_remediate_unlocked(
+        repo_handle,
+        workspace_id,
+        item_id,
+        cycle_id,
+        snapshot,
+        allow_paused_ready,
+        prev_remediate_round,
+        prev_total_auto_rounds,
+        prev_remediate_item_id,
+        reason,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn revert_console_remediate_unlocked(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    workspace_id: &str,
+    item_id: &str,
+    cycle_id: &str,
+    snapshot: &taskflow_storage::SessionIdleAutofixPrepareSnapshot,
+    allow_paused_ready: bool,
+    prev_remediate_round: u8,
+    prev_total_auto_rounds: u8,
+    prev_remediate_item_id: Option<String>,
+    reason: &str,
+) -> TaskFlowResult<bool> {
     let lease = repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
@@ -2873,14 +2901,32 @@ async fn revert_console_remediate(
     };
     if !item_reverted {
         let cur_st = lease.get_task_item(item_id).await?.status;
-        if matches!(
-            cur_st,
-            TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
-        ) {
-            if allow_paused_ready {
-                let _ = lease
+        let is_live_or_idle = if allow_paused_ready {
+            matches!(
+                cur_st,
+                TaskItemStatus::Running
+                    | TaskItemStatus::AwaitingInput
+                    | TaskItemStatus::SessionIdle
+            )
+        } else {
+            matches!(
+                cur_st,
+                TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+            )
+        };
+        if is_live_or_idle {
+            if allow_paused_ready
+                && let Err(err) = lease
                     .heal_blocked_workspace_after_live_reactivate(workspace_id, item_id)
-                    .await;
+                    .await
+            {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    cycle_id = %cycle_id,
+                    item_id = %item_id,
+                    error = %err,
+                    "heal_blocked_workspace_after_live_reactivate failed while skipping remediation rollback"
+                );
             }
             tracing::warn!(
                 workspace_id = %workspace_id,

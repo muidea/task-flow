@@ -4148,14 +4148,24 @@ async fn spawn_item_into_runtime(
                         }
                     }
                 });
-                let (ws_changed, data_changed, changed_files_err) = await_changed_files_with_cancel(
-                    git_lease_pty.list_changed_files_for_guards(
+                let (eff_pty_ws_pre, eff_pty_data_pre, eff_pty_repo_heads) =
+                    build_effective_guard_pre_baselines(
                         &ws_dir_pty_snap,
                         data_dir_pty_snap.as_deref(),
                         pds_pty_snap.as_ref(),
                         pre_pty_ws_sha.as_deref(),
                         pre_pty_data_head.as_deref(),
                         &pre_pty_repo_heads,
+                        "post_pty",
+                    );
+                let (ws_changed, data_changed, changed_files_err) = await_changed_files_with_cancel(
+                    git_lease_pty.list_changed_files_for_guards(
+                        &ws_dir_pty_snap,
+                        data_dir_pty_snap.as_deref(),
+                        pds_pty_snap.as_ref(),
+                        eff_pty_ws_pre,
+                        eff_pty_data_pre,
+                        &eff_pty_repo_heads,
                     ),
                     has_auto_run,
                     guard_cancel_rx.clone(),
@@ -15272,37 +15282,16 @@ async fn launch_acp_turn(
                     )
                 };
                 if let Ok(git_lease_acp) = git_handle.acquire() {
-                    let mut pre_repo_heads_map: HashMap<String, String> = pre_turn_repo_heads_snap
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    if let (Some(ddir), Some(cfg)) =
-                        (data_snap.as_ref(), pds_snap.as_ref().filter(|c| c.enabled))
-                        && cfg.layout_mode == taskflow_proto::DataStoreLayoutMode::MultiSubdir
-                    {
-                        for (idx, repo) in cfg.effective_repos().iter().enumerate() {
-                            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
-                                || pre_repo_heads_map.contains_key(&repo.repo_id)
-                            {
-                                continue;
-                            }
-                            if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
-                                ddir,
-                                &repo.effective_mount_path(),
-                                &format!("post_acp.repos[{idx}]"),
-                            ) && sub_dir.exists()
-                            {
-                                pre_repo_heads_map.insert(repo.repo_id.clone(), String::new());
-                            }
-                        }
-                    }
-                    let eff_ws_pre = ws_snap
-                        .exists()
-                        .then_some(pre_turn_ws_sha_snap.as_deref().unwrap_or(""));
-                    let eff_data_pre = data_snap
-                        .as_ref()
-                        .filter(|d| d.exists())
-                        .map(|_| pre_turn_data_head_sha_snap.as_deref().unwrap_or(""));
+                    let (eff_ws_pre, eff_data_pre, pre_repo_heads_map) =
+                        build_effective_guard_pre_baselines(
+                            &ws_snap,
+                            data_snap.as_deref(),
+                            pds_snap.as_ref(),
+                            pre_turn_ws_sha_snap.as_deref(),
+                            pre_turn_data_head_sha_snap.as_deref(),
+                            &pre_turn_repo_heads_snap,
+                            "post_acp",
+                        );
                     let has_auto_run = !is_review_session
                         && gov_snap
                             .as_ref()
@@ -16069,6 +16058,48 @@ fn cached_writable_repo_heads(
         }
     }
     out
+}
+
+/// Restores `Some("")` / empty-string `MultiSubdir` base markers for existing writable unborn
+/// repos immediately before `list_changed_files_for_guards`, while leaving raw `Option`/map
+/// pre-turn baselines intact for `compute_data_repo_turn_advanced`.
+fn build_effective_guard_pre_baselines<'a>(
+    ws_dir: &Path,
+    data_dir: Option<&Path>,
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+    pre_ws_sha: Option<&'a str>,
+    pre_data_head: Option<&'a str>,
+    pre_repo_heads: impl IntoIterator<Item = (&'a String, &'a String)>,
+    context_label: &str,
+) -> (Option<&'a str>, Option<&'a str>, HashMap<String, String>) {
+    let eff_ws_pre = ws_dir.exists().then_some(pre_ws_sha.unwrap_or(""));
+    let eff_data_pre = data_dir
+        .filter(|d| d.exists())
+        .map(|_| pre_data_head.unwrap_or(""));
+    let mut eff_repo_heads: HashMap<String, String> = pre_repo_heads
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let (Some(ddir), Some(cfg)) = (data_dir, pds.filter(|c| c.enabled))
+        && cfg.layout_mode == taskflow_proto::DataStoreLayoutMode::MultiSubdir
+    {
+        for (idx, repo) in cfg.effective_repos().iter().enumerate() {
+            if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                || eff_repo_heads.contains_key(&repo.repo_id)
+            {
+                continue;
+            }
+            if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                ddir,
+                &repo.effective_mount_path(),
+                &format!("{context_label}.repos[{idx}]"),
+            ) && sub_dir.exists()
+            {
+                eff_repo_heads.insert(repo.repo_id.clone(), String::new());
+            }
+        }
+    }
+    (eff_ws_pre, eff_data_pre, eff_repo_heads)
 }
 
 fn attach_turn_data_repo_advanced_flag(
@@ -30853,5 +30884,414 @@ time.sleep(8)
             );
             assert_eq!(g.session_summaries["main"].last_activity_at, t_old);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_unborn_data_repo_first_commit_populates_guard_baselines_and_runs_guards() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use taskflow_proto::{
+            CommitWorkspaceStateRequest, DataRepoConfig, DataRepoRole, DataStoreLayoutMode,
+            EffectiveGovernancePolicy, EffectiveGuardRule, GuardCwdScope, GuardEnforcementMode,
+            GuardRunStatus, ProcessDataStoreConfig, WorkspaceContextFile,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let init_repo_cfg = |dir: &Path| {
+            run_git(dir, &["init", "-b", "master"]);
+            run_git(dir, &["config", "user.name", "TaskFlow Test"]);
+            run_git(dir, &["config", "user.email", "test@localhost"]);
+            run_git(dir, &["config", "commit.gpgsign", "false"]);
+        };
+
+        // Part 1: Direct helper & list_changed_files_for_guards for SingleRoot + MultiSubdir unborn repos.
+        let p1_ws = tmp.path().join("p1-ws");
+        std::fs::create_dir_all(&p1_ws).unwrap();
+        init_repo_cfg(&p1_ws);
+        std::fs::write(p1_ws.join("init.txt"), "ws\n").unwrap();
+        run_git(&p1_ws, &["add", "-A"]);
+        run_git(&p1_ws, &["commit", "-m", "ws init"]);
+        let p1_ws_sha = git_lease.read_head_sha(&p1_ws).await;
+
+        let p1_single = tmp.path().join("p1-single-data");
+        std::fs::create_dir_all(p1_single.join("src")).unwrap();
+        init_repo_cfg(&p1_single);
+        assert!(git_lease.read_head_sha(&p1_single).await.is_none());
+        // Pre-turn baseline for unborn SingleRoot is None.
+        let pre_pty_data_head: Option<String> = None;
+        std::fs::write(p1_single.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+        run_git(&p1_single, &["add", "-A"]);
+        run_git(&p1_single, &["commit", "-m", "first commit"]);
+        let pds_single = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::SingleRoot,
+            sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+            git_repo_url: "https://github.com/muidea/single.git".into(),
+            ..Default::default()
+        };
+        let empty_repo_heads: HashMap<String, String> = HashMap::new();
+        let (eff_ws, eff_data, eff_multi) = super::build_effective_guard_pre_baselines(
+            &p1_ws,
+            Some(&p1_single),
+            Some(&pds_single),
+            p1_ws_sha.as_deref(),
+            pre_pty_data_head.as_deref(),
+            &empty_repo_heads,
+            "post_pty",
+        );
+        assert_eq!(eff_data, Some(""));
+        assert!(eff_multi.is_empty());
+        let (_, single_changed) = git_lease
+            .list_changed_files_for_guards(
+                &p1_ws,
+                Some(&p1_single),
+                Some(&pds_single),
+                eff_ws,
+                eff_data,
+                &eff_multi,
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_changed, vec![(None, "src/lib.rs".to_string())]);
+        let post_single_sha = git_lease.read_head_sha(&p1_single).await;
+        let single_anchor = taskflow_proto::ProcessDataAnchor {
+            git_repo_url: pds_single.git_repo_url.clone(),
+            data_repo_branch: "master".into(),
+            data_repo_head_sha: post_single_sha,
+        };
+        assert!(super::compute_data_repo_turn_advanced(
+            false,
+            Some(&single_anchor),
+            &[],
+            pre_pty_data_head
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+            &BTreeMap::new(),
+            None,
+        ));
+
+        let p1_multi = tmp.path().join("p1-multi-data");
+        let app_dir = p1_multi.join("repos/app");
+        let docs_dir = p1_multi.join("repos/docs");
+        std::fs::create_dir_all(app_dir.join("crates")).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        init_repo_cfg(&app_dir);
+        init_repo_cfg(&docs_dir);
+        std::fs::write(app_dir.join("crates/a.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&app_dir, &["add", "-A"]);
+        run_git(&app_dir, &["commit", "-m", "first app"]);
+        let pds_multi = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "app".into(),
+                    display_name: None,
+                    mount_path: "repos/app".into(),
+                    git_repo_url: "https://github.com/muidea/app.git".into(),
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                    clone_depth: None,
+                    role: DataRepoRole::Primary,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "docs".into(),
+                    display_name: None,
+                    mount_path: "repos/docs".into(),
+                    git_repo_url: "https://github.com/muidea/docs.git".into(),
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+                    clone_depth: None,
+                    role: DataRepoRole::Dependency,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let (eff_ws_m, _, eff_multi_m) = super::build_effective_guard_pre_baselines(
+            &p1_ws,
+            Some(&p1_multi),
+            Some(&pds_multi),
+            p1_ws_sha.as_deref(),
+            None,
+            &empty_repo_heads,
+            "post_pty",
+        );
+        assert_eq!(eff_multi_m.get("app").map(String::as_str), Some(""));
+        assert!(!eff_multi_m.contains_key("docs"));
+        let (_, multi_changed) = git_lease
+            .list_changed_files_for_guards(
+                &p1_ws,
+                Some(&p1_multi),
+                Some(&pds_multi),
+                eff_ws_m,
+                None,
+                &eff_multi_m,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            multi_changed,
+            vec![(Some("app".to_string()), "crates/a.rs".to_string())]
+        );
+
+        // Part 2: Full spawn_item_into_runtime PTY turn committing first commit on unborn data repo.
+        let captured: Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let states_tx_notify = Arc::new(Notify::new());
+        #[derive(Clone)]
+        struct CaptureState {
+            commits: Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>>,
+            notify: Arc<Notify>,
+        }
+        async fn mock_report() -> StatusCode {
+            StatusCode::OK
+        }
+        async fn mock_state_commit(
+            axum::extract::State(st): axum::extract::State<CaptureState>,
+            Json(req): Json<CommitWorkspaceStateRequest>,
+        ) -> (StatusCode, String) {
+            st.commits.lock().unwrap().push(req);
+            st.notify.notify_waiters();
+            (StatusCode::OK, "{}".to_string())
+        }
+        let cap_state = CaptureState {
+            commits: captured.clone(),
+            notify: states_tx_notify.clone(),
+        };
+        let router = Router::new()
+            .route("/internal/v1/workspaces/{ws_id}/report", post(mock_report))
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(mock_state_commit),
+            )
+            .with_state(cap_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let ws_id = "WS-PTY-UNBORN";
+        let bare_ws = tmp.path().join("bare-ws.git");
+        let bare_data = tmp.path().join("bare-data.git");
+        let ws_dir = ws_root.join("workspaces").join(ws_id);
+        let data_dir = ws_root.join(".workdata").join(ws_id);
+        std::fs::create_dir_all(&bare_ws).unwrap();
+        std::fs::create_dir_all(&bare_data).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("src")).unwrap();
+        run_git(&bare_ws, &["init", "--bare"]);
+        run_git(&bare_data, &["init", "--bare"]);
+
+        run_git(&ws_dir, &["init", "-b", "ws/WS-PTY-UNBORN/epoch-1"]);
+        run_git(&ws_dir, &["config", "user.name", "TaskFlow Test"]);
+        run_git(&ws_dir, &["config", "user.email", "test@localhost"]);
+        run_git(&ws_dir, &["config", "commit.gpgsign", "false"]);
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let ctx_init = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: ws_id.into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "test F-03 PTY unborn".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &ctx_init)
+            .await
+            .unwrap();
+        run_git(&ws_dir, &["add", "-A"]);
+        run_git(&ws_dir, &["commit", "-m", "init ws"]);
+        run_git(
+            &ws_dir,
+            &["remote", "add", "origin", &bare_ws.to_string_lossy()],
+        );
+
+        init_repo_cfg(&data_dir);
+
+        let (rt, workspaces) = make_test_runtime(ws_id, &ws_dir, None, None, WorkspaceStatus::Idle);
+        std::fs::create_dir_all(&rt.lock().await.tmp_dir).unwrap();
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare_ws.to_string_lossy().to_string();
+            g.active_data_dir = Some(data_dir.clone());
+            g.process_data_store = Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: DataStoreLayoutMode::SingleRoot,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                git_repo_url: bare_data.to_string_lossy().to_string(),
+                base_ref: "master".into(),
+                ..Default::default()
+            });
+            g.effective_governance_policy = Some(EffectiveGovernancePolicy {
+                guard_rules: vec![EffectiveGuardRule {
+                    rule_id: "pty-unborn-rs".into(),
+                    name: "PTY Unborn RS".into(),
+                    source_profile_id: "GP-PTY".into(),
+                    source_profile_slug: "pty-unborn".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "echo guard-ok".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                ..Default::default()
+            });
+        }
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-pty-unborn".into(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        #[cfg(not(windows))]
+        let exec_command = "sh -c \"printf 'pub fn first() {}\\n' > \\\"$TASKFLOW_DATA_DIR/src/first.rs\\\" && git -C \\\"$TASKFLOW_DATA_DIR\\\" add src/first.rs && git -C \\\"$TASKFLOW_DATA_DIR\\\" commit -m first\"".to_string();
+        #[cfg(windows)]
+        let exec_command = "cmd /C \"echo pub fn first() {} > \\\"%TASKFLOW_DATA_DIR%\\src\\first.rs\\\" && git -C \\\"%TASKFLOW_DATA_DIR%\\\" add src/first.rs && git -C \\\"%TASKFLOW_DATA_DIR%\\\" commit -m first\"".to_string();
+
+        let now = "2026-12-18T00:00:00Z".to_string();
+        let task = WorkTask {
+            task_id: "TSK-PTY-UNBORN".into(),
+            workspace_id: ws_id.into(),
+            seq_order: 1,
+            name: "PTY Unborn First Commit".into(),
+            goal_description: "test F-03".into(),
+            priority: TaskPriority::P1,
+            status: TaskStatus::InProgress,
+            progress_pct: 0,
+            task_params: json!({}),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        let item = TaskItem {
+            item_id: "ITM-PTY-UNBORN".into(),
+            task_id: task.task_id.clone(),
+            workspace_id: ws_id.into(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "First commit on unborn data repo".into(),
+            exec_type: "WORK_TASK".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command,
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: false,
+            status: TaskItemStatus::Ready,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: Vec::new(),
+            last_error: None,
+            started_at: None,
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            ws_id,
+            &task,
+            &item,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("spawn PTY unborn item");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while captured.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(200), states_tx_notify.notified()).await;
+        }
+        let commits = captured.lock().unwrap().clone();
+        assert_eq!(commits.len(), 1, "expected 1 state commit from PTY exit");
+        let commit_req = &commits[0];
+        assert_eq!(commit_req.item_status, Some(TaskItemStatus::Completed));
+        assert!(
+            commit_req
+                .turn_changed_files
+                .iter()
+                .any(|p| p == "src/first.rs"),
+            "F-03: PTY first commit on unborn data repo must collect src/first.rs, got {:?}",
+            commit_req.turn_changed_files
+        );
+        let guard_ev = commit_req
+            .guard_runs
+            .iter()
+            .find(|g| g.rule_id == "pty-unborn-rs")
+            .expect(
+                "F-03: REQUIRED guard matching **/*.rs must run on unborn data repo first commit",
+            );
+        assert_eq!(guard_ev.status, GuardRunStatus::Passed);
+        assert!(
+            guard_ev.matched_files.iter().any(|f| f == "src/first.rs"),
+            "expected matched_files to include src/first.rs, got {:?}",
+            guard_ev.matched_files
+        );
+        assert_eq!(
+            commit_req
+                .structured_outcome
+                .as_ref()
+                .and_then(|v| v.get("turn_data_repo_advanced"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "raw pre_pty_data_head must still report turn_data_repo_advanced = true"
+        );
+
+        server_task.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

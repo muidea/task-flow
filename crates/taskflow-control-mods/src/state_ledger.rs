@@ -5041,6 +5041,7 @@ async fn fallback_reactivate_guard_autofix_item(
     in_active_remediation: bool,
 ) -> bool {
     let mut reactivate_ok = false;
+    let mut paused_for_reactivate = false;
     let prepared = if let Ok(lease) = repo_handle.acquire() {
         match lease.get_task_item(item_id).await {
             Ok(it)
@@ -5066,13 +5067,18 @@ async fn fallback_reactivate_guard_autofix_item(
                         .apply_task_item_action(item_id, TaskItemAction::Pause, None)
                         .await
                         .is_ok()
-                    && lease
+                {
+                    paused_for_reactivate = true;
+                    if lease
                         .apply_task_item_action(item_id, TaskItemAction::Resume, None)
                         .await
                         .is_ok()
-                    && let Ok(fresh_ws) = lease.get_workspace(workspace_id).await
-                {
-                    Some((fresh_ws, node_view.node.endpoint))
+                        && let Ok(fresh_ws) = lease.get_workspace(workspace_id).await
+                    {
+                        Some((fresh_ws, node_view.node.endpoint))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -5134,24 +5140,48 @@ async fn fallback_reactivate_guard_autofix_item(
     }
 
     if let Ok(rb_lease) = repo_handle.acquire() {
-        let reverted = rb_lease
-            .revert_autofix_item_after_reactivate_failure(workspace_id, item_id, prep_snap)
-            .await;
+        let reverted = if paused_for_reactivate {
+            rb_lease
+                .revert_autofix_item_after_reactivate_failure(workspace_id, item_id, prep_snap)
+                .await
+        } else {
+            rb_lease
+                .revert_guard_autofix_item_to_session_idle(workspace_id, item_id, prep_snap)
+                .await
+        };
         if matches!(reverted, Ok(false))
             && rb_lease
                 .get_task_item(item_id)
                 .await
                 .ok()
                 .is_some_and(|it| {
-                    matches!(
-                        it.status,
-                        TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
-                    )
+                    if paused_for_reactivate {
+                        matches!(
+                            it.status,
+                            TaskItemStatus::Running
+                                | TaskItemStatus::AwaitingInput
+                                | TaskItemStatus::SessionIdle
+                        )
+                    } else {
+                        matches!(
+                            it.status,
+                            TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                        )
+                    }
                 })
         {
-            let _ = rb_lease
-                .heal_blocked_workspace_after_live_reactivate(workspace_id, item_id)
-                .await;
+            if paused_for_reactivate
+                && let Err(err) = rb_lease
+                    .heal_blocked_workspace_after_live_reactivate(workspace_id, item_id)
+                    .await
+            {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    item_id = %item_id,
+                    error = %err,
+                    "heal_blocked_workspace_after_live_reactivate failed while skipping guard autofix rollback"
+                );
+            }
             tracing::warn!(
                 workspace_id = %workspace_id,
                 item_id = %item_id,

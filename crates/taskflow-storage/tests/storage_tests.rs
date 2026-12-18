@@ -21523,8 +21523,9 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
 async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_unless_failed_exists()
  {
     use taskflow_proto::{
-        AcpPermissionMode, CommitReason, HostInfo, MigrateWorkspaceRequest, MigrationMode,
-        ReportWorkspaceStatusRequest, TaskItemStatus, TaskPriority, WorkspaceStatus,
+        AcpDriverConfig, AcpPermissionMode, CommitReason, HostInfo, MigrateWorkspaceRequest,
+        MigrationMode, ReportWorkspaceStatusRequest, SessionMode, TaskItemAction, TaskItemStatus,
+        TaskPriority, WorkspaceStatus,
     };
 
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
@@ -21708,7 +21709,9 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
     assert_eq!(healed_awaiting.status, WorkspaceStatus::AwaitingInput);
     assert!(healed_awaiting.last_error.is_none());
 
-    // 3) Return `item` to SESSION_IDLE; another FAILED item exists -> refuses to mask BLOCKED.
+    // 3) F-01: Item in READY after Pause+Resume, Agent concurrently activates RUNNING/Active,
+    // then /activate returns 500 -> rollback writes BLOCKED. revert_autofix_item_after_reactivate_failure
+    // MUST refuse to revert RUNNING (returns Ok(false)), and heal MUST restore Active & clear last_error.
     repo.commit_authoritative_state(
         &ws.workspace_id,
         CommitWorkspaceStateRequest {
@@ -21733,6 +21736,124 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             data_repo_commit_sha: None,
             data_repos_snapshot: vec![],
             runtime_seq: 6,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let cfg_json = serde_json::to_string(&AcpDriverConfig {
+        session_mode: SessionMode::MultiTurn,
+        ..Default::default()
+    })
+    .unwrap();
+    let snap_run = repo
+        .prepare_session_idle_item_for_guard_autofix(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_bound.current_epoch,
+            ws_bound.context_revision + 2,
+            6,
+            &cfg_json,
+            "acp",
+        )
+        .await
+        .unwrap()
+        .expect("prepare guard autofix before Pause+Resume");
+    repo.apply_task_item_action(&item.item_id, TaskItemAction::Pause, None)
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&item.item_id, TaskItemAction::Resume, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Ready
+    );
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(65),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 7,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.rollback_workspace_start_action(
+        &ws.workspace_id,
+        WorkspaceStatus::Blocked,
+        Some("n-heal-live"),
+        Some(ws_bound.current_epoch),
+        Some(&tok),
+        "reactivate 500 after Running",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Blocked
+    );
+    assert!(
+        !repo
+            .revert_autofix_item_after_reactivate_failure(
+                &ws.workspace_id,
+                &item.item_id,
+                &snap_run
+            )
+            .await
+            .unwrap(),
+        "F-01: reactivate failure revert must NOT clobber newly live RUNNING item"
+    );
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+    assert!(
+        repo.heal_blocked_workspace_after_live_reactivate(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    let healed_active = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(healed_active.status, WorkspaceStatus::Active);
+    assert!(healed_active.last_error.is_none());
+
+    // 4) Return `item` to SESSION_IDLE; another FAILED item exists -> refuses to mask BLOCKED.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: ws_bound.context_revision + 3,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_bound.current_epoch),
+            git_commit_sha: sha1_hex('e'),
+            context_digest_sha256: sha256_hex('f'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-heal-live".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(70),
+            structured_outcome: Some(json!({"turn_count": 3, "stop_reason": "end_turn"})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 8,
             item_status_already_reported: false,
             turn_changed_files: vec![],
         },
@@ -21788,7 +21909,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             clear_pending_interaction: false,
             last_error: Some("real sibling failure".into()),
             disk_quota_exceeded: false,
-            runtime_seq: 7,
+            runtime_seq: 9,
             pre_checkpoint: false,
         },
     )

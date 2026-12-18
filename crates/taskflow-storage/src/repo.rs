@@ -6389,8 +6389,9 @@ impl TaskFlowRepo {
             .await
     }
 
-    /// Reverts a prepared auto-fix/remediation item back to `SESSION_IDLE` even after an interim
+    /// Reverts a prepared auto-fix/remediation item back to `SESSION_IDLE` when an interim
     /// `Pause`/`Resume` reactivation fallback attempt left it in `PAUSED` or `READY`.
+    /// Never reverts `RUNNING`, because a newly `RUNNING` item means Agent already launched a live turn.
     pub async fn revert_autofix_item_after_reactivate_failure(
         &self,
         workspace_id: &str,
@@ -6402,8 +6403,8 @@ impl TaskFlowRepo {
     }
 
     /// Clears a transient `BLOCKED` status and `last_error` written by reactivation rollback when
-    /// the target item concurrently reached live `AWAITING_INPUT` or `SESSION_IDLE` without any
-    /// remaining `FAILED` items in the workspace.
+    /// the target item concurrently reached live `RUNNING`, `AWAITING_INPUT`, or `SESSION_IDLE`
+    /// without any remaining `FAILED` items in the workspace.
     pub async fn heal_blocked_workspace_after_live_reactivate(
         &self,
         workspace_id: &str,
@@ -6427,7 +6428,9 @@ impl TaskFlowRepo {
             .is_some_and(|st| {
                 matches!(
                     st,
-                    TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                    TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::SessionIdle
                 )
             });
         if !item_live_or_idle {
@@ -6478,10 +6481,7 @@ impl TaskFlowRepo {
         };
         let status_ok = TaskItemStatus::parse(&status_raw).is_some_and(|st| {
             if allow_paused_or_ready {
-                matches!(
-                    st,
-                    TaskItemStatus::Running | TaskItemStatus::Paused | TaskItemStatus::Ready
-                )
+                matches!(st, TaskItemStatus::Paused | TaskItemStatus::Ready)
             } else {
                 st == TaskItemStatus::Running
                     && crate::fsm::can_transition_task_item_status(
@@ -6508,7 +6508,7 @@ impl TaskFlowRepo {
                 updated_at = ?
             WHERE item_id = ?
               AND workspace_id = ?
-              AND status IN ('RUNNING', 'PAUSED', 'READY')
+              AND status IN ('PAUSED', 'READY')
             "#
         } else {
             r#"

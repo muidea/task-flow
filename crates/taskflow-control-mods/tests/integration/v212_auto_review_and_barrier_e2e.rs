@@ -4772,3 +4772,378 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remediating() {
+    Box::pin(async {
+        let tmp = TempDir::new().unwrap();
+        let (handle, ctrl_url, _db_url) = start_control(tmp.path(), 60).await;
+        let client = no_proxy_client();
+        let node_id = "node-v212-rc80-live";
+        let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+        let prof: GovernanceProfile = client
+            .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+            .json(&CreateGovernanceProfileRequest {
+                slug: "prof-v212-rc80-live".into(),
+                name: "Profile v2.12 RC80 Live".into(),
+                category: GovernanceProfileCategory::Custom,
+                owner_group: "qa".into(),
+                tags: vec![],
+                description: "verify F-01 + F-02 live RUNNING reactivate 500 heal".into(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    charter_rules: vec![],
+                    preflight_checklist: vec![],
+                    review_policy: GovernanceReviewPolicy {
+                        blocking_severities: vec!["P0".into(), "P1".into()],
+                        p2_as_info: true,
+                        allow_lgtm: true,
+                        max_fix_rounds: 2,
+                        recheck_scope_freeze: true,
+                        auto_review_mode: AutoReviewMode::Adaptive,
+                        auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                        max_review_fix_rounds: 2,
+                        max_total_auto_rounds: 3,
+                        ..Default::default()
+                    },
+                    guard_rules: vec![GovernanceGuardRule {
+                        rule_id: "rust-rc80-live".into(),
+                        name: "Rust RC80 Live".into(),
+                        file_globs: vec![],
+                        cwd_scope: GuardCwdScope::Workspace,
+                        repo_selector: None,
+                        command: "echo check".into(),
+                        enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 15,
+                        platforms: vec![],
+                        required_tools: vec![],
+                    }],
+                    playbook_markdown: String::new(),
+                },
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws: Workspace = client
+            .post(format!("{ctrl_url}/api/v1/workspaces"))
+            .json(&CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "WS RC80 Live".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify F-01 + F-02".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec!["Process".into()],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: prof.profile_id.clone(),
+                    version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    sort_order: 0,
+                }],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let sha1 = "a".repeat(40);
+        st.set_git(
+            &sha1,
+            "fp-rc80-live-1",
+            Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+        );
+
+        let _t1: SubmitWorkspaceTurnResponse = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: "initial change".into(),
+                target_node_id: Some(node_id.into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+        // Scenario A (F-01 Stage 0 guard auto-fix):
+        // /input 404 -> /items/execute 404 -> Pause+Resume -> /activate reports (Running, Active) then HTTP 500.
+        // Control must preserve Running + guard_auto_fix and heal BLOCKED back to Active.
+        let act_before_stage0 = st.activated_items.lock().unwrap().len();
+        *st.input_error_once.lock().unwrap() = Some((
+            StatusCode::NOT_FOUND,
+            json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+        ));
+        *st.execute_error_once.lock().unwrap() = Some((
+            StatusCode::NOT_FOUND,
+            json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+        ));
+        *st.activate_status_transition_once.lock().unwrap() =
+            Some((TaskItemStatus::Running, WorkspaceStatus::Active));
+        *st.activate_error_after_report_once.lock().unwrap() =
+            Some(StatusCode::INTERNAL_SERVER_ERROR);
+
+        let fail_guard = GuardRunEvidence {
+            rule_id: "rust-rc80-live".into(),
+            rule_name: "Rust RC80 Live".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 10,
+            output_tail_redacted: "failed".into(),
+            matched_files: vec!["crates/a/src/lib.rs".into()],
+            source_profile_slug: prof.slug.clone(),
+            repo_id: None,
+            executed_at: "2026-12-18T00:00:00Z".into(),
+        };
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 1,
+                "guard_runs": [fail_guard.clone()]
+            })),
+            vec![fail_guard],
+        )
+        .await;
+
+        let mut stage0_healed_running = false;
+        for _ in 0..80 {
+            let act_seen = st.activated_items.lock().unwrap().len() > act_before_stage0;
+            let err_consumed = st.activate_error_after_report_once.lock().unwrap().is_none();
+            if act_seen && err_consumed {
+                let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+                if det.workspace.status == WorkspaceStatus::Active
+                    && det.workspace.last_error.is_none()
+                    && det.items.iter().find(|i| i.item_id == m1.item_id).is_some_and(|i| {
+                        i.status == TaskItemStatus::Running
+                            && i.acp_driver_config()
+                                .is_some_and(|c| c.guard_auto_fix.is_some())
+                    })
+                {
+                    stage0_healed_running = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            stage0_healed_running,
+            "F-01: Stage 0 guard auto-fix /activate 500 after Running/Active report must keep Running & heal workspace Active"
+        );
+
+        // Complete the guard auto-fix turn with passing guard & changed file -> triggers ACP_REVIEW.
+        let sha2 = "b".repeat(40);
+        st.set_git(
+            &sha2,
+            "fp-rc80-live-2",
+            Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+        );
+        let pass_guard = GuardRunEvidence {
+            rule_id: "rust-rc80-live".into(),
+            rule_name: "Rust RC80 Live".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Passed,
+            exit_code: Some(0),
+            duration_ms: 10,
+            output_tail_redacted: "ok".into(),
+            matched_files: vec![],
+            source_profile_slug: prof.slug.clone(),
+            repo_id: None,
+            executed_at: "2026-12-18T00:01:00Z".into(),
+        };
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 2,
+                "turn_data_repo_advanced": true,
+                "turn_changed_files_error": true,
+                "guard_runs": [pass_guard.clone()],
+            })),
+            vec![pass_guard],
+        )
+        .await;
+        let (_, rev1) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+        // Scenario B (F-01 + F-02 Console auto-remediation under held _dispatch_guard):
+        // /input 404 -> /items/execute 404 -> Pause+Resume -> /activate reports (Running, Active) then HTTP 500.
+        // Must heal BLOCKED -> Active without dropping _dispatch_guard and keep cycle Remediating + Running.
+        let act_before_remediate = st.activated_items.lock().unwrap().len();
+        *st.input_error_once.lock().unwrap() = Some((
+            StatusCode::NOT_FOUND,
+            json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+        ));
+        *st.execute_error_once.lock().unwrap() = Some((
+            StatusCode::NOT_FOUND,
+            json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+        ));
+        *st.activate_status_transition_once.lock().unwrap() =
+            Some((TaskItemStatus::Running, WorkspaceStatus::Active));
+        *st.activate_error_after_report_once.lock().unwrap() =
+            Some(StatusCode::INTERNAL_SERVER_ERROR);
+
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev1.item_id,
+            &rev1.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 defect\",\"findings\":[{\"id\":\"F-R80\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":10,\"title\":\"Fix live running heal\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+            })),
+            vec![],
+        )
+        .await;
+
+        let mut remediate_healed_running = false;
+        for _ in 0..80 {
+            let act_seen = st.activated_items.lock().unwrap().len() > act_before_remediate;
+            let err_consumed = st.activate_error_after_report_once.lock().unwrap().is_none();
+            if act_seen && err_consumed {
+                let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+                let cycs_resp: ListWorkspaceReviewCyclesResponse = client
+                    .get(format!(
+                        "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                        ws.workspace_id
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(c) = cycs_resp.review_cycles.first()
+                    && c.status == WorkspaceReviewCycleStatus::Remediating
+                    && det.workspace.status == WorkspaceStatus::Active
+                    && det.workspace.last_error.is_none()
+                    && det.items.iter().find(|i| i.item_id == m1.item_id).is_some_and(|i| {
+                        i.status == TaskItemStatus::Running
+                            && i.acp_driver_config()
+                                .is_some_and(|cfg| cfg.review_auto_fix.is_some())
+                    })
+                {
+                    remediate_healed_running = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            remediate_healed_running,
+            "F-01 + F-02: remediation /activate 500 after Running/Active must heal BLOCKED -> Active, keep Running, and stay Remediating"
+        );
+
+        // Complete remediation turn -> Reverifying -> LGTM -> Passed & barrier_released.
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({ "driver": "ACP_AGENT", "turn_count": 3 })),
+            vec![],
+        )
+        .await;
+        wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Reverifying,
+        )
+        .await;
+        let (_, rev2) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev2.item_id,
+            &rev2.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+            })),
+            vec![],
+        )
+        .await;
+        let passed = wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Passed,
+        )
+        .await;
+        assert!(passed.barrier_released);
+
+        tunnel_guard.shutdown().await;
+        let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+    })
+    .await;
+}
