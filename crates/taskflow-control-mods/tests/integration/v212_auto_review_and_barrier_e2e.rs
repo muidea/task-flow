@@ -34,12 +34,13 @@ use taskflow_proto::{
     ListWorkspaceQueuedTurnsResponse, ListWorkspaceReviewCyclesResponse, NodeConnectionMode,
     NodeHealthStatus, NodeHeartbeatRequest, PromoteWorkspaceQueuedTurnDeliveryMode,
     PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse,
-    RemediateReviewCycleRequest, RepoGitStatus, ReviewCycleActionResponse, ReviewTriggerTier,
-    ReviewVerdict, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemStatus,
-    TaskPriority, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
-    WorkspaceDetailResponse, WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
-    WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    RemediateReviewCycleRequest, RepoGitStatus, ReportWorkspaceStatusRequest,
+    ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict, SubmitWorkspaceTurnRequest,
+    SubmitWorkspaceTurnResponse, TaskItemStatus, TaskPriority, WorkerNodeView, Workspace,
+    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
+    WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
+    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use tempfile::TempDir;
@@ -2407,4 +2408,531 @@ async fn v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_40
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_review_and_skips_research_qa_retrigger()
+ {
+    Box::pin(
+        v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_review_and_skips_research_qa_retrigger_inner(),
+    )
+    .await;
+}
+
+async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_review_and_skips_research_qa_retrigger_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-p0-fixes").await;
+
+    let sha1 = "3".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-p0-1",
+        Some(" crates/a/src/lib.rs | 160 ++++++\n"),
+    );
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS P0 Hardening",
+        AutoReviewMode::Adaptive,
+        vec![],
+    )
+    .await;
+
+    let t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement initial change".into(),
+            target_node_id: Some("node-v212-p0-fixes".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &t1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+
+    let cyc1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (detail1, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // P0-1a: pre_checkpoint fast status report sets ACP_REVIEW to SessionIdle while BuiltinGit pushes checkpoint.
+    // AutoScheduler (scan_secs = 1) runs recover_stalled_review_cycles and MUST spare it during handoff grace.
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: detail1.workspace.current_epoch,
+            instance_token: detail1.workspace.instance_token.clone().unwrap_or_default(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(rev1.task_id.clone()),
+            active_item_id: Some(rev1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: detail1.workspace.runtime_seq + 1,
+            pre_checkpoint: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let cycles_during_grace: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cyc1_after_grace = cycles_during_grace
+        .review_cycles
+        .iter()
+        .find(|c| c.cycle_id == cyc1.cycle_id)
+        .unwrap();
+    assert_eq!(
+        cyc1_after_grace.status,
+        WorkspaceReviewCycleStatus::Reviewing,
+        "pre_checkpoint SessionIdle must NOT be killed by recover_stalled_review_cycles during grace window"
+    );
+
+    // Finish rev1 cleanly -> Cycle 1 transitions to Passed.
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_response_text": "```taskflow-review\n{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}\n```"
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+
+    // P0-2: Trigger Cycle 2 on new code change -> NEEDS_FIX manual escalation -> release-queue (last_reviewed_commits stays stale at sha1).
+    let sha2 = "4".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-p0-2",
+        Some(" crates/a/src/lib.rs | 175 ++++++\n"),
+    );
+    let _t2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "second edit".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m2) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m2.item_id,
+        &m2.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 2 })),
+        vec![],
+    )
+    .await;
+    let (_, rev2) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev2.item_id,
+        &rev2.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_response_text": "```taskflow-review\n{\"verdict\":\"NEEDS_FIX\",\"summary\":\"needs human\",\"findings\":[{\"id\":\"F-H1\",\"severity\":\"P1\",\"category\":\"SECURITY\",\"file\":\"crates/a/src/lib.rs\",\"title\":\"Need human\",\"evidence\":\"e\",\"fix_hint\":\"f\",\"needs_human_decision\":true,\"blocks_auto_remediate_reason\":\"design decision\"}]}\n```"
+        })),
+        vec![],
+    )
+    .await;
+    let cyc2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/release-queue",
+            ws.workspace_id, cyc2.cycle_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Commit zero-change RESEARCH_QA turn on SAME (sha2, fp-p0-2) -> must NOT re-trigger Cycle 3!
+    let _t_qa: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "评审修改".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m_qa) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m_qa.item_id,
+        &m_qa.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 3,
+            "turn_harvest": {
+                "scope": m_qa.item_id,
+                "goal_alignment": "PASS",
+                "change_kind": "RESEARCH_QA",
+                "summary": "read-only review",
+                "deliverables": {
+                    "workspace_docs": [],
+                    "data_repo_commit": sha2,
+                    "release_tag": null
+                },
+                "verification": ["ok"],
+                "open_items": [],
+                "review_verdict": "LGTM",
+                "severity_counts": { "p0": 0, "p1": 0, "p2": 0 }
+            }
+        })),
+        vec![],
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_qa: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_qa.review_cycles.len(),
+        2,
+        "pure RESEARCH_QA turn must not trigger a duplicate review cycle"
+    );
+
+    // Commit zero-change non-RESEARCH_QA turn on SAME (sha2, fp-p0-2) -> unchanged snapshot dedup still skips!
+    let _t_noop: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "status check".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m_noop) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m_noop.item_id,
+        &m_noop.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 4 })),
+        vec![],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_noop: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_noop.review_cycles.len(),
+        2,
+        "unchanged snapshot after released barrier must not re-trigger review"
+    );
+
+    // Now make a REAL code change -> Cycle 3 DOES trigger!
+    let sha3 = "5".repeat(40);
+    st.set_git(
+        &sha3,
+        "fp-p0-3",
+        Some(" crates/a/src/lib.rs | 180 ++++++\n"),
+    );
+    let _t3: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "apply new fix".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (d_m3, m3) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: d_m3.workspace.current_epoch,
+            context_revision: d_m3.workspace.context_revision + 1,
+            instance_token: d_m3.workspace.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: sha3.clone(),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(m3.task_id.clone()),
+            trigger_item_id: Some(m3.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: d_m3.workspace.assigned_node_id.clone(),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "driver": "ACP_AGENT", "turn_count": 5 })),
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: d_m3.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec!["crates/a/src/lib.rs".into()],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let (d_rev3, rev3) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    let cyc3 = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<ListWorkspaceReviewCyclesResponse>()
+        .await
+        .unwrap()
+        .active_review_cycle
+        .expect("Cycle 3 active");
+    assert_eq!(cyc3.status, WorkspaceReviewCycleStatus::Reviewing);
+
+    // P0-1b: Simulate crash right after authoritative STATE_COMMIT persisted Completed + LGTM outcome
+    // BEFORE ReviewFinished ran; backdate updated_at past handoff grace and restart Control 2.
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: d_rev3.workspace.current_epoch,
+            context_revision: d_rev3.workspace.context_revision + 1,
+            instance_token: d_rev3.workspace.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: sha3.clone(),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(rev3.task_id.clone()),
+            trigger_item_id: Some(rev3.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: d_rev3.workspace.assigned_node_id.clone(),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "driver": "ACP_AGENT",
+                "review_response_text": "```taskflow-review\n{\"verdict\":\"LGTM\",\"summary\":\"recovered cleanly\",\"findings\":[]}\n```"
+            })),
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: d_rev3.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    repo.set_task_item_updated_at_for_test(&rev3.item_id, "2020-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    // Checked transition helper must refuse overwriting an already-Passed cycle.
+    assert!(
+        repo.mark_review_cycle_awaiting_human_from(
+            &ws.workspace_id,
+            &cyc1.cycle_id,
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            "stale overwrite attempt",
+            None,
+            0,
+            0,
+            0,
+            vec![],
+        )
+        .await
+        .is_err()
+    );
+    repo.close().await;
+
+    let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
+    let (st2, tunnel_guard2) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url2, "node-v212-p0-fixes").await;
+    st2.set_git(
+        &sha3,
+        "fp-p0-3",
+        Some(" crates/a/src/lib.rs | 180 ++++++\n"),
+    );
+
+    let mut cyc3_replayed = None;
+    for _ in 0..100 {
+        let resp: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url2}/api/v1/workspaces/{}/review-cycles",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(c) = resp
+            .review_cycles
+            .into_iter()
+            .find(|c| c.cycle_id == cyc3.cycle_id && c.status == WorkspaceReviewCycleStatus::Passed)
+        {
+            cyc3_replayed = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let cyc3_replayed =
+        cyc3_replayed.expect("Completed ACP_REVIEW LGTM must replay to Passed on startup recovery");
+    assert_eq!(cyc3_replayed.last_verdict, Some(ReviewVerdict::Lgtm));
+
+    tunnel_guard2.shutdown().await;
+    let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
 }

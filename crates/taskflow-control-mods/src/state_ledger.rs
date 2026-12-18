@@ -1706,6 +1706,7 @@ impl SerialHandler for StateLedgerHandler {
                                     req_structured_outcome: req_structured_outcome.as_ref(),
                                     req_turn_harvest: req_turn_harvest.as_ref(),
                                     req_item_error: req_item_error.as_deref(),
+                                    req_turn_changed_files: &req_turn_changed_files,
                                 },
                             ))
                             .await

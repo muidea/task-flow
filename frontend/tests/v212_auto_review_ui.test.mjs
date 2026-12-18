@@ -525,7 +525,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1282,4 +1282,153 @@ test('v2.12 Option A hardening: review-* isolation, SSE state_changed, empty-fin
   assert.equal(state.patchInitialAutoReviewOverride, null);
   assert.equal(state.patchInitialAutoReviewOverrideJson, '');
   assert.equal(domById.get('pm-ar-mode').value, '');
+});
+
+test('v2.12 review_barrier clock uses review timestamps, suppresses stall/stop controls, and offers direct skip in AWAITING_HUMAN', async () => {
+  const wsId = 'WS-REV-UI-FIX';
+  const { hooks, domById, calls, toasts, dispatchDocEvent, createEl } = createV212Harness({
+    apiOverrides: {
+      getWorkspaceDetail: async id => {
+        calls.getWorkspaceDetail.push(id);
+        return {
+          workspace: { workspace_id: id, status: 'IDLE', assigned_node_id: 'N1', work_dir: 'w-rev' },
+          items: [],
+          active_review_cycle: null,
+          review_cycles: [],
+        };
+      },
+    },
+  });
+  const { state } = hooks;
+  const nowMs = Date.now();
+  const nineDaysAgo = new Date(nowMs - 9 * 24 * 3600 * 1000).toISOString();
+  const sixMinsAgo = new Date(nowMs - 360 * 1000).toISOString();
+  const revStarted25sAgo = new Date(nowMs - 25 * 1000).toISOString();
+  const revActive5sAgo = new Date(nowMs - 5 * 1000).toISOString();
+
+  state.workspaces = [
+    { workspace_id: wsId, work_dir: 'w-rev', status: 'ACTIVE', assigned_node_id: 'N1' },
+  ];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    activeItemId: 'ITM-MAIN-1',
+    lastEventAt: sixMinsAgo,
+    _openReviewCycles: {},
+    _reviewCycleActionInFlight: new Set(),
+    detail: {
+      workspace: { workspace_id: wsId, status: 'ACTIVE', assigned_node_id: 'N1' },
+      items: [
+        {
+          item_id: 'ITM-MAIN-1',
+          exec_type: 'ACP',
+          driver_mode: 'ACP_AGENT',
+          status: 'SESSION_IDLE',
+          started_at: nineDaysAgo,
+          updated_at: nineDaysAgo,
+          driver_config: { session_key: 'main', session_mode: 'MULTI_TURN' },
+        },
+        {
+          item_id: 'ITM-REV-25S',
+          exec_type: 'ACP_REVIEW',
+          driver_mode: 'ACP_AGENT',
+          status: 'RUNNING',
+          started_at: revStarted25sAgo,
+          updated_at: revActive5sAgo,
+          driver_config: { session_key: 'review-rcy1-r1', session_mode: 'SINGLE_TURN' },
+        },
+      ],
+      active_review_cycle: {
+        cycle_id: 'RCY-UI-1',
+        status: 'REVIEWING',
+        barrier_released: false,
+        updated_at: revStarted25sAgo,
+        findings: [],
+      },
+      review_cycles: [],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [
+        { session_key: 'main', status: 'IDLE', last_activity_at: nineDaysAgo },
+        {
+          session_key: 'review-rcy1-r1',
+          status: 'RUNNING',
+          active_item_id: 'ITM-REV-25S',
+          last_activity_at: revActive5sAgo,
+        },
+      ],
+      recent_output_tail: [],
+    },
+  });
+
+  // P1-1: review_barrier elapsedSec & silentSec reflect the review item/session (NOT 9-day main started_at), and never trigger stall alert.
+  const stRev = hooks.deriveAcpExecutionStatus();
+  assert.equal(stRev.code, 'review_barrier');
+  assert.ok(stRev.elapsedSec >= 15 && stRev.elapsedSec <= 60, `expected ~25s elapsedSec, got ${stRev.elapsedSec}`);
+  assert.ok(stRev.silentSec >= 0 && stRev.silentSec <= 30, `expected ~5s silentSec, got ${stRev.silentSec}`);
+  assert.equal(hooks.isCurrentSessionStalled(stRev), false);
+  assert.equal(hooks.isCurrentSessionStalled({ ...stRev, silentSec: 600 }), false);
+
+  hooks.renderAcpStatusIndicators();
+  const pill = domById.get('wc-acp-status-pill');
+  const statusBar = domById.get('wc-acp-status-bar');
+  const stopBtn = domById.get('wc-stop-turn-btn');
+  assert.ok(pill.innerHTML.includes('只读评审中'));
+  assert.ok(!pill.innerHTML.includes('215:'));
+  assert.equal(statusBar.classList.contains('hidden'), true);
+
+  // P1-2 (REVIEWING): composer stop button hidden; degraded SSE banner hides wc-interrupt-turn; requestStopActiveConsoleTurn sends 0 INTERRUPTs.
+  assert.equal(stopBtn.classList.contains('hidden'), true);
+  state.liveConsole.ssePhase = 'degraded';
+  state.liveConsole.sseLabel = '实时流重连中';
+  state.liveConsole.sseTone = 'amber';
+  hooks.renderAcpStatusIndicators();
+  assert.equal(statusBar.classList.contains('hidden'), false);
+  assert.equal(statusBar.innerHTML.includes('wc-interrupt-turn'), false);
+  assert.equal(statusBar.innerHTML.includes('停止当前轮'), false);
+  await hooks.requestStopActiveConsoleTurn();
+  assert.equal(calls.sendWorkspaceInput.length, 0);
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('独立只读评审屏障期')));
+
+  // P1-2 & P2-1 (IDLE + blocking AWAITING_HUMAN with empty findings): stop button stays hidden & direct skip button is enabled.
+  state.liveConsole.ssePhase = 'live';
+  state.liveConsole.sseLabel = '';
+  state.liveConsole.wsStatus = 'IDLE';
+  state.liveConsole.detail.workspace.status = 'IDLE';
+  state.liveConsole.detail.items = state.liveConsole.detail.items.filter(it => it.item_id !== 'ITM-REV-25S');
+  state.liveConsole.snapshot.sessions = [{ session_key: 'main', status: 'IDLE' }];
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'RCY-AH-EMPTY',
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    escalation_reason: '评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过',
+    findings: [],
+  };
+  const stAh = hooks.deriveAcpExecutionStatus();
+  assert.equal(stAh.code, 'review_barrier');
+  hooks.renderAcpStatusIndicators();
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(stopBtn.classList.contains('hidden'), true);
+  await hooks.requestStopActiveConsoleTurn();
+  assert.equal(calls.sendWorkspaceInput.length, 0);
+
+  const barrierBar = domById.get('wc-review-barrier-bar');
+  assert.equal(barrierBar.classList.contains('hidden'), false);
+  assert.ok(barrierBar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-AH-EMPTY" disabled'));
+  assert.ok(barrierBar.innerHTML.includes('data-action="wc-release-review-queue" data-cycle-id="RCY-AH-EMPTY"'));
+  assert.ok(barrierBar.innerHTML.includes('data-action="wc-skip-review-cycle" data-cycle-id="RCY-AH-EMPTY"'));
+  assert.ok(barrierBar.innerHTML.includes('✕ 跳过/关闭评审'));
+
+  const directSkipBtn = createEl('button');
+  directSkipBtn.setAttribute('data-action', 'wc-skip-review-cycle');
+  directSkipBtn.setAttribute('data-cycle-id', 'RCY-AH-EMPTY');
+  await dispatchDocEvent({ type: 'click', target: directSkipBtn });
+  assert.equal(calls.skipWorkspaceReviewCycle.length, 1);
+  assert.deepEqual(calls.skipWorkspaceReviewCycle[0], { wsId, cycleId: 'RCY-AH-EMPTY' });
+  assert.equal(state.liveConsole.detail.active_review_cycle, null);
 });

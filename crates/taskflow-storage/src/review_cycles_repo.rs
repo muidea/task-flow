@@ -803,10 +803,11 @@ impl TaskFlowRepo {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn mark_review_cycle_awaiting_human(
+    pub async fn mark_review_cycle_awaiting_human_from(
         &self,
         workspace_id: &str,
         cycle_id: &str,
+        allowed_from: &[WorkspaceReviewCycleStatus],
         reason: &str,
         verdict: Option<ReviewVerdict>,
         p0_count: u32,
@@ -817,7 +818,7 @@ impl TaskFlowRepo {
         self.transition_review_cycle_status_checked(
             workspace_id,
             cycle_id,
-            &[],
+            allowed_from,
             ReviewCycleTransitionPatch {
                 next_status: Some(WorkspaceReviewCycleStatus::AwaitingHuman),
                 last_verdict: Some(verdict),
@@ -829,6 +830,32 @@ impl TaskFlowRepo {
                 barrier_released: Some(false),
                 ..Default::default()
             },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_review_cycle_awaiting_human(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        reason: &str,
+        verdict: Option<ReviewVerdict>,
+        p0_count: u32,
+        p1_count: u32,
+        p2_count: u32,
+        findings: Vec<ReviewFinding>,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        self.mark_review_cycle_awaiting_human_from(
+            workspace_id,
+            cycle_id,
+            &[],
+            reason,
+            verdict,
+            p0_count,
+            p1_count,
+            p2_count,
+            findings,
         )
         .await
     }
@@ -986,5 +1013,20 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         self.emit_review_cycle_notice(notice);
         Ok(Some(updated))
+    }
+
+    #[doc(hidden)]
+    pub async fn set_task_item_updated_at_for_test(
+        &self,
+        item_id: &str,
+        updated_at: &str,
+    ) -> TaskFlowResult<()> {
+        sqlx::query("UPDATE task_items SET updated_at = ? WHERE item_id = ?")
+            .bind(updated_at)
+            .bind(item_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
     }
 }

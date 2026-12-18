@@ -8927,9 +8927,13 @@ const ACP_STALLED_SILENCE_SEC = 180;
 function isCurrentSessionStalled(st) {
   return Boolean(
     st?.isBusy &&
-      !['busy_other_session', 'busy_other_item', 'migrating', 'awaiting_approval'].includes(
-        st.code
-      ) &&
+      ![
+        'busy_other_session',
+        'busy_other_item',
+        'migrating',
+        'awaiting_approval',
+        'review_barrier',
+      ].includes(st.code) &&
       st.silentSec != null &&
       st.silentSec >= ACP_STALLED_SILENCE_SEC
   );
@@ -11108,6 +11112,25 @@ function deriveAcpExecutionStatus() {
   }
 
   if (reviewRunningSess || reviewActiveItem) {
+    const activeReviewCycle = lc.detail?.active_review_cycle || null;
+    const reviewStartedMs = parseTimestampMs(
+      reviewActiveItem?.started_at ||
+        activeReviewCycle?.updated_at ||
+        activeReviewCycle?.created_at ||
+        reviewActiveItem?.updated_at ||
+        reviewRunningSess?.last_activity_at
+    );
+    const reviewLastEvMs = parseTimestampMs(
+      reviewRunningSess?.last_activity_at ||
+        reviewActiveItem?.updated_at ||
+        reviewStartedMs
+    );
+    const reviewElapsedSec = reviewStartedMs
+      ? Math.max(0, Math.floor((nowMs - reviewStartedMs) / 1000))
+      : null;
+    const reviewSilentSec = reviewLastEvMs
+      ? Math.max(0, Math.floor((nowMs - reviewLastEvMs) / 1000))
+      : null;
     return {
       code: 'review_barrier',
       isBusy: true,
@@ -11121,8 +11144,8 @@ function deriveAcpExecutionStatus() {
       turnIndex: lastIdx || 0,
       runningToolsCount: 0,
       completedToolsCount,
-      elapsedSec,
-      silentSec,
+      elapsedSec: reviewElapsedSec,
+      silentSec: reviewSilentSec,
       isLongSilence: false,
     };
   }
@@ -11309,7 +11332,7 @@ function deriveAcpExecutionStatus() {
       label: isAwaitHuman ? '待人工评审决策（屏障保护中）' : '独立只读评审屏障保护中',
       shortLabel: isAwaitHuman ? '待评审决策' : '评审屏障中',
       detail: isAwaitHuman
-        ? '请在上方评审栏选择“一键收口”或“暂缓并释放队列”；新指令将加入排队队列'
+        ? '请在上方评审栏选择“一键收口”、“暂缓并释放队列”或“跳过/关闭评审”；新指令将加入排队队列'
         : '自动评审周期未解除，新指令将加入排队队列并在完成后自动顺延执行',
       tone: 'amber',
       pulsing: !isAwaitHuman,
@@ -12583,7 +12606,7 @@ function syncComposerStopButton(st = deriveAcpExecutionStatus()) {
     lc?.open &&
       lc.channel === 'acp' &&
       st?.isBusy &&
-      !['busy_other_session', 'busy_other_item', 'migrating'].includes(st.code) &&
+      !['busy_other_session', 'busy_other_item', 'migrating', 'review_barrier'].includes(st.code) &&
       lc.interactive &&
       !barVisible
   );
@@ -12701,7 +12724,7 @@ function renderAcpStatusIndicators() {
       const stopBarBtn =
         st.code === 'busy_other_item' && st.itemId
           ? `<button type="button" data-action="wc-stop-other-item" data-item-id="${esc(st.itemId)}" ${lc._stoppingOtherItem ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${lc._stoppingOtherItem ? '停止中...' : st.isOnDemandPty ? '结束终端' : '停止任务'}</button>`
-          : st.isBusy && st.code !== 'migrating' && lc.interactive
+          : st.isBusy && st.code !== 'migrating' && st.code !== 'review_barrier' && lc.interactive
             ? lc._urgentInterrupting
               ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">中断中...</button>`
               : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
@@ -15121,6 +15144,7 @@ function renderConsoleReviewBarrierBar() {
         <div class="flex items-center gap-1.5 shrink-0">
           <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingHasFindings ? 'disabled' : ''}${!blockingHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
           <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 跳过/关闭评审'}</button>
         </div>
       </div>`;
   }
@@ -20510,6 +20534,10 @@ async function requestStopActiveConsoleTurn() {
   }
   if (st.code === 'migrating') {
     toast('当前工作区正在迁移中，请等待迁移完成后再操作', true);
+    return;
+  }
+  if (st.code === 'review_barrier') {
+    toast('当前处于独立只读评审屏障期，请使用上方评审操作栏处理', true);
     return;
   }
   if (!ensureLiveConsoleInteractive()) return;
