@@ -560,7 +560,11 @@ fn parse_diff_stat_text(raw: &str, files_out: &mut BTreeSet<String>) -> u32 {
 }
 
 fn is_non_code_doc_path(path: &str) -> bool {
-    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    let mut norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    norm = norm.trim_end_matches('/').to_string();
     if norm.is_empty() {
         return true;
     }
@@ -568,8 +572,22 @@ fn is_non_code_doc_path(path: &str) -> bool {
         || norm.starts_with("docs/")
         || norm.starts_with("drafts/")
         || norm.starts_with("outcomes/")
-        || norm.starts_with(".taskflow/outcomes/")
         || norm.ends_with(".md")
+        || norm == ".taskflow/context.json"
+        || norm == ".taskflow/runtime_state.json"
+        || norm == ".taskflow/data_repos.json"
+        || norm == ".taskflow/runtime_epoch"
+        || norm == ".taskflow/runtime"
+        || norm.starts_with(".taskflow/runtime/")
+        || norm == ".taskflow/runtime.staging"
+        || norm.starts_with(".taskflow/runtime.staging/")
+        || norm == ".taskflow/runtime.old"
+        || norm.starts_with(".taskflow/runtime.old/")
+        || norm == ".taskflow/sessions"
+        || norm.starts_with(".taskflow/sessions/")
+        || norm == ".taskflow/outcomes"
+        || norm.starts_with(".taskflow/outcomes/")
+        || (norm.starts_with(".taskflow/") && norm.ends_with(".tmp"))
 }
 
 fn is_cargo_file_path(path: &str) -> bool {
@@ -3865,7 +3883,7 @@ async fn handle_review_finished_lifecycle(
         }
     };
 
-    let target_commits = snap_targets;
+    let mut target_commits = snap_targets;
 
     let has_blocking_findings = report
         .findings
@@ -3880,6 +3898,30 @@ async fn handle_review_finished_lifecycle(
         && !has_blocking_findings
         && !has_any_actionable;
     if clean_pass {
+        if !pds_enabled
+            && review_sk_opt.is_some()
+            && let Some(ref n) = node
+            && let Some(post_snaps) = collect_live_snapshots_with_drop(
+                repo_handle,
+                git_handle,
+                transport,
+                control_advertise_url,
+                &ws,
+                n,
+                &cycle.review_base_commits,
+            )
+            .await
+            && combine_dirty_fingerprint(&post_snaps).as_deref() == Some(before_fp.as_str())
+        {
+            let post_targets = target_commits_from_snapshots(&post_snaps);
+            if let Some(post_ws_sha) = post_targets
+                .get("workspace")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                target_commits.insert("workspace".to_string(), post_ws_sha.to_string());
+            }
+        }
         let completed = {
             let _dispatch_guard =
                 acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
@@ -4892,7 +4934,7 @@ pub async fn skip_review_cycle(
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             let ws = lease.get_workspace(workspace_id).await?;
             let before = lease.get_review_cycle(workspace_id, cycle_id).await?;
-            if before.review_target_commits.is_empty() {
+            if before.review_target_commits.is_empty() && !before.barrier_released {
                 let node = check_node_schedulable(&lease, transport, &ws).await;
                 Some((ws, before, node))
             } else {
@@ -4938,6 +4980,8 @@ pub async fn skip_review_cycle(
         let fallback_targets = target_commits_from_snapshots(&fallback_snapshots_from_ws(&ws));
         let resolved_targets = if !before.review_target_commits.is_empty() {
             before.review_target_commits.clone()
+        } else if before.barrier_released {
+            BTreeMap::new()
         } else if !pre_live_targets.is_empty() {
             pre_live_targets
         } else {
@@ -4945,7 +4989,7 @@ pub async fn skip_review_cycle(
         };
         let advance_commits_opt =
             (advance_baseline && !resolved_targets.is_empty()).then_some(resolved_targets);
-        let default_reason = if advance_baseline {
+        let default_reason = if advance_commits_opt.is_some() {
             "skipped by user (baseline advanced)"
         } else {
             "skipped by user"
@@ -8030,5 +8074,40 @@ mod tests {
         );
         assert!(!unfrozen_prompt.contains("[SCOPE_FREEZE=true]"));
         assert!(unfrozen_prompt.contains(&format!("{}..{}", "1".repeat(40), "3".repeat(40))));
+
+        // F-02: is_non_code_doc_path treats .taskflow internal session/context/runtime files as non-code.
+        assert!(is_non_code_doc_path(".taskflow/sessions/main.jsonl"));
+        assert!(is_non_code_doc_path("./.taskflow/context.json"));
+        assert!(is_non_code_doc_path(".taskflow/runtime_state.json"));
+        assert!(is_non_code_doc_path(".taskflow/data_repos.json"));
+        assert!(is_non_code_doc_path(".taskflow/runtime_epoch"));
+        assert!(is_non_code_doc_path(".taskflow/runtime/bin/control"));
+        assert!(is_non_code_doc_path(".taskflow/sessions/tmp-1.tmp"));
+        assert!(is_non_code_doc_path(".taskflow/outcomes/ITM-1.json"));
+        assert!(!is_non_code_doc_path(".taskflow/custom.rs"));
+        assert!(!is_non_code_doc_path("crates/x/src/lib.rs"));
+
+        let metrics_taskflow_and_doc = compute_diff_metrics(
+            &[WritableRepoSnapshot {
+                repo_id: "workspace".into(),
+                head_sha: Some("4".repeat(40)),
+                dirty_fingerprint: Some("fp-4".into()),
+                diff_stat_summary: None,
+                dirty_paths: vec![],
+                dirty_count: 0,
+                cargo_manifest_version_bump_only: None,
+            }],
+            &BTreeMap::from([("workspace".to_string(), "3".repeat(40))]),
+            None,
+            None,
+            &policy,
+            &[
+                ".taskflow/sessions/main.jsonl".to_string(),
+                ".taskflow/context.json".to_string(),
+                "README.md".to_string(),
+            ],
+        );
+        assert!(metrics_taskflow_and_doc.only_non_code_or_release_bump);
+        assert!(!metrics_taskflow_and_doc.any_code_changes);
     }
 }

@@ -22870,3 +22870,399 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         "FSM-rejected Skipped -> Completed must return item_update_applied=false"
     );
 }
+
+#[tokio::test]
+async fn v212_skip_stale_released_cycle_never_regresses_baseline() {
+    use taskflow_proto::{
+        ReviewTriggerTier, ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+        WorkspaceReviewSourceKind,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let create_ws_with_items = |id: &str| CreateWorkspaceRequest {
+        workspace_id: Some(id.into()),
+        name: format!("WS {id}"),
+        owner_group: "default".into(),
+        common_goal: "Verify monotonic baseline skip guard".into(),
+        retention_policy: WorkspaceRetentionPolicy::default(),
+        git_source: GitRepoSource::default(),
+        default_input_timeout: InteractionTimeoutPolicy::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P2,
+        required_slots: 1,
+        disk_quota_mb: 1024,
+        affinity_tags: vec![],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        governance_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        auto_review_override: None,
+    };
+
+    let make_cycle = |cycle_id: &str,
+                      ws_id: &str,
+                      task_id: &str,
+                      item_id: &str,
+                      status: WorkspaceReviewCycleStatus,
+                      barrier_released: bool,
+                      base: BTreeMap<String, String>,
+                      target: BTreeMap<String, String>,
+                      created_at: &str| WorkspaceReviewCycle {
+        cycle_id: cycle_id.into(),
+        workspace_id: ws_id.into(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task_id.into(),
+        source_item_id: item_id.into(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["changed_lines=150".into()],
+        review_base_commits: base,
+        review_target_commits: target,
+        dirty_fingerprint_before: Some(format!("fp-{cycle_id}")),
+        current_review_item_id: Some(item_id.into()),
+        current_review_session_key: Some(format!("review-{cycle_id}")),
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        barrier_released,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: created_at.into(),
+        updated_at: created_at.into(),
+        finished_at: None,
+    };
+
+    // Case 1: Stale released RCY-1 skipped after later RCY-2 PASSED must NOT regress sha2 -> sha1.
+    let (ws1, _) = repo
+        .create_workspace(create_ws_with_items("ws-skip-mono-1"), None)
+        .await
+        .unwrap();
+    let t1 = repo
+        .create_work_task(
+            &ws1.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task 1".into(),
+                goal_description: "Goal".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it1 = repo
+        .create_task_item(
+            &ws1.workspace_id,
+            &t1.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Main ACP".into(),
+                exec_type: "ACP_AGENT".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "prompt": "run",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let sha0 = sha1_hex('0');
+    let sha1 = sha1_hex('1');
+    let sha2 = sha1_hex('2');
+    let sha3 = sha1_hex('3');
+    let map_default = |s: &str| BTreeMap::from([("default".to_string(), s.to_string())]);
+    repo.advance_workspace_reviewed_commits(&ws1.workspace_id, &map_default(&sha0))
+        .await
+        .unwrap();
+
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-1",
+        &ws1.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+        false,
+        map_default(&sha0),
+        map_default(&sha1),
+        "2026-12-18T10:00:00Z",
+    ))
+    .await
+    .unwrap();
+    repo.release_review_cycle_barrier(&ws1.workspace_id, "RCY-MONO-1")
+        .await
+        .unwrap();
+
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-2",
+        &ws1.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+        false,
+        map_default(&sha0),
+        map_default(&sha2),
+        "2026-12-18T10:01:00Z",
+    ))
+    .await
+    .unwrap();
+    repo.complete_review_cycle_passed_and_advance_commits_with_summary(
+        &ws1.workspace_id,
+        "RCY-MONO-2",
+        ReviewVerdict::Lgtm,
+        0,
+        0,
+        0,
+        vec![],
+        Some("newer cycle passed"),
+        &map_default(&sha2),
+    )
+    .await
+    .unwrap();
+
+    let (cancelled1, advanced1) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws1.workspace_id,
+            "RCY-MONO-1",
+            Some("skip stale cycle"),
+            Some(&map_default(&sha1)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !advanced1,
+        "stale RCY-1 must not advance/regress over PASSED RCY-2"
+    );
+    assert_eq!(
+        cancelled1.status,
+        WorkspaceReviewCycleStatus::CancelledByUser
+    );
+    assert_eq!(
+        repo.get_workspace(&ws1.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits,
+        map_default(&sha2)
+    );
+
+    // Case 2: Stale released cycle skipped after later CANCELLED_BY_USER that advanced baseline -> stays sha3.
+    let (ws2, _) = repo
+        .create_workspace(create_ws_with_items("ws-skip-mono-2"), None)
+        .await
+        .unwrap();
+    repo.advance_workspace_reviewed_commits(&ws2.workspace_id, &map_default(&sha0))
+        .await
+        .unwrap();
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-2A",
+        &ws2.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+        false,
+        map_default(&sha0),
+        map_default(&sha1),
+        "2026-12-18T10:00:00Z",
+    ))
+    .await
+    .unwrap();
+    repo.release_review_cycle_barrier(&ws2.workspace_id, "RCY-MONO-2A")
+        .await
+        .unwrap();
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-2B",
+        &ws2.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+        false,
+        map_default(&sha0),
+        map_default(&sha3),
+        "2026-12-18T10:01:00Z",
+    ))
+    .await
+    .unwrap();
+    let (_, adv_2b) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws2.workspace_id,
+            "RCY-MONO-2B",
+            Some("skip newer and advance"),
+            Some(&map_default(&sha3)),
+        )
+        .await
+        .unwrap();
+    assert!(adv_2b);
+    let (_, adv_2a) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws2.workspace_id,
+            "RCY-MONO-2A",
+            Some("skip older stale"),
+            Some(&map_default(&sha1)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !adv_2a,
+        "must not regress over later CANCELLED_BY_USER baseline advance"
+    );
+    assert_eq!(
+        repo.get_workspace(&ws2.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits,
+        map_default(&sha3)
+    );
+
+    // Case 3: Released cycle skipped after later CANCELLED_BY_USER that did NOT advance baseline -> advances!
+    let (ws3, _) = repo
+        .create_workspace(create_ws_with_items("ws-skip-mono-3"), None)
+        .await
+        .unwrap();
+    repo.advance_workspace_reviewed_commits(&ws3.workspace_id, &map_default(&sha0))
+        .await
+        .unwrap();
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-3A",
+        &ws3.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+        false,
+        map_default(&sha0),
+        map_default(&sha1),
+        "2026-12-18T10:00:00Z",
+    ))
+    .await
+    .unwrap();
+    repo.release_review_cycle_barrier(&ws3.workspace_id, "RCY-MONO-3A")
+        .await
+        .unwrap();
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-3B",
+        &ws3.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+        false,
+        map_default(&sha0),
+        map_default(&sha2),
+        "2026-12-18T10:01:00Z",
+    ))
+    .await
+    .unwrap();
+    let (_, adv_3b) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws3.workspace_id,
+            "RCY-MONO-3B",
+            Some("skip without baseline advance"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!adv_3b);
+    let (_, adv_3a) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws3.workspace_id,
+            "RCY-MONO-3A",
+            Some("now confirm older baseline"),
+            Some(&map_default(&sha1)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        adv_3a,
+        "baseline still equals cycle base, so older released cycle can advance"
+    );
+    assert_eq!(
+        repo.get_workspace(&ws3.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits,
+        map_default(&sha1)
+    );
+
+    // Case 4: Multi-repo monotonicity — repo_a already moved past base is preserved while repo_b advances.
+    let (ws4, _) = repo
+        .create_workspace(create_ws_with_items("ws-skip-mono-4"), None)
+        .await
+        .unwrap();
+    let a0 = sha1_hex('a');
+    let a1 = sha1_hex('b');
+    let a_stale_target = sha1_hex('c');
+    let b0 = sha1_hex('d');
+    let b1 = sha1_hex('e');
+    repo.advance_workspace_reviewed_commits(
+        &ws4.workspace_id,
+        &BTreeMap::from([("repo_a".into(), a1.clone()), ("repo_b".into(), b0.clone())]),
+    )
+    .await
+    .unwrap();
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-MONO-4",
+        &ws4.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+        false,
+        BTreeMap::from([("repo_a".into(), a0), ("repo_b".into(), b0)]),
+        BTreeMap::new(),
+        "2026-12-18T10:00:00Z",
+    ))
+    .await
+    .unwrap();
+    repo.release_review_cycle_barrier(&ws4.workspace_id, "RCY-MONO-4")
+        .await
+        .unwrap();
+    let (c4, adv_4) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws4.workspace_id,
+            "RCY-MONO-4",
+            Some("partial multi-repo skip"),
+            Some(&BTreeMap::from([
+                ("repo_a".into(), a_stale_target),
+                ("repo_b".into(), b1.clone()),
+            ])),
+        )
+        .await
+        .unwrap();
+    assert!(adv_4);
+    assert_eq!(
+        c4.review_target_commits,
+        BTreeMap::from([("repo_b".into(), b1.clone())])
+    );
+    assert_eq!(
+        repo.get_workspace(&ws4.workspace_id)
+            .await
+            .unwrap()
+            .last_reviewed_commits,
+        BTreeMap::from([("repo_a".into(), a1), ("repo_b".into(), b1)])
+    );
+}

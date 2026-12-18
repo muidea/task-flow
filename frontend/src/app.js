@@ -386,6 +386,7 @@ const state = {
     toolsPaneOpen: false,
     toolsFilter: 'all',
     selectedExecId: null,
+    selectedExecSessionKey: null,
     fullscreen: false,
     _openThoughts: {},
     _openSysCtx: {},
@@ -10850,7 +10851,9 @@ function ingestSessionUpdate(rec, opts = {}) {
       Array.isArray(payload.locations) && payload.locations[0]?.path
         ? payload.locations[0].path
         : (toolInput?.path || toolInput?.file_path || toolInput?.command || toolInput?.cmd || '');
-    let ex = lc.executions.find(x => x.exec_id === execId);
+    let ex = lc.executions.find(
+      x => x.exec_id === execId && (x.session_key || 'main') === skey
+    );
     if (kind === 'TOOL_CALL' || !ex) {
       turn._hadToolSinceLastText = true;
     }
@@ -10878,10 +10881,15 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!turn.execIds.includes(execId)) {
       turn.execIds.push(execId);
     }
-    if (!lc.selectedExecId) lc.selectedExecId = execId;
+    if (!lc.selectedExecId) {
+      lc.selectedExecId = execId;
+      lc.selectedExecSessionKey = skey;
+    }
   } else if (kind === 'PERMISSION_REQUEST') {
     const reqId = String(payload.toolCall?.toolCallId || payload.requestId || `perm-${rec.seq || makeKey('p')}`);
-    let ex = lc.executions.find(x => x.exec_id === reqId);
+    let ex = lc.executions.find(
+      x => x.exec_id === reqId && (x.session_key || 'main') === skey
+    );
     if (!ex) {
       ex = {
         exec_id: reqId,
@@ -13279,6 +13287,35 @@ function renderWorkspaceConsoleControls() {
   updatePendingSubmitCountdownDom();
 }
 
+function findConsoleExecution(lc, sessionKey, execId) {
+  const sk = String(sessionKey || 'main');
+  const list = Array.isArray(lc?.executions) ? lc.executions : [];
+  return (
+    list.find(e => e && e.exec_id === execId && (e.session_key || 'main') === sk) ||
+    list.find(e => e && e.exec_id === execId && !e.session_key) ||
+    null
+  );
+}
+
+function buildSessionExecMap(lc, sessionKey) {
+  const sk = String(sessionKey || 'main');
+  const map = new Map();
+  (lc?.executions || []).forEach(e => {
+    if (e && e.exec_id && (e.session_key || 'main') === sk && !map.has(e.exec_id)) {
+      map.set(e.exec_id, e);
+    }
+  });
+  return map;
+}
+
+function matchesSelectedExec(lc, ex) {
+  if (!lc?.selectedExecId || !ex || ex.exec_id !== lc.selectedExecId) return false;
+  if (lc.selectedExecSessionKey) {
+    return (ex.session_key || 'main') === lc.selectedExecSessionKey;
+  }
+  return true;
+}
+
 function renderToolsPane() {
   const lc = state.liveConsole;
   const pane = document.getElementById('wc-tools-pane');
@@ -13304,25 +13341,26 @@ function renderToolsPane() {
   const cntEl = document.getElementById('wc-tools-pane-count');
   if (cntEl) cntEl.textContent = `(${runCnt} 运行 / 共 ${listAll.length})`;
 
-  if (!filtered.some(e => e.exec_id === lc.selectedExecId)) {
+  if (!filtered.some(e => matchesSelectedExec(lc, e))) {
     lc.selectedExecId = filtered[0]?.exec_id || null;
+    lc.selectedExecSessionKey = filtered[0] ? (filtered[0].session_key || 'main') : null;
   }
 
   const listEl = document.getElementById('wc-tools-list');
   if (listEl) {
     const listSig =
-      `${lc.toolsFilter}|${lc.selectedExecId || ''}|` +
+      `${lc.toolsFilter}|${lc.selectedExecId || ''}|${lc.selectedExecSessionKey || ''}|` +
       filtered
         .map(
           ex =>
-            `${ex.exec_id}:${ex.status}:${ex.kind}:${ex.name}:${ex.target || ''}:${ex.detail || ''}:${ex.timestamp || ''}`
+            `${ex.session_key || ''}:${ex.exec_id}:${ex.status}:${ex.kind}:${ex.name}:${ex.target || ''}:${ex.detail || ''}:${ex.timestamp || ''}`
         )
         .join('|');
     if (listEl._toolsListSig !== listSig) {
       listEl._toolsListSig = listSig;
       listEl.innerHTML = filtered.length
         ? filtered.map(ex => {
-            const sel = ex.exec_id === lc.selectedExecId;
+            const sel = matchesSelectedExec(lc, ex);
             const badge = ex.status === 'running'
               ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold text-[10px]">运行中</span>'
               : ex.status === 'awaiting_approval'
@@ -13335,7 +13373,7 @@ function renderToolsPane() {
                       ? '<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold text-[10px]">已中止</span>'
                       : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">完成</span>';
             return `
-              <div data-select-exec="${esc(ex.exec_id)}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
+              <div data-select-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || 'main')}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
                     <span class="badge-mono text-[10px] px-1 py-0.5 rounded bg-slate-100 text-slate-600">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
@@ -13353,7 +13391,9 @@ function renderToolsPane() {
 
   const detailEl = document.getElementById('wc-tool-detail');
   if (!detailEl) return;
-  const selEx = listAll.find(e => e.exec_id === lc.selectedExecId);
+  const selEx =
+    listAll.find(e => matchesSelectedExec(lc, e)) ||
+    listAll.find(e => e.exec_id === lc.selectedExecId);
   if (!selEx) {
     if (detailEl._toolDetailSig !== 'NONE') {
       detailEl._toolDetailSig = 'NONE';
@@ -13384,7 +13424,7 @@ function renderToolsPane() {
   const outputText = selEx.output || (lc.channel === 'pty' && selEx.kind === 'command'
     ? lc.chunks.map(c => c.text).join('')
     : '(暂无输出内容)');
-  const detailSig = `${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${canQuickPreviewTarget ? `${previewTarget.scope}:${previewTarget.path}` : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
+  const detailSig = `${selEx.session_key || ''}:${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${canQuickPreviewTarget ? `${previewTarget.scope}:${previewTarget.path}` : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
   if (detailEl._toolDetailSig === detailSig) return;
   detailEl._toolDetailSig = detailSig;
   detailEl.innerHTML = `
@@ -13652,7 +13692,9 @@ function renderAcpTurnCard(turn) {
     </div>
   ` : '';
 
-  const execRefs = (turn.execIds || []).map(id => lc.executions.find(e => e.exec_id === id)).filter(Boolean);
+  const execRefs = (turn.execIds || [])
+    .map(id => findConsoleExecution(lc, lc.sessionKey || 'main', id))
+    .filter(Boolean);
   const execRunningCount = execRefs.filter(e => e.status === 'running').length;
   const execDoneCount = execRefs.filter(e => e.status === 'completed').length;
   const activeStatus = !turn.completed ? deriveAcpExecutionStatus() : null;
@@ -13741,7 +13783,7 @@ function renderAcpTurnCard(turn) {
               ? formatAcpCommandPreview(String(ex.target || '').trim())
               : formatAcpExecTarget(ex.target, wsCtx);
           return `
-            <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition" title="${esc(ex.target || ex.name || '')}">
+            <button type="button" data-open-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || lc.sessionKey || 'main')}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition" title="${esc(ex.target || ex.name || '')}">
               <span class="badge-mono text-[10px] text-slate-500">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
               <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(previewName)}</span>
               ${shortTarget ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(ex.target)}">${esc(shortTarget)}</code>` : ''}
@@ -14233,7 +14275,7 @@ function renderConsoleOutput() {
           if (!activeKeys.has(key)) node.remove();
         });
         const w = getConsoleWorkspace();
-        const execById = new Map((lc.executions || []).map(e => [e.exec_id, e]));
+        const execById = buildSessionExecMap(lc, lc.sessionKey);
         let prevNode = null;
         for (const idx of visibleTurnOrder) {
           const key = String(idx);
@@ -15288,6 +15330,51 @@ function formatReviewCommitRangesHtml(cycle) {
     .join(' ');
 }
 
+function renderReviewFindingsListHtml(
+  findings,
+  { emptyText = '暂无结构化评审条目记录。' } = {}
+) {
+  const list = Array.isArray(findings) ? findings : [];
+  if (!list.length) {
+    return `<div class="text-[11px] text-slate-500">${esc(emptyText)}</div>`;
+  }
+  return list
+    .map(f => {
+      const sev = String(f?.severity || 'INFO').toUpperCase();
+      const sevCls =
+        sev === 'P0'
+          ? 'bg-rose-100 border-rose-300 text-rose-800'
+          : sev === 'P1'
+            ? 'bg-amber-100 border-amber-300 text-amber-900'
+            : 'bg-slate-100 border-slate-300 text-slate-700';
+      const locFile = String(f?.file || '').trim();
+      const linePart =
+        f?.line_start != null
+          ? `:${f.line_start}${f?.line_end != null && f.line_end !== f.line_start ? `-${f.line_end}` : ''}`
+          : '';
+      const locStr = locFile ? `${locFile}${linePart}` : '';
+      const cat = String(f?.category || '').trim();
+      const ev = String(f?.evidence || '').trim();
+      const hint = String(f?.fix_hint || '').trim();
+      const blocksReason = String(f?.blocks_auto_remediate_reason || '').trim();
+      return `
+        <div class="p-2 rounded-lg border border-slate-200 bg-white/90 space-y-1">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="px-1.5 py-0.5 rounded border ${sevCls} font-bold text-[10px] badge-mono">${esc(sev)}</span>
+            <span class="badge-mono text-[10px] font-semibold text-slate-700">${esc(String(f?.id || '--'))}</span>
+            ${cat ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] badge-mono">${esc(cat)}</span>` : ''}
+            ${f?.needs_human_decision ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">需人工裁决</span>' : ''}
+            <span class="font-semibold text-slate-800">${esc(String(f?.title || ''))}</span>
+          </div>
+          ${locStr ? `<div class="badge-mono text-[10px] text-indigo-700 break-all">${esc(locStr)}</div>` : ''}
+          ${ev ? `<div class="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap break-words">${esc(ev)}</div>` : ''}
+          ${hint ? `<div class="text-[11px] text-emerald-800 bg-emerald-50/70 border border-emerald-200/70 rounded px-2 py-1 whitespace-pre-wrap break-words">修复建议：${esc(hint)}</div>` : ''}
+          ${blocksReason ? `<div class="text-[10px] text-rose-700">阻断自动收口：${esc(blocksReason)}</div>` : ''}
+        </div>`;
+    })
+    .join('');
+}
+
 function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = false } = {}) {
   if (!cycle || !cycle.cycle_id) return '';
   const cid = String(cycle.cycle_id);
@@ -15306,43 +15393,7 @@ function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = fal
   const usedTotal = Number(cycle.total_auto_rounds_used || 0);
   const maxTotal = Number(cycle.max_total_auto_rounds ?? 3);
   const findings = Array.isArray(cycle.findings) ? cycle.findings : [];
-  const findingsHtml = findings.length
-    ? findings
-        .map(f => {
-          const sev = String(f?.severity || 'INFO').toUpperCase();
-          const sevCls =
-            sev === 'P0'
-              ? 'bg-rose-100 border-rose-300 text-rose-800'
-              : sev === 'P1'
-                ? 'bg-amber-100 border-amber-300 text-amber-900'
-                : 'bg-slate-100 border-slate-300 text-slate-700';
-          const locFile = String(f?.file || '').trim();
-          const linePart =
-            f?.line_start != null
-              ? `:${f.line_start}${f?.line_end != null && f.line_end !== f.line_start ? `-${f.line_end}` : ''}`
-              : '';
-          const locStr = locFile ? `${locFile}${linePart}` : '';
-          const cat = String(f?.category || '').trim();
-          const ev = String(f?.evidence || '').trim();
-          const hint = String(f?.fix_hint || '').trim();
-          const blocksReason = String(f?.blocks_auto_remediate_reason || '').trim();
-          return `
-            <div class="p-2 rounded-lg border border-slate-200 bg-white/90 space-y-1">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="px-1.5 py-0.5 rounded border ${sevCls} font-bold text-[10px] badge-mono">${esc(sev)}</span>
-                <span class="badge-mono text-[10px] font-semibold text-slate-700">${esc(String(f?.id || '--'))}</span>
-                ${cat ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] badge-mono">${esc(cat)}</span>` : ''}
-                ${f?.needs_human_decision ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">需人工裁决</span>' : ''}
-                <span class="font-semibold text-slate-800">${esc(String(f?.title || ''))}</span>
-              </div>
-              ${locStr ? `<div class="badge-mono text-[10px] text-indigo-700 break-all">${esc(locStr)}</div>` : ''}
-              ${ev ? `<div class="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap break-words">${esc(ev)}</div>` : ''}
-              ${hint ? `<div class="text-[11px] text-emerald-800 bg-emerald-50/70 border border-emerald-200/70 rounded px-2 py-1 whitespace-pre-wrap break-words">修复建议：${esc(hint)}</div>` : ''}
-              ${blocksReason ? `<div class="text-[10px] text-rose-700">阻断自动收口：${esc(blocksReason)}</div>` : ''}
-            </div>`;
-        })
-        .join('')
-    : '<div class="text-[11px] text-slate-500">暂无结构化评审条目记录。</div>';
+  const findingsHtml = renderReviewFindingsListHtml(findings);
 
   return `
     <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''} class="mt-2 rounded-lg border border-slate-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-slate-700">
@@ -15597,6 +15648,8 @@ function renderInlineReviewCycleCard(cycle, lc) {
     const reasons = Array.isArray(cycle.trigger_reasons)
       ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
       : [];
+    const findings = Array.isArray(cycle.findings) ? cycle.findings : [];
+    const escReason = String(cycle.escalation_reason || '').trim();
     return `
       <div id="wc-inline-review-card-${esc(cid)}" data-review-card="${esc(cid)}" class="wc-review-card ${isPassed ? 'wc-review-card-emerald' : 'bg-white border-slate-200'} px-3 py-2 text-[11px]">
         <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''}>
@@ -15614,6 +15667,8 @@ function renderInlineReviewCycleCard(cycle, lc) {
               ${formatReviewCommitRangesHtml(cycle)}
             </div>
             ${reasons.length ? `<div class="text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
+            ${escReason ? `<div class="text-[11px] text-slate-700 bg-white/80 border border-slate-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">${isPassed ? '补充说明：' : '跳过/升级说明：'}</span>${esc(escReason)}</div>` : ''}
+            <div data-review-scroll="findings" class="space-y-1.5 max-h-56 overflow-y-auto">${renderReviewFindingsListHtml(findings)}</div>
           </div>
         </details>
       </div>`;
@@ -16435,6 +16490,7 @@ async function openLiveConsole(wsId, opts = {}) {
     toolsPaneOpen: opts.toolsPaneOpen !== undefined ? opts.toolsPaneOpen : false,
     toolsFilter: 'all',
     selectedExecId: null,
+    selectedExecSessionKey: null,
     fullscreen: false,
     autoFollow: true,
     _openThoughts: {},
@@ -21543,7 +21599,7 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         const bucket = lc.turnsBySession?.[lc.sessionKey];
         const t = bucket?.turns?.[turnKey] || bucket?.turns?.[Number(turnKey)];
         if (cardNode && t) {
-          const execById = new Map((lc.executions || []).map(ex => [ex.exec_id, ex]));
+          const execById = buildSessionExecMap(lc, lc.sessionKey);
           const nextSig = computeAcpTurnRenderSig(t, lc, getConsoleWorkspace(), execById);
           if (nextSig !== null) cardNode._turnSig = nextSig;
         }
@@ -21805,7 +21861,13 @@ document.addEventListener('click', async e => {
   }
   const openExecEl = e.target.closest('[data-open-exec]');
   if (openExecEl) {
-    state.liveConsole.selectedExecId = openExecEl.dataset.openExec;
+    state.liveConsole.selectedExecId =
+      openExecEl.getAttribute?.('data-open-exec') || openExecEl.dataset?.openExec;
+    state.liveConsole.selectedExecSessionKey =
+      openExecEl.getAttribute?.('data-exec-session') ||
+      openExecEl.dataset?.execSession ||
+      state.liveConsole.sessionKey ||
+      null;
     state.liveConsole.toolsPaneOpen = true;
     renderWorkspaceConsoleControls();
     renderToolsPane();
@@ -21813,7 +21875,10 @@ document.addEventListener('click', async e => {
   }
   const selExecEl = e.target.closest('[data-select-exec]');
   if (selExecEl) {
-    state.liveConsole.selectedExecId = selExecEl.dataset.selectExec;
+    state.liveConsole.selectedExecId =
+      selExecEl.getAttribute?.('data-select-exec') || selExecEl.dataset?.selectExec;
+    state.liveConsole.selectedExecSessionKey =
+      selExecEl.getAttribute?.('data-exec-session') || selExecEl.dataset?.execSession || null;
     renderToolsPane();
     return;
   }
@@ -21959,7 +22024,7 @@ document.addEventListener('click', async e => {
         const bucket = lc.turnsBySession?.[lc.sessionKey];
         const t = bucket?.turns?.[turnNum] || bucket?.turns?.[Number(turnNum)];
         if (cardNode && t) {
-          const execById = new Map((lc.executions || []).map(ex => [ex.exec_id, ex]));
+          const execById = buildSessionExecMap(lc, lc.sessionKey);
           const nextSig = computeAcpTurnRenderSig(t, lc, getConsoleWorkspace(), execById);
           if (nextSig !== null) cardNode._turnSig = nextSig;
         }

@@ -301,7 +301,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     return el;
   }
 
-  const htmlTagRe = /<(div|form|button|input|select|textarea|span|p|h3|h4|section|tbody|table|ul|li|details|summary|pre|a|label)\b([^>]*)>/gi;
+  const htmlTagRe = /<(div|form|button|input|select|textarea|span|p|h3|h4|section|aside|tbody|table|ul|li|details|summary|pre|a|label)\b([^>]*)>/gi;
   let tm;
   while ((tm = htmlTagRe.exec(indexHtmlRaw)) !== null) {
     const tag = tm[1];
@@ -547,7 +547,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, renderInlineReviewCycleCard, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2179,4 +2179,212 @@ test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async 
   assert.equal(state.liveConsole.executions.some(e => e.session_key === 'review-rcy-reg-r1'), false);
   assert.equal(state.liveConsole.executions.some(e => e.session_key === 'review-rcy-close-r1'), false);
   assert.equal(state.liveConsole._hydratedReviewSessions.has('review-rcy-reg-r1'), false);
+});
+
+test('v2.12 F-05 & F-06: terminal cards render escaped findings and session_key+exec_id isolate duplicate toolCallId', async () => {
+  const { hooks, domById, dispatchDocEvent } = createV212Harness();
+  const { state } = hooks;
+  const wsId = 'WS-F05-F06';
+  state.workspaces = [{ workspace_id: wsId, status: 'IDLE', assigned_node_id: 'N1' }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'IDLE',
+    detail: {
+      workspace: state.workspaces[0],
+      items: [],
+      active_review_cycle: null,
+      review_cycles: [],
+    },
+    snapshot: {
+      workspace_status: 'IDLE',
+      sessions: [{ session_key: 'main', status: 'IDLE' }],
+    },
+  });
+
+  // F-05 (1): PASSED card with P2 INFO findings renders escaped structured details in data-review-scroll="findings".
+  const passedHtml = hooks.renderInlineReviewCycleCard(
+    {
+      cycle_id: 'RCY-PASS-P2',
+      status: 'PASSED',
+      trigger_tier: 'TIER2',
+      trigger_reasons: ['changed_lines=140 >= 120'],
+      review_base_commits: { workspace: 'aaaa1111aaaa1111' },
+      review_target_commits: { workspace: 'bbbb2222bbbb2222' },
+      last_verdict: 'LGTM',
+      last_summary: '核心逻辑正确，附 1 条 P2 建议',
+      escalation_reason: '补充说明 <script>alert(1)</script>',
+      last_p0_count: 0,
+      last_p1_count: 0,
+      last_p2_count: 1,
+      findings: [
+        {
+          id: 'P2-1',
+          severity: 'P2',
+          category: 'MAINTAINABILITY',
+          file: 'crates/x/src/lib.rs',
+          line_start: 42,
+          line_end: 45,
+          title: '建议简化分支 <script>xss</script>',
+          evidence: '存在冗余条件 <img src=x onerror=alert(1)>',
+          fix_hint: '提取 helper 函数',
+          needs_human_decision: false,
+        },
+      ],
+    },
+    state.liveConsole
+  );
+  assert.ok(passedHtml.includes('data-review-scroll="findings"'));
+  assert.ok(passedHtml.includes('P2-1'));
+  assert.ok(passedHtml.includes('crates/x/src/lib.rs:42-45'));
+  assert.ok(passedHtml.includes('建议简化分支 &lt;script&gt;xss&lt;/script&gt;'));
+  assert.ok(passedHtml.includes('存在冗余条件 &lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(passedHtml.includes('提取 helper 函数'));
+  assert.ok(passedHtml.includes('补充说明：'));
+  assert.ok(!passedHtml.includes('<script>'));
+
+  // F-05 (2): CANCELLED_BY_USER card renders escalation_reason and findings in data-review-scroll="findings".
+  const skippedHtml = hooks.renderInlineReviewCycleCard(
+    {
+      cycle_id: 'RCY-SKIP-F05',
+      status: 'CANCELLED_BY_USER',
+      trigger_tier: 'TIER1',
+      escalation_reason: '用户确认延后处理 <script>bad</script>',
+      last_p0_count: 0,
+      last_p1_count: 1,
+      last_p2_count: 0,
+      findings: [
+        {
+          id: 'F-SKIP-1',
+          severity: 'P1',
+          category: 'BUG',
+          file: 'frontend/src/app.js',
+          line_start: 100,
+          title: 'Skipped P1 finding',
+          evidence: 'ev text',
+          fix_hint: 'fix text',
+        },
+      ],
+    },
+    state.liveConsole
+  );
+  assert.ok(skippedHtml.includes('data-review-scroll="findings"'));
+  assert.ok(skippedHtml.includes('跳过/升级说明：'));
+  assert.ok(skippedHtml.includes('&lt;script&gt;bad&lt;/script&gt;'));
+  assert.ok(skippedHtml.includes('F-SKIP-1'));
+  assert.ok(skippedHtml.includes('frontend/src/app.js:100'));
+  assert.ok(!skippedHtml.includes('<script>bad'));
+
+  // F-06: Identical toolCallId / requestId across main and review-cyc-dup-r1 stay strictly isolated.
+  const revSk = 'review-cyc-dup-r1';
+  hooks.ingestSessionUpdate({
+    seq: 100,
+    workspace_id: wsId,
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'TOOL_CALL',
+    payload: {
+      toolCallId: 'dup-call-1',
+      kind: 'execute',
+      title: 'Main Cargo Test',
+      status: 'completed',
+      rawInput: { command: 'cargo test main' },
+      rawOutput: 'main output ok',
+    },
+    timestamp: new Date().toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 101,
+    workspace_id: wsId,
+    session_key: revSk,
+    turn_index: 1,
+    kind: 'TOOL_CALL',
+    payload: {
+      toolCallId: 'dup-call-1',
+      kind: 'execute',
+      title: 'Review Initial Read',
+      status: 'in_progress',
+      rawInput: { command: 'git diff review' },
+    },
+    timestamp: new Date().toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 102,
+    workspace_id: wsId,
+    session_key: revSk,
+    turn_index: 1,
+    kind: 'TOOL_CALL_UPDATE',
+    payload: {
+      toolCallId: 'dup-call-1',
+      title: 'Review Diff Updated',
+      status: 'failed',
+      rawOutput: 'review failure output',
+    },
+    timestamp: new Date().toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 103,
+    workspace_id: wsId,
+    session_key: revSk,
+    turn_index: 1,
+    kind: 'PERMISSION_REQUEST',
+    payload: {
+      requestId: 'perm-dup-1',
+      toolCall: { toolCallId: 'dup-call-1', title: 'Review Permission HijackAttempt' },
+    },
+    timestamp: new Date().toISOString(),
+  });
+
+  const mainExecs = state.liveConsole.executions.filter(e => e.session_key === 'main');
+  const revExecs = state.liveConsole.executions.filter(e => e.session_key === revSk);
+  assert.equal(mainExecs.length, 1);
+  assert.equal(revExecs.length, 1);
+  assert.equal(mainExecs[0].name, 'Main Cargo Test');
+  assert.equal(mainExecs[0].status, 'completed');
+  assert.equal(mainExecs[0].output, 'main output ok');
+  assert.equal(revExecs[0].name, 'Review Diff Updated');
+  assert.equal(revExecs[0].status, 'awaiting_approval');
+  assert.equal(revExecs[0].output, 'review failure output');
+
+  const mainTurnHtml = hooks.renderAcpTurnCard(state.liveConsole.turnsBySession.main.turns[1]);
+  assert.ok(mainTurnHtml.includes('Main Cargo Test'));
+  assert.ok(!mainTurnHtml.includes('Review Diff Updated'));
+  assert.ok(mainTurnHtml.includes('data-exec-session="main"'));
+
+  const revStreamHtml = hooks.renderInlineReviewStreamHtml(
+    state.liveConsole,
+    { cycle_id: 'CYC-DUP' },
+    revSk,
+    'CYC-DUP'
+  );
+  assert.ok(revStreamHtml.includes('Review Diff Updated'));
+  assert.ok(!revStreamHtml.includes('Main Cargo Test'));
+
+  // renderToolsPane selects each session's duplicate exec_id independently via data-exec-session.
+  state.liveConsole.toolsPaneOpen = true;
+  hooks.renderToolsPane();
+  const listHtml = domById.get('wc-tools-list').innerHTML;
+  assert.ok(listHtml.includes('data-select-exec="dup-call-1" data-exec-session="main"'));
+  assert.ok(listHtml.includes('data-select-exec="dup-call-1" data-exec-session="review-cyc-dup-r1"'));
+  assert.ok(domById.get('wc-tool-detail').innerHTML.includes('main output ok'));
+
+  const selectRevBtn = {
+    getAttribute(k) {
+      if (k === 'data-select-exec') return 'dup-call-1';
+      if (k === 'data-exec-session') return revSk;
+      return null;
+    },
+    dataset: { selectExec: 'dup-call-1', execSession: revSk },
+    closest(sel) {
+      return sel === '[data-select-exec]' ? this : null;
+    },
+  };
+  await dispatchDocEvent({ type: 'click', target: selectRevBtn });
+  assert.equal(state.liveConsole.selectedExecId, 'dup-call-1');
+  assert.equal(state.liveConsole.selectedExecSessionKey, revSk);
+  assert.ok(domById.get('wc-tool-detail').innerHTML.includes('Review Diff Updated'));
+  assert.ok(domById.get('wc-tool-detail').innerHTML.includes('review failure output'));
 });

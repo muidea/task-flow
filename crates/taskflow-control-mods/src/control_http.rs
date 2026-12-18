@@ -10901,6 +10901,8 @@ fn is_turn_busy_race_conflict(msg: &str) -> bool {
         || lower.contains("migrating")
         || lower.contains("already has a turn running")
         || lower.contains("strict serial execution")
+        || lower.contains("review evaluation")
+        || lower.contains("barrier active")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11173,38 +11175,20 @@ pub(crate) async fn submit_workspace_turn_inner(
         None
     };
 
-    let (task, item, reused_idle, created_new, prev_state) = if req.queue_if_busy {
-        lease
-            .ensure_session_turn_item_for_queued_turn(
-                &ws_id,
-                &preflight.session_key,
-                &preflight.agent_profile,
-                preflight.permission_mode,
-                &preflight.prompt_trimmed,
-                preflight.req_model.as_deref(),
-                preflight.req_thought_level.as_deref(),
-                &preflight.attachments,
-                main_system_context.as_deref(),
-                None,
-            )
-            .await?
-    } else {
-        let (t, it, reused) = lease
-            .ensure_session_turn_item_with_context(
-                &ws_id,
-                &preflight.session_key,
-                &preflight.agent_profile,
-                preflight.permission_mode,
-                &preflight.prompt_trimmed,
-                preflight.req_model.as_deref(),
-                preflight.req_thought_level.as_deref(),
-                &preflight.attachments,
-                main_system_context.as_deref(),
-                None,
-            )
-            .await?;
-        (t, it, reused, false, None)
-    };
+    let (task, item, reused_idle, created_new, prev_state) = lease
+        .ensure_session_turn_item_for_queued_turn(
+            &ws_id,
+            &preflight.session_key,
+            &preflight.agent_profile,
+            preflight.permission_mode,
+            &preflight.prompt_trimmed,
+            preflight.req_model.as_deref(),
+            preflight.req_thought_level.as_deref(),
+            &preflight.attachments,
+            main_system_context.as_deref(),
+            None,
+        )
+        .await?;
     let ws = lease.get_workspace(&ws_id).await?;
 
     let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
@@ -11348,11 +11332,18 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .into());
             }
             let live_has_active = ws_status != WorkspaceStatus::Paused
-                && lease
-                    .list_workspace_items(&ws_id)
-                    .await
-                    .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
-                    .unwrap_or(true);
+                && (lease.is_review_eval_in_flight(&ws_id)
+                    || lease
+                        .get_blocking_review_cycle(&ws_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    || lease
+                        .list_workspace_items(&ws_id)
+                        .await
+                        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+                        .unwrap_or(true));
             let _ = dispatch_guard.take();
             enqueue_turn_and_respond(
                 s,
@@ -11375,18 +11366,37 @@ pub(crate) async fn submit_workspace_turn_inner(
             .await
         }
         Err(err) => {
-            if reused_idle
-                && did_pause_resume
-                && let Some((prev_cfg, prev_exec)) = prev_idle_patch
-            {
+            if !reused_idle {
                 let _ = lease
-                    .restore_session_idle_item_after_failed_turn(
+                    .rollback_queued_turn_item_prep(
                         &ws_id,
                         &updated_item.item_id,
-                        prev_cfg,
-                        prev_exec,
+                        created_new,
+                        prev_state,
                     )
                     .await;
+            } else if let Some((prev_cfg, prev_exec)) = prev_idle_patch {
+                if did_pause_resume {
+                    let _ = lease
+                        .restore_session_idle_item_after_failed_turn(
+                            &ws_id,
+                            &updated_item.item_id,
+                            prev_cfg,
+                            prev_exec,
+                        )
+                        .await;
+                } else {
+                    let _ = lease
+                        .patch_task_item(
+                            &updated_item.item_id,
+                            PatchTaskItemRequest {
+                                driver_config: prev_cfg,
+                                exec_command: Some(prev_exec),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
             }
             Err(err)
         }
@@ -14096,5 +14106,19 @@ mod tests {
         assert!(!super::is_recoverable_send_turn_conflict(
             "epoch/token mismatch"
         ));
+    }
+
+    #[test]
+    fn turn_busy_race_conflict_matches_review_eval_and_barrier() {
+        assert!(super::is_turn_busy_race_conflict(
+            "review evaluation or barrier active; retry or queue"
+        ));
+        assert!(super::is_turn_busy_race_conflict(
+            "workspace WS-1 has Review Evaluation in flight"
+        ));
+        assert!(super::is_turn_busy_race_conflict(
+            "Review BARRIER ACTIVE on WS-1"
+        ));
+        assert!(!super::is_turn_busy_race_conflict("epoch/token mismatch"));
     }
 }

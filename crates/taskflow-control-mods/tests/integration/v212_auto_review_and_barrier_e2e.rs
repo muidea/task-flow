@@ -207,6 +207,9 @@ impl Default for MockGitSnapshot {
     }
 }
 
+type PurgeHeadOverride = Arc<Mutex<Option<(String, Option<String>)>>>;
+type ResourcesSyncGate = Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 #[derive(Clone, Default)]
 struct MockAgentState {
     activated_items: Arc<Mutex<Vec<Option<taskflow_proto::TaskItem>>>>,
@@ -225,6 +228,8 @@ struct MockAgentState {
     activate_error_sent_count: Arc<AtomicUsize>,
     control_base_url: Arc<Mutex<Option<String>>>,
     http_client: Arc<Mutex<Option<reqwest::Client>>>,
+    purge_advance_head_once: PurgeHeadOverride,
+    resources_sync_gate: ResourcesSyncGate,
 }
 
 impl MockAgentState {
@@ -438,6 +443,16 @@ async fn spawn_mock_agent_tunnel(
                 session_key, purge, ..
             } => {
                 st.close_sessions.lock().unwrap().push((session_key, purge));
+                if purge
+                    && let Some((next_sha, next_fp_opt)) =
+                        st.purge_advance_head_once.lock().unwrap().take()
+                {
+                    let mut g = st.git_snapshot.lock().unwrap();
+                    g.head_sha = next_sha;
+                    if let Some(fp) = next_fp_opt {
+                        g.dirty_fingerprint = fp;
+                    }
+                }
             }
             WorkspaceInputPayload::Interrupt { item_id } => {
                 st.interrupts.lock().unwrap().push(item_id);
@@ -569,6 +584,24 @@ async fn spawn_mock_agent_tunnel(
             .into_response()
     }
 
+    async fn handle_resources_sync(
+        AxumState(st): AxumState<MockAgentState>,
+        Json(req): Json<taskflow_proto::SyncWorkspaceResourcesRequest>,
+    ) -> Json<taskflow_proto::SyncWorkspaceResourcesResponse> {
+        let gate = st.resources_sync_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        Json(taskflow_proto::SyncWorkspaceResourcesResponse {
+            workspace_id: req.workspace_id,
+            epoch: req.epoch,
+            synced_resource_digest: req.payload.bundle_digest,
+            materialized_files: Vec::new(),
+            redactor_rule_count: 0,
+        })
+    }
+
     let app = Router::new()
         .route("/agent/v1/workspaces/activate", post(handle_activate))
         .route("/agent/v1/workspaces/{ws_id}/action", post(handle_action))
@@ -577,6 +610,10 @@ async fn spawn_mock_agent_tunnel(
             post(handle_execute),
         )
         .route("/agent/v1/workspaces/{ws_id}/input", post(handle_input))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/resources/sync",
+            post(handle_resources_sync),
+        )
         .route("/agent/v1/workspaces/{ws_id}/stream", get(handle_stream))
         .route(
             "/agent/v1/workspaces/{ws_id}/git-status",
@@ -6708,13 +6745,16 @@ async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner() 
     let (_, rev1) =
         wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
 
-    // Simulate .taskflow/ checkpoint/purge commit advancing workspace HEAD while non-.taskflow/ Merkle fingerprint stays identical.
+    // Simulate .taskflow/ checkpoint commit before review finishes, and a purge commit moving
+    // workspace HEAD to sha0_purge when CloseSession(purge: true) executes (F-03).
     let sha0_ckpt = "b".repeat(40);
+    let sha0_purge = "e".repeat(40);
     st.set_git(
         &sha0_ckpt,
         "fp-nonpds-merkle-0",
         Some(" crates/x/src/lib.rs | 130 ++++++\n 1 file changed, 130 insertions(+)\n"),
     );
+    *st.purge_advance_head_once.lock().unwrap() = Some((sha0_purge.clone(), None));
     let rev_c1_done = commit_item_state(
         &client,
         &ctrl_url,
@@ -6747,8 +6787,8 @@ async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner() 
             .last_reviewed_commits
             .get("workspace")
             .map(String::as_str),
-        Some(sha0_ckpt.as_str()),
-        "P0-02: non-PDS BuiltinGit with unchanged non-.taskflow/ fingerprint must pass and advance baseline"
+        Some(sha0_purge.as_str()),
+        "F-03 & P0-02: non-PDS PASSED must refresh post-purge HEAD ({sha0_purge}) instead of stale pre-purge ({sha0_ckpt})"
     );
 
     // Part B (recheck_scope_freeze=false) + Part C (dirty_fingerprint tamper fails closed):
@@ -6861,8 +6901,8 @@ async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner() 
         "recheck_scope_freeze=false must omit [SCOPE_FREEZE=true]: {unfrozen_prompt}"
     );
     assert!(
-        unfrozen_prompt.contains(&format!("{sha0_ckpt}..{sha2}")),
-        "recheck_scope_freeze=false must keep full base..target range {sha0_ckpt}..{sha2}: {unfrozen_prompt}"
+        unfrozen_prompt.contains(&format!("{sha0_purge}..{sha2}")),
+        "recheck_scope_freeze=false must keep full base..target range {sha0_purge}..{sha2}: {unfrozen_prompt}"
     );
 
     // Part C: Tamper non-.taskflow/ dirty_fingerprint during read-only reverify -> fails closed with [READ_ONLY_REVIEW_VIOLATION].
@@ -6910,8 +6950,324 @@ async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner() 
             .last_reviewed_commits
             .get("workspace")
             .map(String::as_str),
-        Some(sha0_ckpt.as_str()),
+        Some(sha0_purge.as_str()),
         "failed read-only verification must NOT advance last_reviewed_commits"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_released_skip() {
+    let f = async {
+        v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_released_skip_inner().await
+    };
+    tokio::time::timeout(Duration::from_secs(60), f)
+        .await
+        .expect("v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_released_skip timed out");
+}
+
+async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_released_skip_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 60).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let node_id = "node-v212-f01-f04";
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "WS F01 F04".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify F-01 barrier conflict queueing/rollback and F-04 released skip"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: Some(WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(AutoReviewMode::Off),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Settle main SessionIdle item with known original prompt.
+    let orig_prompt = "settled original main prompt";
+    let t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: orig_prompt.into(),
+            target_node_id: Some(node_id.into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    assert_eq!(m1.item_id, t1.item_id);
+
+    let sha0 = "1".repeat(40);
+    st.set_git(&sha0, "fp-f01-0", None);
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha0,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let settled = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(settled.workspace.status, WorkspaceStatus::Idle);
+
+    // 2. F-01 part A (queue_if_busy=false): force resource sync pause inside execute_prepared_workspace_turn,
+    // activate a REVIEWING cycle mid-sync -> must return 409 AND restore SessionIdle config/exec_command.
+    repo.mark_workspace_resource_synced(
+        &ws.workspace_id,
+        settled.workspace.current_epoch,
+        Some("stale-digest-f01-a"),
+    )
+    .await
+    .unwrap();
+    let gate_a_started = Arc::new(tokio::sync::Notify::new());
+    let gate_a_release = Arc::new(tokio::sync::Notify::new());
+    *st.resources_sync_gate.lock().unwrap() =
+        Some((gate_a_started.clone(), gate_a_release.clone()));
+
+    let c1 = client.clone();
+    let url1 = format!("{ctrl_url}/api/v1/workspaces/{}/turns", ws.workspace_id);
+    let submit_no_queue = tokio::spawn(async move {
+        c1.post(url1)
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: "racing prompt A (must rollback)".into(),
+                queue_if_busy: false,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+    });
+    gate_a_started.notified().await;
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-F01-RACE".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: m1.task_id.clone(),
+        source_item_id: m1.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reviewing,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["race window test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha0.clone())]),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: Some("fp-f01-0".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        barrier_released: false,
+        expected_epoch: settled.workspace.current_epoch,
+        context_revision: settled.workspace.context_revision,
+        created_at: "2026-12-18T12:00:00Z".into(),
+        updated_at: "2026-12-18T12:00:00Z".into(),
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    gate_a_release.notify_one();
+
+    let resp_a = submit_no_queue.await.unwrap();
+    assert_eq!(resp_a.status(), reqwest::StatusCode::CONFLICT);
+    let after_a = repo.get_task_item(&m1.item_id).await.unwrap();
+    assert_eq!(after_a.status, TaskItemStatus::SessionIdle);
+    assert_eq!(after_a.exec_command, orig_prompt);
+    assert_eq!(
+        after_a.acp_driver_config().map(|c| c.prompt),
+        Some(orig_prompt.to_string()),
+        "F-01: failed non-queued turn must restore SessionIdle driver_config.prompt"
+    );
+
+    // 3. F-01 part B (queue_if_busy=true): clear blocking cycle before request, trigger race mid-sync ->
+    // must enqueue as QUEUED (200) AND restore SessionIdle config/exec_command.
+    repo.cancel_review_cycle_by_user(&ws.workspace_id, "RCY-F01-RACE", Some("reset"))
+        .await
+        .unwrap();
+    let cur_ws = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    repo.mark_workspace_resource_synced(
+        &ws.workspace_id,
+        cur_ws.current_epoch,
+        Some("stale-digest-f01-b"),
+    )
+    .await
+    .unwrap();
+    let gate_b_started = Arc::new(tokio::sync::Notify::new());
+    let gate_b_release = Arc::new(tokio::sync::Notify::new());
+    *st.resources_sync_gate.lock().unwrap() =
+        Some((gate_b_started.clone(), gate_b_release.clone()));
+
+    let c2 = client.clone();
+    let url2 = format!("{ctrl_url}/api/v1/workspaces/{}/turns", ws.workspace_id);
+    let queued_prompt = "racing prompt B (must enqueue)";
+    let submit_queued = tokio::spawn(async move {
+        c2.post(url2)
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: queued_prompt.into(),
+                queue_if_busy: true,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+    });
+    gate_b_started.notified().await;
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-F01-QUEUE".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: m1.task_id.clone(),
+        source_item_id: m1.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reviewing,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["race window queue test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha0.clone())]),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: Some("fp-f01-0".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        barrier_released: false,
+        expected_epoch: cur_ws.current_epoch,
+        context_revision: cur_ws.context_revision,
+        created_at: "2026-12-18T12:01:00Z".into(),
+        updated_at: "2026-12-18T12:01:00Z".into(),
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    gate_b_release.notify_one();
+
+    let resp_b = submit_queued.await.unwrap().error_for_status().unwrap();
+    let parsed_b: SubmitWorkspaceTurnResponse = resp_b.json().await.unwrap();
+    assert_eq!(parsed_b.dispatched_action, "QUEUED");
+    let after_b = repo.get_task_item(&m1.item_id).await.unwrap();
+    assert_eq!(after_b.status, TaskItemStatus::SessionIdle);
+    assert_eq!(after_b.exec_command, orig_prompt);
+    assert_eq!(
+        after_b.acp_driver_config().map(|c| c.prompt),
+        Some(orig_prompt.to_string()),
+        "F-01: queued barrier-race turn must restore SessionIdle driver_config.prompt"
+    );
+
+    // 4. F-04: release RCY-F01-QUEUE to AWAITING_HUMAN (barrier_released=1, review_target_commits={}),
+    // advance live agent HEAD to unrelated sha_unreviewed, then POST /skip(advance_baseline=true):
+    // must NOT fallback-sample live HEAD and must return baseline_advanced=false.
+    repo.mark_review_cycle_awaiting_human_from(
+        &ws.workspace_id,
+        "RCY-F01-QUEUE",
+        &[WorkspaceReviewCycleStatus::Reviewing],
+        "need human decision",
+        Some(ReviewVerdict::NeedsFix),
+        0,
+        1,
+        0,
+        vec![],
+    )
+    .await
+    .unwrap();
+    repo.release_review_cycle_barrier(&ws.workspace_id, "RCY-F01-QUEUE")
+        .await
+        .unwrap();
+    let sha_unreviewed = "9".repeat(40);
+    st.set_git(&sha_unreviewed, "fp-unreviewed", None);
+    let skip_resp: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/RCY-F01-QUEUE/skip",
+            ws.workspace_id
+        ))
+        .json(&SkipReviewCycleRequest {
+            reason: Some("skip released empty target".into()),
+            advance_baseline: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !skip_resp.baseline_advanced,
+        "F-04: released cycle with empty review_target_commits must not fallback-sample live HEAD"
+    );
+    let det_final = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert!(
+        det_final.workspace.last_reviewed_commits.is_empty(),
+        "F-04: unreviewed live HEAD must not be marked reviewed: {:?}",
+        det_final.workspace.last_reviewed_commits
     );
 
     tunnel_guard.shutdown().await;

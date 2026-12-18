@@ -1019,15 +1019,96 @@ impl TaskFlowRepo {
                 current.status.as_str()
             )));
         }
+        let (current_rowid,): (i64,) = sqlx::query_as(
+            "SELECT rowid FROM workspace_review_cycles WHERE workspace_id = ? AND cycle_id = ?",
+        )
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let ws_raw_commits: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT last_reviewed_commits_json FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let ws_existing_commits: BTreeMap<String, String> = ws_raw_commits
+            .and_then(|(raw,)| raw)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let later_terminal_rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT status, review_target_commits_json
+            FROM workspace_review_cycles
+            WHERE workspace_id = ?
+              AND cycle_id != ?
+              AND (created_at > ? OR (created_at = ? AND rowid > ?))
+              AND status IN ('PASSED', 'CANCELLED_BY_USER')
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .bind(&current.created_at)
+        .bind(&current.created_at)
+        .bind(current_rowid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let has_later_passed_or_advanced = later_terminal_rows.iter().any(|(st, raw_targets)| {
+            if st == "PASSED" {
+                return true;
+            }
+            if st == "CANCELLED_BY_USER" {
+                let later_targets: BTreeMap<String, String> =
+                    serde_json::from_str(raw_targets).unwrap_or_default();
+                return later_targets.iter().any(|(repo_id, target_sha)| {
+                    let clean_target = target_sha.trim();
+                    !clean_target.is_empty()
+                        && ws_existing_commits.get(repo_id).map(|s| s.trim()) == Some(clean_target)
+                });
+            }
+            false
+        });
+        let filtered_advance_commits: BTreeMap<String, String> = if has_later_passed_or_advanced {
+            BTreeMap::new()
+        } else if let Some(commits) = advance_commits {
+            commits
+                .iter()
+                .filter_map(|(repo_id, target_sha)| {
+                    let clean_target = target_sha.trim();
+                    if clean_target.is_empty() {
+                        return None;
+                    }
+                    let existing = ws_existing_commits
+                        .get(repo_id)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty());
+                    let cycle_base = current
+                        .review_base_commits
+                        .get(repo_id)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty());
+                    if existing.is_none() || existing == cycle_base {
+                        Some((repo_id.clone(), clean_target.to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
         let now = now_utc_str();
         let escalation_reason = reason
             .map(|r| Some(r.trim().to_string()))
             .unwrap_or(current.escalation_reason);
-        let eff_target_commits_json = if let Some(commits) = advance_commits
+        let eff_target_commits_json = if !filtered_advance_commits.is_empty()
             && current.review_target_commits.is_empty()
-            && commits.values().any(|s| !s.trim().is_empty())
         {
-            serde_json::to_string(commits).unwrap_or_else(|_| "{}".into())
+            serde_json::to_string(&filtered_advance_commits).unwrap_or_else(|_| "{}".into())
         } else {
             serde_json::to_string(&current.review_target_commits).unwrap_or_else(|_| "{}".into())
         };
@@ -1060,8 +1141,14 @@ impl TaskFlowRepo {
                 "concurrent update on review cycle '{cycle_id}'"
             )));
         }
-        let baseline_advanced = if let Some(commits) = advance_commits {
-            Self::merge_workspace_reviewed_commits_tx(&mut tx, workspace_id, commits, &now).await?
+        let baseline_advanced = if !filtered_advance_commits.is_empty() {
+            Self::merge_workspace_reviewed_commits_tx(
+                &mut tx,
+                workspace_id,
+                &filtered_advance_commits,
+                &now,
+            )
+            .await?
         } else {
             false
         };

@@ -5240,7 +5240,7 @@ impl GitWorkspaceService {
                 untracked_for_diff_stat = dirty_entries
                     .iter()
                     .filter(|(p, (c, _))| {
-                        c.as_str() == "??" && !Self::is_diff_stat_excluded_path(p)
+                        c.as_str() == "??" && !Self::is_diff_stat_excluded_path(p, opts.scope)
                     })
                     .map(|(p, _)| p.clone())
                     .take(20)
@@ -5393,6 +5393,7 @@ impl GitWorkspaceService {
                     opts.base_sha.as_deref(),
                     opts.scoped_git_token.as_deref(),
                     &untracked_for_diff_stat,
+                    opts.scope,
                 )
                 .await;
             status.cargo_manifest_version_bump_only = self
@@ -5833,11 +5834,24 @@ impl GitWorkspaceService {
         status
     }
 
-    fn is_diff_stat_excluded_path(p: &str) -> bool {
-        let norm = p.trim().replace('\\', "/");
-        norm == ".taskflow/runtime"
+    fn is_diff_stat_excluded_path(p: &str, scope: GitRepoScope) -> bool {
+        let mut norm = p.trim().replace('\\', "/");
+        while let Some(rest) = norm.strip_prefix("./") {
+            norm = rest.to_string();
+        }
+        norm = norm.trim_end_matches('/').to_string();
+        if norm == ".taskflow/runtime"
             || norm.starts_with(".taskflow/runtime/")
             || norm.split('/').any(|seg| seg == "ssh" || seg == ".ssh")
+        {
+            return true;
+        }
+        if scope == GitRepoScope::Workspace {
+            return is_internal_taskflow_runtime_path(&norm)
+                || norm == ".taskflow/sessions"
+                || norm == ".taskflow/outcomes";
+        }
+        false
     }
 
     fn sanitize_any_url_for_display(raw_url: &str) -> String {
@@ -5972,6 +5986,7 @@ impl GitWorkspaceService {
         base_sha: Option<&str>,
         scoped_git_token: Option<&str>,
         untracked_paths: &[String],
+        scope: GitRepoScope,
     ) -> Option<String> {
         const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_DIFF_STAT_BYTES: usize = 4096;
@@ -5983,6 +5998,18 @@ impl GitWorkspaceService {
             ":(exclude,glob)**/.ssh/**",
             ":(exclude,glob)**/ssh",
             ":(exclude,glob)**/.ssh",
+        ];
+        const WORKSPACE_EXCLUDE_PATHSPECS: [&str; 10] = [
+            ":(exclude).taskflow/context.json",
+            ":(exclude).taskflow/runtime_state.json",
+            ":(exclude).taskflow/data_repos.json",
+            ":(exclude).taskflow/runtime_epoch",
+            ":(exclude).taskflow/runtime.staging",
+            ":(exclude).taskflow/runtime.old",
+            ":(exclude).taskflow/sessions",
+            ":(exclude).taskflow/outcomes",
+            ":(exclude,glob).taskflow/*.tmp",
+            ":(exclude,glob).taskflow/**/*.tmp",
         ];
 
         let mut parts: Vec<String> = Vec::new();
@@ -6033,6 +6060,9 @@ impl GitWorkspaceService {
                 ]
             };
             args.extend_from_slice(&EXCLUDE_PATHSPECS);
+            if scope == GitRepoScope::Workspace {
+                args.extend_from_slice(&WORKSPACE_EXCLUDE_PATHSPECS);
+            }
             if let Ok(stat) = self
                 .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
                 .await
@@ -6043,7 +6073,7 @@ impl GitWorkspaceService {
             let untracked: Vec<&str> = untracked_paths
                 .iter()
                 .map(String::as_str)
-                .filter(|p| !Self::is_diff_stat_excluded_path(p))
+                .filter(|p| !Self::is_diff_stat_excluded_path(p, scope))
                 .take(20)
                 .collect();
             if !untracked.is_empty() {
@@ -6075,6 +6105,9 @@ impl GitWorkspaceService {
                             ".",
                         ];
                         args.extend_from_slice(&EXCLUDE_PATHSPECS);
+                        if scope == GitRepoScope::Workspace {
+                            args.extend_from_slice(&WORKSPACE_EXCLUDE_PATHSPECS);
+                        }
                         if let Ok(stat) = self
                             .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
                             .await
@@ -6097,6 +6130,9 @@ impl GitWorkspaceService {
                     ".",
                 ];
                 args.extend_from_slice(&EXCLUDE_PATHSPECS);
+                if scope == GitRepoScope::Workspace {
+                    args.extend_from_slice(&WORKSPACE_EXCLUDE_PATHSPECS);
+                }
                 if let Ok(stat) = self
                     .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
                     .await
@@ -13591,6 +13627,7 @@ mod tests {
                     ".ssh/id_rsa".into(),
                     "untracked_ghs_scoped_88_https://user:ghp_emb_77@example.com/a.txt".into(),
                 ],
+                GitRepoScope::Data,
             )
             .await
             .unwrap();
@@ -13619,7 +13656,8 @@ mod tests {
                 Some(&head1),
                 Some(&head1),
                 None,
-                &[]
+                &[],
+                GitRepoScope::Data,
             )
             .await,
             None
@@ -13633,6 +13671,7 @@ mod tests {
                 Some("not-hex!"),
                 None,
                 &[],
+                GitRepoScope::Data,
             )
             .await,
             None
@@ -13653,6 +13692,7 @@ mod tests {
                 Some(&head1),
                 Some("ghs_scoped_88"),
                 &[],
+                GitRepoScope::Data,
             )
             .await
             .unwrap();
@@ -13760,6 +13800,7 @@ mod tests {
                 Some(&base_sha),
                 None,
                 &["dirty_wip.rs".to_string()],
+                GitRepoScope::Data,
             )
             .await
             .unwrap();
@@ -15322,6 +15363,7 @@ mod tests {
                 None,
                 None,
                 &["crates/very/deep/nested/subdir/module/auth_token_validator_extra_long_filename.rs".to_string()],
+                GitRepoScope::Data,
             )
             .await
             .unwrap();
@@ -15675,6 +15717,7 @@ source = "git+https://example.com/repo.git#111"
                 Some("deadbeefdeadbeef"),
                 None,
                 &[],
+                GitRepoScope::Workspace,
             )
             .await,
             None
@@ -15711,5 +15754,90 @@ source = "git+https://example.com/repo.git#111"
         .unwrap();
         let st_mm = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
         assert_eq!(st_mm.cargo_manifest_version_bump_only, Some(false));
+    }
+
+    #[tokio::test]
+    async fn f02_workspace_diff_stat_excludes_taskflow_sessions_context_and_outcomes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("ws-repo");
+        std::fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".taskflow/outcomes")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("docs")).unwrap();
+        let git_exec = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_exec(&["init", "-b", "master"]);
+        git_exec(&["config", "user.name", "Tester"]);
+        git_exec(&["config", "user.email", "tester@localhost"]);
+        std::fs::write(repo_dir.join("README.md"), "# Init\n").unwrap();
+        git_exec(&["add", "README.md"]);
+        git_exec(&["commit", "-m", "init"]);
+        let base_sha = git_exec(&["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            repo_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"seq\":1}\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join(".taskflow/context.json"), "{\"rev\":1}\n").unwrap();
+        std::fs::write(repo_dir.join(".taskflow/runtime_state.json"), "{}\n").unwrap();
+        std::fs::write(
+            repo_dir.join(".taskflow/outcomes/ITM-1.json"),
+            "{\"ok\":true}\n",
+        )
+        .unwrap();
+        git_exec(&["add", ".taskflow"]);
+        git_exec(&["commit", "-m", "checkpoint(IDLE_SUSPEND)"]);
+
+        // Also create an untracked session log that must not leak into diff_stat_summary.
+        std::fs::write(repo_dir.join(".taskflow/sessions/tmp.jsonl"), "{}\n").unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        let ws_opts = InspectRepoGitStatusOpts {
+            workspace_id: "WS-F02".into(),
+            scope: GitRepoScope::Workspace,
+            refresh_remote: false,
+            force_refresh: true,
+            expected_branch: Some("master".into()),
+            fallback_base_ref: Some("master".into()),
+            git_repo_url_for_auth: None,
+            scoped_git_token: None,
+            include_diff_stat: true,
+            base_sha: Some(base_sha.clone()),
+        };
+        let st_internal_only = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        assert_eq!(
+            st_internal_only.diff_stat_summary, None,
+            "workspace diff_stat_summary must exclude .taskflow internal runtime/session/context/outcome files"
+        );
+
+        // Commit a real user doc alongside another session log update -> only docs/note.md appears.
+        std::fs::remove_file(repo_dir.join(".taskflow/sessions/tmp.jsonl")).unwrap();
+        std::fs::write(
+            repo_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"seq\":2}\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("docs/note.md"), "doc line 1\ndoc line 2\n").unwrap();
+        git_exec(&["add", ".taskflow/sessions/main.jsonl", "docs/note.md"]);
+        git_exec(&["commit", "-m", "doc + session log"]);
+        let st_mixed = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        let summary = st_mixed
+            .diff_stat_summary
+            .as_deref()
+            .expect("docs/note.md should produce diff_stat_summary");
+        assert!(summary.contains("docs/note.md"), "got: {summary}");
+        assert!(!summary.contains(".taskflow/"), "got: {summary}");
     }
 }

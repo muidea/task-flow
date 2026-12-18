@@ -15677,7 +15677,8 @@ async fn launch_acp_turn(
                             }
                         }
                     }));
-                    let guard_tool_call_id = format!("guard-runner-turn-{turn_index}");
+                    let guard_tool_call_id =
+                        format!("guard-runner-{session_key}-{}-turn-{turn_index}", item.item_id);
                     if has_auto_run {
                         let mut payload = json!({
                             "toolCallId": guard_tool_call_id,
