@@ -27099,6 +27099,7 @@ def run_p1(rid):
     steer_ok_event.wait(timeout=20.0)
     reject_done_event.wait(timeout=20.0)
     method_not_found_event.wait(timeout=20.0)
+    time.sleep(0.2)
     send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
 
 method_not_found_event = threading.Event()
@@ -31188,9 +31189,9 @@ time.sleep(8)
         };
         let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
         #[cfg(not(windows))]
-        let exec_command = "sh -c \"printf 'pub fn first() {}\\n' > \\\"$TASKFLOW_DATA_DIR/src/first.rs\\\" && git -C \\\"$TASKFLOW_DATA_DIR\\\" add src/first.rs && git -C \\\"$TASKFLOW_DATA_DIR\\\" commit -m first\"".to_string();
+        let exec_command = "printf 'pub struct First;\\n' > \"$TASKFLOW_DATA_DIR/src/first.rs\" && git -C \"$TASKFLOW_DATA_DIR\" add src/first.rs && git -C \"$TASKFLOW_DATA_DIR\" commit -m first".to_string();
         #[cfg(windows)]
-        let exec_command = "cmd /C \"echo pub fn first() {} > \\\"%TASKFLOW_DATA_DIR%\\src\\first.rs\\\" && git -C \\\"%TASKFLOW_DATA_DIR%\\\" add src/first.rs && git -C \\\"%TASKFLOW_DATA_DIR%\\\" commit -m first\"".to_string();
+        let exec_command = "echo pub struct First; > \"%TASKFLOW_DATA_DIR%\\src\\first.rs\" && git -C \"%TASKFLOW_DATA_DIR%\" add src/first.rs && git -C \"%TASKFLOW_DATA_DIR%\" commit -m first".to_string();
 
         let now = "2026-12-18T00:00:00Z".to_string();
         let task = WorkTask {
@@ -31259,7 +31260,12 @@ time.sleep(8)
         let commits = captured.lock().unwrap().clone();
         assert_eq!(commits.len(), 1, "expected 1 state commit from PTY exit");
         let commit_req = &commits[0];
-        assert_eq!(commit_req.item_status, Some(TaskItemStatus::Completed));
+        assert_eq!(
+            commit_req.item_status,
+            Some(TaskItemStatus::Completed),
+            "PTY unborn first commit failed: item_error={:?}",
+            commit_req.item_error
+        );
         assert!(
             commit_req
                 .turn_changed_files
