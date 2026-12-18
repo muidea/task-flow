@@ -771,6 +771,68 @@ pub fn turn_advanced_repo_commits(
     !post_data.is_empty() && pre_data != post_data
 }
 
+fn trigger_item_matches_converged_commit_status(
+    req_item_status: Option<TaskItemStatus>,
+    db_item_status: TaskItemStatus,
+) -> bool {
+    match req_item_status {
+        Some(TaskItemStatus::SessionIdle) => db_item_status == TaskItemStatus::SessionIdle,
+        Some(TaskItemStatus::Completed) => db_item_status == TaskItemStatus::Completed,
+        _ => false,
+    }
+}
+
+fn outcome_turn_count(outcome: Option<&Value>) -> Option<u32> {
+    outcome
+        .and_then(|v| v.get("turn_count"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn outcome_turn_count_mismatch(req_outcome: Option<&Value>, db_outcome: Option<&Value>) -> bool {
+    match (
+        outcome_turn_count(req_outcome),
+        outcome_turn_count(db_outcome),
+    ) {
+        (Some(req_tc), Some(db_tc)) => req_tc != db_tc,
+        _ => false,
+    }
+}
+
+fn is_rem_item_in_flight_status(status: TaskItemStatus) -> bool {
+    matches!(
+        status,
+        TaskItemStatus::Running
+            | TaskItemStatus::AwaitingInput
+            | TaskItemStatus::Pending
+            | TaskItemStatus::Ready
+    )
+}
+
+fn outcome_has_mismatched_review_auto_fix(
+    outcome: Option<&Value>,
+    cycle: &WorkspaceReviewCycle,
+) -> bool {
+    let Some(val) = outcome
+        .and_then(|v| v.get("review_auto_fix"))
+        .filter(|v| !v.is_null())
+    else {
+        return false;
+    };
+    if let Ok(meta) = serde_json::from_value::<ReviewAutoFixMeta>(val.clone()) {
+        return meta.cycle_id != cycle.cycle_id || meta.round != cycle.remediate_round;
+    }
+    match (
+        val.get("cycle_id").and_then(Value::as_str),
+        val.get("round").and_then(Value::as_u64),
+    ) {
+        (Some(cid), Some(round)) => {
+            cid != cycle.cycle_id || round != u64::from(cycle.remediate_round)
+        }
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_auto_review_trigger(
     ws: &Workspace,
@@ -829,6 +891,18 @@ pub fn evaluate_auto_review_trigger(
         Some(TaskItemStatus::Completed) | Some(TaskItemStatus::SessionIdle)
     ) {
         return TriggerDecision::Skip("non_converged_item_status");
+    }
+    if !trigger_item_matches_converged_commit_status(ctx.req_item_status, trigger_item.status) {
+        return TriggerDecision::Skip("trigger_item_status_mismatch");
+    }
+    if trigger_item.is_blocking_serial_dispatch() {
+        return TriggerDecision::Skip("existing_blocking_item_or_cycle");
+    }
+    if outcome_turn_count_mismatch(
+        ctx.req_structured_outcome,
+        trigger_item.structured_outcome.as_ref(),
+    ) {
+        return TriggerDecision::Skip("stale_turn_count");
     }
     if ctx.req_item_status == Some(TaskItemStatus::SessionIdle)
         && ctx.req_commit_reason != CommitReason::IdleSuspend
@@ -3109,6 +3183,22 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
             let Ok(item) = lease.get_task_item(trigger_item_id).await else {
                 return ReviewCommitDisposition::NotHandled;
             };
+            if !trigger_item_matches_converged_commit_status(ctx.req_item_status, item.status)
+                || outcome_turn_count_mismatch(
+                    ctx.req_structured_outcome,
+                    item.structured_outcome.as_ref(),
+                )
+            {
+                return ReviewCommitDisposition::NotHandled;
+            }
+            let has_other_blocking = lease
+                .list_workspace_items(ctx.workspace_id)
+                .await
+                .map(|items| items.iter().any(|it| it.is_blocking_serial_dispatch()))
+                .unwrap_or(true);
+            if has_other_blocking {
+                return ReviewCommitDisposition::NotHandled;
+            }
             let source_draft_id = lease
                 .list_dispatched_drafts_by_item(ctx.workspace_id)
                 .await
@@ -3119,15 +3209,6 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
             } else {
                 WorkspaceReviewSourceKind::WorkTask
             };
-            let has_other_blocking = lease
-                .list_workspace_items(ctx.workspace_id)
-                .await
-                .map(|items| {
-                    items
-                        .iter()
-                        .any(|it| it.item_id != item.item_id && it.is_blocking_serial_dispatch())
-                })
-                .unwrap_or(true);
             let prior_guard_fix_rounds = ctx
                 .req_structured_outcome
                 .and_then(|v| v.get("guard_auto_fix"))
@@ -3595,12 +3676,24 @@ async fn handle_remediate_finished_lifecycle(
     if matches!(
         ctx.req_item_status,
         Some(TaskItemStatus::Running) | Some(TaskItemStatus::AwaitingInput)
-    ) {
+    ) || is_rem_item_in_flight_status(rem_item.status)
+    {
+        return ReviewCommitDisposition::BarrierHolding;
+    }
+    if ctx.req_item_status.is_some_and(|st| st != rem_item.status) {
         return ReviewCommitDisposition::BarrierHolding;
     }
     let outcome = ctx
         .req_structured_outcome
         .or(rem_item.structured_outcome.as_ref());
+    if outcome_has_mismatched_review_auto_fix(outcome, &cycle)
+        || outcome_turn_count_mismatch(
+            ctx.req_structured_outcome,
+            rem_item.structured_outcome.as_ref(),
+        )
+    {
+        return ReviewCommitDisposition::BarrierHolding;
+    }
     let stop_reason = outcome
         .and_then(|v| v.get("stop_reason"))
         .and_then(Value::as_str)
@@ -3626,6 +3719,13 @@ async fn handle_remediate_finished_lifecycle(
         let _dispatch_guard =
             acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
         if let Ok(lease) = repo_handle.acquire() {
+            if lease
+                .get_task_item(&rem_item.item_id)
+                .await
+                .is_ok_and(|fresh| is_rem_item_in_flight_status(fresh.status))
+            {
+                return ReviewCommitDisposition::BarrierHolding;
+            }
             let _ = lease
                 .mark_review_cycle_awaiting_human_from(
                     ctx.workspace_id,
@@ -3673,6 +3773,13 @@ async fn handle_remediate_finished_lifecycle(
             let _dispatch_guard =
                 acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
             if let Ok(lease) = repo_handle.acquire() {
+                if lease
+                    .get_task_item(&rem_item.item_id)
+                    .await
+                    .is_ok_and(|fresh| is_rem_item_in_flight_status(fresh.status))
+                {
+                    return ReviewCommitDisposition::BarrierHolding;
+                }
                 let _ = lease
                     .mark_review_cycle_awaiting_human_from(
                         ctx.workspace_id,
@@ -3966,6 +4073,17 @@ async fn handle_evaluate_new_review_trigger(
         {
             return ReviewCommitDisposition::NotHandled;
         }
+        let Ok(fresh_item) = lease.get_task_item(&item.item_id).await else {
+            return ReviewCommitDisposition::NotHandled;
+        };
+        if !trigger_item_matches_converged_commit_status(ctx.req_item_status, fresh_item.status)
+            || outcome_turn_count_mismatch(
+                ctx.req_structured_outcome,
+                fresh_item.structured_outcome.as_ref(),
+            )
+        {
+            return ReviewCommitDisposition::NotHandled;
+        }
         let fresh_policy = resolve_effective_review_policy(&lease, &fresh_ws)
             .await
             .unwrap_or_default();
@@ -3975,11 +4093,7 @@ async fn handle_evaluate_new_review_trigger(
         let fresh_other_blocking = lease
             .list_workspace_items(ctx.workspace_id)
             .await
-            .map(|items| {
-                items
-                    .iter()
-                    .any(|it| it.item_id != item.item_id && it.is_blocking_serial_dispatch())
-            })
+            .map(|items| items.iter().any(|it| it.is_blocking_serial_dispatch()))
             .unwrap_or(true);
         if fresh_other_blocking {
             return ReviewCommitDisposition::NotHandled;
@@ -6471,6 +6585,287 @@ mod tests {
             "ITM-REV-1",
             Some("review-cyc1-r1"),
             now
+        ));
+    }
+
+    #[test]
+    fn f01_evaluate_auto_review_trigger_rejects_mismatched_db_status_self_blocking_and_stale_turn_count()
+     {
+        let ws = test_ws();
+        let adaptive = GovernanceReviewPolicy {
+            auto_review_mode: AutoReviewMode::Adaptive,
+            ..Default::default()
+        };
+        let metrics = DiffMetrics {
+            total_changed_lines: 40,
+            total_source_files: 2,
+            touched_files: vec!["crates/a/src/lib.rs".into()],
+            touched_crates_count: 1,
+            touches_frontend_and_backend: false,
+            touched_writable_repos_count: 1,
+            hit_sensitive_paths: vec![],
+            only_non_code_or_release_bump: false,
+            any_code_changes: true,
+        };
+        let db_outcome = serde_json::json!({ "turn_count": 2 });
+        let req_outcome_same = serde_json::json!({ "turn_count": 2 });
+        let req_outcome_stale = serde_json::json!({ "turn_count": 1 });
+
+        let ctx_idle = ReviewCommitContext {
+            workspace_id: "WS-UNIT-1",
+            trigger_item_id: Some("ITM-1"),
+            req_epoch: 1,
+            req_context_revision: 1,
+            req_runtime_seq: 1,
+            req_item_status: Some(TaskItemStatus::SessionIdle),
+            req_commit_reason: CommitReason::IdleSuspend,
+            req_guard_runs: &[],
+            req_structured_outcome: Some(&req_outcome_same),
+            req_turn_harvest: None,
+            req_item_error: None,
+            req_turn_changed_files: &[],
+            req_pre_commit_commits: None,
+        };
+
+        for bad_db in [
+            TaskItemStatus::Pending,
+            TaskItemStatus::Ready,
+            TaskItemStatus::Running,
+            TaskItemStatus::AwaitingInput,
+            TaskItemStatus::Paused,
+            TaskItemStatus::Skipped,
+            TaskItemStatus::Failed,
+            TaskItemStatus::Completed,
+        ] {
+            let mut item = test_item("main");
+            item.status = bad_db;
+            item.structured_outcome = Some(db_outcome.clone());
+            assert_eq!(
+                evaluate_auto_review_trigger(
+                    &ws,
+                    true,
+                    WorkspaceReviewSourceKind::ConsoleMultiturn,
+                    &item,
+                    &ctx_idle,
+                    &adaptive,
+                    false,
+                    0,
+                    false,
+                    false,
+                    &metrics,
+                ),
+                TriggerDecision::Skip("trigger_item_status_mismatch"),
+                "expected SessionIdle commit vs DB {bad_db:?} to skip"
+            );
+        }
+
+        // Completed commit vs SessionIdle DB status also skips.
+        let mut idle_item = test_item("main");
+        idle_item.structured_outcome = Some(db_outcome.clone());
+        let ctx_completed = ReviewCommitContext {
+            req_item_status: Some(TaskItemStatus::Completed),
+            req_commit_reason: CommitReason::TaskOutcome,
+            ..ctx_idle
+        };
+        assert_eq!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::WorkTask,
+                &idle_item,
+                &ctx_completed,
+                &adaptive,
+                false,
+                0,
+                false,
+                false,
+                &metrics,
+            ),
+            TriggerDecision::Skip("trigger_item_status_mismatch")
+        );
+
+        // Single-turn non-multiturn SessionIdle item is self-blocking even when has_other_blocking=false.
+        let mut single_turn_idle = test_item("main");
+        single_turn_idle.driver_mode = ExecutionDriverMode::PtyConsole;
+        single_turn_idle.driver_config = None;
+        single_turn_idle.exec_type = "SHELL".into();
+        single_turn_idle.status = TaskItemStatus::SessionIdle;
+        assert_eq!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::WorkTask,
+                &single_turn_idle,
+                &ctx_idle,
+                &adaptive,
+                false,
+                0,
+                false,
+                false,
+                &metrics,
+            ),
+            TriggerDecision::Skip("existing_blocking_item_or_cycle")
+        );
+
+        // Stale turn_count vs DB structured_outcome skips.
+        let ctx_stale_tc = ReviewCommitContext {
+            req_structured_outcome: Some(&req_outcome_stale),
+            ..ctx_idle
+        };
+        assert_eq!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &idle_item,
+                &ctx_stale_tc,
+                &adaptive,
+                false,
+                0,
+                false,
+                false,
+                &metrics,
+            ),
+            TriggerDecision::Skip("stale_turn_count")
+        );
+
+        // Matching SessionIdle + matching turn_count triggers cleanly.
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &idle_item,
+                &ctx_idle,
+                &adaptive,
+                false,
+                0,
+                false,
+                false,
+                &metrics,
+            ),
+            TriggerDecision::Trigger { .. }
+        ));
+
+        // Matching Completed WorkTask triggers cleanly.
+        let mut done_work = single_turn_idle;
+        done_work.status = TaskItemStatus::Completed;
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::WorkTask,
+                &done_work,
+                &ctx_completed,
+                &adaptive,
+                false,
+                0,
+                false,
+                false,
+                &metrics,
+            ),
+            TriggerDecision::Trigger { .. }
+        ));
+    }
+
+    #[test]
+    fn f02_outcome_has_mismatched_review_auto_fix_filters_stale_rounds_and_preserves_stage0() {
+        let cycle = WorkspaceReviewCycle {
+            cycle_id: "RCY-F02".into(),
+            workspace_id: "WS-UNIT-1".into(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: "TSK-1".into(),
+            source_item_id: "ITM-1".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Remediating,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec![],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: None,
+            current_remediate_item_id: Some("ITM-1".into()),
+            remediate_round: 2,
+            max_remediate_rounds: 3,
+            total_auto_rounds_used: 2,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 1,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+            finished_at: None,
+        };
+
+        assert!(!outcome_has_mismatched_review_auto_fix(None, &cycle));
+        let stage0_outcome = serde_json::json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 4
+        });
+        assert!(!outcome_has_mismatched_review_auto_fix(
+            Some(&stage0_outcome),
+            &cycle
+        ));
+        let null_raf = serde_json::json!({ "review_auto_fix": null });
+        assert!(!outcome_has_mismatched_review_auto_fix(
+            Some(&null_raf),
+            &cycle
+        ));
+
+        let matching = serde_json::json!({
+            "review_auto_fix": {
+                "cycle_id": "RCY-F02",
+                "round": 2,
+                "max_rounds": 3,
+                "blocking_finding_ids": ["F-1"],
+                "p0_count": 0,
+                "p1_count": 1,
+                "p2_count": 0
+            }
+        });
+        assert!(!outcome_has_mismatched_review_auto_fix(
+            Some(&matching),
+            &cycle
+        ));
+
+        let stale_round = serde_json::json!({
+            "review_auto_fix": {
+                "cycle_id": "RCY-F02",
+                "round": 1,
+                "max_rounds": 3
+            }
+        });
+        assert!(outcome_has_mismatched_review_auto_fix(
+            Some(&stale_round),
+            &cycle
+        ));
+
+        let wrong_cycle = serde_json::json!({
+            "review_auto_fix": {
+                "cycle_id": "RCY-OLD",
+                "round": 2,
+                "max_rounds": 3
+            }
+        });
+        assert!(outcome_has_mismatched_review_auto_fix(
+            Some(&wrong_cycle),
+            &cycle
+        ));
+
+        let malformed = serde_json::json!({
+            "review_auto_fix": "invalid"
+        });
+        assert!(outcome_has_mismatched_review_auto_fix(
+            Some(&malformed),
+            &cycle
         ));
     }
 }

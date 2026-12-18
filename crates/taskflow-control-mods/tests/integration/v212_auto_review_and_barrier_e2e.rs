@@ -27,20 +27,21 @@ use taskflow_proto::{
     AcpPermissionMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse,
     AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AutoRemediateMode, AutoReviewMode,
     CommitReason, CommitWorkspaceStateRequest, CreateGovernanceProfileRequest,
-    CreateWorkspaceRequest, ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRemoteSyncState,
-    GitRepoScope, GitRepoSource, GitStatusSource, GovernanceGuardRule, GovernanceProfile,
-    GovernanceProfileCategory, GovernanceProfileSpec, GovernanceReviewPolicy, GuardCwdScope,
-    GuardEnforcementMode, GuardRunEvidence, GuardRunStatus, HostedWorkspaceSnapshot,
-    ListWorkspaceQueuedTurnsResponse, ListWorkspaceReviewCyclesResponse, NodeConnectionMode,
-    NodeHealthStatus, NodeHeartbeatRequest, PromoteWorkspaceQueuedTurnDeliveryMode,
-    PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse,
-    RemediateReviewCycleRequest, RepoGitStatus, ReportWorkspaceStatusRequest,
-    ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict, SessionMode,
-    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemStatus, TaskPriority,
-    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
-    WorkspaceDetailResponse, WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
-    WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    CreateTaskItemRequest, CreateWorkspaceRequest, ExecuteWorkspaceItemRequest,
+    ExecutionDriverMode, GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource,
+    GovernanceGuardRule, GovernanceProfile, GovernanceProfileCategory, GovernanceProfileSpec,
+    GovernanceReviewPolicy, GuardCwdScope, GuardEnforcementMode, GuardRunEvidence, GuardRunStatus,
+    HostedWorkspaceSnapshot, ListWorkspaceQueuedTurnsResponse, ListWorkspaceReviewCyclesResponse,
+    NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest,
+    PromoteWorkspaceQueuedTurnDeliveryMode, PromoteWorkspaceQueuedTurnRequest,
+    PromoteWorkspaceQueuedTurnResponse, RemediateReviewCycleRequest, RepoGitStatus,
+    ReportWorkspaceStatusRequest, ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict,
+    SessionMode, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem, TaskItemAction,
+    TaskItemActionRequest, TaskItemStatus, TaskPriority, WorkerNodeView, Workspace,
+    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
+    WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
+    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use tempfile::TempDir;
@@ -706,7 +707,7 @@ async fn wait_for_cycle_status(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn commit_item_state(
+async fn commit_item_state_with_flags(
     client: &reqwest::Client,
     ctrl_url: &str,
     ws_id: &str,
@@ -717,9 +718,12 @@ async fn commit_item_state(
     git_commit_sha: &str,
     structured_outcome: Option<Value>,
     guard_runs: Vec<GuardRunEvidence>,
+    runtime_seq_override: Option<u64>,
+    item_status_already_reported: bool,
 ) {
     let detail = get_detail(client, ctrl_url, ws_id).await;
     let ws = detail.workspace;
+    let runtime_seq = runtime_seq_override.unwrap_or(ws.runtime_seq + 1);
     client
         .post(format!("{ctrl_url}/internal/v1/workspaces/{ws_id}/states"))
         .json(&CommitWorkspaceStateRequest {
@@ -743,8 +747,8 @@ async fn commit_item_state(
             data_repo_branch: None,
             data_repo_commit_sha: None,
             data_repos_snapshot: Vec::new(),
-            runtime_seq: ws.runtime_seq + 1,
-            item_status_already_reported: false,
+            runtime_seq,
+            item_status_already_reported,
             turn_changed_files: Vec::new(),
         })
         .send()
@@ -752,6 +756,36 @@ async fn commit_item_state(
         .unwrap()
         .error_for_status()
         .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_item_state(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    item_id: &str,
+    task_id: &str,
+    commit_reason: CommitReason,
+    item_status: TaskItemStatus,
+    git_commit_sha: &str,
+    structured_outcome: Option<Value>,
+    guard_runs: Vec<GuardRunEvidence>,
+) {
+    commit_item_state_with_flags(
+        client,
+        ctrl_url,
+        ws_id,
+        item_id,
+        task_id,
+        commit_reason,
+        item_status,
+        git_commit_sha,
+        structured_outcome,
+        guard_runs,
+        None,
+        false,
+    )
+    .await;
 }
 
 async fn create_ws_with_override(
@@ -5123,6 +5157,597 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             &ws.workspace_id,
             &rev2.item_id,
             &rev2.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+            })),
+            vec![],
+        )
+        .await;
+        let passed = wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Passed,
+        )
+        .await;
+        assert!(passed.barrier_released);
+
+        tunnel_guard.shutdown().await;
+        let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_rc80_stale_state_commit_guards_stage1_trigger_and_active_remediation() {
+    Box::pin(async {
+        let tmp = TempDir::new().unwrap();
+        let (handle, ctrl_url, _db_url) = start_control(tmp.path(), 60).await;
+        let client = no_proxy_client();
+        let node_id = "node-v212-rc80-stale";
+        let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+        let prof: GovernanceProfile = client
+            .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+            .json(&CreateGovernanceProfileRequest {
+                slug: "prof-v212-rc80-stale".into(),
+                name: "Profile v2.12 RC80 Stale".into(),
+                category: GovernanceProfileCategory::Custom,
+                owner_group: "qa".into(),
+                tags: vec![],
+                description: "verify F-01 + F-02 stale STATE_COMMIT guards".into(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    charter_rules: vec![],
+                    preflight_checklist: vec![],
+                    review_policy: GovernanceReviewPolicy {
+                        blocking_severities: vec!["P0".into(), "P1".into()],
+                        p2_as_info: true,
+                        allow_lgtm: true,
+                        max_fix_rounds: 2,
+                        recheck_scope_freeze: true,
+                        auto_review_mode: AutoReviewMode::Adaptive,
+                        auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                        max_review_fix_rounds: 2,
+                        max_total_auto_rounds: 3,
+                        ..Default::default()
+                    },
+                    guard_rules: vec![],
+                    playbook_markdown: String::new(),
+                },
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws = create_ws_with_override(
+            &client,
+            &ctrl_url,
+            "WS RC80 Stale",
+            AutoReviewMode::Adaptive,
+            vec![WorkspaceGovernanceBindingInput {
+                profile_id: prof.profile_id.clone(),
+                version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+        )
+        .await;
+
+        let sha1 = "a".repeat(40);
+        st.set_git(
+            &sha1,
+            "fp-rc80-stale-1",
+            Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+        );
+
+        let _t1: SubmitWorkspaceTurnResponse = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: "turn 1".into(),
+                target_node_id: Some(node_id.into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (d_m1, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+        // Part A.1 (F-01): Delayed pre-reported IdleSuspend while m1 is still Running returns 200
+        // (keeps DB m1.status == Running) and MUST NOT trigger a Stage-1 review cycle.
+        commit_item_state_with_flags(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 1,
+                "turn_data_repo_advanced": true,
+                "turn_changed_files_error": true
+            })),
+            vec![],
+            Some(d_m1.workspace.runtime_seq),
+            true,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let det_after_a1 = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+        assert_eq!(
+            det_after_a1
+                .items
+                .iter()
+                .find(|i| i.item_id == m1.item_id)
+                .unwrap()
+                .status,
+            TaskItemStatus::Running
+        );
+        let cycs_a1: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            cycs_a1.review_cycles.is_empty(),
+            "F-01: pre-reported SessionIdle over Running item must not create review cycle"
+        );
+
+        // Converge m1 to SessionIdle via zero-edit RESEARCH_QA so ws becomes Idle cleanly without a review cycle.
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 1,
+                "turn_data_repo_advanced": false,
+                "turn_harvest": {
+                    "scope": m1.item_id,
+                    "goal_alignment": "PASS",
+                    "change_kind": "RESEARCH_QA",
+                    "summary": "qa read-only"
+                }
+            })),
+            vec![],
+        )
+        .await;
+        let mut det_idle = None;
+        for _ in 0..80 {
+            let d = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+            if d.workspace.status == WorkspaceStatus::Idle
+                && d.items
+                    .iter()
+                    .find(|i| i.item_id == m1.item_id)
+                    .is_some_and(|i| i.status == TaskItemStatus::SessionIdle)
+            {
+                det_idle = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let det_idle = det_idle.expect("workspace must converge to Idle before A.2");
+
+        // Part A.2 (F-01): Create a WorkTask item depending on m1 (Pending), Skip it cleanly while ws is Idle,
+        // then send TaskOutcome/Completed STATE_COMMIT (rejected as allow_status_update==false, returns 200 OK).
+        // Stage 1 must see DB status == Skipped != Completed and NOT trigger a review cycle.
+        let w1: TaskItem = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+                ws.workspace_id, m1.task_id
+            ))
+            .json(&CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                depends_on: vec![m1.item_id.clone()],
+                name: "skipped work item".into(),
+                exec_type: "SHELL".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w1.status, TaskItemStatus::Pending);
+
+        let w1_skipped: TaskItem = client
+            .post(format!("{ctrl_url}/api/v1/items/{}/actions", w1.item_id))
+            .json(&TaskItemActionRequest {
+                action: TaskItemAction::Skip,
+                reason: Some("F-01 regression test".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w1_skipped.status, TaskItemStatus::Skipped);
+
+        commit_item_state_with_flags(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &w1.item_id,
+            &w1.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha1,
+            Some(json!({ "driver": "PTY", "turn_data_repo_advanced": true })),
+            vec![],
+            Some(det_idle.workspace.runtime_seq + 1),
+            false,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let det_after_a2 = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+        assert_eq!(
+            det_after_a2
+                .items
+                .iter()
+                .find(|i| i.item_id == w1.item_id)
+                .unwrap()
+                .status,
+            TaskItemStatus::Skipped
+        );
+        let cycs_a2: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            cycs_a2.review_cycles.is_empty(),
+            "F-01: Skipped item receiving late Completed STATE_COMMIT must not create review cycle"
+        );
+
+        // Part B (F-02): Submit Turn 2 with code edits to start Review -> Remediation Round 1.
+        let _t2: SubmitWorkspaceTurnResponse = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: "turn 2 with real edits".into(),
+                target_node_id: Some(node_id.into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let _ = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+        let sha2 = "b".repeat(40);
+        st.set_git(
+            &sha2,
+            "fp-rc80-stale-2",
+            Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+        );
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 2,
+                "turn_data_repo_advanced": true,
+                "turn_changed_files_error": true
+            })),
+            vec![],
+        )
+        .await;
+        let (_, rev1) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev1.item_id,
+            &rev1.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 defect\",\"findings\":[{\"id\":\"F-R80S\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":10,\"title\":\"Fix bug\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+            })),
+            vec![],
+        )
+        .await;
+        let cyc_r1 = wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Remediating,
+        )
+        .await;
+        assert_eq!(cyc_r1.remediate_round, 1);
+        let (d_r1, m1_r1) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("PROCESS")).await;
+        assert_eq!(m1_r1.item_id, m1.item_id);
+
+        // B.1: Delayed IdleSuspend commits from an older turn arriving while rem_item is Running
+        // must hit DB rem_item.status == Running guard and return BarrierHolding without escalating
+        // cancelled outcomes to AwaitingHuman or prematurely launching Reverifying.
+        commit_item_state_with_flags(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({ "driver": "ACP_AGENT", "stop_reason": "cancelled" })),
+            vec![],
+            Some(d_r1.workspace.runtime_seq),
+            true,
+        )
+        .await;
+        commit_item_state_with_flags(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+            vec![],
+            Some(d_r1.workspace.runtime_seq),
+            true,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let det_b1 = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+        assert_eq!(
+            det_b1
+                .items
+                .iter()
+                .find(|i| i.item_id == m1.item_id)
+                .unwrap()
+                .status,
+            TaskItemStatus::Running
+        );
+        let cycs_b1: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cur_b1 = cycs_b1
+            .review_cycles
+            .iter()
+            .find(|c| c.cycle_id == cyc_r1.cycle_id)
+            .unwrap();
+        assert_eq!(cur_b1.status, WorkspaceReviewCycleStatus::Remediating);
+        assert_eq!(cur_b1.remediate_round, 1);
+
+        // B.2: Complete Round 1 legitimately -> Reverifying -> NEEDS_FIX -> Round 2 (Remediating, round=2).
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 3,
+                "review_auto_fix": {
+                    "cycle_id": cyc_r1.cycle_id,
+                    "round": 1,
+                    "max_rounds": 2,
+                    "blocking_finding_ids": ["F-R80S"],
+                    "p0_count": 0,
+                    "p1_count": 1,
+                    "p2_count": 0
+                }
+            })),
+            vec![],
+        )
+        .await;
+        wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Reverifying,
+        )
+        .await;
+        let (_, rev2) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev2.item_id,
+            &rev2.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"round 2 defect\",\"findings\":[{\"id\":\"F-R80S2\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":20,\"title\":\"Fix round 2\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+            })),
+            vec![],
+        )
+        .await;
+        for _ in 0..80 {
+            let cycs: ListWorkspaceReviewCyclesResponse = client
+                .get(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                    ws.workspace_id
+                ))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if cycs.review_cycles.iter().any(|c| {
+                c.cycle_id == cyc_r1.cycle_id
+                    && c.status == WorkspaceReviewCycleStatus::Remediating
+                    && c.remediate_round == 2
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("PROCESS")).await;
+
+        // B.3: Stale review_auto_fix (round=1 when cycle.remediate_round==2) must be rejected as BarrierHolding.
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 4,
+                "review_auto_fix": {
+                    "cycle_id": cyc_r1.cycle_id,
+                    "round": 1,
+                    "max_rounds": 2,
+                    "blocking_finding_ids": ["F-R80S"],
+                    "p0_count": 0,
+                    "p1_count": 1,
+                    "p2_count": 0
+                }
+            })),
+            vec![],
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cycs_b3: ListWorkspaceReviewCyclesResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                ws.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cur_b3 = cycs_b3
+            .review_cycles
+            .iter()
+            .find(|c| c.cycle_id == cyc_r1.cycle_id)
+            .unwrap();
+        assert_eq!(cur_b3.status, WorkspaceReviewCycleStatus::Remediating);
+        assert_eq!(cur_b3.remediate_round, 2);
+
+        // B.4: Stage-0 guard autofix finish (without review_auto_fix field) must still advance Remediating -> Reverifying -> Passed.
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha2,
+            Some(json!({ "driver": "ACP_AGENT", "turn_count": 5 })),
+            vec![],
+        )
+        .await;
+        wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Reverifying,
+        )
+        .await;
+        let (_, rev3) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev3.item_id,
+            &rev3.task_id,
             CommitReason::TaskOutcome,
             TaskItemStatus::Completed,
             &sha2,
