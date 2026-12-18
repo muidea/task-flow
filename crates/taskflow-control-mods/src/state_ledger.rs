@@ -304,99 +304,81 @@ impl StateLedgerHandler {
             guard.remove(workspace_id);
         }
     }
-}
 
-#[async_trait]
-impl SerialHandler for StateLedgerHandler {
-    async fn handle(
-        &mut self,
+    async fn handle_workspaces_create(
+        &self,
         ctx: &HandlerContext,
+        lease: ServiceLease<TaskFlowRepo>,
         message: MessageEnvelope,
     ) -> FrameworkResult<HandlerReply> {
-        let lease = self.repo_handle.acquire()?;
-        match message.topic.as_str() {
-            CONTROL_WORKSPACES_CREATE => {
-                let msg = extract_payload::<WorkspaceCreateMsg>(&message)?;
-                let assigned_node = msg.req.assigned_node_id.clone();
-                let seed_files = msg.req.seed_files.clone();
-                let res = lease
-                    .create_workspace(msg.req.clone(), msg.idempotency_key.as_deref())
-                    .await;
-                match res {
-                    Ok((mut ws, created)) => {
-                        if created {
-                            if let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source {
-                                let Some(ref gh) = self.git_handle else {
-                                    let _ = lease.delete_workspace(&ws.workspace_id).await;
-                                    return reply_result::<serde_json::Value>(Err(
-                                        TaskFlowError::Internal(
-                                            "builtin-git service unavailable".into(),
-                                        ),
-                                    ));
-                                };
-                                let gl = match gh.acquire() {
-                                    Ok(g) => g,
-                                    Err(err) => {
-                                        let _ = lease.delete_workspace(&ws.workspace_id).await;
-                                        return reply_result::<serde_json::Value>(Err(
-                                            TaskFlowError::Internal(format!(
-                                                "builtin-git acquire failed: {err}"
-                                            )),
-                                        ));
-                                    }
-                                };
-                                if let Err(err) =
-                                    gl.ensure_repo_with_branch(&ws.workspace_id, base_ref).await
-                                {
-                                    let _ = lease.delete_workspace(&ws.workspace_id).await;
-                                    return reply_result::<serde_json::Value>(Err(err));
-                                }
-                                if !seed_files.is_empty() {
-                                    let commit_msg = format!(
-                                        "init workspace {} with {} supplemental file(s)",
-                                        ws.workspace_id,
-                                        seed_files.len()
-                                    );
-                                    match gl
-                                        .commit_workspace_files(
+        let msg = extract_payload::<WorkspaceCreateMsg>(&message)?;
+        let assigned_node = msg.req.assigned_node_id.clone();
+        let seed_files = msg.req.seed_files.clone();
+        let res = lease
+            .create_workspace(msg.req.clone(), msg.idempotency_key.as_deref())
+            .await;
+        match res {
+            Ok((mut ws, created)) => {
+                if created {
+                    if let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source {
+                        let Some(ref gh) = self.git_handle else {
+                            let _ = lease.delete_workspace(&ws.workspace_id).await;
+                            return reply_result::<serde_json::Value>(Err(
+                                TaskFlowError::Internal("builtin-git service unavailable".into()),
+                            ));
+                        };
+                        let gl = match gh.acquire() {
+                            Ok(g) => g,
+                            Err(err) => {
+                                let _ = lease.delete_workspace(&ws.workspace_id).await;
+                                return reply_result::<serde_json::Value>(Err(
+                                    TaskFlowError::Internal(format!(
+                                        "builtin-git acquire failed: {err}"
+                                    )),
+                                ));
+                            }
+                        };
+                        if let Err(err) =
+                            gl.ensure_repo_with_branch(&ws.workspace_id, base_ref).await
+                        {
+                            let _ = lease.delete_workspace(&ws.workspace_id).await;
+                            return reply_result::<serde_json::Value>(Err(err));
+                        }
+                        if !seed_files.is_empty() {
+                            let commit_msg = format!(
+                                "init workspace {} with {} supplemental file(s)",
+                                ws.workspace_id,
+                                seed_files.len()
+                            );
+                            match gl
+                                .commit_workspace_files(
+                                    &ws.workspace_id,
+                                    base_ref,
+                                    None,
+                                    0,
+                                    1,
+                                    &ws.common_goal,
+                                    &ws.retention_policy,
+                                    &seed_files,
+                                    &[],
+                                    &commit_msg,
+                                )
+                                .await
+                            {
+                                Ok(out) => {
+                                    match lease
+                                        .record_control_context_commit(
                                             &ws.workspace_id,
-                                            base_ref,
-                                            None,
                                             0,
-                                            1,
-                                            &ws.common_goal,
-                                            &ws.retention_policy,
-                                            &seed_files,
-                                            &[],
-                                            &commit_msg,
+                                            out.context_revision,
+                                            &out.git_branch,
+                                            &out.commit_sha,
+                                            &out.context_digest_sha256,
+                                            CommitReason::Init,
                                         )
                                         .await
                                     {
-                                        Ok(out) => {
-                                            match lease
-                                                .record_control_context_commit(
-                                                    &ws.workspace_id,
-                                                    0,
-                                                    out.context_revision,
-                                                    &out.git_branch,
-                                                    &out.commit_sha,
-                                                    &out.context_digest_sha256,
-                                                    CommitReason::Init,
-                                                )
-                                                .await
-                                            {
-                                                Ok(updated) => ws = updated,
-                                                Err(err) => {
-                                                    let _ = gl.delete_repo(&ws.workspace_id).await;
-                                                    let _ = lease
-                                                        .delete_workspace(&ws.workspace_id)
-                                                        .await;
-                                                    return reply_result::<serde_json::Value>(Err(
-                                                        err,
-                                                    ));
-                                                }
-                                            }
-                                        }
+                                        Ok(updated) => ws = updated,
                                         Err(err) => {
                                             let _ = gl.delete_repo(&ws.workspace_id).await;
                                             let _ = lease.delete_workspace(&ws.workspace_id).await;
@@ -404,478 +386,404 @@ impl SerialHandler for StateLedgerHandler {
                                         }
                                     }
                                 }
-                            }
-                            if let Some(target_node) = assigned_node {
-                                let _ = ctx.event_hub.command(
-                                    MIGRATION_EXECUTE,
-                                    Destination::Component(ComponentRef::module(
-                                        "migration-orchestrator",
-                                    )),
-                                    MigrationExecuteMsg {
-                                        workspace_id: ws.workspace_id.clone(),
-                                        req: MigrateWorkspaceRequest {
-                                            target_node_id: Some(target_node),
-                                            mode: MigrationMode::LiveCheckpoint,
-                                            operator: "system".into(),
-                                            reason: "initial dispatch on create".into(),
-                                            force_takeover: false,
-                                        },
-                                        preferred_item_id: None,
-                                    },
-                                    MessageOptions {
-                                        lane_key: Some(ws.workspace_id.clone()),
-                                        ..Default::default()
-                                    },
-                                );
-                            } else {
-                                let _ = ctx.event_hub.publish(
-                                    WORKSPACE_SCHEDULABLE,
-                                    Destination::Broadcast,
-                                    WorkspaceSchedulableEvent {
-                                        workspace_id: ws.workspace_id.clone(),
-                                    },
-                                    MessageOptions::default(),
-                                    PublishPolicy::DropNewest,
-                                );
+                                Err(err) => {
+                                    let _ = gl.delete_repo(&ws.workspace_id).await;
+                                    let _ = lease.delete_workspace(&ws.workspace_id).await;
+                                    return reply_result::<serde_json::Value>(Err(err));
+                                }
                             }
                         }
-                        reply_result(Ok(ws))
                     }
-                    Err(e) => reply_result::<serde_json::Value>(Err(e)),
+                    if let Some(target_node) = assigned_node {
+                        let _ = ctx.event_hub.command(
+                            MIGRATION_EXECUTE,
+                            Destination::Component(ComponentRef::module("migration-orchestrator")),
+                            MigrationExecuteMsg {
+                                workspace_id: ws.workspace_id.clone(),
+                                req: MigrateWorkspaceRequest {
+                                    target_node_id: Some(target_node),
+                                    mode: MigrationMode::LiveCheckpoint,
+                                    operator: "system".into(),
+                                    reason: "initial dispatch on create".into(),
+                                    force_takeover: false,
+                                },
+                                preferred_item_id: None,
+                            },
+                            MessageOptions {
+                                lane_key: Some(ws.workspace_id.clone()),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        let _ = ctx.event_hub.publish(
+                            WORKSPACE_SCHEDULABLE,
+                            Destination::Broadcast,
+                            WorkspaceSchedulableEvent {
+                                workspace_id: ws.workspace_id.clone(),
+                            },
+                            MessageOptions::default(),
+                            PublishPolicy::DropNewest,
+                        );
+                    }
                 }
+                reply_result(Ok(ws))
             }
-            CONTROL_WORKSPACES_CONTEXT_MUTATE => {
-                let msg = extract_payload::<WorkspaceContextMutateMsg>(&message)?;
-                let ws = match lease.get_workspace(&msg.workspace_id).await {
-                    Ok(w) => w,
-                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
-                };
-                let base_ref = match &ws.git_source {
-                    GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
-                    GitRepoSource::External { .. } => {
-                        return reply_result::<serde_json::Value>(Err(
-                            TaskFlowError::InvalidRequest(
-                                "supplemental context files can only be managed for BUILTIN_MANAGED workspaces"
-                                    .into(),
-                            ),
-                        ));
-                    }
-                };
-                if ws.assigned_node_id.is_some() || ws.status == WorkspaceStatus::Migrating {
-                    return reply_result::<serde_json::Value>(Err(TaskFlowError::Conflict(
-                        format!(
-                            "workspace {} is bound or migrating; unbind before editing supplemental context files",
-                            ws.workspace_id
-                        ),
-                    )));
-                }
-                let Some(ref gh) = self.git_handle else {
-                    return reply_result::<serde_json::Value>(Err(TaskFlowError::Internal(
-                        "builtin-git service unavailable".into(),
-                    )));
-                };
-                let gl = match gh.acquire() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return reply_result::<serde_json::Value>(Err(TaskFlowError::Internal(
-                            e.to_string(),
-                        )));
-                    }
-                };
-                let target_branch = lease
-                    .list_workspace_states(&ws.workspace_id)
-                    .await
-                    .ok()
-                    .and_then(|states| states.into_iter().next())
-                    .map(|s| s.git_branch)
-                    .filter(|b| !b.is_empty())
-                    .unwrap_or(base_ref);
-                let new_rev = ws.context_revision + 1;
-                let prev_oid = ws.head_commit_sha.clone();
-                let out = match gl
-                    .commit_workspace_files(
-                        &ws.workspace_id,
-                        &target_branch,
-                        prev_oid.as_deref(),
-                        ws.current_epoch,
-                        new_rev,
-                        &ws.common_goal,
-                        &ws.retention_policy,
-                        &msg.upserts,
-                        &msg.deletes,
-                        &msg.message,
-                    )
+            Err(e) => reply_result::<serde_json::Value>(Err(e)),
+        }
+    }
+
+    async fn handle_workspaces_context_mutate(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceContextMutateMsg>(&message)?;
+        let ws = match lease.get_workspace(&msg.workspace_id).await {
+            Ok(w) => w,
+            Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+        };
+        let base_ref = match &ws.git_source {
+            GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+            GitRepoSource::External { .. } => {
+                return reply_result::<serde_json::Value>(Err(TaskFlowError::InvalidRequest(
+                    "supplemental context files can only be managed for BUILTIN_MANAGED workspaces"
+                        .into(),
+                )));
+            }
+        };
+        if ws.assigned_node_id.is_some() || ws.status == WorkspaceStatus::Migrating {
+            return reply_result::<serde_json::Value>(Err(TaskFlowError::Conflict(format!(
+                "workspace {} is bound or migrating; unbind before editing supplemental context files",
+                ws.workspace_id
+            ))));
+        }
+        let Some(ref gh) = self.git_handle else {
+            return reply_result::<serde_json::Value>(Err(TaskFlowError::Internal(
+                "builtin-git service unavailable".into(),
+            )));
+        };
+        let gl = match gh.acquire() {
+            Ok(g) => g,
+            Err(e) => {
+                return reply_result::<serde_json::Value>(Err(TaskFlowError::Internal(
+                    e.to_string(),
+                )));
+            }
+        };
+        let target_branch = lease
+            .list_workspace_states(&ws.workspace_id)
+            .await
+            .ok()
+            .and_then(|states| states.into_iter().next())
+            .map(|s| s.git_branch)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(base_ref);
+        let new_rev = ws.context_revision + 1;
+        let prev_oid = ws.head_commit_sha.clone();
+        let out = match gl
+            .commit_workspace_files(
+                &ws.workspace_id,
+                &target_branch,
+                prev_oid.as_deref(),
+                ws.current_epoch,
+                new_rev,
+                &ws.common_goal,
+                &ws.retention_policy,
+                &msg.upserts,
+                &msg.deletes,
+                &msg.message,
+            )
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+        };
+        let reason = if ws.head_commit_sha.is_none() {
+            CommitReason::Init
+        } else {
+            CommitReason::PeriodicSafepoint
+        };
+        let updated = lease
+            .record_control_context_commit(
+                &ws.workspace_id,
+                ws.current_epoch,
+                out.context_revision,
+                &out.git_branch,
+                &out.commit_sha,
+                &out.context_digest_sha256,
+                reason,
+            )
+            .await;
+        if updated.is_err() {
+            let _ = gl
+                .rollback_branch_ref_if_matches(
+                    &ws.workspace_id,
+                    &out.git_branch,
+                    &out.commit_sha,
+                    out.parent_commit_sha.as_deref(),
+                )
+                .await;
+        }
+        reply_result(updated)
+    }
+
+    async fn handle_workspaces_action(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceActionMsg>(&message)?;
+        let _dispatch_guard = if matches!(
+            msg.req.action,
+            WorkspaceAction::Start | WorkspaceAction::Resume
+        ) {
+            Some(
+                lease
+                    .acquire_workspace_dispatch_lock(&msg.workspace_id)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let ws_before = match lease.get_workspace(&msg.workspace_id).await {
+            Ok(w) => w,
+            Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+        };
+        let mut start_rollback_items: Vec<TaskItemRollbackSnapshot> = Vec::new();
+        if matches!(
+            msg.req.action,
+            WorkspaceAction::Start | WorkspaceAction::Resume
+        ) {
+            if let Some(expected_ver) = msg.req.expected_version
+                && ws_before.version != expected_ver
+            {
+                return reply_result::<taskflow_proto::Workspace>(Err(TaskFlowError::Conflict(
+                    format!(
+                        "optimistic lock mismatch for {}: expected {}, actual {}",
+                        msg.workspace_id, expected_ver, ws_before.version
+                    ),
+                )));
+            }
+            if let Some(ref node_id) = ws_before.assigned_node_id {
+                match lease
+                    .get_active_update_job(UpdateRole::Agent, node_id)
                     .await
                 {
-                    Ok(o) => o,
-                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
-                };
-                let reason = if ws.head_commit_sha.is_none() {
-                    CommitReason::Init
-                } else {
-                    CommitReason::PeriodicSafepoint
-                };
-                let updated = lease
-                    .record_control_context_commit(
-                        &ws.workspace_id,
-                        ws.current_epoch,
-                        out.context_revision,
-                        &out.git_branch,
-                        &out.commit_sha,
-                        &out.context_digest_sha256,
-                        reason,
-                    )
-                    .await;
-                if updated.is_err() {
-                    let _ = gl
-                        .rollback_branch_ref_if_matches(
-                            &ws.workspace_id,
-                            &out.git_branch,
-                            &out.commit_sha,
-                            out.parent_commit_sha.as_deref(),
-                        )
-                        .await;
-                }
-                reply_result(updated)
-            }
-            CONTROL_WORKSPACES_ACTION => {
-                let msg = extract_payload::<WorkspaceActionMsg>(&message)?;
-                let _dispatch_guard = if matches!(
-                    msg.req.action,
-                    WorkspaceAction::Start | WorkspaceAction::Resume
-                ) {
-                    Some(
-                        lease
-                            .acquire_workspace_dispatch_lock(&msg.workspace_id)
-                            .await,
-                    )
-                } else {
-                    None
-                };
-                let ws_before = match lease.get_workspace(&msg.workspace_id).await {
-                    Ok(w) => w,
-                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
-                };
-                let mut start_rollback_items: Vec<TaskItemRollbackSnapshot> = Vec::new();
-                if matches!(
-                    msg.req.action,
-                    WorkspaceAction::Start | WorkspaceAction::Resume
-                ) {
-                    if let Some(expected_ver) = msg.req.expected_version
-                        && ws_before.version != expected_ver
-                    {
+                    Ok(Some(_)) => {
                         return reply_result::<taskflow_proto::Workspace>(Err(
-                            TaskFlowError::Conflict(format!(
-                                "optimistic lock mismatch for {}: expected {}, actual {}",
-                                msg.workspace_id, expected_ver, ws_before.version
+                            TaskFlowError::NodeBusy(format!(
+                                "node {node_id} is upgrading; please retry shortly"
                             )),
                         ));
                     }
-                    if let Some(ref node_id) = ws_before.assigned_node_id {
-                        match lease
-                            .get_active_update_job(UpdateRole::Agent, node_id)
-                            .await
-                        {
-                            Ok(Some(_)) => {
-                                return reply_result::<taskflow_proto::Workspace>(Err(
-                                    TaskFlowError::NodeBusy(format!(
-                                        "node {node_id} is upgrading; please retry shortly"
-                                    )),
-                                ));
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                return reply_result::<taskflow_proto::Workspace>(Err(e));
-                            }
-                        }
-                        if let Ok(node_view) = lease.get_node(node_id).await
-                            && !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
-                            && !self
-                                .transport
-                                .is_node_schedulable_transport(&node_view.node)
-                                .await
-                        {
-                            return reply_result::<taskflow_proto::Workspace>(Err(
-                                TaskFlowError::NodeNotSchedulable(format!(
-                                    "node {node_id} reverse tunnel is offline; please wait for reconnection"
-                                )),
-                            ));
-                        }
-                    }
-                    if ws_before.status == WorkspaceStatus::Active
-                        && let Some(ref node_id) = ws_before.assigned_node_id
-                    {
-                        let has_active_item = lease
-                            .list_workspace_items(&msg.workspace_id)
-                            .await
-                            .map(|items| {
-                                items.into_iter().any(|it| it.is_blocking_serial_dispatch())
-                            })
-                            .unwrap_or(true);
-                        if has_active_item {
-                            return reply_result(Ok(ws_before));
-                        }
-                        match dispatch_next_runnable_item_unlocked(
-                            &self.repo_handle,
-                            self.git_handle.as_ref(),
-                            &self.transport,
-                            self.config.control_advertise_url.as_deref(),
-                            &msg.workspace_id,
-                            msg.preferred_item_id.as_deref(),
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(DispatchAttempt::Dispatched | DispatchAttempt::Busy) => {}
-                            Ok(DispatchAttempt::IdleOrSkipped) => {
-                                let _ = lease
-                                    .reconcile_idle_if_no_active_items(
-                                        &msg.workspace_id,
-                                        node_id,
-                                        ws_before.current_epoch,
-                                        ws_before.instance_token.as_deref(),
-                                    )
-                                    .await;
-                            }
-                            Err(err) => {
-                                return reply_result::<taskflow_proto::Workspace>(Err(err));
-                            }
-                        }
-                        let latest = lease
-                            .get_workspace(&msg.workspace_id)
-                            .await
-                            .unwrap_or(ws_before);
-                        return reply_result(Ok(latest));
-                    }
-                    if matches!(
-                        ws_before.status,
-                        WorkspaceStatus::Blocked | WorkspaceStatus::Paused
-                    ) && let Ok(items) = lease.list_workspace_items(&msg.workspace_id).await
-                    {
-                        start_rollback_items = items
-                            .into_iter()
-                            .filter(|it| {
-                                matches!(
-                                    it.status,
-                                    TaskItemStatus::Failed
-                                        | TaskItemStatus::Paused
-                                        | TaskItemStatus::Running
-                                        | TaskItemStatus::AwaitingInput
-                                        | TaskItemStatus::SessionIdle
-                                )
-                            })
-                            .map(|it| TaskItemRollbackSnapshot {
-                                item_id: it.item_id,
-                                status: it.status,
-                                last_error: it.last_error,
-                                completed_at: it.completed_at,
-                            })
-                            .collect();
+                    Ok(None) => {}
+                    Err(e) => {
+                        return reply_result::<taskflow_proto::Workspace>(Err(e));
                     }
                 }
-                let updated = match lease
-                    .apply_workspace_action(
-                        &msg.workspace_id,
-                        msg.req.action,
-                        msg.req.expected_version,
-                        None,
-                    )
-                    .await
+                if let Ok(node_view) = lease.get_node(node_id).await
+                    && !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
+                    && !self
+                        .transport
+                        .is_node_schedulable_transport(&node_view.node)
+                        .await
                 {
-                    Ok(w) => w,
-                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
-                };
+                    return reply_result::<taskflow_proto::Workspace>(Err(
+                        TaskFlowError::NodeNotSchedulable(format!(
+                            "node {node_id} reverse tunnel is offline; please wait for reconnection"
+                        )),
+                    ));
+                }
+            }
+            if ws_before.status == WorkspaceStatus::Active
+                && let Some(ref node_id) = ws_before.assigned_node_id
+            {
+                let has_active_item = lease
+                    .list_workspace_items(&msg.workspace_id)
+                    .await
+                    .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+                    .unwrap_or(true);
+                if has_active_item {
+                    return reply_result(Ok(ws_before));
+                }
+                match Box::pin(dispatch_next_runnable_item_unlocked(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                    msg.preferred_item_id.as_deref(),
+                    false,
+                ))
+                .await
+                {
+                    Ok(DispatchAttempt::Dispatched | DispatchAttempt::Busy) => {}
+                    Ok(DispatchAttempt::IdleOrSkipped) => {
+                        let _ = lease
+                            .reconcile_idle_if_no_active_items(
+                                &msg.workspace_id,
+                                node_id,
+                                ws_before.current_epoch,
+                                ws_before.instance_token.as_deref(),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        return reply_result::<taskflow_proto::Workspace>(Err(err));
+                    }
+                }
+                let latest = lease
+                    .get_workspace(&msg.workspace_id)
+                    .await
+                    .unwrap_or(ws_before);
+                return reply_result(Ok(latest));
+            }
+            if matches!(
+                ws_before.status,
+                WorkspaceStatus::Blocked | WorkspaceStatus::Paused
+            ) && let Ok(items) = lease.list_workspace_items(&msg.workspace_id).await
+            {
+                start_rollback_items = items
+                    .into_iter()
+                    .filter(|it| {
+                        matches!(
+                            it.status,
+                            TaskItemStatus::Failed
+                                | TaskItemStatus::Paused
+                                | TaskItemStatus::Running
+                                | TaskItemStatus::AwaitingInput
+                                | TaskItemStatus::SessionIdle
+                        )
+                    })
+                    .map(|it| TaskItemRollbackSnapshot {
+                        item_id: it.item_id,
+                        status: it.status,
+                        last_error: it.last_error,
+                        completed_at: it.completed_at,
+                    })
+                    .collect();
+            }
+        }
+        let updated = match lease
+            .apply_workspace_action(
+                &msg.workspace_id,
+                msg.req.action,
+                msg.req.expected_version,
+                None,
+            )
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+        };
 
-                if updated.status != WorkspaceStatus::Completed {
-                    if let Some(ref node_id) = ws_before.assigned_node_id {
-                        if let Ok(node_view) = lease.get_node(node_id).await {
-                            let ep = node_view
-                                .node
-                                .endpoint
-                                .trim()
-                                .trim_end_matches('/')
-                                .to_string();
-                            if !taskflow_proto::is_sim_endpoint(&ep)
-                                && node_view.node.health_status != NodeHealthStatus::Unreachable
+        if updated.status != WorkspaceStatus::Completed {
+            if let Some(ref node_id) = ws_before.assigned_node_id {
+                if let Ok(node_view) = lease.get_node(node_id).await {
+                    let ep = node_view
+                        .node
+                        .endpoint
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
+                    if !taskflow_proto::is_sim_endpoint(&ep)
+                        && node_view.node.health_status != NodeHealthStatus::Unreachable
+                    {
+                        let effective_adv = self
+                            .transport
+                            .resolve_control_base_for_node(
+                                self.config.control_advertise_url.as_deref(),
+                                node_id,
+                            )
+                            .await;
+                        let (repo_url, base_ref, raw_tok) = resolve_git_activation_source_async(
+                            self.git_handle.as_ref(),
+                            &updated.git_source,
+                            &updated.workspace_id,
+                            node_id,
+                            updated.current_epoch,
+                            effective_adv.as_deref(),
+                        )
+                        .await;
+                        let scoped_tok = crate::resource_sync::resolve_external_git_token(
+                            &lease,
+                            &updated.git_source,
+                            raw_tok,
+                        )
+                        .await;
+                        let resolved_pds = if msg.req.action == WorkspaceAction::Pause {
+                            crate::resource_sync::resolve_workspace_pds_for_agent(
+                                &lease,
+                                updated.process_data_store.as_ref(),
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        let rpc_req = AgentWorkspaceActionRequest {
+                            epoch: updated.current_epoch,
+                            instance_token: updated.instance_token.clone().unwrap_or_default(),
+                            action: msg.req.action,
+                            retention_policy: Some(updated.retention_policy.clone()),
+                            git_repo_url: (!repo_url.is_empty()).then_some(repo_url.clone()),
+                            scoped_git_token: scoped_tok.clone(),
+                            process_data_store: resolved_pds,
+                            action_version: Some(updated.version),
+                            keep_workspace_active: false,
+                            expected_item_id: None,
+                        };
+                        let ws_id = updated.workspace_id.clone();
+                        let action = msg.req.action;
+                        let preferred_item_id = msg.preferred_item_id.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+
+                        if matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume) {
+                            if let Ok(mut cancels) = self.pending_pause_cancels.lock()
+                                && let Some(prev_cancel) = cancels.remove(&ws_id)
                             {
-                                let effective_adv = self
-                                    .transport
-                                    .resolve_control_base_for_node(
-                                        self.config.control_advertise_url.as_deref(),
-                                        node_id,
-                                    )
-                                    .await;
-                                let (repo_url, base_ref, raw_tok) =
-                                    resolve_git_activation_source_async(
-                                        self.git_handle.as_ref(),
-                                        &updated.git_source,
-                                        &updated.workspace_id,
-                                        node_id,
-                                        updated.current_epoch,
-                                        effective_adv.as_deref(),
-                                    )
-                                    .await;
-                                let scoped_tok = crate::resource_sync::resolve_external_git_token(
-                                    &lease,
-                                    &updated.git_source,
-                                    raw_tok,
-                                )
-                                .await;
-                                let resolved_pds = if msg.req.action == WorkspaceAction::Pause {
-                                    crate::resource_sync::resolve_workspace_pds_for_agent(
-                                        &lease,
-                                        updated.process_data_store.as_ref(),
-                                    )
-                                    .await
-                                } else {
-                                    None
-                                };
-                                let rpc_req = AgentWorkspaceActionRequest {
-                                    epoch: updated.current_epoch,
-                                    instance_token: updated
-                                        .instance_token
-                                        .clone()
-                                        .unwrap_or_default(),
-                                    action: msg.req.action,
-                                    retention_policy: Some(updated.retention_policy.clone()),
-                                    git_repo_url: (!repo_url.is_empty())
-                                        .then_some(repo_url.clone()),
-                                    scoped_git_token: scoped_tok.clone(),
-                                    process_data_store: resolved_pds,
-                                    action_version: Some(updated.version),
-                                    keep_workspace_active: false,
-                                    expected_item_id: None,
-                                };
-                                let ws_id = updated.workspace_id.clone();
-                                let action = msg.req.action;
-                                let preferred_item_id = msg.preferred_item_id.clone();
-                                let advertise_url = self.config.control_advertise_url.clone();
-
-                                if matches!(
-                                    action,
-                                    WorkspaceAction::Start | WorkspaceAction::Resume
-                                ) {
-                                    if let Ok(mut cancels) = self.pending_pause_cancels.lock()
-                                        && let Some(prev_cancel) = cancels.remove(&ws_id)
+                                let _ = prev_cancel.send(true);
+                            }
+                            let action_path = format!("/agent/v1/workspaces/{ws_id}/action");
+                            match self
+                                .transport
+                                .post_json(node_id, &action_path, &rpc_req, None)
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if ws_before.status == WorkspaceStatus::Paused
+                                        || ws_before.governance_policy_revision > 0
                                     {
-                                        let _ = prev_cancel.send(true);
+                                        let _ = crate::control_http::push_workspace_metadata_sync(
+                                            &lease,
+                                            &self.transport,
+                                            &ws_id,
+                                        )
+                                        .await;
                                     }
-                                    let action_path =
-                                        format!("/agent/v1/workspaces/{ws_id}/action");
-                                    match self
-                                        .transport
-                                        .post_json(node_id, &action_path, &rpc_req, None)
-                                        .await
+                                    match Box::pin(dispatch_next_runnable_item_unlocked(
+                                        &self.repo_handle,
+                                        self.git_handle.as_ref(),
+                                        &self.transport,
+                                        advertise_url.as_deref(),
+                                        &ws_id,
+                                        preferred_item_id.as_deref(),
+                                        false,
+                                    ))
+                                    .await
                                     {
-                                        Ok(resp) if resp.status().is_success() => {
-                                            if ws_before.status == WorkspaceStatus::Paused
-                                                || ws_before.governance_policy_revision > 0
-                                            {
-                                                let _ = crate::control_http::push_workspace_metadata_sync(
-                                                    &lease,
-                                                    &self.transport,
-                                                    &ws_id,
-                                                )
-                                                .await;
-                                            }
-                                            match dispatch_next_runnable_item_unlocked(
-                                                &self.repo_handle,
-                                                self.git_handle.as_ref(),
-                                                &self.transport,
-                                                advertise_url.as_deref(),
-                                                &ws_id,
-                                                preferred_item_id.as_deref(),
-                                                false,
-                                            )
-                                            .await
-                                            {
-                                                Ok(
-                                                    DispatchAttempt::Dispatched
-                                                    | DispatchAttempt::Busy,
-                                                ) => {}
-                                                Ok(DispatchAttempt::IdleOrSkipped) => {
-                                                    let _ = lease
-                                                        .reconcile_idle_if_no_active_items(
-                                                            &ws_id,
-                                                            node_id,
-                                                            updated.current_epoch,
-                                                            updated.instance_token.as_deref(),
-                                                        )
-                                                        .await;
-                                                }
-                                                Err(err) => {
-                                                    let _ = lease
-                                                        .rollback_workspace_start_action(
-                                                            &ws_id,
-                                                            ws_before.status,
-                                                            Some(node_id),
-                                                            Some(updated.current_epoch),
-                                                            updated.instance_token.as_deref(),
-                                                            &err.to_string(),
-                                                            &start_rollback_items,
-                                                        )
-                                                        .await;
-                                                    return reply_result::<taskflow_proto::Workspace>(
-                                                        Err(err),
-                                                    );
-                                                }
-                                            }
+                                        Ok(DispatchAttempt::Dispatched | DispatchAttempt::Busy) => {
                                         }
-                                        Ok(resp) if resp.status().as_u16() == 404 => {
-                                            if let Err(err) =
-                                                reactivate_fenced_workspace_with_rollback(
-                                                    &self.repo_handle,
-                                                    &self.transport,
-                                                    effective_adv.as_deref(),
-                                                    &ep,
+                                        Ok(DispatchAttempt::IdleOrSkipped) => {
+                                            let _ = lease
+                                                .reconcile_idle_if_no_active_items(
                                                     &ws_id,
                                                     node_id,
                                                     updated.current_epoch,
                                                     updated.instance_token.as_deref(),
-                                                    repo_url,
-                                                    base_ref,
-                                                    scoped_tok,
-                                                    preferred_item_id.as_deref(),
-                                                    Some((ws_before.status, &start_rollback_items)),
-                                                )
-                                                .await
-                                            {
-                                                return reply_result::<taskflow_proto::Workspace>(
-                                                    Err(err),
-                                                );
-                                            }
-                                            if preferred_item_id.is_none()
-                                                && lease
-                                                    .has_workspace_queued_turns(
-                                                        &ws_id, false, false,
-                                                    )
-                                                    .await
-                                                    .unwrap_or(false)
-                                            {
-                                                let _ = dispatch_next_runnable_item_unlocked(
-                                                    &self.repo_handle,
-                                                    self.git_handle.as_ref(),
-                                                    &self.transport,
-                                                    advertise_url.as_deref(),
-                                                    &ws_id,
-                                                    None,
-                                                    false,
                                                 )
                                                 .await;
-                                            }
                                         }
-                                        Ok(resp) => {
-                                            let st = resp.status();
-                                            let body = resp.text().await.unwrap_or_default();
-                                            let err_msg = format!(
-                                                "node {node_id} {action_path} returned {st}: {body}"
-                                            );
-                                            tracing::warn!(
-                                                workspace_id = %ws_id,
-                                                action = ?action,
-                                                error = %err_msg,
-                                                "agent workspace start/resume action failed"
-                                            );
+                                        Err(err) => {
                                             let _ = lease
                                                 .rollback_workspace_start_action(
                                                     &ws_id,
@@ -883,56 +791,121 @@ impl SerialHandler for StateLedgerHandler {
                                                     Some(node_id),
                                                     Some(updated.current_epoch),
                                                     updated.instance_token.as_deref(),
-                                                    &err_msg,
+                                                    &err.to_string(),
                                                     &start_rollback_items,
                                                 )
                                                 .await;
                                             return reply_result::<taskflow_proto::Workspace>(Err(
-                                                decode_agent_http_error(st, &body, err_msg),
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            let err_msg =
-                                                format!("node {node_id} {action_path}: {e}");
-                                            tracing::warn!(
-                                                workspace_id = %ws_id,
-                                                action = ?action,
-                                                error = %err_msg,
-                                                "agent workspace start/resume action failed"
-                                            );
-                                            let _ = lease
-                                                .rollback_workspace_start_action(
-                                                    &ws_id,
-                                                    ws_before.status,
-                                                    Some(node_id),
-                                                    Some(updated.current_epoch),
-                                                    updated.instance_token.as_deref(),
-                                                    &err_msg,
-                                                    &start_rollback_items,
-                                                )
-                                                .await;
-                                            return reply_result::<taskflow_proto::Workspace>(Err(
-                                                TaskFlowError::Conflict(err_msg),
+                                                err,
                                             ));
                                         }
                                     }
-                                    let latest =
-                                        lease.get_workspace(&ws_id).await.unwrap_or(updated);
-                                    return reply_result(Ok(latest));
                                 }
+                                Ok(resp) if resp.status().as_u16() == 404 => {
+                                    if let Err(err) =
+                                        Box::pin(reactivate_fenced_workspace_with_rollback(
+                                            &self.repo_handle,
+                                            &self.transport,
+                                            effective_adv.as_deref(),
+                                            &ep,
+                                            &ws_id,
+                                            node_id,
+                                            updated.current_epoch,
+                                            updated.instance_token.as_deref(),
+                                            repo_url,
+                                            base_ref,
+                                            scoped_tok,
+                                            preferred_item_id.as_deref(),
+                                            Some((ws_before.status, &start_rollback_items)),
+                                        ))
+                                        .await
+                                    {
+                                        return reply_result::<taskflow_proto::Workspace>(Err(err));
+                                    }
+                                    if preferred_item_id.is_none()
+                                        && lease
+                                            .has_workspace_queued_turns(&ws_id, false, false)
+                                            .await
+                                            .unwrap_or(false)
+                                    {
+                                        let _ = Box::pin(dispatch_next_runnable_item_unlocked(
+                                            &self.repo_handle,
+                                            self.git_handle.as_ref(),
+                                            &self.transport,
+                                            advertise_url.as_deref(),
+                                            &ws_id,
+                                            None,
+                                            false,
+                                        ))
+                                        .await;
+                                    }
+                                }
+                                Ok(resp) => {
+                                    let st = resp.status();
+                                    let body = resp.text().await.unwrap_or_default();
+                                    let err_msg = format!(
+                                        "node {node_id} {action_path} returned {st}: {body}"
+                                    );
+                                    tracing::warn!(
+                                        workspace_id = %ws_id,
+                                        action = ?action,
+                                        error = %err_msg,
+                                        "agent workspace start/resume action failed"
+                                    );
+                                    let _ = lease
+                                        .rollback_workspace_start_action(
+                                            &ws_id,
+                                            ws_before.status,
+                                            Some(node_id),
+                                            Some(updated.current_epoch),
+                                            updated.instance_token.as_deref(),
+                                            &err_msg,
+                                            &start_rollback_items,
+                                        )
+                                        .await;
+                                    return reply_result::<taskflow_proto::Workspace>(Err(
+                                        decode_agent_http_error(st, &body, err_msg),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let err_msg = format!("node {node_id} {action_path}: {e}");
+                                    tracing::warn!(
+                                        workspace_id = %ws_id,
+                                        action = ?action,
+                                        error = %err_msg,
+                                        "agent workspace start/resume action failed"
+                                    );
+                                    let _ = lease
+                                        .rollback_workspace_start_action(
+                                            &ws_id,
+                                            ws_before.status,
+                                            Some(node_id),
+                                            Some(updated.current_epoch),
+                                            updated.instance_token.as_deref(),
+                                            &err_msg,
+                                            &start_rollback_items,
+                                        )
+                                        .await;
+                                    return reply_result::<taskflow_proto::Workspace>(Err(
+                                        TaskFlowError::Conflict(err_msg),
+                                    ));
+                                }
+                            }
+                            let latest = lease.get_workspace(&ws_id).await.unwrap_or(updated);
+                            return reply_result(Ok(latest));
+                        }
 
-                                let transport = self.transport.clone();
-                                let target_node_id = node_id.clone();
-                                let repo_handle = self.repo_handle.clone();
-                                let dispatch_locks = self.dispatch_locks.clone();
-                                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-                                if let Ok(mut cancels) = self.pending_pause_cancels.lock()
-                                    && let Some(prev_cancel) =
-                                        cancels.insert(ws_id.clone(), cancel_tx)
-                                {
-                                    let _ = prev_cancel.send(true);
-                                }
-                                let _ = self.tasks.spawn(move |_cancel| async move {
+                        let transport = self.transport.clone();
+                        let target_node_id = node_id.clone();
+                        let repo_handle = self.repo_handle.clone();
+                        let dispatch_locks = self.dispatch_locks.clone();
+                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                        if let Ok(mut cancels) = self.pending_pause_cancels.lock()
+                            && let Some(prev_cancel) = cancels.insert(ws_id.clone(), cancel_tx)
+                        {
+                            let _ = prev_cancel.send(true);
+                        }
+                        let _ = self.tasks.spawn(move |_cancel| Box::pin(async move {
                                     if *cancel_rx.borrow() {
                                         return Ok(());
                                     }
@@ -986,398 +959,382 @@ impl SerialHandler for StateLedgerHandler {
                                         }
                                     }
                                     Ok(())
-                                });
-                            }
-                        }
+                                }));
                     }
                 }
-                reply_result(Ok(updated))
             }
-            CONTROL_ITEMS_ACTION => {
-                let msg = extract_payload::<TaskItemActionMsg>(&message)?;
-                let target_ws_id = lease
-                    .get_task_item(&msg.item_id)
+        }
+        reply_result(Ok(updated))
+    }
+
+    async fn handle_items_action(
+        &self,
+        ctx: &HandlerContext,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<TaskItemActionMsg>(&message)?;
+        let target_ws_id = lease
+            .get_task_item(&msg.item_id)
+            .await
+            .ok()
+            .map(|it| it.workspace_id);
+        let _dispatch_guard = if let Some(ref ws_id) = target_ws_id {
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                lease.acquire_workspace_dispatch_lock(ws_id),
+            )
+            .await
+            {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::Conflict(
+                        format!("workspace {ws_id} dispatch is busy; please retry shortly"),
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        let item_before = lease.get_task_item(&msg.item_id).await.ok();
+        let ws_before = if let Some(ref it) = item_before {
+            lease.get_workspace(&it.workspace_id).await.ok()
+        } else {
+            None
+        };
+
+        if let Some(ref ws) = ws_before
+            && ws.status == WorkspaceStatus::Migrating
+        {
+            return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::Conflict(
+                format!(
+                    "cannot apply item action {:?} while workspace {} is MIGRATING",
+                    msg.req.action, ws.workspace_id
+                ),
+            )));
+        }
+
+        if matches!(
+            msg.req.action,
+            TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
+        ) && let Some(ref node_id) = ws_before.as_ref().and_then(|w| w.assigned_node_id.as_ref())
+        {
+            match lease
+                .get_active_update_job(UpdateRole::Agent, node_id)
+                .await
+            {
+                Ok(Some(_)) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::NodeBusy(
+                        format!("node {node_id} is upgrading; please retry shortly"),
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(e));
+                }
+            }
+        }
+
+        if matches!(
+            msg.req.action,
+            TaskItemAction::Start | TaskItemAction::Resume
+        ) && let Some(ref it) = item_before
+            && it.status == TaskItemStatus::Running
+            && let Some(ref ws) = ws_before
+            && ws.status == WorkspaceStatus::Active
+            && ws.active_item_id.as_deref() == Some(it.item_id.as_str())
+            && let Some(ref node_id) = ws.assigned_node_id
+        {
+            let schedulable = match lease.get_node(node_id).await {
+                Ok(nv) => {
+                    nv.node.health_status != NodeHealthStatus::Unreachable
+                        && self.transport.is_node_schedulable_transport(&nv.node).await
+                }
+                Err(e) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(e));
+                }
+            };
+            if schedulable {
+                return reply_result(Ok(it.clone()));
+            }
+            return reply_result::<taskflow_proto::TaskItem>(Err(
+                TaskFlowError::NodeNotSchedulable(format!(
+                    "node {node_id} is unreachable or tunnel offline; running item {} is not schedulable",
+                    it.item_id
+                )),
+            ));
+        }
+
+        let was_blocking_item = item_before
+            .as_ref()
+            .is_some_and(|it| it.is_blocking_serial_dispatch());
+        let should_stop_agent_run = was_blocking_item
+            && matches!(msg.req.action, TaskItemAction::Pause | TaskItemAction::Skip);
+
+        if should_stop_agent_run
+            && let Some(ref ws) = ws_before
+            && matches!(
+                ws.status,
+                WorkspaceStatus::Active
+                    | WorkspaceStatus::AwaitingInput
+                    | WorkspaceStatus::Idle
+                    | WorkspaceStatus::Blocked
+                    | WorkspaceStatus::Completed
+            )
+            && let Some(ref node_id) = ws.assigned_node_id
+            && let Ok(node_view) = lease.get_node(node_id).await
+            && !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
+        {
+            match lease
+                .get_active_update_job(UpdateRole::Agent, node_id)
+                .await
+            {
+                Ok(Some(_)) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::NodeBusy(
+                        format!("node {node_id} is upgrading; please retry shortly"),
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(e));
+                }
+            }
+            if node_view.node.health_status == NodeHealthStatus::Unreachable
+                || !self
+                    .transport
+                    .is_node_schedulable_transport(&node_view.node)
                     .await
-                    .ok()
-                    .map(|it| it.workspace_id);
-                let _dispatch_guard = if let Some(ref ws_id) = target_ws_id {
-                    match tokio::time::timeout(
-                        Duration::from_secs(8),
-                        lease.acquire_workspace_dispatch_lock(ws_id),
-                    )
-                    .await
+            {
+                return reply_result::<taskflow_proto::TaskItem>(Err(
+                    TaskFlowError::NodeNotSchedulable(format!(
+                        "node {node_id} is unreachable or tunnel offline; cannot stop running item {}",
+                        msg.item_id
+                    )),
+                ));
+            }
+
+            let rpc_req = AgentWorkspaceActionRequest {
+                epoch: ws.current_epoch,
+                instance_token: ws.instance_token.clone().unwrap_or_default(),
+                action: WorkspaceAction::Pause,
+                retention_policy: None,
+                git_repo_url: None,
+                scoped_git_token: None,
+                process_data_store: None,
+                action_version: None,
+                keep_workspace_active: true,
+                expected_item_id: Some(msg.item_id.clone()),
+            };
+            let action_path = format!("/agent/v1/workspaces/{}/action", ws.workspace_id);
+            let rpc_res = self
+                .transport
+                .post_json(
+                    node_id,
+                    &action_path,
+                    &rpc_req,
+                    Some(Duration::from_secs(12)),
+                )
+                .await;
+            match rpc_res {
+                Ok(resp) if resp.status().is_success() => {}
+                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        item_id = %msg.item_id,
+                        "agent workspace not hosted during pre-DB stop; proceeding"
+                    );
+                }
+                Ok(resp) if resp.status() == reqwest::StatusCode::CONFLICT => {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let lower = body.to_ascii_lowercase();
+                    if lower.contains("epoch")
+                        || lower.contains("fenced")
+                        || lower.contains("not hosted")
                     {
-                        Ok(guard) => Some(guard),
-                        Err(_) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(
-                                TaskFlowError::Conflict(format!(
-                                    "workspace {ws_id} dispatch is busy; please retry shortly"
-                                )),
-                            ));
-                        }
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            item_id = %msg.item_id,
+                            status = %st,
+                            body = %body,
+                            "agent reported stale/not-hosted conflict during pre-DB stop; proceeding"
+                        );
+                    } else {
+                        return reply_result::<taskflow_proto::TaskItem>(Err(
+                            TaskFlowError::Conflict(format!(
+                                "node {node_id} refused item stop ({st}): {body}"
+                            )),
+                        ));
                     }
-                } else {
-                    None
-                };
-
-                let item_before = lease.get_task_item(&msg.item_id).await.ok();
-                let ws_before = if let Some(ref it) = item_before {
-                    lease.get_workspace(&it.workspace_id).await.ok()
-                } else {
-                    None
-                };
-
-                if let Some(ref ws) = ws_before
-                    && ws.status == WorkspaceStatus::Migrating
-                {
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
                     return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::Conflict(
                         format!(
-                            "cannot apply item action {:?} while workspace {} is MIGRATING",
-                            msg.req.action, ws.workspace_id
+                            "failed to stop running item {} on node {node_id}: {st}: {body}",
+                            msg.item_id
                         ),
                     )));
                 }
+                Err(e) => {
+                    return reply_result::<taskflow_proto::TaskItem>(Err(TaskFlowError::Conflict(
+                        format!(
+                            "failed to stop running item {} on node {node_id}: {e}",
+                            msg.item_id
+                        ),
+                    )));
+                }
+            }
+        }
 
+        let res = lease
+            .apply_task_item_action(&msg.item_id, msg.req.action, msg.req.reason.as_deref())
+            .await;
+        let mut follow_up_dispatch_ws: Option<(String, WorkspaceStatus, Option<String>, bool)> =
+            None;
+        let mut skip_reconcile_info: Option<(String, String, Option<String>)> = None;
+        if let Ok(ref item) = res {
+            if msg.req.action == TaskItemAction::Skip {
+                let note = msg
+                    .req
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("main review/reclaim turn was skipped");
+                let _ = lease
+                    .fail_main_subsession_reclaim(&item.workspace_id, &item.item_id, note)
+                    .await;
+                skip_reconcile_info = Some((
+                    item.workspace_id.clone(),
+                    item.item_id.clone(),
+                    msg.req.reason.clone(),
+                ));
+            }
+            if let Ok(ws) = lease.get_workspace(&item.workspace_id).await {
                 if matches!(
                     msg.req.action,
                     TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
-                ) && let Some(ref node_id) =
-                    ws_before.as_ref().and_then(|w| w.assigned_node_id.as_ref())
-                {
-                    match lease
-                        .get_active_update_job(UpdateRole::Agent, node_id)
-                        .await
-                    {
-                        Ok(Some(_)) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(
-                                TaskFlowError::NodeBusy(format!(
-                                    "node {node_id} is upgrading; please retry shortly"
-                                )),
-                            ));
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(e));
-                        }
-                    }
-                }
-
-                if matches!(
-                    msg.req.action,
-                    TaskItemAction::Start | TaskItemAction::Resume
-                ) && let Some(ref it) = item_before
-                    && it.status == TaskItemStatus::Running
-                    && let Some(ref ws) = ws_before
-                    && ws.status == WorkspaceStatus::Active
-                    && ws.active_item_id.as_deref() == Some(it.item_id.as_str())
-                    && let Some(ref node_id) = ws.assigned_node_id
-                {
-                    let schedulable = match lease.get_node(node_id).await {
-                        Ok(nv) => {
-                            nv.node.health_status != NodeHealthStatus::Unreachable
-                                && self.transport.is_node_schedulable_transport(&nv.node).await
-                        }
-                        Err(e) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(e));
-                        }
-                    };
-                    if schedulable {
-                        return reply_result(Ok(it.clone()));
-                    }
-                    return reply_result::<taskflow_proto::TaskItem>(Err(
-                        TaskFlowError::NodeNotSchedulable(format!(
-                            "node {node_id} is unreachable or tunnel offline; running item {} is not schedulable",
-                            it.item_id
-                        )),
-                    ));
-                }
-
-                let was_blocking_item = item_before
-                    .as_ref()
-                    .is_some_and(|it| it.is_blocking_serial_dispatch());
-                let should_stop_agent_run = was_blocking_item
-                    && matches!(msg.req.action, TaskItemAction::Pause | TaskItemAction::Skip);
-
-                if should_stop_agent_run
-                    && let Some(ref ws) = ws_before
-                    && matches!(
+                ) {
+                    if matches!(
                         ws.status,
                         WorkspaceStatus::Active
                             | WorkspaceStatus::AwaitingInput
                             | WorkspaceStatus::Idle
                             | WorkspaceStatus::Blocked
-                            | WorkspaceStatus::Completed
-                    )
-                    && let Some(ref node_id) = ws.assigned_node_id
-                    && let Ok(node_view) = lease.get_node(node_id).await
-                    && !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
-                {
-                    match lease
-                        .get_active_update_job(UpdateRole::Agent, node_id)
-                        .await
-                    {
-                        Ok(Some(_)) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(
-                                TaskFlowError::NodeBusy(format!(
-                                    "node {node_id} is upgrading; please retry shortly"
-                                )),
+                    ) {
+                        let busy_now = ws.status == WorkspaceStatus::AwaitingInput
+                            || lease
+                                .list_workspace_items(&ws.workspace_id)
+                                .await
+                                .map(|items| {
+                                    items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+                                })
+                                .unwrap_or(false);
+                        if busy_now {
+                            self.enqueue_deferred_dispatch(&ws.workspace_id, item.item_id.clone());
+                        } else {
+                            follow_up_dispatch_ws = Some((
+                                ws.workspace_id.clone(),
+                                ws.status,
+                                Some(item.item_id.clone()),
+                                true,
                             ));
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(e));
-                        }
+                    } else if ws.status == WorkspaceStatus::Unbound {
+                        let _ = ctx.event_hub.publish(
+                            WORKSPACE_SCHEDULABLE,
+                            Destination::Broadcast,
+                            WorkspaceSchedulableEvent {
+                                workspace_id: ws.workspace_id,
+                            },
+                            MessageOptions::default(),
+                            PublishPolicy::DropNewest,
+                        );
                     }
-                    if node_view.node.health_status == NodeHealthStatus::Unreachable
-                        || !self
-                            .transport
-                            .is_node_schedulable_transport(&node_view.node)
+                } else if msg.req.action == TaskItemAction::Skip {
+                    if matches!(
+                        ws.status,
+                        WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+                    ) {
+                        let mut deferred_pref = None;
+                        let has_urgent_queued = lease
+                            .has_workspace_queued_turns(&ws.workspace_id, true, true)
                             .await
-                    {
-                        return reply_result::<taskflow_proto::TaskItem>(Err(
-                            TaskFlowError::NodeNotSchedulable(format!(
-                                "node {node_id} is unreachable or tunnel offline; cannot stop running item {}",
-                                msg.item_id
-                            )),
-                        ));
+                            .unwrap_or(false);
+                        if !has_urgent_queued {
+                            while let Some(cand) = self.pop_deferred_dispatch(&ws.workspace_id) {
+                                if lease.get_task_item(&cand).await.is_ok_and(|it| {
+                                    matches!(
+                                        it.status,
+                                        TaskItemStatus::Pending | TaskItemStatus::Ready
+                                    )
+                                }) {
+                                    deferred_pref = Some(cand);
+                                    break;
+                                }
+                            }
+                        }
+                        follow_up_dispatch_ws =
+                            Some((ws.workspace_id.clone(), ws.status, deferred_pref, false));
+                    } else if ws.status == WorkspaceStatus::Unbound {
+                        let _ = ctx.event_hub.publish(
+                            WORKSPACE_SCHEDULABLE,
+                            Destination::Broadcast,
+                            WorkspaceSchedulableEvent {
+                                workspace_id: ws.workspace_id,
+                            },
+                            MessageOptions::default(),
+                            PublishPolicy::DropNewest,
+                        );
                     }
-
-                    let rpc_req = AgentWorkspaceActionRequest {
-                        epoch: ws.current_epoch,
-                        instance_token: ws.instance_token.clone().unwrap_or_default(),
-                        action: WorkspaceAction::Pause,
-                        retention_policy: None,
-                        git_repo_url: None,
-                        scoped_git_token: None,
-                        process_data_store: None,
-                        action_version: None,
-                        keep_workspace_active: true,
-                        expected_item_id: Some(msg.item_id.clone()),
-                    };
-                    let action_path = format!("/agent/v1/workspaces/{}/action", ws.workspace_id);
-                    let rpc_res = self
-                        .transport
-                        .post_json(
-                            node_id,
-                            &action_path,
-                            &rpc_req,
-                            Some(Duration::from_secs(12)),
-                        )
+                }
+            }
+        }
+        drop(_dispatch_guard);
+        if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
+            let repo_handle = self.repo_handle.clone();
+            let git_handle = self.git_handle.clone();
+            let deferred_dispatches = self.deferred_dispatches.clone();
+            let inflight_reclaims = self.inflight_reclaims.clone();
+            let dispatch_locks = self.dispatch_locks.clone();
+            let transport = self.transport.clone();
+            let advertise_url = self.config.control_advertise_url.clone();
+            let _ = self.tasks.spawn(move |_cancel| {
+                Box::pin(async move {
+                    if let Some((ws_id, _ws_status, pref_opt, only_preferred)) =
+                        follow_up_dispatch_ws
+                    {
+                        let d_res = Box::pin(dispatch_next_runnable_item_inner(
+                            &repo_handle,
+                            git_handle.as_ref(),
+                            &dispatch_locks,
+                            &transport,
+                            advertise_url.as_deref(),
+                            &ws_id,
+                            pref_opt.as_deref(),
+                            only_preferred,
+                        ))
                         .await;
-                    match rpc_res {
-                        Ok(resp) if resp.status().is_success() => {}
-                        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
-                            tracing::warn!(
-                                workspace_id = %ws.workspace_id,
-                                item_id = %msg.item_id,
-                                "agent workspace not hosted during pre-DB stop; proceeding"
+                        if let Some(pref_id) = pref_opt
+                            && matches!(
+                                d_res,
+                                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                            )
+                        {
+                            enqueue_deferred_dispatch_map(
+                                &deferred_dispatches,
+                                &ws_id,
+                                pref_id,
+                                false,
                             );
                         }
-                        Ok(resp) if resp.status() == reqwest::StatusCode::CONFLICT => {
-                            let st = resp.status();
-                            let body = resp.text().await.unwrap_or_default();
-                            let lower = body.to_ascii_lowercase();
-                            if lower.contains("epoch")
-                                || lower.contains("fenced")
-                                || lower.contains("not hosted")
-                            {
-                                tracing::warn!(
-                                    workspace_id = %ws.workspace_id,
-                                    item_id = %msg.item_id,
-                                    status = %st,
-                                    body = %body,
-                                    "agent reported stale/not-hosted conflict during pre-DB stop; proceeding"
-                                );
-                            } else {
-                                return reply_result::<taskflow_proto::TaskItem>(Err(
-                                    TaskFlowError::Conflict(format!(
-                                        "node {node_id} refused item stop ({st}): {body}"
-                                    )),
-                                ));
-                            }
-                        }
-                        Ok(resp) => {
-                            let st = resp.status();
-                            let body = resp.text().await.unwrap_or_default();
-                            return reply_result::<taskflow_proto::TaskItem>(Err(
-                                TaskFlowError::Conflict(format!(
-                                    "failed to stop running item {} on node {node_id}: {st}: {body}",
-                                    msg.item_id
-                                )),
-                            ));
-                        }
-                        Err(e) => {
-                            return reply_result::<taskflow_proto::TaskItem>(Err(
-                                TaskFlowError::Conflict(format!(
-                                    "failed to stop running item {} on node {node_id}: {e}",
-                                    msg.item_id
-                                )),
-                            ));
-                        }
                     }
-                }
-
-                let res = lease
-                    .apply_task_item_action(&msg.item_id, msg.req.action, msg.req.reason.as_deref())
-                    .await;
-                let mut follow_up_dispatch_ws: Option<(
-                    String,
-                    WorkspaceStatus,
-                    Option<String>,
-                    bool,
-                )> = None;
-                let mut skip_reconcile_info: Option<(String, String, Option<String>)> = None;
-                if let Ok(ref item) = res {
-                    if msg.req.action == TaskItemAction::Skip {
-                        let note = msg
-                            .req
-                            .reason
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("main review/reclaim turn was skipped");
-                        let _ = lease
-                            .fail_main_subsession_reclaim(&item.workspace_id, &item.item_id, note)
-                            .await;
-                        skip_reconcile_info = Some((
-                            item.workspace_id.clone(),
-                            item.item_id.clone(),
-                            msg.req.reason.clone(),
-                        ));
-                    }
-                    if let Ok(ws) = lease.get_workspace(&item.workspace_id).await {
-                        if matches!(
-                            msg.req.action,
-                            TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
-                        ) {
-                            if matches!(
-                                ws.status,
-                                WorkspaceStatus::Active
-                                    | WorkspaceStatus::AwaitingInput
-                                    | WorkspaceStatus::Idle
-                                    | WorkspaceStatus::Blocked
-                            ) {
-                                let busy_now = ws.status == WorkspaceStatus::AwaitingInput
-                                    || lease
-                                        .list_workspace_items(&ws.workspace_id)
-                                        .await
-                                        .map(|items| {
-                                            items
-                                                .into_iter()
-                                                .any(|it| it.is_blocking_serial_dispatch())
-                                        })
-                                        .unwrap_or(false);
-                                if busy_now {
-                                    self.enqueue_deferred_dispatch(
-                                        &ws.workspace_id,
-                                        item.item_id.clone(),
-                                    );
-                                } else {
-                                    follow_up_dispatch_ws = Some((
-                                        ws.workspace_id.clone(),
-                                        ws.status,
-                                        Some(item.item_id.clone()),
-                                        true,
-                                    ));
-                                }
-                            } else if ws.status == WorkspaceStatus::Unbound {
-                                let _ = ctx.event_hub.publish(
-                                    WORKSPACE_SCHEDULABLE,
-                                    Destination::Broadcast,
-                                    WorkspaceSchedulableEvent {
-                                        workspace_id: ws.workspace_id,
-                                    },
-                                    MessageOptions::default(),
-                                    PublishPolicy::DropNewest,
-                                );
-                            }
-                        } else if msg.req.action == TaskItemAction::Skip {
-                            if matches!(
-                                ws.status,
-                                WorkspaceStatus::Active
-                                    | WorkspaceStatus::Idle
-                                    | WorkspaceStatus::Blocked
-                            ) {
-                                let mut deferred_pref = None;
-                                let has_urgent_queued = lease
-                                    .has_workspace_queued_turns(&ws.workspace_id, true, true)
-                                    .await
-                                    .unwrap_or(false);
-                                if !has_urgent_queued {
-                                    while let Some(cand) =
-                                        self.pop_deferred_dispatch(&ws.workspace_id)
-                                    {
-                                        if lease.get_task_item(&cand).await.is_ok_and(|it| {
-                                            matches!(
-                                                it.status,
-                                                TaskItemStatus::Pending | TaskItemStatus::Ready
-                                            )
-                                        }) {
-                                            deferred_pref = Some(cand);
-                                            break;
-                                        }
-                                    }
-                                }
-                                follow_up_dispatch_ws = Some((
-                                    ws.workspace_id.clone(),
-                                    ws.status,
-                                    deferred_pref,
-                                    false,
-                                ));
-                            } else if ws.status == WorkspaceStatus::Unbound {
-                                let _ = ctx.event_hub.publish(
-                                    WORKSPACE_SCHEDULABLE,
-                                    Destination::Broadcast,
-                                    WorkspaceSchedulableEvent {
-                                        workspace_id: ws.workspace_id,
-                                    },
-                                    MessageOptions::default(),
-                                    PublishPolicy::DropNewest,
-                                );
-                            }
-                        }
-                    }
-                }
-                drop(_dispatch_guard);
-                if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
-                    let repo_handle = self.repo_handle.clone();
-                    let git_handle = self.git_handle.clone();
-                    let deferred_dispatches = self.deferred_dispatches.clone();
-                    let inflight_reclaims = self.inflight_reclaims.clone();
-                    let dispatch_locks = self.dispatch_locks.clone();
-                    let transport = self.transport.clone();
-                    let advertise_url = self.config.control_advertise_url.clone();
-                    let _ = self.tasks.spawn(move |_cancel| async move {
-                        if let Some((ws_id, _ws_status, pref_opt, only_preferred)) =
-                            follow_up_dispatch_ws
-                        {
-                            let d_res = dispatch_next_runnable_item_inner(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &dispatch_locks,
-                                &transport,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                pref_opt.as_deref(),
-                                only_preferred,
-                            )
-                            .await;
-                            if let Some(pref_id) = pref_opt
-                                && matches!(
-                                    d_res,
-                                    Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
-                                )
-                            {
-                                enqueue_deferred_dispatch_map(
-                                    &deferred_dispatches,
-                                    &ws_id,
-                                    pref_id,
-                                    false,
-                                );
-                            }
-                        }
-                        if let Some((ws_id, skipped_item_id, skip_reason)) = skip_reconcile_info {
-                            let _ = crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+                    if let Some((ws_id, skipped_item_id, skip_reason)) = skip_reconcile_info {
+                        let _ = Box::pin(
+                            crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &dispatch_locks,
@@ -1388,8 +1345,10 @@ impl SerialHandler for StateLedgerHandler {
                                 TaskItemStatus::Skipped,
                                 None,
                                 skip_reason.as_deref(),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
+                        Box::pin(
                             crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
                                 &repo_handle,
                                 git_handle.as_ref(),
@@ -1403,299 +1362,292 @@ impl SerialHandler for StateLedgerHandler {
                                 None,
                                 skip_reason.as_deref(),
                                 false,
-                            )
-                            .await;
-                        }
-                        Ok(())
-                    });
-                }
-                reply_result(res)
-            }
-            CONTROL_WORKSPACES_STATE_COMMIT => {
-                let msg = extract_payload::<WorkspaceStateCommitMsg>(&message)?;
-                let item_done = msg
-                    .req
-                    .item_status
-                    .is_some_and(|s| s.is_satisfied_dependency());
-                let item_session_idle =
-                    msg.req.item_status == Some(taskflow_proto::TaskItemStatus::SessionIdle);
-                let item_terminal_fail = msg
-                    .req
-                    .item_status
-                    .is_some_and(|s| matches!(s, TaskItemStatus::Failed | TaskItemStatus::Skipped));
-                let was_explicitly_destroyed = msg
-                    .req
-                    .structured_outcome
-                    .as_ref()
-                    .and_then(|v| v.get("status"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("destroyed_session");
-                let is_synthetic_session_close =
-                    crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(())
+                })
+            });
+        }
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_state_commit(
+        &self,
+        ctx: &HandlerContext,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceStateCommitMsg>(&message)?;
+        let item_done = msg
+            .req
+            .item_status
+            .is_some_and(|s| s.is_satisfied_dependency());
+        let item_session_idle =
+            msg.req.item_status == Some(taskflow_proto::TaskItemStatus::SessionIdle);
+        let item_terminal_fail = msg
+            .req
+            .item_status
+            .is_some_and(|s| matches!(s, TaskItemStatus::Failed | TaskItemStatus::Skipped));
+        let was_explicitly_destroyed = msg
+            .req
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("destroyed_session");
+        let is_synthetic_session_close =
+            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                msg.req.structured_outcome.as_ref(),
+            );
+        // Acquire eval_gate_guard BEFORE committing terminal/SessionIdle state so concurrent
+        // HTTP/Proxy callers cannot observe settled state while Stage 0/1 still needs to run,
+        // and avoid holding it at all when neither Stage 0 nor Stage 1 is eligible.
+        let (stage0_candidate, stage1_candidate, pre_commit_commits, mut eval_gate_guard) =
+            if item_done || item_session_idle || item_terminal_fail {
+                let s0 = !was_explicitly_destroyed
+                    && !is_synthetic_session_close
+                    && is_multiturn_guard_autofix_candidate(
+                        msg.req.trigger_item_id.as_deref(),
+                        msg.req.item_status,
+                        msg.req.commit_reason,
+                        &msg.req.guard_runs,
                         msg.req.structured_outcome.as_ref(),
+                        msg.req.item_error.as_deref(),
                     );
-                // Acquire eval_gate_guard BEFORE committing terminal/SessionIdle state so concurrent
-                // HTTP/Proxy callers cannot observe settled state while Stage 0/1 still needs to run,
-                // and avoid holding it at all when neither Stage 0 nor Stage 1 is eligible.
-                let (stage0_candidate, stage1_candidate, pre_commit_commits, mut eval_gate_guard) =
-                    if item_done || item_session_idle || item_terminal_fail {
-                        let s0 = !was_explicitly_destroyed
-                            && !is_synthetic_session_close
-                            && is_multiturn_guard_autofix_candidate(
-                                msg.req.trigger_item_id.as_deref(),
-                                msg.req.item_status,
-                                msg.req.commit_reason,
-                                &msg.req.guard_runs,
-                                msg.req.structured_outcome.as_ref(),
-                                msg.req.item_error.as_deref(),
-                            );
-                        let mut pre_commits = std::collections::BTreeMap::new();
-                        let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
-                            if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
-                                && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
-                            {
-                                pre_commits =
-                                    crate::review_orchestrator::target_commits_from_snapshots(
-                                        &crate::review_orchestrator::fallback_snapshots_from_ws(
-                                            &ws,
-                                        ),
-                                    );
-                                if lease
-                                    .find_active_review_cycle_by_item(
-                                        &msg.workspace_id,
-                                        trigger_item_id,
-                                    )
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                                    || lease
-                                        .get_blocking_review_cycle(&msg.workspace_id)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .is_some()
-                                {
-                                    true
-                                } else {
-                                    crate::review_orchestrator::resolve_effective_review_policy(
-                                        &lease, &ws,
-                                    )
-                                    .await
-                                    .map(|p| {
-                                        p.auto_review_mode != taskflow_proto::AutoReviewMode::Off
-                                    })
-                                    .unwrap_or(false)
-                                }
-                            } else {
-                                false
-                            }
+                let mut pre_commits = std::collections::BTreeMap::new();
+                let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
+                    if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
+                        && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
+                    {
+                        pre_commits = crate::review_orchestrator::target_commits_from_snapshots(
+                            &crate::review_orchestrator::fallback_snapshots_from_ws(&ws),
+                        );
+                        if lease
+                            .find_active_review_cycle_by_item(&msg.workspace_id, trigger_item_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                            || lease
+                                .get_blocking_review_cycle(&msg.workspace_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        {
+                            true
                         } else {
-                            false
-                        };
-                        let guard = if s0 || s1 {
-                            Some(lease.acquire_review_eval_gate(&msg.workspace_id))
-                        } else {
-                            None
-                        };
-                        (s0, s1, pre_commits, guard)
+                            crate::review_orchestrator::resolve_effective_review_policy(&lease, &ws)
+                                .await
+                                .map(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
+                                .unwrap_or(false)
+                        }
                     } else {
-                        (false, false, std::collections::BTreeMap::new(), None)
+                        false
+                    }
+                } else {
+                    false
+                };
+                let guard = if s0 || s1 {
+                    Some(lease.acquire_review_eval_gate(&msg.workspace_id))
+                } else {
+                    None
+                };
+                (s0, s1, pre_commits, guard)
+            } else {
+                (false, false, std::collections::BTreeMap::new(), None)
+            };
+        let res = lease
+            .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
+            .await;
+        if res.is_ok() && (item_done || item_session_idle || item_terminal_fail) {
+            let mut reclaimed_main_review = false;
+            if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
+                if item_done || item_session_idle {
+                    let req_outcome = msg.req.structured_outcome.as_ref();
+                    let (
+                        summary,
+                        reported_turn_id,
+                        has_v25_harvest,
+                        is_close_outcome,
+                        mitem_updated_at,
+                    ) = if let Some(val) = req_outcome {
+                        let upd = lease
+                            .get_task_item(trigger_item_id)
+                            .await
+                            .map(|it| it.updated_at)
+                            .unwrap_or_default();
+                        (
+                            crate::subsession_lifecycle::extract_outcome_preview(Some(val)),
+                            crate::subsession_lifecycle::extract_outcome_turn_id(Some(val)),
+                            val.get("turn_harvest").is_some(),
+                            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(Some(
+                                val,
+                            )),
+                            upd,
+                        )
+                    } else if let Ok(it) = lease.get_task_item(trigger_item_id).await
+                        && let Some(val) = it.structured_outcome.as_ref()
+                    {
+                        (
+                            crate::subsession_lifecycle::extract_outcome_preview(Some(val)),
+                            crate::subsession_lifecycle::extract_outcome_turn_id(Some(val)),
+                            val.get("turn_harvest").is_some(),
+                            crate::subsession_lifecycle::is_session_lifecycle_close_outcome(Some(
+                                val,
+                            )),
+                            it.updated_at,
+                        )
+                    } else {
+                        (None, None, false, false, String::new())
                     };
-                let res = lease
-                    .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
-                    .await;
-                if res.is_ok() && (item_done || item_session_idle || item_terminal_fail) {
-                    let mut reclaimed_main_review = false;
-                    if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
-                        if item_done || item_session_idle {
-                            let req_outcome = msg.req.structured_outcome.as_ref();
-                            let (
-                                summary,
-                                reported_turn_id,
-                                has_v25_harvest,
-                                is_close_outcome,
-                                mitem_updated_at,
-                            ) = if let Some(val) = req_outcome {
-                                let upd = lease
-                                    .get_task_item(trigger_item_id)
-                                    .await
-                                    .map(|it| it.updated_at)
-                                    .unwrap_or_default();
-                                (
-                                    crate::subsession_lifecycle::extract_outcome_preview(Some(val)),
-                                    crate::subsession_lifecycle::extract_outcome_turn_id(Some(val)),
-                                    val.get("turn_harvest").is_some(),
-                                    crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
-                                        Some(val),
-                                    ),
-                                    upd,
-                                )
-                            } else if let Ok(it) = lease.get_task_item(trigger_item_id).await
-                                && let Some(val) = it.structured_outcome.as_ref()
-                            {
-                                (
-                                    crate::subsession_lifecycle::extract_outcome_preview(Some(val)),
-                                    crate::subsession_lifecycle::extract_outcome_turn_id(Some(val)),
-                                    val.get("turn_harvest").is_some(),
-                                    crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
-                                        Some(val),
-                                    ),
-                                    it.updated_at,
-                                )
-                            } else {
-                                (None, None, false, false, String::new())
-                            };
-                            if !(reported_turn_id.is_none() && is_close_outcome) {
-                                if let Ok(reclaimed) = lease
-                                    .complete_main_subsession_reclaim(
+                    if !(reported_turn_id.is_none() && is_close_outcome) {
+                        if let Ok(reclaimed) = lease
+                            .complete_main_subsession_reclaim(
+                                &msg.workspace_id,
+                                trigger_item_id,
+                                reported_turn_id.as_deref(),
+                                summary.as_deref(),
+                            )
+                            .await
+                            && !reclaimed.is_empty()
+                        {
+                            reclaimed_main_review = true;
+                        } else if req_outcome.is_some()
+                            && !is_close_outcome
+                            && reported_turn_id.is_none()
+                            && !has_v25_harvest
+                        {
+                            let legacy_ids: Vec<String> = lease
+                                .list_workspace_active_subsession_drafts(&msg.workspace_id)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|d| {
+                                    let time_eligible = (item_done
+                                        && mitem_updated_at.as_str() >= d.updated_at.as_str())
+                                        || (item_session_idle
+                                            && mitem_updated_at.as_str() > d.updated_at.as_str());
+                                    d.subsession_reclaim_status
+                                        == Some(
+                                            taskflow_proto::SubsessionReclaimStatus::MainReclaiming,
+                                        )
+                                        && d.main_review_item_id.as_deref()
+                                            == Some(trigger_item_id.as_str())
+                                        && time_eligible
+                                })
+                                .map(|d| d.draft_id)
+                                .collect();
+                            if !legacy_ids.is_empty()
+                                && let Ok(reclaimed) = lease
+                                    .complete_main_subsession_reclaim_for_draft_ids(
                                         &msg.workspace_id,
                                         trigger_item_id,
-                                        reported_turn_id.as_deref(),
+                                        &legacy_ids,
                                         summary.as_deref(),
                                     )
                                     .await
-                                    && !reclaimed.is_empty()
-                                {
-                                    reclaimed_main_review = true;
-                                } else if req_outcome.is_some()
-                                    && !is_close_outcome
-                                    && reported_turn_id.is_none()
-                                    && !has_v25_harvest
-                                {
-                                    let legacy_ids: Vec<String> = lease
-                                        .list_workspace_active_subsession_drafts(&msg.workspace_id)
-                                        .await
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .filter(|d| {
-                                            let time_eligible = (item_done
-                                                && mitem_updated_at.as_str()
-                                                    >= d.updated_at.as_str())
-                                                || (item_session_idle
-                                                    && mitem_updated_at.as_str()
-                                                        > d.updated_at.as_str());
-                                            d.subsession_reclaim_status
-                                                == Some(
-                                                    taskflow_proto::SubsessionReclaimStatus::MainReclaiming,
-                                                )
-                                                && d.main_review_item_id.as_deref()
-                                                    == Some(trigger_item_id.as_str())
-                                                && time_eligible
-                                        })
-                                        .map(|d| d.draft_id)
-                                        .collect();
-                                    if !legacy_ids.is_empty()
-                                        && let Ok(reclaimed) = lease
-                                            .complete_main_subsession_reclaim_for_draft_ids(
-                                                &msg.workspace_id,
-                                                trigger_item_id,
-                                                &legacy_ids,
-                                                summary.as_deref(),
-                                            )
-                                            .await
-                                        && !reclaimed.is_empty()
-                                    {
-                                        reclaimed_main_review = true;
-                                    }
-                                }
-                            }
-                        } else if item_terminal_fail {
-                            let note = msg
-                                .req
-                                .item_error
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("main review/reclaim turn failed or was skipped");
-                            let _ = lease
-                                .fail_main_subsession_reclaim(
-                                    &msg.workspace_id,
-                                    trigger_item_id,
-                                    note,
-                                )
-                                .await;
-                        }
-                    }
-
-                    let mut deferred_pref = None;
-                    let has_urgent_queued = lease
-                        .has_workspace_queued_turns(&msg.workspace_id, true, true)
-                        .await
-                        .unwrap_or(false);
-                    if (item_done || item_session_idle) && !has_urgent_queued {
-                        while let Some(cand) = self.pop_deferred_dispatch(&msg.workspace_id) {
-                            if lease.get_task_item(&cand).await.is_ok_and(|it| {
-                                matches!(
-                                    it.status,
-                                    taskflow_proto::TaskItemStatus::Pending
-                                        | taskflow_proto::TaskItemStatus::Ready
-                                )
-                            }) {
-                                deferred_pref = Some(cand);
-                                break;
+                                && !reclaimed.is_empty()
+                            {
+                                reclaimed_main_review = true;
                             }
                         }
                     }
-                    let repo_handle = self.repo_handle.clone();
-                    let git_handle = self.git_handle.clone();
-                    let deferred_dispatches = self.deferred_dispatches.clone();
-                    let inflight_reclaims = self.inflight_reclaims.clone();
-                    let dispatch_locks = self.dispatch_locks.clone();
-                    let event_hub = ctx.event_hub.clone();
-                    let transport = self.transport.clone();
-                    let advertise_url = self.config.control_advertise_url.clone();
-                    let ws_id = msg.workspace_id.clone();
-                    let only_preferred = false;
-                    let req_item_status = msg.req.item_status;
-                    let req_trigger_item_id = msg.req.trigger_item_id.clone();
-                    let req_structured_outcome = msg.req.structured_outcome.clone();
-                    let req_item_error = msg.req.item_error.clone();
-                    let req_commit_reason = msg.req.commit_reason;
-                    let req_turn_changed_files = msg.req.turn_changed_files.clone();
-                    let req_data_repo_commit_sha = msg.req.data_repo_commit_sha.clone();
-                    let req_data_repos_snapshot = msg.req.data_repos_snapshot.clone();
-                    let req_guard_runs = msg.req.guard_runs.clone();
-                    let req_turn_harvest = msg
+                } else if item_terminal_fail {
+                    let note = msg
                         .req
-                        .structured_outcome
-                        .as_ref()
-                        .and_then(|v| v.get("turn_harvest"))
-                        .and_then(|v| {
-                            serde_json::from_value::<taskflow_proto::TurnHarvestRecord>(v.clone())
-                                .ok()
-                        });
-                    let req_epoch = msg.req.epoch;
-                    let req_context_revision = msg.req.context_revision;
-                    let req_runtime_seq = msg.req.runtime_seq;
-                    let _ = self.tasks.spawn(move |_cancel| async move {
-                        // Stage 0: REQUIRED guard auto-fix on converged ConsoleMultiturn SessionIdle.
-                        let mut guard_autofix_triggered = false;
-                        if stage0_candidate && let Some(ref idle_item_id) = req_trigger_item_id {
-                            guard_autofix_triggered = Box::pin(maybe_auto_fix_multiturn_guard_failure(
-                                &repo_handle,
-                                &dispatch_locks,
-                                &transport,
-                                &ws_id,
-                                idle_item_id,
-                                req_epoch,
-                                req_context_revision,
-                                req_runtime_seq,
-                                req_item_status,
-                                req_commit_reason,
-                                &req_guard_runs,
-                                req_structured_outcome.as_ref(),
-                                req_item_error.as_deref(),
-                            ))
-                            .await;
-                        }
+                        .item_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("main review/reclaim turn failed or was skipped");
+                    let _ = lease
+                        .fail_main_subsession_reclaim(&msg.workspace_id, trigger_item_id, note)
+                        .await;
+                }
+            }
 
-                        // Stage 1: Persistent v2.12 WorkspaceReviewCycle barrier & orchestrator
-                        // runs BEFORE draining queued turns or non-review TaskItems.
-                        let review_disposition = if guard_autofix_triggered {
-                            crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
-                        } else if stage1_candidate {
-                            Box::pin(crate::review_orchestrator::maybe_handle_state_commit_review_lifecycle(
+            let mut deferred_pref = None;
+            let has_urgent_queued = lease
+                .has_workspace_queued_turns(&msg.workspace_id, true, true)
+                .await
+                .unwrap_or(false);
+            if (item_done || item_session_idle) && !has_urgent_queued {
+                while let Some(cand) = self.pop_deferred_dispatch(&msg.workspace_id) {
+                    if lease.get_task_item(&cand).await.is_ok_and(|it| {
+                        matches!(
+                            it.status,
+                            taskflow_proto::TaskItemStatus::Pending
+                                | taskflow_proto::TaskItemStatus::Ready
+                        )
+                    }) {
+                        deferred_pref = Some(cand);
+                        break;
+                    }
+                }
+            }
+            let repo_handle = self.repo_handle.clone();
+            let git_handle = self.git_handle.clone();
+            let deferred_dispatches = self.deferred_dispatches.clone();
+            let inflight_reclaims = self.inflight_reclaims.clone();
+            let dispatch_locks = self.dispatch_locks.clone();
+            let event_hub = ctx.event_hub.clone();
+            let transport = self.transport.clone();
+            let advertise_url = self.config.control_advertise_url.clone();
+            let ws_id = msg.workspace_id.clone();
+            let only_preferred = false;
+            let req_item_status = msg.req.item_status;
+            let req_trigger_item_id = msg.req.trigger_item_id.clone();
+            let req_structured_outcome = msg.req.structured_outcome.clone();
+            let req_item_error = msg.req.item_error.clone();
+            let req_commit_reason = msg.req.commit_reason;
+            let req_turn_changed_files = msg.req.turn_changed_files.clone();
+            let req_data_repo_commit_sha = msg.req.data_repo_commit_sha.clone();
+            let req_data_repos_snapshot = msg.req.data_repos_snapshot.clone();
+            let req_guard_runs = msg.req.guard_runs.clone();
+            let req_turn_harvest = msg
+                .req
+                .structured_outcome
+                .as_ref()
+                .and_then(|v| v.get("turn_harvest"))
+                .and_then(|v| {
+                    serde_json::from_value::<taskflow_proto::TurnHarvestRecord>(v.clone()).ok()
+                });
+            let req_epoch = msg.req.epoch;
+            let req_context_revision = msg.req.context_revision;
+            let req_runtime_seq = msg.req.runtime_seq;
+            let _ = self.tasks.spawn(move |_cancel| {
+                Box::pin(async move {
+                    // Stage 0: REQUIRED guard auto-fix on converged ConsoleMultiturn SessionIdle.
+                    let mut guard_autofix_triggered = false;
+                    if stage0_candidate && let Some(ref idle_item_id) = req_trigger_item_id {
+                        guard_autofix_triggered = Box::pin(maybe_auto_fix_multiturn_guard_failure(
+                            &repo_handle,
+                            &dispatch_locks,
+                            &transport,
+                            &ws_id,
+                            idle_item_id,
+                            req_epoch,
+                            req_context_revision,
+                            req_runtime_seq,
+                            req_item_status,
+                            req_commit_reason,
+                            &req_guard_runs,
+                            req_structured_outcome.as_ref(),
+                            req_item_error.as_deref(),
+                        ))
+                        .await;
+                    }
+
+                    // Stage 1: Persistent v2.12 WorkspaceReviewCycle barrier & orchestrator
+                    // runs BEFORE draining queued turns or non-review TaskItems.
+                    let review_disposition = if guard_autofix_triggered {
+                        crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+                    } else if stage1_candidate {
+                        Box::pin(
+                            crate::review_orchestrator::maybe_handle_state_commit_review_lifecycle(
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &dispatch_locks,
@@ -1717,429 +1669,164 @@ impl SerialHandler for StateLedgerHandler {
                                     req_pre_commit_commits: (!pre_commit_commits.is_empty())
                                         .then_some(&pre_commit_commits),
                                 },
-                            ))
-                            .await
-                        } else {
-                            crate::review_orchestrator::ReviewCommitDisposition::NotHandled
-                        };
-                        drop(eval_gate_guard.take());
-
-                        // Stage 1.5: Legacy WorkTask draft auto-review fallback (when v2.12 did not handle).
-                        let mut triggered_followup = guard_autofix_triggered;
-                        if !guard_autofix_triggered
-                            && review_disposition
-                                == crate::review_orchestrator::ReviewCommitDisposition::NotHandled
-                            && !was_explicitly_destroyed
-                            && req_item_status == Some(TaskItemStatus::Completed)
-                            && let Some(ref completed_item_id) = req_trigger_item_id
-                        {
-                            triggered_followup = Box::pin(maybe_auto_review_and_followup_draft(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &deferred_dispatches,
-                                &dispatch_locks,
-                                &transport,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                completed_item_id,
-                            ))
-                            .await;
-                        }
-
-                        // Stage 2: Drain queued turns / runnable items ONLY when review barrier is clear.
-                        let barrier_released = review_disposition
-                            == crate::review_orchestrator::ReviewCommitDisposition::BarrierReleased;
-                        if !guard_autofix_triggered
-                            && review_disposition
-                                != crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
-                            && !triggered_followup
-                            && (item_done
-                                || item_session_idle
-                                || deferred_pref.is_some()
-                                || barrier_released)
-                        {
-                            const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
-                            let mut attempt = 0usize;
-                            let res = loop {
-                                let attempt_res = Box::pin(dispatch_next_runnable_item_inner(
-                                    &repo_handle,
-                                    git_handle.as_ref(),
-                                    &dispatch_locks,
-                                    &transport,
-                                    advertise_url.as_deref(),
-                                    &ws_id,
-                                    deferred_pref.as_deref(),
-                                    only_preferred,
-                                ))
-                                .await;
-                                if (item_done || item_session_idle || barrier_released)
-                                    && matches!(
-                                        attempt_res,
-                                        Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
-                                    )
-                                    && let Some(&backoff_ms) = CONFLICT_BACKOFF_MS.get(attempt)
-                                {
-                                    attempt += 1;
-                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                    continue;
-                                }
-                                break attempt_res;
-                            };
-                            if let Some(pref_id) = deferred_pref
-                                && matches!(
-                                    res,
-                                    Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
-                                )
-                            {
-                                enqueue_deferred_dispatch_map(
-                                    &deferred_dispatches,
-                                    &ws_id,
-                                    pref_id,
-                                    true,
-                                );
-                            }
-                            if barrier_released {
-                                let has_pending_sub = if let Ok(lease) = repo_handle.acquire() {
-                                    lease
-                                        .list_workspaces_with_pending_subsession_work()
-                                        .await
-                                        .map(|ws_ids| ws_ids.iter().any(|id| id == &ws_id))
-                                        .unwrap_or(false)
-                                } else {
-                                    false
-                                };
-                                if has_pending_sub {
-                                    let _ = Box::pin(crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
-                                        &repo_handle,
-                                        git_handle.as_ref(),
-                                        &transport,
-                                        advertise_url.as_deref(),
-                                        &inflight_reclaims,
-                                        &dispatch_locks,
-                                        crate::messages::WorkspaceReclaimSubsessionsMsg {
-                                            workspace_id: ws_id.clone(),
-                                            draft_ids: None,
-                                            include_idle_acp_sessions: false,
-                                            sweep_legacy_closed: false,
-                                            destroy_only: false,
-                                            wait_if_inflight: false,
-                                        },
-                                    ))
-                                    .await;
-                                }
-                            }
-                        } else if let Some(pref_id) = deferred_pref {
-                            enqueue_deferred_dispatch_map(
-                                &deferred_dispatches,
-                                &ws_id,
-                                pref_id,
-                                true,
-                            );
-                        }
-                        let commit_reason_eligible = (req_commit_reason
-                            == taskflow_proto::CommitReason::TaskOutcome
-                            && item_done)
-                            || (req_commit_reason == taskflow_proto::CommitReason::IdleSuspend
-                                && item_session_idle);
-                        let review_holding = review_disposition
-                            == crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding;
-                        if !review_holding {
-                            if !was_explicitly_destroyed
-                                && !triggered_followup
-                                && !is_synthetic_session_close
-                                && commit_reason_eligible
-                                && let Some(ref trigger_item_id) = req_trigger_item_id
-                            {
-                                let _ = Box::pin(
-                                    crate::subsession_lifecycle::apply_auto_draft_delivery_bindings_in_db(
-                                        &repo_handle,
-                                        &ws_id,
-                                        trigger_item_id,
-                                        reclaimed_main_review,
-                                        req_data_repo_commit_sha.as_deref(),
-                                        &req_data_repos_snapshot,
-                                        req_structured_outcome.as_ref(),
-                                    ),
-                                )
-                                .await;
-                            }
-                            let _ = Box::pin(
-                                crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
-                                    &repo_handle,
-                                    git_handle.as_ref(),
-                                    &dispatch_locks,
-                                    &transport,
-                                    advertise_url.as_deref(),
-                                    &ws_id,
-                                    req_trigger_item_id.as_deref().unwrap_or(""),
-                                    req_item_status.unwrap_or(TaskItemStatus::Completed),
-                                    req_structured_outcome.as_ref(),
-                                    req_item_error.as_deref(),
-                                ),
-                            )
-                            .await;
-                        }
-                        if barrier_released
-                            && let Some(ref rev_item_id) = req_trigger_item_id
-                        {
-                            Box::pin(replay_deferred_draft_handover_on_review_pass(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &dispatch_locks,
-                                &transport,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                rev_item_id,
-                                reclaimed_main_review,
-                            ))
-                            .await;
-                        }
-                        let can_flush_delivery_md = if let Ok(lease) = repo_handle.acquire() {
-                            let ws_idle = lease
-                                .get_workspace(&ws_id)
-                                .await
-                                .map(|w| {
-                                    !matches!(
-                                        w.status,
-                                        WorkspaceStatus::Active
-                                            | WorkspaceStatus::AwaitingInput
-                                            | WorkspaceStatus::Migrating
-                                    )
-                                })
-                                .unwrap_or(false);
-                            let has_blocking = if ws_idle {
-                                lease
-                                    .list_workspace_items(&ws_id)
-                                    .await
-                                    .map(|items| {
-                                        items.into_iter().any(|it| it.is_blocking_serial_dispatch())
-                                    })
-                                    .unwrap_or(true)
-                            } else {
-                                true
-                            };
-                            ws_idle && !has_blocking
-                        } else {
-                            false
-                        };
-                        let should_trigger_turn_completed = req_trigger_item_id.is_some()
-                            && !is_synthetic_session_close
-                            && commit_reason_eligible;
-                        let should_trigger_idle_milestone =
-                            can_flush_delivery_md && (item_done || item_session_idle);
-                        if can_flush_delivery_md {
-                            let _ = event_hub.command(
-                                CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
-                                Destination::Component(ComponentRef::module("state-ledger")),
-                                WorkspaceFlushDeliveryMdMsg {
-                                    workspace_id: ws_id.clone(),
-                                    draft_ids: None,
-                                    mutation: None,
-                                },
-                                MessageOptions {
-                                    lane_key: Some(format!("delivery-flush:{ws_id}")),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        if !triggered_followup
-                            && let (Some(st), Some(trigger_item_id)) =
-                                (req_item_status, req_trigger_item_id.as_ref())
-                        {
-                            Box::pin(
-                                crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
-                                    &repo_handle,
-                                    git_handle.as_ref(),
-                                    &transport,
-                                    advertise_url.as_deref(),
-                                    &inflight_reclaims,
-                                    &dispatch_locks,
-                                    &ws_id,
-                                    trigger_item_id,
-                                    st,
-                                    req_structured_outcome.as_ref(),
-                                    req_item_error.as_deref(),
-                                    reclaimed_main_review,
-                                ),
-                            )
-                            .await;
-                        }
-                        if should_trigger_turn_completed || should_trigger_idle_milestone {
-                            let repo_handle_cal = repo_handle.clone();
-                            let git_handle_cal = git_handle.clone();
-                            let transport_cal = transport.clone();
-                            let ws_id_cal = ws_id.clone();
-                            let item_id_cal = req_trigger_item_id.clone();
-                            let outcome_cal = req_structured_outcome.clone();
-                            let changed_files_cal = if !req_turn_changed_files.is_empty() {
-                                req_turn_changed_files.clone()
-                            } else {
-                                req_structured_outcome
-                                    .as_ref()
-                                    .and_then(|v| v.get("turn_changed_files"))
-                                    .and_then(serde_json::Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(serde_json::Value::as_str)
-                                            .map(str::to_string)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            tokio::spawn(async move {
-                                if should_trigger_turn_completed {
-                                    let turn_id = outcome_cal
-                                        .as_ref()
-                                        .and_then(|v| v.get("turn_id"))
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_string);
-                                    let mut harvest = outcome_cal
-                                        .as_ref()
-                                        .and_then(|v| v.get("turn_harvest"))
-                                        .and_then(|hv| {
-                                            serde_json::from_value::<
-                                                taskflow_proto::TurnHarvestRecord,
-                                            >(hv.clone())
-                                            .ok()
-                                        });
-                                    if harvest.is_none()
-                                        && let (Some(iid), Ok(l)) =
-                                            (item_id_cal.as_deref(), repo_handle_cal.acquire())
-                                        && let Ok(it) = l.get_task_item(iid).await
-                                    {
-                                        harvest = it.turn_harvest;
-                                    }
-                                    let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
-                                        &repo_handle_cal,
-                                        git_handle_cal.as_ref(),
-                                        &transport_cal,
-                                        &ws_id_cal,
-                                        crate::context_refresh::AutoCalibrateTrigger::TurnCompleted {
-                                            item_id: item_id_cal,
-                                            turn_id,
-                                            harvest: harvest.map(Box::new),
-                                            changed_files: changed_files_cal,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                if should_trigger_idle_milestone {
-                                    let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
-                                        &repo_handle_cal,
-                                        git_handle_cal.as_ref(),
-                                        &transport_cal,
-                                        &ws_id_cal,
-                                        crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
-                                    )
-                                    .await;
-                                }
-                            });
-                        }
-                        Ok(())
-                    });
-                }
-                reply_result(res)
-            }
-            CONTROL_WORKSPACES_HANDOVER => {
-                let msg = extract_payload::<WorkspaceHandoverMsg>(&message)?;
-                let res = lease
-                    .atomic_handover_epoch(
-                        &msg.workspace_id,
-                        &msg.order_id,
-                        msg.target_node_id.as_deref(),
-                        msg.target_status,
-                    )
-                    .await;
-                if res.is_ok()
-                    && matches!(
-                        msg.target_status,
-                        WorkspaceStatus::Idle | WorkspaceStatus::Completed
-                    )
-                {
-                    let _ = ctx.event_hub.command(
-                        CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
-                        Destination::Component(ComponentRef::module("state-ledger")),
-                        WorkspaceFlushDeliveryMdMsg {
-                            workspace_id: msg.workspace_id.clone(),
-                            draft_ids: None,
-                            mutation: None,
-                        },
-                        MessageOptions {
-                            lane_key: Some(format!("delivery-flush:{}", msg.workspace_id)),
-                            ..Default::default()
-                        },
-                    );
-                }
-                reply_result(res)
-            }
-            CONTROL_WORKSPACES_DELETE => {
-                let msg = extract_payload::<WorkspaceDeleteMsg>(&message)?;
-                let res = lease.delete_workspace(&msg.workspace_id).await;
-                if res.is_ok() {
-                    self.clear_deferred_dispatches(&msg.workspace_id);
-                    self.dispatch_locks.lock().await.remove(&msg.workspace_id);
-                    self.inflight_reclaims
-                        .lock()
-                        .await
-                        .remove(&msg.workspace_id);
-                    if let Some(ref gh) = self.git_handle {
-                        if let Ok(gl) = gh.acquire() {
-                            let _ = gl.delete_repo(&msg.workspace_id).await;
-                        }
-                    }
-                    return reply_result(Ok(serde_json::json!({ "deleted": true })));
-                }
-                reply_result::<serde_json::Value>(Err(res.unwrap_err()))
-            }
-            CONTROL_WORKSPACES_REPORT => {
-                let msg = extract_payload::<WorkspaceReportMsg>(&message)?;
-                let timeout_unbind =
-                    msg.req.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED");
-                let res = lease
-                    .report_workspace_status_checked(&msg.workspace_id, msg.req.clone())
-                    .await;
-                if let Ok((ref ws, true)) = res {
-                    if timeout_unbind && ws.assigned_node_id.is_some() {
-                        let _ = ctx.event_hub.command(
-                            MIGRATION_EXECUTE,
-                            Destination::Component(ComponentRef::module("migration-orchestrator")),
-                            MigrationExecuteMsg {
-                                workspace_id: ws.workspace_id.clone(),
-                                req: MigrateWorkspaceRequest {
-                                    target_node_id: None,
-                                    mode: MigrationMode::LiveCheckpoint,
-                                    operator: "system".into(),
-                                    reason: "interaction timeout unbind".into(),
-                                    force_takeover: false,
-                                },
-                                preferred_item_id: None,
-                            },
-                            MessageOptions {
-                                lane_key: Some(ws.workspace_id.clone()),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    if !msg.req.pre_checkpoint
-                        && let (Some(item_id), Some(st)) =
-                            (msg.req.active_item_id.clone(), msg.req.item_status)
-                        && matches!(
-                            st,
-                            TaskItemStatus::Completed
-                                | TaskItemStatus::Failed
-                                | TaskItemStatus::Skipped
+                            ),
                         )
-                    {
-                        let repo_handle = self.repo_handle.clone();
-                        let git_handle = self.git_handle.clone();
-                        let inflight_reclaims = self.inflight_reclaims.clone();
-                        let dispatch_locks = self.dispatch_locks.clone();
-                        let transport = self.transport.clone();
-                        let advertise_url = self.config.control_advertise_url.clone();
-                        let ws_id = ws.workspace_id.clone();
-                        let last_error = msg.req.last_error.clone();
-                        let _ = self.tasks.spawn(move |_cancel| async move {
-                            crate::subsession_lifecycle::handle_report_item_status_subsession_lifecycle(
+                        .await
+                    } else {
+                        crate::review_orchestrator::ReviewCommitDisposition::NotHandled
+                    };
+                    drop(eval_gate_guard.take());
+
+                    Box::pin(finish_state_commit_post_review(StateCommitPostReviewArgs {
+                        repo_handle,
+                        git_handle,
+                        deferred_dispatches,
+                        inflight_reclaims,
+                        dispatch_locks,
+                        event_hub,
+                        transport,
+                        advertise_url,
+                        ws_id,
+                        only_preferred,
+                        deferred_pref,
+                        item_done,
+                        item_session_idle,
+                        was_explicitly_destroyed,
+                        is_synthetic_session_close,
+                        reclaimed_main_review,
+                        guard_autofix_triggered,
+                        review_disposition,
+                        req_item_status,
+                        req_trigger_item_id,
+                        req_structured_outcome,
+                        req_item_error,
+                        req_commit_reason,
+                        req_turn_changed_files,
+                        req_data_repo_commit_sha,
+                        req_data_repos_snapshot,
+                    }))
+                    .await;
+                    Ok(())
+                })
+            });
+        }
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_handover(
+        &self,
+        ctx: &HandlerContext,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceHandoverMsg>(&message)?;
+        let res = lease
+            .atomic_handover_epoch(
+                &msg.workspace_id,
+                &msg.order_id,
+                msg.target_node_id.as_deref(),
+                msg.target_status,
+            )
+            .await;
+        if res.is_ok()
+            && matches!(
+                msg.target_status,
+                WorkspaceStatus::Idle | WorkspaceStatus::Completed
+            )
+        {
+            let _ = ctx.event_hub.command(
+                CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceFlushDeliveryMdMsg {
+                    workspace_id: msg.workspace_id.clone(),
+                    draft_ids: None,
+                    mutation: None,
+                },
+                MessageOptions {
+                    lane_key: Some(format!("delivery-flush:{}", msg.workspace_id)),
+                    ..Default::default()
+                },
+            );
+        }
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_delete(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceDeleteMsg>(&message)?;
+        let res = lease.delete_workspace(&msg.workspace_id).await;
+        if res.is_ok() {
+            self.clear_deferred_dispatches(&msg.workspace_id);
+            self.dispatch_locks.lock().await.remove(&msg.workspace_id);
+            self.inflight_reclaims
+                .lock()
+                .await
+                .remove(&msg.workspace_id);
+            if let Some(ref gh) = self.git_handle {
+                if let Ok(gl) = gh.acquire() {
+                    let _ = gl.delete_repo(&msg.workspace_id).await;
+                }
+            }
+            return reply_result(Ok(serde_json::json!({ "deleted": true })));
+        }
+        reply_result::<serde_json::Value>(Err(res.unwrap_err()))
+    }
+
+    async fn handle_workspaces_report(
+        &self,
+        ctx: &HandlerContext,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceReportMsg>(&message)?;
+        let timeout_unbind = msg.req.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED");
+        let res = lease
+            .report_workspace_status_checked(&msg.workspace_id, msg.req.clone())
+            .await;
+        if let Ok((ref ws, true)) = res {
+            if timeout_unbind && ws.assigned_node_id.is_some() {
+                let _ = ctx.event_hub.command(
+                    MIGRATION_EXECUTE,
+                    Destination::Component(ComponentRef::module("migration-orchestrator")),
+                    MigrationExecuteMsg {
+                        workspace_id: ws.workspace_id.clone(),
+                        req: MigrateWorkspaceRequest {
+                            target_node_id: None,
+                            mode: MigrationMode::LiveCheckpoint,
+                            operator: "system".into(),
+                            reason: "interaction timeout unbind".into(),
+                            force_takeover: false,
+                        },
+                        preferred_item_id: None,
+                    },
+                    MessageOptions {
+                        lane_key: Some(ws.workspace_id.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+            if !msg.req.pre_checkpoint
+                && let (Some(item_id), Some(st)) =
+                    (msg.req.active_item_id.clone(), msg.req.item_status)
+                && matches!(
+                    st,
+                    TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
+                )
+            {
+                let repo_handle = self.repo_handle.clone();
+                let git_handle = self.git_handle.clone();
+                let inflight_reclaims = self.inflight_reclaims.clone();
+                let dispatch_locks = self.dispatch_locks.clone();
+                let transport = self.transport.clone();
+                let advertise_url = self.config.control_advertise_url.clone();
+                let ws_id = ws.workspace_id.clone();
+                let last_error = msg.req.last_error.clone();
+                let _ = self.tasks.spawn(move |_cancel| {
+                    Box::pin(async move {
+                        crate::subsession_lifecycle::handle_report_item_status_subsession_lifecycle(
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &transport,
@@ -2152,283 +1839,719 @@ impl SerialHandler for StateLedgerHandler {
                                 last_error.as_deref(),
                             )
                             .await;
-                            Ok(())
-                        });
+                        Ok(())
+                    })
+                });
+            }
+            if !msg.req.pre_checkpoint
+                && ws.status == WorkspaceStatus::Idle
+                && lease
+                    .has_workspace_queued_turns(&ws.workspace_id, false, false)
+                    .await
+                    .unwrap_or(false)
+            {
+                let repo_handle = self.repo_handle.clone();
+                let git_handle = self.git_handle.clone();
+                let dispatch_locks = self.dispatch_locks.clone();
+                let transport = self.transport.clone();
+                let advertise_url = self.config.control_advertise_url.clone();
+                let ws_id = ws.workspace_id.clone();
+                let _ = self.tasks.spawn(move |_cancel| {
+                    Box::pin(async move {
+                        let _ = dispatch_next_runnable_item(
+                            &repo_handle,
+                            git_handle.as_ref(),
+                            &dispatch_locks,
+                            &transport,
+                            advertise_url.as_deref(),
+                            &ws_id,
+                            None,
+                        )
+                        .await;
+                        Ok(())
+                    })
+                });
+            }
+        }
+        reply_result(res.map(|(ws, _)| ws))
+    }
+
+    async fn handle_workspaces_reclaim_subsessions(
+        &self,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceReclaimSubsessionsMsg>(&message)?;
+        let res = Box::pin(
+            crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
+                &self.repo_handle,
+                self.git_handle.as_ref(),
+                &self.transport,
+                self.config.control_advertise_url.as_deref(),
+                &self.inflight_reclaims,
+                &self.dispatch_locks,
+                (*msg).clone(),
+            ),
+        )
+        .await;
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_flush_delivery_md(
+        &self,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceFlushDeliveryMdMsg>(&message)?;
+        let res = Box::pin(
+            crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
+                &self.repo_handle,
+                self.git_handle.as_ref(),
+                &self.transport,
+                self.config.control_advertise_url.as_deref(),
+                &self.dispatch_locks,
+                &msg.workspace_id,
+                msg.draft_ids.as_deref(),
+                msg.mutation.as_ref(),
+            ),
+        )
+        .await
+        .map(
+            |(updated_ids, flushed_ids, deferred)| WorkspaceFlushDeliveryMdResult {
+                updated_ids,
+                flushed_ids,
+                deferred,
+            },
+        );
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_dispatch_next(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
+        if let Some(ref pref_id) = msg.preferred_item_id {
+            let ws_awaiting_input = lease
+                .get_workspace(&msg.workspace_id)
+                .await
+                .is_ok_and(|ws| ws.status == WorkspaceStatus::AwaitingInput);
+            let items = lease
+                .list_workspace_items(&msg.workspace_id)
+                .await
+                .unwrap_or_default();
+            if items.iter().any(|it| {
+                it.item_id == *pref_id
+                    && matches!(
+                        it.status,
+                        TaskItemStatus::Running
+                            | TaskItemStatus::AwaitingInput
+                            | TaskItemStatus::SessionIdle
+                            | TaskItemStatus::Completed
+                    )
+            }) {
+                return reply_result(Ok(serde_json::json!({
+                    "dispatched": true,
+                    "deferred": false
+                })));
+            }
+            let review_blocking = lease
+                .get_blocking_review_cycle(&msg.workspace_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    Some(pref_id.as_str()) != c.current_review_item_id.as_deref()
+                        && Some(pref_id.as_str()) != c.current_remediate_item_id.as_deref()
+                });
+            let busy_now = ws_awaiting_input
+                || review_blocking
+                || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
+            if busy_now {
+                self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
+                return reply_result(Ok(serde_json::json!({
+                    "dispatched": false,
+                    "deferred": true
+                })));
+            }
+        }
+        let res = Box::pin(dispatch_next_runnable_item_inner(
+            &self.repo_handle,
+            self.git_handle.as_ref(),
+            &self.dispatch_locks,
+            &self.transport,
+            self.config.control_advertise_url.as_deref(),
+            &msg.workspace_id,
+            msg.preferred_item_id.as_deref(),
+            false,
+        ))
+        .await;
+        if let Some(ref pref_id) = msg.preferred_item_id
+            && matches!(
+                res,
+                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+            )
+        {
+            if lease.get_task_item(pref_id).await.is_ok_and(|it| {
+                matches!(
+                    it.status,
+                    TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::SessionIdle
+                        | TaskItemStatus::Completed
+                )
+            }) {
+                return reply_result(Ok(serde_json::json!({
+                    "dispatched": true,
+                    "deferred": false
+                })));
+            }
+            self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
+            return reply_result(Ok(serde_json::json!({
+                "dispatched": false,
+                "deferred": true
+            })));
+        }
+        reply_result(res.map(|attempt| {
+            serde_json::json!({
+                "dispatched": attempt == DispatchAttempt::Dispatched
+            })
+        }))
+    }
+
+    async fn handle_proposals_submit(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceProposalsMsg>(&message)?;
+        let res = lease
+            .submit_proposals(
+                &msg.workspace_id,
+                msg.epoch,
+                &msg.instance_token,
+                &msg.interaction,
+            )
+            .await;
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_reattach_idle(
+        &self,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<WorkspaceReattachIdleMsg>(&message)?;
+        let res = Box::pin(reattach_workspace_idle_on_agent(
+            &self.repo_handle,
+            self.git_handle.as_ref(),
+            &self.dispatch_locks,
+            &self.transport,
+            self.config.control_advertise_url.as_deref(),
+            &msg.workspace_id,
+        ))
+        .await;
+        reply_result(res)
+    }
+
+    async fn handle_workspaces_recover_review_cycles(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let _msg = extract_payload::<crate::messages::WorkspaceRecoverReviewCyclesMsg>(&message)?;
+        drop(lease);
+        Box::pin(crate::review_orchestrator::recover_stalled_review_cycles(
+            &self.repo_handle,
+            self.git_handle.as_ref(),
+            &self.dispatch_locks,
+            &self.transport,
+            self.config.control_advertise_url.as_deref(),
+        ))
+        .await;
+        reply_result(Ok(serde_json::json!({ "ok": true })))
+    }
+
+    async fn handle_workspaces_review_cycle_action(
+        &self,
+        lease: ServiceLease<TaskFlowRepo>,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let msg = extract_payload::<crate::messages::WorkspaceReviewCycleActionMsg>(&message)?;
+        drop(lease);
+        let res = match msg.kind.clone() {
+            crate::messages::WorkspaceReviewCycleActionKind::Skip { reason } => {
+                let action = "SKIPPED".to_string();
+                crate::review_orchestrator::skip_review_cycle(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                    &msg.cycle_id,
+                    reason.as_deref(),
+                )
+                .await
+                .map(|(cycle, dispatched_next)| {
+                    taskflow_proto::ReviewCycleActionResponse {
+                        workspace_id: msg.workspace_id.clone(),
+                        cycle,
+                        action,
+                        dispatched_next,
                     }
-                    if !msg.req.pre_checkpoint
-                        && ws.status == WorkspaceStatus::Idle
-                        && lease
-                            .has_workspace_queued_turns(&ws.workspace_id, false, false)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        let repo_handle = self.repo_handle.clone();
-                        let git_handle = self.git_handle.clone();
-                        let dispatch_locks = self.dispatch_locks.clone();
-                        let transport = self.transport.clone();
-                        let advertise_url = self.config.control_advertise_url.clone();
-                        let ws_id = ws.workspace_id.clone();
-                        let _ = self.tasks.spawn(move |_cancel| async move {
-                            let _ = dispatch_next_runnable_item(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &dispatch_locks,
-                                &transport,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                None,
-                            )
-                            .await;
-                            Ok(())
-                        });
+                })
+            }
+            crate::messages::WorkspaceReviewCycleActionKind::Remediate { scope, user_note } => {
+                let action = "REMEDIATING".to_string();
+                crate::review_orchestrator::manual_remediate_review_cycle(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                    &msg.cycle_id,
+                    scope,
+                    user_note.as_deref(),
+                )
+                .await
+                .map(|(cycle, dispatched_next)| {
+                    taskflow_proto::ReviewCycleActionResponse {
+                        workspace_id: msg.workspace_id.clone(),
+                        cycle,
+                        action,
+                        dispatched_next,
                     }
-                }
-                reply_result(res.map(|(ws, _)| ws))
+                })
+            }
+            crate::messages::WorkspaceReviewCycleActionKind::ReleaseQueue => {
+                let action = "RELEASED_QUEUE".to_string();
+                crate::review_orchestrator::release_review_cycle_queue(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                    &msg.cycle_id,
+                )
+                .await
+                .map(|(cycle, dispatched_next)| {
+                    taskflow_proto::ReviewCycleActionResponse {
+                        workspace_id: msg.workspace_id.clone(),
+                        cycle,
+                        action,
+                        dispatched_next,
+                    }
+                })
+            }
+        };
+        reply_result(res)
+    }
+}
+
+#[async_trait]
+impl SerialHandler for StateLedgerHandler {
+    async fn handle(
+        &mut self,
+        ctx: &HandlerContext,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let lease = self.repo_handle.acquire()?;
+        match message.topic.as_str() {
+            CONTROL_WORKSPACES_CREATE => {
+                Box::pin(self.handle_workspaces_create(ctx, lease, message)).await
+            }
+            CONTROL_WORKSPACES_CONTEXT_MUTATE => {
+                Box::pin(self.handle_workspaces_context_mutate(lease, message)).await
+            }
+            CONTROL_WORKSPACES_ACTION => {
+                Box::pin(self.handle_workspaces_action(lease, message)).await
+            }
+            CONTROL_ITEMS_ACTION => Box::pin(self.handle_items_action(ctx, lease, message)).await,
+            CONTROL_WORKSPACES_STATE_COMMIT => {
+                Box::pin(self.handle_workspaces_state_commit(ctx, lease, message)).await
+            }
+            CONTROL_WORKSPACES_HANDOVER => {
+                Box::pin(self.handle_workspaces_handover(ctx, lease, message)).await
+            }
+            CONTROL_WORKSPACES_DELETE => {
+                Box::pin(self.handle_workspaces_delete(lease, message)).await
+            }
+            CONTROL_WORKSPACES_REPORT => {
+                Box::pin(self.handle_workspaces_report(ctx, lease, message)).await
             }
             CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS => {
-                let msg = extract_payload::<WorkspaceReclaimSubsessionsMsg>(&message)?;
-                let res = crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
-                    &self.repo_handle,
-                    self.git_handle.as_ref(),
-                    &self.transport,
-                    self.config.control_advertise_url.as_deref(),
-                    &self.inflight_reclaims,
-                    &self.dispatch_locks,
-                    (*msg).clone(),
-                )
-                .await;
-                reply_result(res)
+                drop(lease);
+                Box::pin(self.handle_workspaces_reclaim_subsessions(message)).await
             }
             CONTROL_WORKSPACES_FLUSH_DELIVERY_MD => {
-                let msg = extract_payload::<WorkspaceFlushDeliveryMdMsg>(&message)?;
-                let res =
-                    crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
-                        &self.repo_handle,
-                        self.git_handle.as_ref(),
-                        &self.transport,
-                        self.config.control_advertise_url.as_deref(),
-                        &self.dispatch_locks,
-                        &msg.workspace_id,
-                        msg.draft_ids.as_deref(),
-                        msg.mutation.as_ref(),
-                    )
-                    .await
-                    .map(
-                        |(updated_ids, flushed_ids, deferred)| WorkspaceFlushDeliveryMdResult {
-                            updated_ids,
-                            flushed_ids,
-                            deferred,
-                        },
-                    );
-                reply_result(res)
+                drop(lease);
+                Box::pin(self.handle_workspaces_flush_delivery_md(message)).await
             }
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
-                let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
-                if let Some(ref pref_id) = msg.preferred_item_id {
-                    let ws_awaiting_input = lease
-                        .get_workspace(&msg.workspace_id)
-                        .await
-                        .is_ok_and(|ws| ws.status == WorkspaceStatus::AwaitingInput);
-                    let items = lease
-                        .list_workspace_items(&msg.workspace_id)
-                        .await
-                        .unwrap_or_default();
-                    if items.iter().any(|it| {
-                        it.item_id == *pref_id
-                            && matches!(
-                                it.status,
-                                TaskItemStatus::Running
-                                    | TaskItemStatus::AwaitingInput
-                                    | TaskItemStatus::SessionIdle
-                                    | TaskItemStatus::Completed
-                            )
-                    }) {
-                        return reply_result(Ok(serde_json::json!({
-                            "dispatched": true,
-                            "deferred": false
-                        })));
-                    }
-                    let review_blocking = lease
-                        .get_blocking_review_cycle(&msg.workspace_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|c| {
-                            Some(pref_id.as_str()) != c.current_review_item_id.as_deref()
-                                && Some(pref_id.as_str()) != c.current_remediate_item_id.as_deref()
-                        });
-                    let busy_now = ws_awaiting_input
-                        || review_blocking
-                        || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
-                    if busy_now {
-                        self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
-                        return reply_result(Ok(serde_json::json!({
-                            "dispatched": false,
-                            "deferred": true
-                        })));
-                    }
-                }
-                let res = dispatch_next_runnable_item_inner(
-                    &self.repo_handle,
-                    self.git_handle.as_ref(),
-                    &self.dispatch_locks,
-                    &self.transport,
-                    self.config.control_advertise_url.as_deref(),
-                    &msg.workspace_id,
-                    msg.preferred_item_id.as_deref(),
-                    false,
-                )
-                .await;
-                if let Some(ref pref_id) = msg.preferred_item_id
-                    && matches!(
-                        res,
-                        Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
-                    )
-                {
-                    if lease.get_task_item(pref_id).await.is_ok_and(|it| {
-                        matches!(
-                            it.status,
-                            TaskItemStatus::Running
-                                | TaskItemStatus::AwaitingInput
-                                | TaskItemStatus::SessionIdle
-                                | TaskItemStatus::Completed
-                        )
-                    }) {
-                        return reply_result(Ok(serde_json::json!({
-                            "dispatched": true,
-                            "deferred": false
-                        })));
-                    }
-                    self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
-                    return reply_result(Ok(serde_json::json!({
-                        "dispatched": false,
-                        "deferred": true
-                    })));
-                }
-                reply_result(res.map(|attempt| {
-                    serde_json::json!({
-                        "dispatched": attempt == DispatchAttempt::Dispatched
-                    })
-                }))
+                Box::pin(self.handle_workspaces_dispatch_next(lease, message)).await
             }
             CONTROL_PROPOSALS_SUBMIT => {
-                let msg = extract_payload::<WorkspaceProposalsMsg>(&message)?;
-                let res = lease
-                    .submit_proposals(
-                        &msg.workspace_id,
-                        msg.epoch,
-                        &msg.instance_token,
-                        &msg.interaction,
-                    )
-                    .await;
-                reply_result(res)
+                Box::pin(self.handle_proposals_submit(lease, message)).await
             }
             CONTROL_WORKSPACES_REATTACH_IDLE => {
-                let msg = extract_payload::<WorkspaceReattachIdleMsg>(&message)?;
-                let res = reattach_workspace_idle_on_agent(
-                    &self.repo_handle,
-                    self.git_handle.as_ref(),
-                    &self.dispatch_locks,
-                    &self.transport,
-                    self.config.control_advertise_url.as_deref(),
-                    &msg.workspace_id,
-                )
-                .await;
-                reply_result(res)
+                drop(lease);
+                Box::pin(self.handle_workspaces_reattach_idle(message)).await
             }
             CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES => {
-                let _msg =
-                    extract_payload::<crate::messages::WorkspaceRecoverReviewCyclesMsg>(&message)?;
-                drop(lease);
-                crate::review_orchestrator::recover_stalled_review_cycles(
-                    &self.repo_handle,
-                    self.git_handle.as_ref(),
-                    &self.dispatch_locks,
-                    &self.transport,
-                    self.config.control_advertise_url.as_deref(),
-                )
-                .await;
-                reply_result(Ok(serde_json::json!({ "ok": true })))
+                Box::pin(self.handle_workspaces_recover_review_cycles(lease, message)).await
             }
             CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION => {
-                let msg =
-                    extract_payload::<crate::messages::WorkspaceReviewCycleActionMsg>(&message)?;
-                drop(lease);
-                let res = match msg.kind.clone() {
-                    crate::messages::WorkspaceReviewCycleActionKind::Skip { reason } => {
-                        let action = "SKIPPED".to_string();
-                        crate::review_orchestrator::skip_review_cycle(
-                            &self.repo_handle,
-                            self.git_handle.as_ref(),
-                            &self.dispatch_locks,
-                            &self.transport,
-                            self.config.control_advertise_url.as_deref(),
-                            &msg.workspace_id,
-                            &msg.cycle_id,
-                            reason.as_deref(),
-                        )
-                        .await
-                        .map(|(cycle, dispatched_next)| {
-                            taskflow_proto::ReviewCycleActionResponse {
-                                workspace_id: msg.workspace_id.clone(),
-                                cycle,
-                                action,
-                                dispatched_next,
-                            }
-                        })
-                    }
-                    crate::messages::WorkspaceReviewCycleActionKind::Remediate {
-                        scope,
-                        user_note,
-                    } => {
-                        let action = "REMEDIATING".to_string();
-                        crate::review_orchestrator::manual_remediate_review_cycle(
-                            &self.repo_handle,
-                            self.git_handle.as_ref(),
-                            &self.dispatch_locks,
-                            &self.transport,
-                            self.config.control_advertise_url.as_deref(),
-                            &msg.workspace_id,
-                            &msg.cycle_id,
-                            scope,
-                            user_note.as_deref(),
-                        )
-                        .await
-                        .map(|(cycle, dispatched_next)| {
-                            taskflow_proto::ReviewCycleActionResponse {
-                                workspace_id: msg.workspace_id.clone(),
-                                cycle,
-                                action,
-                                dispatched_next,
-                            }
-                        })
-                    }
-                    crate::messages::WorkspaceReviewCycleActionKind::ReleaseQueue => {
-                        let action = "RELEASED_QUEUE".to_string();
-                        crate::review_orchestrator::release_review_cycle_queue(
-                            &self.repo_handle,
-                            self.git_handle.as_ref(),
-                            &self.dispatch_locks,
-                            &self.transport,
-                            self.config.control_advertise_url.as_deref(),
-                            &msg.workspace_id,
-                            &msg.cycle_id,
-                        )
-                        .await
-                        .map(|(cycle, dispatched_next)| {
-                            taskflow_proto::ReviewCycleActionResponse {
-                                workspace_id: msg.workspace_id.clone(),
-                                cycle,
-                                action,
-                                dispatched_next,
-                            }
-                        })
-                    }
-                };
-                reply_result(res)
+                Box::pin(self.handle_workspaces_review_cycle_action(lease, message)).await
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }
+    }
+}
+
+struct StateCommitPostReviewArgs {
+    repo_handle: ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
+    deferred_dispatches: DeferredDispatchMap,
+    inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
+    dispatch_locks: WorkspaceDispatchLocks,
+    event_hub: EventHub,
+    transport: AgentTransport,
+    advertise_url: Option<String>,
+    ws_id: String,
+    only_preferred: bool,
+    deferred_pref: Option<String>,
+    item_done: bool,
+    item_session_idle: bool,
+    was_explicitly_destroyed: bool,
+    is_synthetic_session_close: bool,
+    reclaimed_main_review: bool,
+    guard_autofix_triggered: bool,
+    review_disposition: crate::review_orchestrator::ReviewCommitDisposition,
+    req_item_status: Option<TaskItemStatus>,
+    req_trigger_item_id: Option<String>,
+    req_structured_outcome: Option<serde_json::Value>,
+    req_item_error: Option<String>,
+    req_commit_reason: CommitReason,
+    req_turn_changed_files: Vec<String>,
+    req_data_repo_commit_sha: Option<String>,
+    req_data_repos_snapshot: Vec<taskflow_proto::DataRepoAnchor>,
+}
+
+async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
+    let StateCommitPostReviewArgs {
+        repo_handle,
+        git_handle,
+        deferred_dispatches,
+        inflight_reclaims,
+        dispatch_locks,
+        event_hub,
+        transport,
+        advertise_url,
+        ws_id,
+        only_preferred,
+        deferred_pref,
+        item_done,
+        item_session_idle,
+        was_explicitly_destroyed,
+        is_synthetic_session_close,
+        reclaimed_main_review,
+        guard_autofix_triggered,
+        review_disposition,
+        req_item_status,
+        req_trigger_item_id,
+        req_structured_outcome,
+        req_item_error,
+        req_commit_reason,
+        req_turn_changed_files,
+        req_data_repo_commit_sha,
+        req_data_repos_snapshot,
+    } = args;
+
+    // Stage 1.5: Legacy WorkTask draft auto-review fallback (when v2.12 did not handle).
+    let mut triggered_followup = guard_autofix_triggered;
+    if !guard_autofix_triggered
+        && review_disposition == crate::review_orchestrator::ReviewCommitDisposition::NotHandled
+        && !was_explicitly_destroyed
+        && req_item_status == Some(TaskItemStatus::Completed)
+        && let Some(ref completed_item_id) = req_trigger_item_id
+    {
+        triggered_followup = Box::pin(maybe_auto_review_and_followup_draft(
+            &repo_handle,
+            git_handle.as_ref(),
+            &deferred_dispatches,
+            &dispatch_locks,
+            &transport,
+            advertise_url.as_deref(),
+            &ws_id,
+            completed_item_id,
+        ))
+        .await;
+    }
+
+    // Stage 2: Drain queued turns / runnable items ONLY when review barrier is clear.
+    let barrier_released =
+        review_disposition == crate::review_orchestrator::ReviewCommitDisposition::BarrierReleased;
+    if !guard_autofix_triggered
+        && review_disposition != crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
+        && !triggered_followup
+        && (item_done || item_session_idle || deferred_pref.is_some() || barrier_released)
+    {
+        const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
+        let mut attempt = 0usize;
+        let res = loop {
+            let attempt_res = Box::pin(dispatch_next_runnable_item_inner(
+                &repo_handle,
+                git_handle.as_ref(),
+                &dispatch_locks,
+                &transport,
+                advertise_url.as_deref(),
+                &ws_id,
+                deferred_pref.as_deref(),
+                only_preferred,
+            ))
+            .await;
+            if (item_done || item_session_idle || barrier_released)
+                && matches!(
+                    attempt_res,
+                    Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                )
+                && let Some(&backoff_ms) = CONFLICT_BACKOFF_MS.get(attempt)
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+            break attempt_res;
+        };
+        if let Some(pref_id) = deferred_pref
+            && matches!(
+                res,
+                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+            )
+        {
+            enqueue_deferred_dispatch_map(&deferred_dispatches, &ws_id, pref_id, true);
+        }
+        if barrier_released {
+            let has_pending_sub = if let Ok(lease) = repo_handle.acquire() {
+                lease
+                    .list_workspaces_with_pending_subsession_work()
+                    .await
+                    .map(|ws_ids| ws_ids.iter().any(|id| id == &ws_id))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if has_pending_sub {
+                let _ = Box::pin(
+                    crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
+                        &repo_handle,
+                        git_handle.as_ref(),
+                        &transport,
+                        advertise_url.as_deref(),
+                        &inflight_reclaims,
+                        &dispatch_locks,
+                        crate::messages::WorkspaceReclaimSubsessionsMsg {
+                            workspace_id: ws_id.clone(),
+                            draft_ids: None,
+                            include_idle_acp_sessions: false,
+                            sweep_legacy_closed: false,
+                            destroy_only: false,
+                            wait_if_inflight: false,
+                        },
+                    ),
+                )
+                .await;
+            }
+        }
+    } else if let Some(pref_id) = deferred_pref {
+        enqueue_deferred_dispatch_map(&deferred_dispatches, &ws_id, pref_id, true);
+    }
+    let commit_reason_eligible = (req_commit_reason == taskflow_proto::CommitReason::TaskOutcome
+        && item_done)
+        || (req_commit_reason == taskflow_proto::CommitReason::IdleSuspend && item_session_idle);
+    let review_holding =
+        review_disposition == crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding;
+    if !review_holding {
+        if !was_explicitly_destroyed
+            && !triggered_followup
+            && !is_synthetic_session_close
+            && commit_reason_eligible
+            && let Some(ref trigger_item_id) = req_trigger_item_id
+        {
+            let _ = Box::pin(
+                crate::subsession_lifecycle::apply_auto_draft_delivery_bindings_in_db(
+                    &repo_handle,
+                    &ws_id,
+                    trigger_item_id,
+                    reclaimed_main_review,
+                    req_data_repo_commit_sha.as_deref(),
+                    &req_data_repos_snapshot,
+                    req_structured_outcome.as_ref(),
+                ),
+            )
+            .await;
+        }
+        let _ = Box::pin(
+            crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+                &repo_handle,
+                git_handle.as_ref(),
+                &dispatch_locks,
+                &transport,
+                advertise_url.as_deref(),
+                &ws_id,
+                req_trigger_item_id.as_deref().unwrap_or(""),
+                req_item_status.unwrap_or(TaskItemStatus::Completed),
+                req_structured_outcome.as_ref(),
+                req_item_error.as_deref(),
+            ),
+        )
+        .await;
+    }
+    if barrier_released && let Some(ref rev_item_id) = req_trigger_item_id {
+        Box::pin(replay_deferred_draft_handover_on_review_pass(
+            &repo_handle,
+            git_handle.as_ref(),
+            &dispatch_locks,
+            &transport,
+            advertise_url.as_deref(),
+            &ws_id,
+            rev_item_id,
+            reclaimed_main_review,
+        ))
+        .await;
+    }
+    let can_flush_delivery_md = if let Ok(lease) = repo_handle.acquire() {
+        let ws_idle = lease
+            .get_workspace(&ws_id)
+            .await
+            .map(|w| {
+                !matches!(
+                    w.status,
+                    WorkspaceStatus::Active
+                        | WorkspaceStatus::AwaitingInput
+                        | WorkspaceStatus::Migrating
+                )
+            })
+            .unwrap_or(false);
+        let has_blocking = if ws_idle {
+            lease
+                .list_workspace_items(&ws_id)
+                .await
+                .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+                .unwrap_or(true)
+        } else {
+            true
+        };
+        ws_idle && !has_blocking
+    } else {
+        false
+    };
+    let should_trigger_turn_completed =
+        req_trigger_item_id.is_some() && !is_synthetic_session_close && commit_reason_eligible;
+    let should_trigger_idle_milestone = can_flush_delivery_md && (item_done || item_session_idle);
+    if can_flush_delivery_md {
+        let _ = event_hub.command(
+            CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceFlushDeliveryMdMsg {
+                workspace_id: ws_id.clone(),
+                draft_ids: None,
+                mutation: None,
+            },
+            MessageOptions {
+                lane_key: Some(format!("delivery-flush:{ws_id}")),
+                ..Default::default()
+            },
+        );
+    }
+    if !triggered_followup
+        && let (Some(st), Some(trigger_item_id)) = (req_item_status, req_trigger_item_id.as_ref())
+    {
+        Box::pin(
+            crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
+                &repo_handle,
+                git_handle.as_ref(),
+                &transport,
+                advertise_url.as_deref(),
+                &inflight_reclaims,
+                &dispatch_locks,
+                &ws_id,
+                trigger_item_id,
+                st,
+                req_structured_outcome.as_ref(),
+                req_item_error.as_deref(),
+                reclaimed_main_review,
+            ),
+        )
+        .await;
+    }
+    if should_trigger_turn_completed || should_trigger_idle_milestone {
+        let repo_handle_cal = repo_handle.clone();
+        let git_handle_cal = git_handle.clone();
+        let transport_cal = transport.clone();
+        let ws_id_cal = ws_id.clone();
+        let item_id_cal = req_trigger_item_id.clone();
+        let outcome_cal = req_structured_outcome.clone();
+        let changed_files_cal = if !req_turn_changed_files.is_empty() {
+            req_turn_changed_files.clone()
+        } else {
+            req_structured_outcome
+                .as_ref()
+                .and_then(|v| v.get("turn_changed_files"))
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        tokio::spawn(Box::pin(async move {
+            if should_trigger_turn_completed {
+                let turn_id = outcome_cal
+                    .as_ref()
+                    .and_then(|v| v.get("turn_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let mut harvest = outcome_cal
+                    .as_ref()
+                    .and_then(|v| v.get("turn_harvest"))
+                    .and_then(|hv| {
+                        serde_json::from_value::<taskflow_proto::TurnHarvestRecord>(hv.clone()).ok()
+                    });
+                if harvest.is_none()
+                    && let (Some(iid), Ok(l)) = (item_id_cal.as_deref(), repo_handle_cal.acquire())
+                    && let Ok(it) = l.get_task_item(iid).await
+                {
+                    harvest = it.turn_harvest;
+                }
+                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+                    &repo_handle_cal,
+                    git_handle_cal.as_ref(),
+                    &transport_cal,
+                    &ws_id_cal,
+                    crate::context_refresh::AutoCalibrateTrigger::TurnCompleted {
+                        item_id: item_id_cal,
+                        turn_id,
+                        harvest: harvest.map(Box::new),
+                        changed_files: changed_files_cal,
+                    },
+                )
+                .await;
+            }
+            if should_trigger_idle_milestone {
+                let _ = crate::context_refresh::maybe_auto_calibrate_workspace_context(
+                    &repo_handle_cal,
+                    git_handle_cal.as_ref(),
+                    &transport_cal,
+                    &ws_id_cal,
+                    crate::context_refresh::AutoCalibrateTrigger::WorkspaceIdleMilestone,
+                )
+                .await;
+            }
+        }));
     }
 }
 

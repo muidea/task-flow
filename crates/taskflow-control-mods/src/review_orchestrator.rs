@@ -2005,6 +2005,37 @@ async fn load_source_scope_summary(
     parts.join("\n\n")
 }
 
+enum RemediatePlan {
+    Console {
+        ws: Box<Workspace>,
+        source_task: Box<WorkTask>,
+        source_item: Box<TaskItem>,
+        snapshot: Box<taskflow_storage::SessionIdleAutofixPrepareSnapshot>,
+        prompt: String,
+        session_key: String,
+        meta: ReviewAutoFixMeta,
+        prev_remediate_round: u8,
+        prev_total_auto_rounds: u8,
+        prev_remediate_item_id: Option<String>,
+    },
+    WorkTask {
+        followup_item_id: String,
+    },
+}
+
+struct ConsoleRemediatePlanArgs {
+    ws: Box<Workspace>,
+    source_task: Box<WorkTask>,
+    source_item: Box<TaskItem>,
+    snapshot: Box<taskflow_storage::SessionIdleAutofixPrepareSnapshot>,
+    prompt: String,
+    session_key: String,
+    meta: ReviewAutoFixMeta,
+    prev_remediate_round: u8,
+    prev_total_auto_rounds: u8,
+    prev_remediate_item_id: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_review_remediation(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -2018,24 +2049,6 @@ async fn dispatch_review_remediation(
     scope: AutoRemediateMode,
     user_note: Option<&str>,
 ) -> TaskFlowResult<bool> {
-    enum RemediatePlan {
-        Console {
-            ws: Box<Workspace>,
-            source_task: Box<WorkTask>,
-            source_item: Box<TaskItem>,
-            snapshot: Box<taskflow_storage::SessionIdleAutofixPrepareSnapshot>,
-            prompt: String,
-            session_key: String,
-            meta: ReviewAutoFixMeta,
-            prev_remediate_round: u8,
-            prev_total_auto_rounds: u8,
-            prev_remediate_item_id: Option<String>,
-        },
-        WorkTask {
-            followup_item_id: String,
-        },
-    }
-
     if scope == AutoRemediateMode::Off {
         return Err(TaskFlowError::InvalidRequest(
             "auto_remediate_mode=OFF forbids remediation dispatch".into(),
@@ -2331,315 +2344,390 @@ async fn dispatch_review_remediation(
             prev_total_auto_rounds,
             prev_remediate_item_id,
         } => {
-            let Some(ref node_id) = ws.assigned_node_id else {
-                let _ = revert_console_remediate(
-                    repo_handle,
-                    dispatch_locks,
-                    workspace_id,
-                    &source_item.item_id,
-                    cycle_id,
-                    &snapshot,
-                    false,
-                    prev_remediate_round,
-                    prev_total_auto_rounds,
-                    prev_remediate_item_id,
-                    "节点离线，无法发送自动收口轮",
-                )
-                .await;
-                return Ok(false);
-            };
-            let cfg = source_item.acp_driver_config().unwrap_or_default();
-            let cmd = WorkspaceInputCommand {
-                expected_epoch: ws.current_epoch,
-                idempotency_key: format!(
-                    "review-autofix-{workspace_id}-{}-{session_key}-r{}",
-                    cycle_id, meta.round
-                ),
-                payload: WorkspaceInputPayload::SendTurn {
-                    session_key,
-                    item_id: Some(source_item.item_id.clone()),
-                    prompt,
-                    model: cfg.model,
-                    thought_level: cfg.thought_level,
-                    attachments: Vec::new(),
-                    system_context: None,
-                    turn_id: None,
-                    guard_auto_fix: None,
-                    review_auto_fix: Some(meta),
-                },
-            };
-            let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
-            match transport
-                .post_json(node_id, &input_path, &cmd, Some(Duration::from_secs(30)))
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => Ok(true),
-                Ok(resp) => {
-                    let st = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    if is_recoverable_agent_input_status(st, &body) {
-                        match post_execute_item_rpc(
-                            transport,
-                            node_id,
-                            workspace_id,
-                            ws.current_epoch,
-                            ws.instance_token.as_deref(),
-                            (*source_task).clone(),
-                            (*source_item).clone(),
-                        )
-                        .await
-                        {
-                            Ok(exec_resp) if exec_resp.status().is_success() => return Ok(true),
-                            Ok(exec_resp) if exec_resp.status().as_u16() == 404 => {
-                                let mut reactivate_ok = false;
-                                let mut reason = format!(
-                                    "发送自动收口轮失败 ({st}): /items/execute 返回 404 后重激活失败"
-                                );
-                                {
-                                    let _dispatch_guard = acquire_repo_dispatch_lock(
-                                        repo_handle,
-                                        dispatch_locks,
-                                        workspace_id,
-                                    )
-                                    .await;
-                                    let prepared = if let Ok(lease) = repo_handle.acquire() {
-                                        let node_res = lease.get_node(node_id).await;
-                                        if let Ok(node_view) = node_res {
-                                            if let Err(err) = lease
-                                                .apply_task_item_action(
-                                                    &source_item.item_id,
-                                                    TaskItemAction::Pause,
-                                                    None,
-                                                )
-                                                .await
-                                            {
-                                                reason = format!(
-                                                    "发送自动收口轮失败 ({st}): Pause 回退项失败 {err}"
-                                                );
-                                                None
-                                            } else if let Err(err) = lease
-                                                .apply_task_item_action(
-                                                    &source_item.item_id,
-                                                    TaskItemAction::Resume,
-                                                    None,
-                                                )
-                                                .await
-                                            {
-                                                reason = format!(
-                                                    "发送自动收口轮失败 ({st}): Resume 回退项失败 {err}"
-                                                );
-                                                None
-                                            } else if let Ok(fresh_ws) =
-                                                lease.get_workspace(workspace_id).await
-                                            {
-                                                Some((fresh_ws, node_view.node.endpoint))
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    if let Some((fresh_ws, ep)) = prepared {
-                                        let effective_adv = transport
-                                            .resolve_control_base_for_node(
-                                                control_advertise_url,
-                                                node_id,
-                                            )
-                                            .await;
-                                        let (repo_url, base_ref, scoped_tok) =
-                                            resolve_git_activation_source_async(
-                                                git_handle,
-                                                &fresh_ws.git_source,
-                                                workspace_id,
-                                                node_id,
-                                                fresh_ws.current_epoch,
-                                                effective_adv.as_deref(),
-                                            )
-                                            .await;
-                                        match reactivate_fenced_workspace(
-                                            repo_handle,
-                                            transport,
-                                            effective_adv.as_deref(),
-                                            &ep,
-                                            workspace_id,
-                                            node_id,
-                                            fresh_ws.current_epoch,
-                                            fresh_ws.instance_token.as_deref(),
-                                            repo_url,
-                                            base_ref,
-                                            scoped_tok,
-                                            Some(source_item.item_id.as_str()),
-                                        )
-                                        .await
-                                        {
-                                            Ok(true) => {
-                                                let confirmed_running =
-                                                    if let Ok(lease) = repo_handle.acquire() {
-                                                        lease
-                                                            .get_task_item(&source_item.item_id)
-                                                            .await
-                                                            .ok()
-                                                            .is_some_and(|it| {
-                                                                it.status == TaskItemStatus::Running
-                                                            })
-                                                    } else {
-                                                        false
-                                                    };
-                                                if confirmed_running {
-                                                    reactivate_ok = true;
-                                                } else {
-                                                    reason = format!(
-                                                        "发送自动收口轮失败 ({st}): 节点重激活后收口项未进入 RUNNING"
-                                                    );
-                                                }
-                                            }
-                                            Ok(false) => {
-                                                reason = format!(
-                                                    "发送自动收口轮失败 ({st}): 节点重激活未接收收口项"
-                                                );
-                                            }
-                                            Err(err) => {
-                                                reason = format!(
-                                                    "发送自动收口轮失败 ({st}): 节点重激活异常 {err}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                if reactivate_ok {
-                                    return Ok(true);
-                                }
-                                let _ = revert_console_remediate(
-                                    repo_handle,
-                                    dispatch_locks,
-                                    workspace_id,
-                                    &source_item.item_id,
-                                    cycle_id,
-                                    &snapshot,
-                                    true,
-                                    prev_remediate_round,
-                                    prev_total_auto_rounds,
-                                    prev_remediate_item_id,
-                                    &reason,
-                                )
-                                .await;
-                                return Ok(false);
-                            }
-                            Ok(exec_resp) => {
-                                let est = exec_resp.status();
-                                let ebody = exec_resp.text().await.unwrap_or_default();
-                                let _ = revert_console_remediate(
-                                    repo_handle,
-                                    dispatch_locks,
-                                    workspace_id,
-                                    &source_item.item_id,
-                                    cycle_id,
-                                    &snapshot,
-                                    false,
-                                    prev_remediate_round,
-                                    prev_total_auto_rounds,
-                                    prev_remediate_item_id,
-                                    &format!("发送自动收口轮失败 ({st} -> execute {est}): {ebody}"),
-                                )
-                                .await;
-                                return Ok(false);
-                            }
-                            Err(err) => {
-                                let _ = revert_console_remediate(
-                                    repo_handle,
-                                    dispatch_locks,
-                                    workspace_id,
-                                    &source_item.item_id,
-                                    cycle_id,
-                                    &snapshot,
-                                    false,
-                                    prev_remediate_round,
-                                    prev_total_auto_rounds,
-                                    prev_remediate_item_id,
-                                    &format!("发送自动收口轮回退执行网络异常 ({st}): {err}"),
-                                )
-                                .await;
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    let _ = revert_console_remediate(
-                        repo_handle,
-                        dispatch_locks,
-                        workspace_id,
-                        &source_item.item_id,
-                        cycle_id,
-                        &snapshot,
-                        false,
-                        prev_remediate_round,
-                        prev_total_auto_rounds,
-                        prev_remediate_item_id,
-                        &format!("发送自动收口轮失败 ({st}): {body}"),
-                    )
-                    .await;
-                    Ok(false)
-                }
-                Err(err) => {
-                    let _ = revert_console_remediate(
-                        repo_handle,
-                        dispatch_locks,
-                        workspace_id,
-                        &source_item.item_id,
-                        cycle_id,
-                        &snapshot,
-                        false,
-                        prev_remediate_round,
-                        prev_total_auto_rounds,
-                        prev_remediate_item_id,
-                        &format!("发送自动收口轮网络异常：{err}"),
-                    )
-                    .await;
-                    Ok(false)
-                }
-            }
-        }
-        RemediatePlan::WorkTask { followup_item_id } => {
-            match Box::pin(dispatch_next_runnable_item_inner(
+            Box::pin(execute_console_multiturn_remediation_plan(
                 repo_handle,
                 git_handle,
                 dispatch_locks,
                 transport,
                 control_advertise_url,
                 workspace_id,
-                Some(&followup_item_id),
-                true,
+                cycle_id,
+                ConsoleRemediatePlanArgs {
+                    ws,
+                    source_task,
+                    source_item,
+                    snapshot,
+                    prompt,
+                    session_key,
+                    meta,
+                    prev_remediate_round,
+                    prev_total_auto_rounds,
+                    prev_remediate_item_id,
+                },
             ))
             .await
-            {
-                Ok(crate::state_ledger::DispatchAttempt::Dispatched) => Ok(true),
-                Ok(other) => {
-                    let _ = mark_item_skipped_and_escalate(
-                        repo_handle,
-                        dispatch_locks,
-                        workspace_id,
-                        cycle_id,
-                        &followup_item_id,
-                        &format!("无法派发自动收口任务项 ({other:?})"),
-                    )
-                    .await;
-                    Ok(false)
-                }
-                Err(err) => {
-                    let _ = mark_item_skipped_and_escalate(
-                        repo_handle,
-                        dispatch_locks,
-                        workspace_id,
-                        cycle_id,
-                        &followup_item_id,
-                        &format!("派发自动收口任务项失败：{err}"),
-                    )
-                    .await;
-                    Ok(false)
+        }
+        RemediatePlan::WorkTask { followup_item_id } => {
+            Box::pin(execute_work_task_remediation_plan(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                workspace_id,
+                cycle_id,
+                followup_item_id,
+            ))
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_console_multiturn_remediation_plan(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    args: ConsoleRemediatePlanArgs,
+) -> TaskFlowResult<bool> {
+    let ConsoleRemediatePlanArgs {
+        ws,
+        source_task,
+        source_item,
+        snapshot,
+        prompt,
+        session_key,
+        meta,
+        prev_remediate_round,
+        prev_total_auto_rounds,
+        prev_remediate_item_id,
+    } = args;
+    let Some(ref node_id) = ws.assigned_node_id else {
+        let _ = revert_console_remediate(
+            repo_handle,
+            dispatch_locks,
+            workspace_id,
+            &source_item.item_id,
+            cycle_id,
+            &snapshot,
+            false,
+            prev_remediate_round,
+            prev_total_auto_rounds,
+            prev_remediate_item_id,
+            "节点离线，无法发送自动收口轮",
+        )
+        .await;
+        return Ok(false);
+    };
+    let cfg = source_item.acp_driver_config().unwrap_or_default();
+    let cmd = WorkspaceInputCommand {
+        expected_epoch: ws.current_epoch,
+        idempotency_key: format!(
+            "review-autofix-{workspace_id}-{}-{session_key}-r{}",
+            cycle_id, meta.round
+        ),
+        payload: WorkspaceInputPayload::SendTurn {
+            session_key,
+            item_id: Some(source_item.item_id.clone()),
+            prompt,
+            model: cfg.model,
+            thought_level: cfg.thought_level,
+            attachments: Vec::new(),
+            system_context: None,
+            turn_id: None,
+            guard_auto_fix: None,
+            review_auto_fix: Some(meta),
+        },
+    };
+    let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
+    match transport
+        .post_json(node_id, &input_path, &cmd, Some(Duration::from_secs(30)))
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => Ok(true),
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if is_recoverable_agent_input_status(st, &body) {
+                match post_execute_item_rpc(
+                    transport,
+                    node_id,
+                    workspace_id,
+                    ws.current_epoch,
+                    ws.instance_token.as_deref(),
+                    (*source_task).clone(),
+                    (*source_item).clone(),
+                )
+                .await
+                {
+                    Ok(exec_resp) if exec_resp.status().is_success() => return Ok(true),
+                    Ok(exec_resp) if exec_resp.status().as_u16() == 404 => {
+                        return Box::pin(fallback_execute_or_reactivate_console_remediation(
+                            repo_handle,
+                            git_handle,
+                            dispatch_locks,
+                            transport,
+                            control_advertise_url,
+                            workspace_id,
+                            cycle_id,
+                            node_id,
+                            st,
+                            &source_item.item_id,
+                            &snapshot,
+                            prev_remediate_round,
+                            prev_total_auto_rounds,
+                            prev_remediate_item_id,
+                        ))
+                        .await;
+                    }
+                    Ok(exec_resp) => {
+                        let est = exec_resp.status();
+                        let ebody = exec_resp.text().await.unwrap_or_default();
+                        let _ = revert_console_remediate(
+                            repo_handle,
+                            dispatch_locks,
+                            workspace_id,
+                            &source_item.item_id,
+                            cycle_id,
+                            &snapshot,
+                            false,
+                            prev_remediate_round,
+                            prev_total_auto_rounds,
+                            prev_remediate_item_id,
+                            &format!("发送自动收口轮失败 ({st} -> execute {est}): {ebody}"),
+                        )
+                        .await;
+                        return Ok(false);
+                    }
+                    Err(err) => {
+                        let _ = revert_console_remediate(
+                            repo_handle,
+                            dispatch_locks,
+                            workspace_id,
+                            &source_item.item_id,
+                            cycle_id,
+                            &snapshot,
+                            false,
+                            prev_remediate_round,
+                            prev_total_auto_rounds,
+                            prev_remediate_item_id,
+                            &format!("发送自动收口轮回退执行网络异常 ({st}): {err}"),
+                        )
+                        .await;
+                        return Ok(false);
+                    }
                 }
             }
+            let _ = revert_console_remediate(
+                repo_handle,
+                dispatch_locks,
+                workspace_id,
+                &source_item.item_id,
+                cycle_id,
+                &snapshot,
+                false,
+                prev_remediate_round,
+                prev_total_auto_rounds,
+                prev_remediate_item_id,
+                &format!("发送自动收口轮失败 ({st}): {body}"),
+            )
+            .await;
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = revert_console_remediate(
+                repo_handle,
+                dispatch_locks,
+                workspace_id,
+                &source_item.item_id,
+                cycle_id,
+                &snapshot,
+                false,
+                prev_remediate_round,
+                prev_total_auto_rounds,
+                prev_remediate_item_id,
+                &format!("发送自动收口轮网络异常：{err}"),
+            )
+            .await;
+            Ok(false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fallback_execute_or_reactivate_console_remediation(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    node_id: &str,
+    st: reqwest::StatusCode,
+    source_item_id: &str,
+    snapshot: &taskflow_storage::SessionIdleAutofixPrepareSnapshot,
+    prev_remediate_round: u8,
+    prev_total_auto_rounds: u8,
+    prev_remediate_item_id: Option<String>,
+) -> TaskFlowResult<bool> {
+    let mut reactivate_ok = false;
+    let mut reason = format!("发送自动收口轮失败 ({st}): /items/execute 返回 404 后重激活失败");
+    {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
+        let prepared = if let Ok(lease) = repo_handle.acquire() {
+            let node_res = lease.get_node(node_id).await;
+            if let Ok(node_view) = node_res {
+                if let Err(err) = lease
+                    .apply_task_item_action(source_item_id, TaskItemAction::Pause, None)
+                    .await
+                {
+                    reason = format!("发送自动收口轮失败 ({st}): Pause 回退项失败 {err}");
+                    None
+                } else if let Err(err) = lease
+                    .apply_task_item_action(source_item_id, TaskItemAction::Resume, None)
+                    .await
+                {
+                    reason = format!("发送自动收口轮失败 ({st}): Resume 回退项失败 {err}");
+                    None
+                } else if let Ok(fresh_ws) = lease.get_workspace(workspace_id).await {
+                    Some((fresh_ws, node_view.node.endpoint))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((fresh_ws, ep)) = prepared {
+            let effective_adv = transport
+                .resolve_control_base_for_node(control_advertise_url, node_id)
+                .await;
+            let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
+                git_handle,
+                &fresh_ws.git_source,
+                workspace_id,
+                node_id,
+                fresh_ws.current_epoch,
+                effective_adv.as_deref(),
+            )
+            .await;
+            match reactivate_fenced_workspace(
+                repo_handle,
+                transport,
+                effective_adv.as_deref(),
+                &ep,
+                workspace_id,
+                node_id,
+                fresh_ws.current_epoch,
+                fresh_ws.instance_token.as_deref(),
+                repo_url,
+                base_ref,
+                scoped_tok,
+                Some(source_item_id),
+            )
+            .await
+            {
+                Ok(true) => {
+                    let confirmed_running = if let Ok(lease) = repo_handle.acquire() {
+                        lease
+                            .get_task_item(source_item_id)
+                            .await
+                            .ok()
+                            .is_some_and(|it| it.status == TaskItemStatus::Running)
+                    } else {
+                        false
+                    };
+                    if confirmed_running {
+                        reactivate_ok = true;
+                    } else {
+                        reason =
+                            format!("发送自动收口轮失败 ({st}): 节点重激活后收口项未进入 RUNNING");
+                    }
+                }
+                Ok(false) => {
+                    reason = format!("发送自动收口轮失败 ({st}): 节点重激活未接收收口项");
+                }
+                Err(err) => {
+                    reason = format!("发送自动收口轮失败 ({st}): 节点重激活异常 {err}");
+                }
+            }
+        }
+    }
+    if reactivate_ok {
+        return Ok(true);
+    }
+    let _ = revert_console_remediate(
+        repo_handle,
+        dispatch_locks,
+        workspace_id,
+        source_item_id,
+        cycle_id,
+        snapshot,
+        true,
+        prev_remediate_round,
+        prev_total_auto_rounds,
+        prev_remediate_item_id,
+        &reason,
+    )
+    .await;
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_work_task_remediation_plan(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    cycle_id: &str,
+    followup_item_id: String,
+) -> TaskFlowResult<bool> {
+    match Box::pin(dispatch_next_runnable_item_inner(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        Some(&followup_item_id),
+        true,
+    ))
+    .await
+    {
+        Ok(crate::state_ledger::DispatchAttempt::Dispatched) => Ok(true),
+        Ok(other) => {
+            let _ = mark_item_skipped_and_escalate(
+                repo_handle,
+                dispatch_locks,
+                workspace_id,
+                cycle_id,
+                &followup_item_id,
+                &format!("无法派发自动收口任务项 ({other:?})"),
+            )
+            .await;
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = mark_item_skipped_and_escalate(
+                repo_handle,
+                dispatch_locks,
+                workspace_id,
+                cycle_id,
+                &followup_item_id,
+                &format!("派发自动收口任务项失败：{err}"),
+            )
+            .await;
+            Ok(false)
         }
     }
 }
@@ -2702,6 +2790,42 @@ async fn revert_console_remediate(
     Ok(())
 }
 
+enum CycleLookup {
+    ReviewFinished {
+        cycle: Box<WorkspaceReviewCycle>,
+        ws: Box<Workspace>,
+        policy: Box<GovernanceReviewPolicy>,
+        node: Option<taskflow_proto::WorkerNodeView>,
+        item_outcome: Option<Value>,
+        secrets: Vec<String>,
+    },
+    RemediateFinished {
+        cycle: Box<WorkspaceReviewCycle>,
+        ws: Box<Workspace>,
+        policy: Box<GovernanceReviewPolicy>,
+        node: Option<taskflow_proto::WorkerNodeView>,
+        source_item: Box<TaskItem>,
+        rem_item: Box<TaskItem>,
+        secrets: Vec<String>,
+    },
+    AlreadyBlockingOther,
+    EvaluateNewTrigger {
+        ws: Box<Workspace>,
+        item: Box<TaskItem>,
+        policy: Box<GovernanceReviewPolicy>,
+        node: Option<taskflow_proto::WorkerNodeView>,
+        has_other_blocking: bool,
+        source_kind: WorkspaceReviewSourceKind,
+        source_draft_id: Option<String>,
+        prior_guard_fix_rounds: u8,
+        base_commits: BTreeMap<String, String>,
+        secrets: Vec<String>,
+        source_scope_summary: String,
+        recent_cycles: Vec<WorkspaceReviewCycle>,
+    },
+    SkipFast,
+}
+
 /// Main `STATE_COMMIT` Stage-1 orchestrator entrypoint.
 #[allow(clippy::too_many_arguments)]
 pub async fn maybe_handle_state_commit_review_lifecycle(
@@ -2715,42 +2839,6 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
     let Some(trigger_item_id) = ctx.trigger_item_id else {
         return ReviewCommitDisposition::NotHandled;
     };
-
-    enum CycleLookup {
-        ReviewFinished {
-            cycle: Box<WorkspaceReviewCycle>,
-            ws: Box<Workspace>,
-            policy: Box<GovernanceReviewPolicy>,
-            node: Option<taskflow_proto::WorkerNodeView>,
-            item_outcome: Option<Value>,
-            secrets: Vec<String>,
-        },
-        RemediateFinished {
-            cycle: Box<WorkspaceReviewCycle>,
-            ws: Box<Workspace>,
-            policy: Box<GovernanceReviewPolicy>,
-            node: Option<taskflow_proto::WorkerNodeView>,
-            source_item: Box<TaskItem>,
-            rem_item: Box<TaskItem>,
-            secrets: Vec<String>,
-        },
-        AlreadyBlockingOther,
-        EvaluateNewTrigger {
-            ws: Box<Workspace>,
-            item: Box<TaskItem>,
-            policy: Box<GovernanceReviewPolicy>,
-            node: Option<taskflow_proto::WorkerNodeView>,
-            has_other_blocking: bool,
-            source_kind: WorkspaceReviewSourceKind,
-            source_draft_id: Option<String>,
-            prior_guard_fix_rounds: u8,
-            base_commits: BTreeMap<String, String>,
-            secrets: Vec<String>,
-            source_scope_summary: String,
-            recent_cycles: Vec<WorkspaceReviewCycle>,
-        },
-        SkipFast,
-    }
 
     let lookup = {
         let _dispatch_guard =
@@ -2919,258 +3007,21 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
             item_outcome,
             secrets,
         } => {
-            if !matches!(
-                ctx.req_item_status,
-                Some(TaskItemStatus::Completed)
-                    | Some(TaskItemStatus::Failed)
-                    | Some(TaskItemStatus::Skipped)
-            ) {
-                return ReviewCommitDisposition::BarrierHolding;
-            }
-            if let Some(ref sk) = cycle.current_review_session_key {
-                purge_review_subsession_best_effort(transport, &ws, sk).await;
-            }
-            let outcome = ctx.req_structured_outcome.or(item_outcome.as_ref());
-            let destroyed = outcome
-                .and_then(|v| v.get("status"))
-                .and_then(Value::as_str)
-                == Some("destroyed_session");
-            if destroyed || ctx.req_item_status != Some(TaskItemStatus::Completed) {
-                let reason = ctx
-                    .req_item_error
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("独立只读评审子会话异常中断或失败，请人工确认或跳过");
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                if let Ok(lease) = repo_handle.acquire() {
-                    let _ = lease
-                        .mark_review_cycle_awaiting_human_from(
-                            ctx.workspace_id,
-                            &cycle.cycle_id,
-                            &[cycle.status],
-                            reason,
-                            cycle.last_verdict,
-                            cycle.last_p0_count,
-                            cycle.last_p1_count,
-                            cycle.last_p2_count,
-                            cycle.findings,
-                        )
-                        .await;
-                }
-                return ReviewCommitDisposition::BarrierHolding;
-            }
-
-            let snapshots_opt = if let Some(ref n) = node {
-                collect_live_snapshots_with_drop(
-                    repo_handle,
-                    git_handle,
-                    transport,
-                    control_advertise_url,
-                    &ws,
-                    n,
-                    &cycle.review_base_commits,
-                )
-                .await
-            } else {
-                None
-            };
-            if let Some(ref before_fp) = cycle.dirty_fingerprint_before {
-                let after_fp_opt = snapshots_opt
-                    .as_ref()
-                    .and_then(|snaps| combine_dirty_fingerprint(snaps));
-                let Some(ref after_fp) = after_fp_opt else {
-                    let _dispatch_guard =
-                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id)
-                            .await;
-                    if let Ok(lease) = repo_handle.acquire() {
-                        let _ = lease
-                            .mark_review_cycle_awaiting_human_from(
-                                ctx.workspace_id,
-                                &cycle.cycle_id,
-                                &[cycle.status],
-                                "评审结束后无法采集一致工作树指纹，为保证只读约束需人工确认",
-                                cycle.last_verdict,
-                                cycle.last_p0_count,
-                                cycle.last_p1_count,
-                                cycle.last_p2_count,
-                                cycle.findings,
-                            )
-                            .await;
-                    }
-                    return ReviewCommitDisposition::BarrierHolding;
-                };
-                if after_fp != before_fp {
-                    let _dispatch_guard =
-                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id)
-                            .await;
-                    let failed = if let Ok(lease) = repo_handle.acquire() {
-                        lease
-                            .fail_review_cycle_from(
-                                ctx.workspace_id,
-                                &cycle.cycle_id,
-                                &[cycle.status],
-                                "[READ_ONLY_REVIEW_VIOLATION] 评审期间检测到工作树产生未预期变更，已作废结论并禁止推进基线",
-                            )
-                            .await
-                            .is_ok()
-                    } else {
-                        false
-                    };
-                    return if failed {
-                        ReviewCommitDisposition::BarrierReleased
-                    } else {
-                        ReviewCommitDisposition::NotHandled
-                    };
-                }
-            }
-
-            let report = match parse_taskflow_review_report(outcome, &secrets) {
-                Ok(r) => r,
-                Err(parse_err) => {
-                    let reason = format!(
-                        "独立评审未输出合法 ```taskflow-review 结构化结论 ({parse_err})，请人工核查"
-                    );
-                    let _dispatch_guard =
-                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id)
-                            .await;
-                    if let Ok(lease) = repo_handle.acquire() {
-                        let _ = lease
-                            .mark_review_cycle_awaiting_human_from(
-                                ctx.workspace_id,
-                                &cycle.cycle_id,
-                                &[cycle.status],
-                                &reason,
-                                cycle.last_verdict,
-                                cycle.last_p0_count,
-                                cycle.last_p1_count,
-                                cycle.last_p2_count,
-                                cycle.findings,
-                            )
-                            .await;
-                    }
-                    return ReviewCommitDisposition::BarrierHolding;
-                }
-            };
-
-            let target_commits = snapshots_opt
-                .as_ref()
-                .map(|s| target_commits_from_snapshots(s))
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| cycle.review_target_commits.clone());
-
-            let has_blocking_findings = report
-                .findings
-                .iter()
-                .any(|f| is_severity_blocking(&policy, f.severity));
-            let has_any_actionable = !report.findings.is_empty()
-                && policy.auto_remediate_mode == AutoRemediateMode::AllFindings
-                && report.verdict == ReviewVerdict::NeedsFix;
-            let clean_pass = report.verdict == ReviewVerdict::Lgtm
-                && report.p0_count == 0
-                && report.p1_count == 0
-                && !has_blocking_findings
-                && !has_any_actionable;
-            if clean_pass {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                let completed = if let Ok(lease) = repo_handle.acquire() {
-                    lease
-                        .complete_review_cycle_passed_and_advance_commits(
-                            ctx.workspace_id,
-                            &cycle.cycle_id,
-                            report.verdict,
-                            report.p0_count,
-                            report.p1_count,
-                            report.p2_count,
-                            report.findings,
-                            &target_commits,
-                        )
-                        .await
-                        .is_ok()
-                } else {
-                    false
-                };
-                return if completed {
-                    ReviewCommitDisposition::BarrierReleased
-                } else {
-                    ReviewCommitDisposition::NotHandled
-                };
-            }
-
-            if let Some(reason) = evaluate_human_escalation_reason(&cycle, &policy, &report) {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                if let Ok(lease) = repo_handle.acquire() {
-                    let _ = lease
-                        .mark_review_cycle_awaiting_human_from(
-                            ctx.workspace_id,
-                            &cycle.cycle_id,
-                            &[cycle.status],
-                            &reason,
-                            Some(report.verdict),
-                            report.p0_count,
-                            report.p1_count,
-                            report.p2_count,
-                            report.findings,
-                        )
-                        .await;
-                }
-                return ReviewCommitDisposition::BarrierHolding;
-            }
-
-            {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                let Ok(lease) = repo_handle.acquire() else {
-                    return ReviewCommitDisposition::BarrierHolding;
-                };
-                if lease
-                    .transition_review_cycle_status_checked(
-                        ctx.workspace_id,
-                        &cycle.cycle_id,
-                        &[
-                            WorkspaceReviewCycleStatus::Reviewing,
-                            WorkspaceReviewCycleStatus::Reverifying,
-                        ],
-                        review_cycles_repo_patch(
-                            Some(WorkspaceReviewCycleStatus::PendingRemediate),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(Some(report.verdict)),
-                            Some(report.p0_count),
-                            Some(report.p1_count),
-                            Some(report.p2_count),
-                            Some(report.findings),
-                            None,
-                            None,
-                            None,
-                            Some(false),
-                        ),
-                    )
-                    .await
-                    .is_err()
-                {
-                    return ReviewCommitDisposition::BarrierHolding;
-                }
-            }
-
-            let _ = Box::pin(dispatch_review_remediation(
+            Box::pin(handle_review_finished_lifecycle(
                 repo_handle,
                 git_handle,
                 dispatch_locks,
                 transport,
                 control_advertise_url,
-                ctx.workspace_id,
-                &cycle.cycle_id,
-                &[WorkspaceReviewCycleStatus::PendingRemediate],
-                policy.auto_remediate_mode,
-                None,
+                ctx,
+                cycle,
+                ws,
+                policy,
+                node,
+                item_outcome,
+                secrets,
             ))
-            .await;
-            ReviewCommitDisposition::BarrierHolding
+            .await
         }
         CycleLookup::RemediateFinished {
             cycle,
@@ -3181,191 +3032,22 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
             rem_item,
             secrets,
         } => {
-            if matches!(
-                ctx.req_item_status,
-                Some(TaskItemStatus::Running) | Some(TaskItemStatus::AwaitingInput)
-            ) {
-                return ReviewCommitDisposition::BarrierHolding;
-            }
-            let outcome = ctx
-                .req_structured_outcome
-                .or(rem_item.structured_outcome.as_ref());
-            let stop_reason = outcome
-                .and_then(|v| v.get("stop_reason"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            let outcome_err = outcome
-                .and_then(|v| v.get("error"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|e| !e.is_empty());
-            let item_err = ctx
-                .req_item_error
-                .map(str::trim)
-                .is_some_and(|e| !e.is_empty());
-            let bad_end = item_err
-                || outcome_err
-                || matches!(stop_reason.as_str(), "cancelled" | "error")
-                || !matches!(
-                    ctx.req_item_status,
-                    Some(TaskItemStatus::SessionIdle) | Some(TaskItemStatus::Completed)
-                );
-            if bad_end {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                if let Ok(lease) = repo_handle.acquire() {
-                    let _ = lease
-                        .mark_review_cycle_awaiting_human_from(
-                            ctx.workspace_id,
-                            &cycle.cycle_id,
-                            &[WorkspaceReviewCycleStatus::Remediating],
-                            "自动评审收口轮未能正常完成（中止或出错），请人工核查",
-                            cycle.last_verdict,
-                            cycle.last_p0_count,
-                            cycle.last_p1_count,
-                            cycle.last_p2_count,
-                            cycle.findings,
-                        )
-                        .await;
-                }
-                return ReviewCommitDisposition::BarrierHolding;
-            }
-
-            let compiled_opt = {
-                let Ok(lease) = repo_handle.acquire() else {
-                    return ReviewCommitDisposition::BarrierHolding;
-                };
-                lease
-                    .compile_effective_governance_policy(ctx.workspace_id)
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            if let Some(ref eff_policy) = compiled_opt {
-                let guard_runs: Vec<GuardRunEvidence> = if !ctx.req_guard_runs.is_empty() {
-                    ctx.req_guard_runs.to_vec()
-                } else if let Some(gv) = outcome.and_then(|v| v.get("guard_runs")) {
-                    serde_json::from_value(gv.clone()).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let failed_req = filter_actionable_required_guard_failures(&guard_runs, eff_policy);
-                if !failed_req.is_empty() {
-                    let ids = failed_req
-                        .iter()
-                        .map(|g| {
-                            crate::draft_triage::format_guard_rule_ref(
-                                &g.rule_id,
-                                g.repo_id.as_deref(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _dispatch_guard =
-                        acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id)
-                            .await;
-                    if let Ok(lease) = repo_handle.acquire() {
-                        let _ = lease
-                            .mark_review_cycle_awaiting_human_from(
-                                ctx.workspace_id,
-                                &cycle.cycle_id,
-                                &[WorkspaceReviewCycleStatus::Remediating],
-                                &format!(
-                                    "自动收口后 REQUIRED 门禁仍失败 [{ids}]，已暂停等待人工处理"
-                                ),
-                                cycle.last_verdict,
-                                cycle.last_p0_count,
-                                cycle.last_p1_count,
-                                cycle.last_p2_count,
-                                cycle.findings,
-                            )
-                            .await;
-                    }
-                    return ReviewCommitDisposition::BarrierHolding;
-                }
-            }
-
-            let snapshots = if let Some(ref n) = node {
-                collect_live_snapshots_with_drop(
-                    repo_handle,
-                    git_handle,
-                    transport,
-                    control_advertise_url,
-                    &ws,
-                    n,
-                    &cycle.review_base_commits,
-                )
-                .await
-                .unwrap_or_else(|| fallback_snapshots_from_ws(&ws))
-            } else {
-                fallback_snapshots_from_ws(&ws)
-            };
-            let metrics = compute_diff_metrics(
-                &snapshots,
-                &cycle.review_base_commits,
-                outcome,
-                ctx.req_turn_harvest,
-                &policy,
-            );
-            let target_commits = target_commits_from_snapshots(&snapshots);
-            let scope_summary = {
-                let Ok(lease) = repo_handle.acquire() else {
-                    return ReviewCommitDisposition::BarrierHolding;
-                };
-                load_source_scope_summary(&lease, (&source_item, cycle.source_draft_id.as_deref()))
-                    .await
-            };
-            let prompt = build_readonly_review_prompt(
-                &ws,
-                &policy,
-                cycle.source_kind,
-                &scope_summary,
-                cycle.trigger_tier,
-                &cycle.trigger_reasons,
-                &cycle.review_base_commits,
-                &target_commits,
-                &snapshots,
-                &metrics,
-                Some(&cycle.findings),
-                &secrets,
-            );
-            let reverify_round = cycle.remediate_round.saturating_add(1);
-            if let Err(err) = Box::pin(create_and_dispatch_review_item(
+            Box::pin(handle_remediate_finished_lifecycle(
                 repo_handle,
                 git_handle,
                 dispatch_locks,
                 transport,
                 control_advertise_url,
-                ctx.workspace_id,
-                &cycle.cycle_id,
-                &[WorkspaceReviewCycleStatus::Remediating],
-                WorkspaceReviewCycleStatus::Reverifying,
-                reverify_round,
-                prompt,
-                &snapshots,
+                ctx,
+                cycle,
+                ws,
+                policy,
+                node,
+                source_item,
+                rem_item,
+                secrets,
             ))
             .await
-            {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                if let Ok(lease) = repo_handle.acquire() {
-                    let _ = lease
-                        .mark_review_cycle_awaiting_human_from(
-                            ctx.workspace_id,
-                            &cycle.cycle_id,
-                            &[WorkspaceReviewCycleStatus::Remediating],
-                            &format!("创建增量复核任务失败：{err}"),
-                            cycle.last_verdict,
-                            cycle.last_p0_count,
-                            cycle.last_p1_count,
-                            cycle.last_p2_count,
-                            cycle.findings,
-                        )
-                        .await;
-                }
-            }
-            ReviewCommitDisposition::BarrierHolding
         }
         CycleLookup::EvaluateNewTrigger {
             ws,
@@ -3381,114 +3063,622 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
             source_scope_summary,
             recent_cycles,
         } => {
-            if is_review_subsession_key(
-                item.acp_driver_config()
-                    .and_then(|c| c.session_key)
-                    .as_deref()
-                    .unwrap_or(""),
-            ) || item.exec_type == "ACP_REVIEW"
-                || has_other_blocking
-                || node.is_none()
-            {
-                return ReviewCommitDisposition::NotHandled;
+            Box::pin(handle_evaluate_new_review_trigger(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                ctx,
+                ws,
+                item,
+                policy,
+                node,
+                has_other_blocking,
+                source_kind,
+                source_draft_id,
+                prior_guard_fix_rounds,
+                base_commits,
+                secrets,
+                source_scope_summary,
+                recent_cycles,
+            ))
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_review_finished_lifecycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ctx: ReviewCommitContext<'_>,
+    cycle: Box<WorkspaceReviewCycle>,
+    ws: Box<Workspace>,
+    policy: Box<GovernanceReviewPolicy>,
+    node: Option<taskflow_proto::WorkerNodeView>,
+    item_outcome: Option<Value>,
+    secrets: Vec<String>,
+) -> ReviewCommitDisposition {
+    if !matches!(
+        ctx.req_item_status,
+        Some(TaskItemStatus::Completed)
+            | Some(TaskItemStatus::Failed)
+            | Some(TaskItemStatus::Skipped)
+    ) {
+        return ReviewCommitDisposition::BarrierHolding;
+    }
+    if let Some(ref sk) = cycle.current_review_session_key {
+        purge_review_subsession_best_effort(transport, &ws, sk).await;
+    }
+    let outcome = ctx.req_structured_outcome.or(item_outcome.as_ref());
+    let destroyed = outcome
+        .and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        == Some("destroyed_session");
+    if destroyed || ctx.req_item_status != Some(TaskItemStatus::Completed) {
+        let reason = ctx
+            .req_item_error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("独立只读评审子会话异常中断或失败，请人工确认或跳过");
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            let _ = lease
+                .mark_review_cycle_awaiting_human_from(
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    &[cycle.status],
+                    reason,
+                    cycle.last_verdict,
+                    cycle.last_p0_count,
+                    cycle.last_p1_count,
+                    cycle.last_p2_count,
+                    cycle.findings,
+                )
+                .await;
+        }
+        return ReviewCommitDisposition::BarrierHolding;
+    }
+
+    let snapshots_opt = if let Some(ref n) = node {
+        collect_live_snapshots_with_drop(
+            repo_handle,
+            git_handle,
+            transport,
+            control_advertise_url,
+            &ws,
+            n,
+            &cycle.review_base_commits,
+        )
+        .await
+    } else {
+        None
+    };
+    if let Some(ref before_fp) = cycle.dirty_fingerprint_before {
+        let after_fp_opt = snapshots_opt
+            .as_ref()
+            .and_then(|snaps| combine_dirty_fingerprint(snaps));
+        let Some(ref after_fp) = after_fp_opt else {
+            let _dispatch_guard =
+                acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+            if let Ok(lease) = repo_handle.acquire() {
+                let _ = lease
+                    .mark_review_cycle_awaiting_human_from(
+                        ctx.workspace_id,
+                        &cycle.cycle_id,
+                        &[cycle.status],
+                        "评审结束后无法采集一致工作树指纹，为保证只读约束需人工确认",
+                        cycle.last_verdict,
+                        cycle.last_p0_count,
+                        cycle.last_p1_count,
+                        cycle.last_p2_count,
+                        cycle.findings,
+                    )
+                    .await;
             }
-            let outcome = ctx
-                .req_structured_outcome
-                .or(item.structured_outcome.as_ref());
-            let compiled_opt = repo_handle.acquire().ok().map(|lease| async move {
+            return ReviewCommitDisposition::BarrierHolding;
+        };
+        if after_fp != before_fp {
+            let _dispatch_guard =
+                acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+            let failed = if let Ok(lease) = repo_handle.acquire() {
                 lease
-                    .compile_effective_governance_policy(ctx.workspace_id)
-                    .await
-                    .ok()
-                    .flatten()
-            });
-            let compiled_policy_opt = match compiled_opt {
-                Some(fut) => fut.await,
-                None => None,
+                            .fail_review_cycle_from(
+                                ctx.workspace_id,
+                                &cycle.cycle_id,
+                                &[cycle.status],
+                                "[READ_ONLY_REVIEW_VIOLATION] 评审期间检测到工作树产生未预期变更，已作废结论并禁止推进基线",
+                            )
+                            .await
+                            .is_ok()
+            } else {
+                false
             };
-            if let Some(ref eff_policy) = compiled_policy_opt {
-                let guard_runs: Vec<GuardRunEvidence> = if !ctx.req_guard_runs.is_empty() {
-                    ctx.req_guard_runs.to_vec()
-                } else if let Some(gv) = outcome.and_then(|v| v.get("guard_runs")) {
-                    serde_json::from_value(gv.clone()).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                if !filter_actionable_required_guard_failures(&guard_runs, eff_policy).is_empty() {
-                    return ReviewCommitDisposition::NotHandled;
-                }
+            return if failed {
+                ReviewCommitDisposition::BarrierReleased
+            } else {
+                ReviewCommitDisposition::NotHandled
+            };
+        }
+    }
+
+    let report = match parse_taskflow_review_report(outcome, &secrets) {
+        Ok(r) => r,
+        Err(parse_err) => {
+            let reason = format!(
+                "独立评审未输出合法 ```taskflow-review 结构化结论 ({parse_err})，请人工核查"
+            );
+            let _dispatch_guard =
+                acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+            if let Ok(lease) = repo_handle.acquire() {
+                let _ = lease
+                    .mark_review_cycle_awaiting_human_from(
+                        ctx.workspace_id,
+                        &cycle.cycle_id,
+                        &[cycle.status],
+                        &reason,
+                        cycle.last_verdict,
+                        cycle.last_p0_count,
+                        cycle.last_p1_count,
+                        cycle.last_p2_count,
+                        cycle.findings,
+                    )
+                    .await;
             }
-            let snapshots = if let Some(ref n) = node {
-                collect_live_snapshots_with_drop(
-                    repo_handle,
-                    git_handle,
-                    transport,
-                    control_advertise_url,
-                    &ws,
-                    n,
-                    &base_commits,
+            return ReviewCommitDisposition::BarrierHolding;
+        }
+    };
+
+    let target_commits = snapshots_opt
+        .as_ref()
+        .map(|s| target_commits_from_snapshots(s))
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| cycle.review_target_commits.clone());
+
+    let has_blocking_findings = report
+        .findings
+        .iter()
+        .any(|f| is_severity_blocking(&policy, f.severity));
+    let has_any_actionable = !report.findings.is_empty()
+        && policy.auto_remediate_mode == AutoRemediateMode::AllFindings
+        && report.verdict == ReviewVerdict::NeedsFix;
+    let clean_pass = report.verdict == ReviewVerdict::Lgtm
+        && report.p0_count == 0
+        && report.p1_count == 0
+        && !has_blocking_findings
+        && !has_any_actionable;
+    if clean_pass {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        let completed = if let Ok(lease) = repo_handle.acquire() {
+            lease
+                .complete_review_cycle_passed_and_advance_commits(
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    report.verdict,
+                    report.p0_count,
+                    report.p1_count,
+                    report.p2_count,
+                    report.findings,
+                    &target_commits,
                 )
                 .await
-                .unwrap_or_else(|| fallback_snapshots_from_ws(&ws))
-            } else {
-                fallback_snapshots_from_ws(&ws)
-            };
-            let metrics = compute_diff_metrics(
-                &snapshots,
-                &base_commits,
-                outcome,
-                ctx.req_turn_harvest,
-                &policy,
-            );
+                .is_ok()
+        } else {
+            false
+        };
+        return if completed {
+            ReviewCommitDisposition::BarrierReleased
+        } else {
+            ReviewCommitDisposition::NotHandled
+        };
+    }
 
-            let target_commits = target_commits_from_snapshots(&snapshots);
-            let current_dirty_fp = combine_dirty_fingerprint(&snapshots);
-            let snapshot_already_handled = is_snapshot_already_handled_by_recent_cycle(
-                &recent_cycles,
-                &target_commits,
-                current_dirty_fp.as_deref(),
-            );
+    if let Some(reason) = evaluate_human_escalation_reason(&cycle, &policy, &report) {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            let _ = lease
+                .mark_review_cycle_awaiting_human_from(
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    &[cycle.status],
+                    &reason,
+                    Some(report.verdict),
+                    report.p0_count,
+                    report.p1_count,
+                    report.p2_count,
+                    report.findings,
+                )
+                .await;
+        }
+        return ReviewCommitDisposition::BarrierHolding;
+    }
 
-            let turn_advanced_commits =
-                turn_advanced_repo_commits(ctx.req_pre_commit_commits, &target_commits);
+    {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        let Ok(lease) = repo_handle.acquire() else {
+            return ReviewCommitDisposition::BarrierHolding;
+        };
+        if lease
+            .transition_review_cycle_status_checked(
+                ctx.workspace_id,
+                &cycle.cycle_id,
+                &[
+                    WorkspaceReviewCycleStatus::Reviewing,
+                    WorkspaceReviewCycleStatus::Reverifying,
+                ],
+                review_cycles_repo_patch(
+                    Some(WorkspaceReviewCycleStatus::PendingRemediate),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(report.verdict)),
+                    Some(report.p0_count),
+                    Some(report.p1_count),
+                    Some(report.p2_count),
+                    Some(report.findings),
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                ),
+            )
+            .await
+            .is_err()
+        {
+            return ReviewCommitDisposition::BarrierHolding;
+        }
+    }
 
-            let decision = evaluate_auto_review_trigger(
-                &ws,
-                node.is_some(),
-                source_kind,
-                &item,
-                &ctx,
-                &policy,
-                has_other_blocking,
-                prior_guard_fix_rounds,
-                snapshot_already_handled,
-                turn_advanced_commits,
-                &metrics,
-            );
+    let _ = Box::pin(dispatch_review_remediation(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        ctx.workspace_id,
+        &cycle.cycle_id,
+        &[WorkspaceReviewCycleStatus::PendingRemediate],
+        policy.auto_remediate_mode,
+        None,
+    ))
+    .await;
+    ReviewCommitDisposition::BarrierHolding
+}
 
-            let (tier, reasons, budget_exhausted) = match decision {
-                TriggerDecision::Skip(_) => return ReviewCommitDisposition::NotHandled,
-                TriggerDecision::EscalateBudgetExhausted { tier, reasons } => (tier, reasons, true),
-                TriggerDecision::Trigger { tier, reasons } => (tier, reasons, false),
-            };
+#[allow(clippy::too_many_arguments)]
+async fn handle_remediate_finished_lifecycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ctx: ReviewCommitContext<'_>,
+    cycle: Box<WorkspaceReviewCycle>,
+    ws: Box<Workspace>,
+    policy: Box<GovernanceReviewPolicy>,
+    node: Option<taskflow_proto::WorkerNodeView>,
+    source_item: Box<TaskItem>,
+    rem_item: Box<TaskItem>,
+    secrets: Vec<String>,
+) -> ReviewCommitDisposition {
+    if matches!(
+        ctx.req_item_status,
+        Some(TaskItemStatus::Running) | Some(TaskItemStatus::AwaitingInput)
+    ) {
+        return ReviewCommitDisposition::BarrierHolding;
+    }
+    let outcome = ctx
+        .req_structured_outcome
+        .or(rem_item.structured_outcome.as_ref());
+    let stop_reason = outcome
+        .and_then(|v| v.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let outcome_err = outcome
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty());
+    let item_err = ctx
+        .req_item_error
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty());
+    let bad_end = item_err
+        || outcome_err
+        || matches!(stop_reason.as_str(), "cancelled" | "error")
+        || !matches!(
+            ctx.req_item_status,
+            Some(TaskItemStatus::SessionIdle) | Some(TaskItemStatus::Completed)
+        );
+    if bad_end {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            let _ = lease
+                .mark_review_cycle_awaiting_human_from(
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    &[WorkspaceReviewCycleStatus::Remediating],
+                    "自动评审收口轮未能正常完成（中止或出错），请人工核查",
+                    cycle.last_verdict,
+                    cycle.last_p0_count,
+                    cycle.last_p1_count,
+                    cycle.last_p2_count,
+                    cycle.findings,
+                )
+                .await;
+        }
+        return ReviewCommitDisposition::BarrierHolding;
+    }
 
-            let now_str = Utc::now().to_rfc3339();
-            let cycle_id = format!(
-                "RCY-{}",
-                Uuid::new_v4().simple().to_string()[..12].to_uppercase()
-            );
-            let session_key = item
-                .acp_driver_config()
-                .and_then(|c| c.session_key)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "main".to_string());
-            let max_rem = policy
-                .max_review_fix_rounds
-                .min(taskflow_proto::GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT);
-            let max_tot = policy
-                .max_total_auto_rounds
-                .min(taskflow_proto::GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT);
-            let cycle = WorkspaceReviewCycle {
+    let compiled_opt = {
+        let Ok(lease) = repo_handle.acquire() else {
+            return ReviewCommitDisposition::BarrierHolding;
+        };
+        lease
+            .compile_effective_governance_policy(ctx.workspace_id)
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(ref eff_policy) = compiled_opt {
+        let guard_runs: Vec<GuardRunEvidence> = if !ctx.req_guard_runs.is_empty() {
+            ctx.req_guard_runs.to_vec()
+        } else if let Some(gv) = outcome.and_then(|v| v.get("guard_runs")) {
+            serde_json::from_value(gv.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let failed_req = filter_actionable_required_guard_failures(&guard_runs, eff_policy);
+        if !failed_req.is_empty() {
+            let ids = failed_req
+                .iter()
+                .map(|g| {
+                    crate::draft_triage::format_guard_rule_ref(&g.rule_id, g.repo_id.as_deref())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _dispatch_guard =
+                acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+            if let Ok(lease) = repo_handle.acquire() {
+                let _ = lease
+                    .mark_review_cycle_awaiting_human_from(
+                        ctx.workspace_id,
+                        &cycle.cycle_id,
+                        &[WorkspaceReviewCycleStatus::Remediating],
+                        &format!("自动收口后 REQUIRED 门禁仍失败 [{ids}]，已暂停等待人工处理"),
+                        cycle.last_verdict,
+                        cycle.last_p0_count,
+                        cycle.last_p1_count,
+                        cycle.last_p2_count,
+                        cycle.findings,
+                    )
+                    .await;
+            }
+            return ReviewCommitDisposition::BarrierHolding;
+        }
+    }
+
+    let snapshots = if let Some(ref n) = node {
+        collect_live_snapshots_with_drop(
+            repo_handle,
+            git_handle,
+            transport,
+            control_advertise_url,
+            &ws,
+            n,
+            &cycle.review_base_commits,
+        )
+        .await
+        .unwrap_or_else(|| fallback_snapshots_from_ws(&ws))
+    } else {
+        fallback_snapshots_from_ws(&ws)
+    };
+    let metrics = compute_diff_metrics(
+        &snapshots,
+        &cycle.review_base_commits,
+        outcome,
+        ctx.req_turn_harvest,
+        &policy,
+    );
+    let target_commits = target_commits_from_snapshots(&snapshots);
+    let scope_summary = {
+        let Ok(lease) = repo_handle.acquire() else {
+            return ReviewCommitDisposition::BarrierHolding;
+        };
+        load_source_scope_summary(&lease, (&source_item, cycle.source_draft_id.as_deref())).await
+    };
+    let prompt = build_readonly_review_prompt(
+        &ws,
+        &policy,
+        cycle.source_kind,
+        &scope_summary,
+        cycle.trigger_tier,
+        &cycle.trigger_reasons,
+        &cycle.review_base_commits,
+        &target_commits,
+        &snapshots,
+        &metrics,
+        Some(&cycle.findings),
+        &secrets,
+    );
+    let reverify_round = cycle.remediate_round.saturating_add(1);
+    if let Err(err) = Box::pin(create_and_dispatch_review_item(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        ctx.workspace_id,
+        &cycle.cycle_id,
+        &[WorkspaceReviewCycleStatus::Remediating],
+        WorkspaceReviewCycleStatus::Reverifying,
+        reverify_round,
+        prompt,
+        &snapshots,
+    ))
+    .await
+    {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            let _ = lease
+                .mark_review_cycle_awaiting_human_from(
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    &[WorkspaceReviewCycleStatus::Remediating],
+                    &format!("创建增量复核任务失败：{err}"),
+                    cycle.last_verdict,
+                    cycle.last_p0_count,
+                    cycle.last_p1_count,
+                    cycle.last_p2_count,
+                    cycle.findings,
+                )
+                .await;
+        }
+    }
+    ReviewCommitDisposition::BarrierHolding
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_evaluate_new_review_trigger(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ctx: ReviewCommitContext<'_>,
+    ws: Box<Workspace>,
+    item: Box<TaskItem>,
+    policy: Box<GovernanceReviewPolicy>,
+    node: Option<taskflow_proto::WorkerNodeView>,
+    has_other_blocking: bool,
+    source_kind: WorkspaceReviewSourceKind,
+    source_draft_id: Option<String>,
+    prior_guard_fix_rounds: u8,
+    base_commits: BTreeMap<String, String>,
+    secrets: Vec<String>,
+    source_scope_summary: String,
+    recent_cycles: Vec<WorkspaceReviewCycle>,
+) -> ReviewCommitDisposition {
+    if is_review_subsession_key(
+        item.acp_driver_config()
+            .and_then(|c| c.session_key)
+            .as_deref()
+            .unwrap_or(""),
+    ) || item.exec_type == "ACP_REVIEW"
+        || has_other_blocking
+        || node.is_none()
+    {
+        return ReviewCommitDisposition::NotHandled;
+    }
+    let outcome = ctx
+        .req_structured_outcome
+        .or(item.structured_outcome.as_ref());
+    let compiled_opt = repo_handle.acquire().ok().map(|lease| async move {
+        lease
+            .compile_effective_governance_policy(ctx.workspace_id)
+            .await
+            .ok()
+            .flatten()
+    });
+    let compiled_policy_opt = match compiled_opt {
+        Some(fut) => fut.await,
+        None => None,
+    };
+    if let Some(ref eff_policy) = compiled_policy_opt {
+        let guard_runs: Vec<GuardRunEvidence> = if !ctx.req_guard_runs.is_empty() {
+            ctx.req_guard_runs.to_vec()
+        } else if let Some(gv) = outcome.and_then(|v| v.get("guard_runs")) {
+            serde_json::from_value(gv.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !filter_actionable_required_guard_failures(&guard_runs, eff_policy).is_empty() {
+            return ReviewCommitDisposition::NotHandled;
+        }
+    }
+    let snapshots = if let Some(ref n) = node {
+        collect_live_snapshots_with_drop(
+            repo_handle,
+            git_handle,
+            transport,
+            control_advertise_url,
+            &ws,
+            n,
+            &base_commits,
+        )
+        .await
+        .unwrap_or_else(|| fallback_snapshots_from_ws(&ws))
+    } else {
+        fallback_snapshots_from_ws(&ws)
+    };
+    let metrics = compute_diff_metrics(
+        &snapshots,
+        &base_commits,
+        outcome,
+        ctx.req_turn_harvest,
+        &policy,
+    );
+
+    let target_commits = target_commits_from_snapshots(&snapshots);
+    let current_dirty_fp = combine_dirty_fingerprint(&snapshots);
+    let snapshot_already_handled = is_snapshot_already_handled_by_recent_cycle(
+        &recent_cycles,
+        &target_commits,
+        current_dirty_fp.as_deref(),
+    );
+
+    let turn_advanced_commits =
+        turn_advanced_repo_commits(ctx.req_pre_commit_commits, &target_commits);
+
+    let decision = evaluate_auto_review_trigger(
+        &ws,
+        node.is_some(),
+        source_kind,
+        &item,
+        &ctx,
+        &policy,
+        has_other_blocking,
+        prior_guard_fix_rounds,
+        snapshot_already_handled,
+        turn_advanced_commits,
+        &metrics,
+    );
+
+    let (tier, reasons, budget_exhausted) = match decision {
+        TriggerDecision::Skip(_) => return ReviewCommitDisposition::NotHandled,
+        TriggerDecision::EscalateBudgetExhausted { tier, reasons } => (tier, reasons, true),
+        TriggerDecision::Trigger { tier, reasons } => (tier, reasons, false),
+    };
+
+    let now_str = Utc::now().to_rfc3339();
+    let cycle_id = format!(
+        "RCY-{}",
+        Uuid::new_v4().simple().to_string()[..12].to_uppercase()
+    );
+    let session_key = item
+        .acp_driver_config()
+        .and_then(|c| c.session_key)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "main".to_string());
+    let max_rem = policy
+        .max_review_fix_rounds
+        .min(taskflow_proto::GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT);
+    let max_tot = policy
+        .max_total_auto_rounds
+        .min(taskflow_proto::GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT);
+    let cycle = WorkspaceReviewCycle {
                 cycle_id: cycle_id.clone(),
                 workspace_id: ws.workspace_id.clone(),
                 source_kind,
@@ -3531,118 +3721,114 @@ pub async fn maybe_handle_state_commit_review_lifecycle(
                 finished_at: None,
             };
 
-            {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                let Ok(lease) = repo_handle.acquire() else {
-                    return ReviewCommitDisposition::NotHandled;
-                };
-                let Ok(fresh_ws) = lease.get_workspace(ctx.workspace_id).await else {
-                    return ReviewCommitDisposition::NotHandled;
-                };
-                if (ctx.req_epoch > 0 && fresh_ws.current_epoch != ctx.req_epoch)
-                    || fresh_ws.assigned_node_id.is_none()
-                    || !matches!(
-                        fresh_ws.status,
-                        WorkspaceStatus::Idle
-                            | WorkspaceStatus::Active
-                            | WorkspaceStatus::Completed
-                    )
-                {
-                    return ReviewCommitDisposition::NotHandled;
-                }
-                let fresh_policy = resolve_effective_review_policy(&lease, &fresh_ws)
-                    .await
-                    .unwrap_or_default();
-                if fresh_policy.auto_review_mode == AutoReviewMode::Off {
-                    return ReviewCommitDisposition::NotHandled;
-                }
-                let fresh_other_blocking = lease
-                    .list_workspace_items(ctx.workspace_id)
-                    .await
-                    .map(|items| {
-                        items.iter().any(|it| {
-                            it.item_id != item.item_id && it.is_blocking_serial_dispatch()
-                        })
-                    })
-                    .unwrap_or(true);
-                if fresh_other_blocking {
-                    return ReviewCommitDisposition::NotHandled;
-                }
-                if lease
-                    .get_blocking_review_cycle(ctx.workspace_id)
-                    .await
-                    .unwrap_or(None)
-                    .is_some()
-                {
-                    return ReviewCommitDisposition::BarrierHolding;
-                }
-                if let Err(err) = lease.create_review_cycle_if_clear(&cycle).await {
-                    tracing::info!(
-                        workspace_id = %ws.workspace_id,
-                        error = %err,
-                        "skipped review cycle creation due to concurrent barrier"
-                    );
-                    return ReviewCommitDisposition::BarrierHolding;
-                }
-            }
-
-            if budget_exhausted {
-                return ReviewCommitDisposition::BarrierHolding;
-            }
-
-            let prompt = build_readonly_review_prompt(
-                &ws,
-                &policy,
-                source_kind,
-                &source_scope_summary,
-                tier,
-                &reasons,
-                &base_commits,
-                &target_commits,
-                &snapshots,
-                &metrics,
-                None,
-                &secrets,
-            );
-
-            if let Err(err) = Box::pin(create_and_dispatch_review_item(
-                repo_handle,
-                git_handle,
-                dispatch_locks,
-                transport,
-                control_advertise_url,
-                ctx.workspace_id,
-                &cycle_id,
-                &[WorkspaceReviewCycleStatus::PendingReview],
-                WorkspaceReviewCycleStatus::Reviewing,
-                1,
-                prompt,
-                &snapshots,
-            ))
+    {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        let Ok(lease) = repo_handle.acquire() else {
+            return ReviewCommitDisposition::NotHandled;
+        };
+        let Ok(fresh_ws) = lease.get_workspace(ctx.workspace_id).await else {
+            return ReviewCommitDisposition::NotHandled;
+        };
+        if (ctx.req_epoch > 0 && fresh_ws.current_epoch != ctx.req_epoch)
+            || fresh_ws.assigned_node_id.is_none()
+            || !matches!(
+                fresh_ws.status,
+                WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::Completed
+            )
+        {
+            return ReviewCommitDisposition::NotHandled;
+        }
+        let fresh_policy = resolve_effective_review_policy(&lease, &fresh_ws)
             .await
-            {
-                let _dispatch_guard =
-                    acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
-                if let Ok(lease) = repo_handle.acquire() {
-                    let _ = lease
-                        .mark_review_cycle_awaiting_human_from(
-                            ctx.workspace_id,
-                            &cycle_id,
-                            &[WorkspaceReviewCycleStatus::PendingReview],
-                            &format!("创建独立评审任务失败：{err}"),
-                            None,
-                            0,
-                            0,
-                            0,
-                            Vec::new(),
-                        )
-                        .await;
-                }
-            }
-            ReviewCommitDisposition::BarrierHolding
+            .unwrap_or_default();
+        if fresh_policy.auto_review_mode == AutoReviewMode::Off {
+            return ReviewCommitDisposition::NotHandled;
+        }
+        let fresh_other_blocking = lease
+            .list_workspace_items(ctx.workspace_id)
+            .await
+            .map(|items| {
+                items
+                    .iter()
+                    .any(|it| it.item_id != item.item_id && it.is_blocking_serial_dispatch())
+            })
+            .unwrap_or(true);
+        if fresh_other_blocking {
+            return ReviewCommitDisposition::NotHandled;
+        }
+        if lease
+            .get_blocking_review_cycle(ctx.workspace_id)
+            .await
+            .unwrap_or(None)
+            .is_some()
+        {
+            return ReviewCommitDisposition::BarrierHolding;
+        }
+        if let Err(err) = lease.create_review_cycle_if_clear(&cycle).await {
+            tracing::info!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "skipped review cycle creation due to concurrent barrier"
+            );
+            return ReviewCommitDisposition::BarrierHolding;
         }
     }
+
+    if budget_exhausted {
+        return ReviewCommitDisposition::BarrierHolding;
+    }
+
+    let prompt = build_readonly_review_prompt(
+        &ws,
+        &policy,
+        source_kind,
+        &source_scope_summary,
+        tier,
+        &reasons,
+        &base_commits,
+        &target_commits,
+        &snapshots,
+        &metrics,
+        None,
+        &secrets,
+    );
+
+    if let Err(err) = Box::pin(create_and_dispatch_review_item(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        ctx.workspace_id,
+        &cycle_id,
+        &[WorkspaceReviewCycleStatus::PendingReview],
+        WorkspaceReviewCycleStatus::Reviewing,
+        1,
+        prompt,
+        &snapshots,
+    ))
+    .await
+    {
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire() {
+            let _ = lease
+                .mark_review_cycle_awaiting_human_from(
+                    ctx.workspace_id,
+                    &cycle_id,
+                    &[WorkspaceReviewCycleStatus::PendingReview],
+                    &format!("创建独立评审任务失败：{err}"),
+                    None,
+                    0,
+                    0,
+                    0,
+                    Vec::new(),
+                )
+                .await;
+        }
+    }
+    ReviewCommitDisposition::BarrierHolding
 }
 
 /// Control HTTP / queue-promote action: cancel an active/awaiting review cycle without
@@ -3741,7 +3927,7 @@ pub async fn skip_review_cycle(
         }
     }
 
-    let dispatched = dispatch_next_runnable_item_inner(
+    let dispatched = Box::pin(dispatch_next_runnable_item_inner(
         repo_handle,
         git_handle,
         dispatch_locks,
@@ -3750,7 +3936,7 @@ pub async fn skip_review_cycle(
         workspace_id,
         None,
         false,
-    )
+    ))
     .await
     .is_ok_and(|d| d == crate::state_ledger::DispatchAttempt::Dispatched);
 
@@ -3779,7 +3965,7 @@ pub async fn release_review_cycle_queue(
             .await?
     };
 
-    let dispatched = dispatch_next_runnable_item_inner(
+    let dispatched = Box::pin(dispatch_next_runnable_item_inner(
         repo_handle,
         git_handle,
         dispatch_locks,
@@ -3788,7 +3974,7 @@ pub async fn release_review_cycle_queue(
         workspace_id,
         None,
         false,
-    )
+    ))
     .await
     .is_ok_and(|d| d == crate::state_ledger::DispatchAttempt::Dispatched);
 
@@ -3883,7 +4069,7 @@ pub async fn manual_remediate_review_cycle(
         chosen
     };
 
-    let started = dispatch_review_remediation(
+    let started = Box::pin(dispatch_review_remediation(
         repo_handle,
         git_handle,
         dispatch_locks,
@@ -3894,7 +4080,7 @@ pub async fn manual_remediate_review_cycle(
         &[WorkspaceReviewCycleStatus::AwaitingHuman],
         eff_scope,
         user_note,
-    )
+    ))
     .await?;
 
     let updated = {
@@ -4224,518 +4410,584 @@ pub async fn recover_stalled_review_cycles(
                 }
             }
             WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying => {
-                match active_item_opt {
-                    Some(ref it)
-                        if matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending)
-                            && node_ok =>
-                    {
-                        let _ = dispatch_next_runnable_item_inner(
-                            repo_handle,
-                            git_handle,
-                            dispatch_locks,
-                            transport,
-                            control_advertise_url,
-                            ws_id,
-                            Some(&it.item_id),
-                            true,
-                        )
-                        .await;
-                    }
-                    Some(ref it)
-                        if matches!(
-                            it.status,
-                            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-                        ) && !node_ok
-                            && defer_reconnect =>
-                    {
-                        tracing::debug!(
-                            workspace_id = %ws_id,
-                            cycle_id = %cycle.cycle_id,
-                            "sparing running review item during bounded node reconnect grace"
-                        );
-                    }
-                    Some(ref it)
-                        if matches!(
-                            it.status,
-                            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-                        ) && node_ok =>
-                    {
-                        let alive = age < REVIEW_STALL_GRACE_SECS * 5
-                            || (age < REVIEW_MAX_HARD_TIMEOUT_SECS
-                                && probe_review_item_live_on_agent(
-                                    transport,
-                                    &ws_opt,
-                                    &it.item_id,
-                                    cycle.current_review_session_key.as_deref(),
-                                )
-                                .await);
-                        if alive {
-                            if age >= REVIEW_STALL_GRACE_SECS * 5 {
-                                tracing::debug!(
-                                    workspace_id = %ws_id,
-                                    cycle_id = %cycle.cycle_id,
-                                    age_secs = age,
-                                    "sparing long-running review cycle confirmed live by agent probe"
-                                );
-                            }
-                        } else {
-                            escalate_stalled_review_cycle(
-                                repo_handle,
-                                dispatch_locks,
-                                transport,
-                                &ws_opt,
-                                cycle.status,
-                                &cycle.cycle_id,
-                                "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
-                                Some(it),
-                                Some("stalled review item skipped on escalation"),
-                                cycle.current_review_session_key.as_deref(),
-                            )
-                            .await;
-                        }
-                    }
-                    Some(ref it) if it.status == TaskItemStatus::SessionIdle => {
-                        let handoff_active = item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS
-                            || (!node_ok && defer_reconnect)
-                            || (item_age < REVIEW_STALL_GRACE_SECS * 2
-                                && node_ok
-                                && probe_review_item_live_on_agent(
-                                    transport,
-                                    &ws_opt,
-                                    &it.item_id,
-                                    cycle.current_review_session_key.as_deref(),
-                                )
-                                .await);
-                        if !handoff_active {
-                            escalate_stalled_review_cycle(
-                                repo_handle,
-                                dispatch_locks,
-                                transport,
-                                &ws_opt,
-                                cycle.status,
-                                &cycle.cycle_id,
-                                "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
-                                Some(it),
-                                Some("stalled review item skipped on escalation"),
-                                cycle.current_review_session_key.as_deref(),
-                            )
-                            .await;
-                        }
-                    }
-                    Some(ref it) if it.status == TaskItemStatus::Completed => {
-                        if item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS {
-                            // pre_checkpoint / STATE_COMMIT handoff in flight
-                        } else if !node_ok && defer_reconnect {
-                            tracing::debug!(
-                                workspace_id = %ws_id,
-                                cycle_id = %cycle.cycle_id,
-                                "deferring Completed review handling until reconnecting agent tunnel finishes"
-                            );
-                            continue;
-                        } else if it.structured_outcome.is_some() {
-                            let Some(eval_gate_guard) =
-                                repo_handle.acquire().ok().and_then(|lease| {
-                                    lease.try_acquire_review_eval_gate_if_idle(ws_id)
-                                })
-                            else {
-                                continue;
-                            };
-                            let disposition = Box::pin(maybe_handle_state_commit_review_lifecycle(
-                                repo_handle,
-                                git_handle,
-                                dispatch_locks,
-                                transport,
-                                control_advertise_url,
-                                ReviewCommitContext {
-                                    workspace_id: ws_id,
-                                    trigger_item_id: Some(&it.item_id),
-                                    req_epoch: ws_opt.current_epoch,
-                                    req_context_revision: ws_opt.context_revision,
-                                    req_runtime_seq: ws_opt.runtime_seq,
-                                    req_item_status: Some(TaskItemStatus::Completed),
-                                    req_commit_reason: CommitReason::TaskOutcome,
-                                    req_guard_runs: &it.guard_runs,
-                                    req_structured_outcome: it.structured_outcome.as_ref(),
-                                    req_turn_harvest: it.turn_harvest.as_ref(),
-                                    req_item_error: it.last_error.as_deref(),
-                                    req_turn_changed_files: &[],
-                                    req_pre_commit_commits: None,
-                                },
-                            ))
-                            .await;
-                            drop(eval_gate_guard);
-                            if disposition == ReviewCommitDisposition::BarrierReleased {
-                                let _ = Box::pin(replay_deferred_draft_handover_on_review_pass(
-                                    repo_handle,
-                                    git_handle,
-                                    dispatch_locks,
-                                    transport,
-                                    control_advertise_url,
-                                    ws_id,
-                                    &it.item_id,
-                                    false,
-                                ))
-                                .await;
-                                let _ = Box::pin(dispatch_next_runnable_item_inner(
-                                    repo_handle,
-                                    git_handle,
-                                    dispatch_locks,
-                                    transport,
-                                    control_advertise_url,
-                                    ws_id,
-                                    None,
-                                    false,
-                                ))
-                                .await;
-                            }
-                            let still_same_status = {
-                                let Ok(lease) = repo_handle.acquire() else {
-                                    continue;
-                                };
-                                lease
-                                    .get_review_cycle(ws_id, &cycle.cycle_id)
-                                    .await
-                                    .ok()
-                                    .is_some_and(|c| c.status == cycle.status)
-                            };
-                            if !still_same_status {
-                                continue;
-                            }
-                            escalate_stalled_review_cycle(
-                                repo_handle,
-                                dispatch_locks,
-                                transport,
-                                &ws_opt,
-                                cycle.status,
-                                &cycle.cycle_id,
-                                "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
-                                Some(it),
-                                Some("stalled review item skipped on escalation"),
-                                cycle.current_review_session_key.as_deref(),
-                            )
-                            .await;
-                        } else {
-                            escalate_stalled_review_cycle(
-                                repo_handle,
-                                dispatch_locks,
-                                transport,
-                                &ws_opt,
-                                cycle.status,
-                                &cycle.cycle_id,
-                                "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
-                                Some(it),
-                                Some("stalled review item skipped on escalation"),
-                                cycle.current_review_session_key.as_deref(),
-                            )
-                            .await;
-                        }
-                    }
-                    _ if !defer_reconnect
-                        && (age >= REVIEW_STALL_GRACE_SECS
-                            || active_item_opt.is_none()
-                            || matches!(
-                                active_item_opt.as_ref().map(|i| i.status),
-                                Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
-                            )) =>
-                    {
-                        escalate_stalled_review_cycle(
-                            repo_handle,
-                            dispatch_locks,
-                            transport,
-                            &ws_opt,
-                            cycle.status,
-                            &cycle.cycle_id,
-                            "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
-                            active_item_opt.as_ref(),
-                            Some("stalled review item skipped on escalation"),
-                            cycle.current_review_session_key.as_deref(),
-                        )
-                        .await;
-                    }
-                    _ => {}
-                }
+                Box::pin(recover_stalled_reviewing_cycle(
+                    repo_handle,
+                    git_handle,
+                    dispatch_locks,
+                    transport,
+                    control_advertise_url,
+                    ws_id,
+                    &cycle,
+                    &ws_opt,
+                    active_item_opt.as_ref(),
+                    node_ok,
+                    age,
+                    item_age,
+                    defer_reconnect,
+                ))
+                .await;
             }
             WorkspaceReviewCycleStatus::PendingRemediate
-            | WorkspaceReviewCycleStatus::Remediating => match active_item_opt {
-                Some(ref it)
-                    if matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending)
-                        && node_ok =>
-                {
-                    let _ = dispatch_next_runnable_item_inner(
+            | WorkspaceReviewCycleStatus::Remediating => {
+                Box::pin(recover_stalled_remediating_cycle(
+                    repo_handle,
+                    git_handle,
+                    dispatch_locks,
+                    transport,
+                    control_advertise_url,
+                    ws_id,
+                    &cycle,
+                    &ws_opt,
+                    active_item_opt.as_ref(),
+                    node_ok,
+                    age,
+                    item_age,
+                    defer_reconnect,
+                ))
+                .await;
+            }
+            WorkspaceReviewCycleStatus::Passed
+            | WorkspaceReviewCycleStatus::AwaitingHuman
+            | WorkspaceReviewCycleStatus::CancelledByUser
+            | WorkspaceReviewCycleStatus::Failed => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_stalled_reviewing_cycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ws_id: &str,
+    cycle: &WorkspaceReviewCycle,
+    ws_opt: &Workspace,
+    active_item_opt: Option<&TaskItem>,
+    node_ok: bool,
+    age: i64,
+    item_age: i64,
+    defer_reconnect: bool,
+) {
+    match active_item_opt {
+        Some(it)
+            if matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending) && node_ok =>
+        {
+            let _ = Box::pin(dispatch_next_runnable_item_inner(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                ws_id,
+                Some(&it.item_id),
+                true,
+            ))
+            .await;
+        }
+        Some(it)
+            if matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            ) && !node_ok
+                && defer_reconnect =>
+        {
+            tracing::debug!(
+                workspace_id = %ws_id,
+                cycle_id = %cycle.cycle_id,
+                "sparing running review item during bounded node reconnect grace"
+            );
+        }
+        Some(it)
+            if matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            ) && node_ok =>
+        {
+            let alive = age < REVIEW_STALL_GRACE_SECS * 5
+                || (age < REVIEW_MAX_HARD_TIMEOUT_SECS
+                    && probe_review_item_live_on_agent(
+                        transport,
+                        ws_opt,
+                        &it.item_id,
+                        cycle.current_review_session_key.as_deref(),
+                    )
+                    .await);
+            if alive {
+                if age >= REVIEW_STALL_GRACE_SECS * 5 {
+                    tracing::debug!(
+                        workspace_id = %ws_id,
+                        cycle_id = %cycle.cycle_id,
+                        age_secs = age,
+                        "sparing long-running review cycle confirmed live by agent probe"
+                    );
+                }
+            } else {
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
+                    Some(it),
+                    Some("stalled review item skipped on escalation"),
+                    cycle.current_review_session_key.as_deref(),
+                )
+                .await;
+            }
+        }
+        Some(it) if it.status == TaskItemStatus::SessionIdle => {
+            let handoff_active = item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS
+                || (!node_ok && defer_reconnect)
+                || (item_age < REVIEW_STALL_GRACE_SECS * 2
+                    && node_ok
+                    && probe_review_item_live_on_agent(
+                        transport,
+                        ws_opt,
+                        &it.item_id,
+                        cycle.current_review_session_key.as_deref(),
+                    )
+                    .await);
+            if !handoff_active {
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
+                    Some(it),
+                    Some("stalled review item skipped on escalation"),
+                    cycle.current_review_session_key.as_deref(),
+                )
+                .await;
+            }
+        }
+        Some(it) if it.status == TaskItemStatus::Completed => {
+            if item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS {
+                // pre_checkpoint / STATE_COMMIT handoff in flight
+            } else if !node_ok && defer_reconnect {
+                tracing::debug!(
+                    workspace_id = %ws_id,
+                    cycle_id = %cycle.cycle_id,
+                    "deferring Completed review handling until reconnecting agent tunnel finishes"
+                );
+            } else if it.structured_outcome.is_some() {
+                let Some(eval_gate_guard) = repo_handle
+                    .acquire()
+                    .ok()
+                    .and_then(|lease| lease.try_acquire_review_eval_gate_if_idle(ws_id))
+                else {
+                    return;
+                };
+                let disposition = Box::pin(maybe_handle_state_commit_review_lifecycle(
+                    repo_handle,
+                    git_handle,
+                    dispatch_locks,
+                    transport,
+                    control_advertise_url,
+                    ReviewCommitContext {
+                        workspace_id: ws_id,
+                        trigger_item_id: Some(&it.item_id),
+                        req_epoch: ws_opt.current_epoch,
+                        req_context_revision: ws_opt.context_revision,
+                        req_runtime_seq: ws_opt.runtime_seq,
+                        req_item_status: Some(TaskItemStatus::Completed),
+                        req_commit_reason: CommitReason::TaskOutcome,
+                        req_guard_runs: &it.guard_runs,
+                        req_structured_outcome: it.structured_outcome.as_ref(),
+                        req_turn_harvest: it.turn_harvest.as_ref(),
+                        req_item_error: it.last_error.as_deref(),
+                        req_turn_changed_files: &[],
+                        req_pre_commit_commits: None,
+                    },
+                ))
+                .await;
+                drop(eval_gate_guard);
+                if disposition == ReviewCommitDisposition::BarrierReleased {
+                    let _ = Box::pin(replay_deferred_draft_handover_on_review_pass(
                         repo_handle,
                         git_handle,
                         dispatch_locks,
                         transport,
                         control_advertise_url,
                         ws_id,
-                        Some(&it.item_id),
-                        true,
-                    )
+                        &it.item_id,
+                        false,
+                    ))
+                    .await;
+                    let _ = Box::pin(dispatch_next_runnable_item_inner(
+                        repo_handle,
+                        git_handle,
+                        dispatch_locks,
+                        transport,
+                        control_advertise_url,
+                        ws_id,
+                        None,
+                        false,
+                    ))
                     .await;
                 }
-                Some(ref it)
-                    if matches!(
-                        it.status,
-                        TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-                    ) && !node_ok
-                        && defer_reconnect =>
-                {
+                let still_same_status = {
+                    let Ok(lease) = repo_handle.acquire() else {
+                        return;
+                    };
+                    lease
+                        .get_review_cycle(ws_id, &cycle.cycle_id)
+                        .await
+                        .ok()
+                        .is_some_and(|c| c.status == cycle.status)
+                };
+                if !still_same_status {
+                    return;
+                }
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
+                    Some(it),
+                    Some("stalled review item skipped on escalation"),
+                    cycle.current_review_session_key.as_deref(),
+                )
+                .await;
+            } else {
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
+                    Some(it),
+                    Some("stalled review item skipped on escalation"),
+                    cycle.current_review_session_key.as_deref(),
+                )
+                .await;
+            }
+        }
+        _ if !defer_reconnect
+            && (age >= REVIEW_STALL_GRACE_SECS
+                || active_item_opt.is_none()
+                || matches!(
+                    active_item_opt.map(|i| i.status),
+                    Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
+                )) =>
+        {
+            escalate_stalled_review_cycle(
+                repo_handle,
+                dispatch_locks,
+                transport,
+                ws_opt,
+                cycle.status,
+                &cycle.cycle_id,
+                "评审子会话心跳中断或重启后失联，保留屏障等待人工裁决或跳过",
+                active_item_opt,
+                Some("stalled review item skipped on escalation"),
+                cycle.current_review_session_key.as_deref(),
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_stalled_remediating_cycle(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    ws_id: &str,
+    cycle: &WorkspaceReviewCycle,
+    ws_opt: &Workspace,
+    active_item_opt: Option<&TaskItem>,
+    node_ok: bool,
+    age: i64,
+    item_age: i64,
+    defer_reconnect: bool,
+) {
+    match active_item_opt {
+        Some(it)
+            if matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending) && node_ok =>
+        {
+            let _ = Box::pin(dispatch_next_runnable_item_inner(
+                repo_handle,
+                git_handle,
+                dispatch_locks,
+                transport,
+                control_advertise_url,
+                ws_id,
+                Some(&it.item_id),
+                true,
+            ))
+            .await;
+        }
+        Some(it)
+            if matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            ) && !node_ok
+                && defer_reconnect =>
+        {
+            tracing::debug!(
+                workspace_id = %ws_id,
+                cycle_id = %cycle.cycle_id,
+                "sparing running remediation item during bounded node reconnect grace"
+            );
+        }
+        Some(it)
+            if matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            ) && node_ok =>
+        {
+            let alive = age < REVIEW_STALL_GRACE_SECS * 5
+                || (age < REVIEW_MAX_HARD_TIMEOUT_SECS
+                    && probe_review_item_live_on_agent(
+                        transport,
+                        ws_opt,
+                        &it.item_id,
+                        Some(&cycle.source_session_key),
+                    )
+                    .await);
+            if !alive {
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "自动评审收口轮中断或超时未恢复，转为人工处理",
+                    Some(it),
+                    Some("stalled review remediation item skipped on escalation"),
+                    None,
+                )
+                .await;
+            }
+        }
+        Some(it)
+            if cycle.status == WorkspaceReviewCycleStatus::Remediating
+                && it.status == TaskItemStatus::SessionIdle =>
+        {
+            if item_age >= REVIEW_COMMIT_HANDOFF_GRACE_SECS
+                && it.is_multiturn_acp()
+                && item_outcome_matches_active_remediation(it, cycle)
+            {
+                if !node_ok && defer_reconnect {
                     tracing::debug!(
                         workspace_id = %ws_id,
                         cycle_id = %cycle.cycle_id,
-                        "sparing running remediation item during bounded node reconnect grace"
+                        "deferring ConsoleMultiturn SessionIdle remediation replay until reconnect finishes"
                     );
+                    return;
                 }
-                Some(ref it)
-                    if matches!(
-                        it.status,
-                        TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-                    ) && node_ok =>
-                {
-                    let alive = age < REVIEW_STALL_GRACE_SECS * 5
-                        || (age < REVIEW_MAX_HARD_TIMEOUT_SECS
-                            && probe_review_item_live_on_agent(
-                                transport,
-                                &ws_opt,
-                                &it.item_id,
-                                Some(&cycle.source_session_key),
-                            )
-                            .await);
-                    if !alive {
-                        escalate_stalled_review_cycle(
-                            repo_handle,
-                            dispatch_locks,
-                            transport,
-                            &ws_opt,
-                            cycle.status,
-                            &cycle.cycle_id,
-                            "自动评审收口轮中断或超时未恢复，转为人工处理",
-                            Some(it),
-                            Some("stalled review remediation item skipped on escalation"),
-                            None,
-                        )
-                        .await;
-                    }
+                let Some(eval_gate_guard) = repo_handle
+                    .acquire()
+                    .ok()
+                    .and_then(|lease| lease.try_acquire_review_eval_gate_if_idle(ws_id))
+                else {
+                    return;
+                };
+                let _ = Box::pin(maybe_handle_state_commit_review_lifecycle(
+                    repo_handle,
+                    git_handle,
+                    dispatch_locks,
+                    transport,
+                    control_advertise_url,
+                    ReviewCommitContext {
+                        workspace_id: ws_id,
+                        trigger_item_id: Some(&it.item_id),
+                        req_epoch: ws_opt.current_epoch,
+                        req_context_revision: ws_opt.context_revision,
+                        req_runtime_seq: ws_opt.runtime_seq,
+                        req_item_status: Some(TaskItemStatus::SessionIdle),
+                        req_commit_reason: CommitReason::IdleSuspend,
+                        req_guard_runs: &it.guard_runs,
+                        req_structured_outcome: it.structured_outcome.as_ref(),
+                        req_turn_harvest: it.turn_harvest.as_ref(),
+                        req_item_error: it.last_error.as_deref(),
+                        req_turn_changed_files: &[],
+                        req_pre_commit_commits: None,
+                    },
+                ))
+                .await;
+                drop(eval_gate_guard);
+                let still_same_status = {
+                    let Ok(lease) = repo_handle.acquire() else {
+                        return;
+                    };
+                    lease
+                        .get_review_cycle(ws_id, &cycle.cycle_id)
+                        .await
+                        .ok()
+                        .is_some_and(|c| c.status == cycle.status)
+                };
+                if !still_same_status {
+                    return;
                 }
-                Some(ref it)
-                    if cycle.status == WorkspaceReviewCycleStatus::Remediating
-                        && it.status == TaskItemStatus::SessionIdle =>
-                {
-                    if item_age >= REVIEW_COMMIT_HANDOFF_GRACE_SECS
-                        && it.is_multiturn_acp()
-                        && item_outcome_matches_active_remediation(it, &cycle)
-                    {
-                        if !node_ok && defer_reconnect {
-                            tracing::debug!(
-                                workspace_id = %ws_id,
-                                cycle_id = %cycle.cycle_id,
-                                "deferring ConsoleMultiturn SessionIdle remediation replay until reconnect finishes"
-                            );
-                            continue;
-                        }
-                        let Some(eval_gate_guard) = repo_handle
-                            .acquire()
-                            .ok()
-                            .and_then(|lease| lease.try_acquire_review_eval_gate_if_idle(ws_id))
-                        else {
-                            continue;
-                        };
-                        let _ = Box::pin(maybe_handle_state_commit_review_lifecycle(
-                            repo_handle,
-                            git_handle,
-                            dispatch_locks,
-                            transport,
-                            control_advertise_url,
-                            ReviewCommitContext {
-                                workspace_id: ws_id,
-                                trigger_item_id: Some(&it.item_id),
-                                req_epoch: ws_opt.current_epoch,
-                                req_context_revision: ws_opt.context_revision,
-                                req_runtime_seq: ws_opt.runtime_seq,
-                                req_item_status: Some(TaskItemStatus::SessionIdle),
-                                req_commit_reason: CommitReason::IdleSuspend,
-                                req_guard_runs: &it.guard_runs,
-                                req_structured_outcome: it.structured_outcome.as_ref(),
-                                req_turn_harvest: it.turn_harvest.as_ref(),
-                                req_item_error: it.last_error.as_deref(),
-                                req_turn_changed_files: &[],
-                                req_pre_commit_commits: None,
-                            },
-                        ))
-                        .await;
-                        drop(eval_gate_guard);
-                        let still_same_status = {
-                            let Ok(lease) = repo_handle.acquire() else {
-                                continue;
-                            };
-                            lease
-                                .get_review_cycle(ws_id, &cycle.cycle_id)
-                                .await
-                                .ok()
-                                .is_some_and(|c| c.status == cycle.status)
-                        };
-                        if !still_same_status {
-                            continue;
-                        }
-                        escalate_stalled_review_cycle(
-                            repo_handle,
-                            dispatch_locks,
-                            transport,
-                            &ws_opt,
-                            cycle.status,
-                            &cycle.cycle_id,
-                            "自动评审收口轮中断或超时未恢复，转为人工处理",
-                            Some(it),
-                            Some("stalled review remediation item skipped on escalation"),
-                            None,
-                        )
-                        .await;
-                        continue;
-                    }
-                    let handoff_active = item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS
-                        || (!node_ok && defer_reconnect)
-                        || (item_age < REVIEW_STALL_GRACE_SECS * 2
-                            && node_ok
-                            && probe_review_item_live_on_agent(
-                                transport,
-                                &ws_opt,
-                                &it.item_id,
-                                Some(&cycle.source_session_key),
-                            )
-                            .await);
-                    if !handoff_active {
-                        escalate_stalled_review_cycle(
-                            repo_handle,
-                            dispatch_locks,
-                            transport,
-                            &ws_opt,
-                            cycle.status,
-                            &cycle.cycle_id,
-                            "自动评审收口轮中断或超时未恢复，转为人工处理",
-                            Some(it),
-                            Some("stalled review remediation item skipped on escalation"),
-                            None,
-                        )
-                        .await;
-                    }
-                }
-                Some(ref it)
-                    if cycle.status == WorkspaceReviewCycleStatus::Remediating
-                        && it.status == TaskItemStatus::Completed =>
-                {
-                    if item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS {
-                        // STATE_COMMIT handoff in flight
-                    } else if !node_ok && defer_reconnect {
-                        tracing::debug!(
-                            workspace_id = %ws_id,
-                            cycle_id = %cycle.cycle_id,
-                            "deferring Completed remediation handling until reconnecting agent tunnel finishes"
-                        );
-                        continue;
-                    } else if !it.is_multiturn_acp() && it.structured_outcome.is_some() {
-                        let Some(eval_gate_guard) = repo_handle
-                            .acquire()
-                            .ok()
-                            .and_then(|lease| lease.try_acquire_review_eval_gate_if_idle(ws_id))
-                        else {
-                            continue;
-                        };
-                        let _ = Box::pin(maybe_handle_state_commit_review_lifecycle(
-                            repo_handle,
-                            git_handle,
-                            dispatch_locks,
-                            transport,
-                            control_advertise_url,
-                            ReviewCommitContext {
-                                workspace_id: ws_id,
-                                trigger_item_id: Some(&it.item_id),
-                                req_epoch: ws_opt.current_epoch,
-                                req_context_revision: ws_opt.context_revision,
-                                req_runtime_seq: ws_opt.runtime_seq,
-                                req_item_status: Some(TaskItemStatus::Completed),
-                                req_commit_reason: CommitReason::TaskOutcome,
-                                req_guard_runs: &it.guard_runs,
-                                req_structured_outcome: it.structured_outcome.as_ref(),
-                                req_turn_harvest: it.turn_harvest.as_ref(),
-                                req_item_error: it.last_error.as_deref(),
-                                req_turn_changed_files: &[],
-                                req_pre_commit_commits: None,
-                            },
-                        ))
-                        .await;
-                        drop(eval_gate_guard);
-                        let still_same_status = {
-                            let Ok(lease) = repo_handle.acquire() else {
-                                continue;
-                            };
-                            lease
-                                .get_review_cycle(ws_id, &cycle.cycle_id)
-                                .await
-                                .ok()
-                                .is_some_and(|c| c.status == cycle.status)
-                        };
-                        if !still_same_status {
-                            continue;
-                        }
-                        escalate_stalled_review_cycle(
-                            repo_handle,
-                            dispatch_locks,
-                            transport,
-                            &ws_opt,
-                            cycle.status,
-                            &cycle.cycle_id,
-                            "自动评审收口轮中断或超时未恢复，转为人工处理",
-                            Some(it),
-                            Some("stalled review remediation item skipped on escalation"),
-                            None,
-                        )
-                        .await;
-                    } else {
-                        escalate_stalled_review_cycle(
-                            repo_handle,
-                            dispatch_locks,
-                            transport,
-                            &ws_opt,
-                            cycle.status,
-                            &cycle.cycle_id,
-                            "自动评审收口轮中断或超时未恢复，转为人工处理",
-                            Some(it),
-                            Some("stalled review remediation item skipped on escalation"),
-                            None,
-                        )
-                        .await;
-                    }
-                }
-                _ if !defer_reconnect
-                    && (age >= REVIEW_STALL_GRACE_SECS
-                        || (cycle.status == WorkspaceReviewCycleStatus::Remediating
-                            && (active_item_opt.is_none()
-                                || matches!(
-                                    active_item_opt.as_ref().map(|i| i.status),
-                                    Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
-                                )))) =>
-                {
-                    escalate_stalled_review_cycle(
-                        repo_handle,
-                        dispatch_locks,
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "自动评审收口轮中断或超时未恢复，转为人工处理",
+                    Some(it),
+                    Some("stalled review remediation item skipped on escalation"),
+                    None,
+                )
+                .await;
+                return;
+            }
+            let handoff_active = item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS
+                || (!node_ok && defer_reconnect)
+                || (item_age < REVIEW_STALL_GRACE_SECS * 2
+                    && node_ok
+                    && probe_review_item_live_on_agent(
                         transport,
-                        &ws_opt,
-                        cycle.status,
-                        &cycle.cycle_id,
-                        "自动评审收口轮中断或超时未恢复，转为人工处理",
-                        active_item_opt.as_ref(),
-                        Some("stalled review remediation item skipped on escalation"),
-                        None,
+                        ws_opt,
+                        &it.item_id,
+                        Some(&cycle.source_session_key),
                     )
-                    .await;
-                }
-                _ => {}
-            },
-            WorkspaceReviewCycleStatus::Passed
-            | WorkspaceReviewCycleStatus::AwaitingHuman
-            | WorkspaceReviewCycleStatus::CancelledByUser
-            | WorkspaceReviewCycleStatus::Failed => {}
+                    .await);
+            if !handoff_active {
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "自动评审收口轮中断或超时未恢复，转为人工处理",
+                    Some(it),
+                    Some("stalled review remediation item skipped on escalation"),
+                    None,
+                )
+                .await;
+            }
         }
+        Some(it)
+            if cycle.status == WorkspaceReviewCycleStatus::Remediating
+                && it.status == TaskItemStatus::Completed =>
+        {
+            if item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS {
+                // STATE_COMMIT handoff in flight
+            } else if !node_ok && defer_reconnect {
+                tracing::debug!(
+                    workspace_id = %ws_id,
+                    cycle_id = %cycle.cycle_id,
+                    "deferring Completed remediation handling until reconnecting agent tunnel finishes"
+                );
+            } else if !it.is_multiturn_acp() && it.structured_outcome.is_some() {
+                let Some(eval_gate_guard) = repo_handle
+                    .acquire()
+                    .ok()
+                    .and_then(|lease| lease.try_acquire_review_eval_gate_if_idle(ws_id))
+                else {
+                    return;
+                };
+                let _ = Box::pin(maybe_handle_state_commit_review_lifecycle(
+                    repo_handle,
+                    git_handle,
+                    dispatch_locks,
+                    transport,
+                    control_advertise_url,
+                    ReviewCommitContext {
+                        workspace_id: ws_id,
+                        trigger_item_id: Some(&it.item_id),
+                        req_epoch: ws_opt.current_epoch,
+                        req_context_revision: ws_opt.context_revision,
+                        req_runtime_seq: ws_opt.runtime_seq,
+                        req_item_status: Some(TaskItemStatus::Completed),
+                        req_commit_reason: CommitReason::TaskOutcome,
+                        req_guard_runs: &it.guard_runs,
+                        req_structured_outcome: it.structured_outcome.as_ref(),
+                        req_turn_harvest: it.turn_harvest.as_ref(),
+                        req_item_error: it.last_error.as_deref(),
+                        req_turn_changed_files: &[],
+                        req_pre_commit_commits: None,
+                    },
+                ))
+                .await;
+                drop(eval_gate_guard);
+                let still_same_status = {
+                    let Ok(lease) = repo_handle.acquire() else {
+                        return;
+                    };
+                    lease
+                        .get_review_cycle(ws_id, &cycle.cycle_id)
+                        .await
+                        .ok()
+                        .is_some_and(|c| c.status == cycle.status)
+                };
+                if !still_same_status {
+                    return;
+                }
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "自动评审收口轮中断或超时未恢复，转为人工处理",
+                    Some(it),
+                    Some("stalled review remediation item skipped on escalation"),
+                    None,
+                )
+                .await;
+            } else {
+                escalate_stalled_review_cycle(
+                    repo_handle,
+                    dispatch_locks,
+                    transport,
+                    ws_opt,
+                    cycle.status,
+                    &cycle.cycle_id,
+                    "自动评审收口轮中断或超时未恢复，转为人工处理",
+                    Some(it),
+                    Some("stalled review remediation item skipped on escalation"),
+                    None,
+                )
+                .await;
+            }
+        }
+        _ if !defer_reconnect
+            && (age >= REVIEW_STALL_GRACE_SECS
+                || (cycle.status == WorkspaceReviewCycleStatus::Remediating
+                    && (active_item_opt.is_none()
+                        || matches!(
+                            active_item_opt.map(|i| i.status),
+                            Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
+                        )))) =>
+        {
+            escalate_stalled_review_cycle(
+                repo_handle,
+                dispatch_locks,
+                transport,
+                ws_opt,
+                cycle.status,
+                &cycle.cycle_id,
+                "自动评审收口轮中断或超时未恢复，转为人工处理",
+                active_item_opt,
+                Some("stalled review remediation item skipped on escalation"),
+                None,
+            )
+            .await;
+        }
+        _ => {}
     }
 }
 

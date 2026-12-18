@@ -746,7 +746,7 @@ async fn create_ws_with_override(
         .unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm() {
     Box::pin(v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm_inner()).await;
 }
@@ -960,7 +960,7 @@ async fn v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm_inner() {
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_cumulative_diff_and_dirty_fingerprint_violation() {
     Box::pin(v212_e2e_cumulative_diff_and_dirty_fingerprint_violation_inner()).await;
 }
@@ -1125,7 +1125,7 @@ async fn v212_e2e_cumulative_diff_and_dirty_fingerprint_violation_inner() {
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_auto_remediate_reverify_passed_and_human_escape_hatches() {
     Box::pin(v212_e2e_auto_remediate_reverify_passed_and_human_escape_hatches_inner()).await;
 }
@@ -1487,7 +1487,7 @@ async fn v212_e2e_auto_remediate_reverify_passed_and_human_escape_hatches_inner(
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery() {
     Box::pin(v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner()).await;
 }
@@ -1934,7 +1934,7 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
     let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse() {
     Box::pin(v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner()).await;
 }
@@ -2239,7 +2239,7 @@ async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner() {
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_409() {
     Box::pin(v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_409_inner())
         .await;
@@ -2425,7 +2425,7 @@ async fn v212_e2e_rapid_session_idle_turn_submit_no_abba_deadlock_or_spurious_40
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_review_and_skips_research_qa_retrigger()
  {
     Box::pin(
@@ -2991,7 +2991,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
     let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_back_rounds_on_hard_failure()
  {
     tokio::time::timeout(
@@ -3473,7 +3473,7 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
     let _ = handle3.shutdown_checked(ShutdownOptions::default()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_completed_pre_checkpoint_defer()
  {
     tokio::time::timeout(
