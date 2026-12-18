@@ -4403,15 +4403,17 @@ async fn spawn_item_into_runtime(
                     g.local_head_sha = Some(ckpt.git_commit_sha.clone());
                     g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
                     g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
-                    let commit_seq = if g.item_transition_seqs.get(&item.item_id).copied()
-                        == Some(expected_item_seq)
-                    {
-                        let s = g.next_item_runtime_seq(&item.item_id);
-                        expected_item_seq = s;
-                        s
-                    } else {
-                        expected_item_seq
-                    };
+                    let item_still_at_expected_seq = g.item_transition_seqs.get(&item.item_id).copied()
+                        == Some(expected_item_seq);
+                    let workspace_still_at_expected_seq = g.runtime_seq == expected_item_seq;
+                    let commit_seq =
+                        if item_still_at_expected_seq && workspace_still_at_expected_seq {
+                            let s = g.next_item_runtime_seq(&item.item_id);
+                            expected_item_seq = s;
+                            s
+                        } else {
+                            expected_item_seq
+                        };
                     let cursor = g.session_cursor.clone();
                     let dbranch = g.data_repo_branch.clone();
                     let dsha = g.data_repo_head_sha.clone();
@@ -4468,6 +4470,7 @@ async fn spawn_item_into_runtime(
                                         && !g.quiescing
                                         && g.item_transition_seqs.get(&item.item_id).copied()
                                             == Some(expected_item_seq)
+                                        && g.runtime_seq == expected_item_seq
                                     {
                                         g.status = WorkspaceStatus::Blocked;
                                         g.items_runtime_summary.insert(
@@ -4524,6 +4527,7 @@ async fn spawn_item_into_runtime(
                             && !g.quiescing
                             && g.item_transition_seqs.get(&item.item_id).copied()
                                 == Some(expected_item_seq)
+                            && g.runtime_seq == expected_item_seq
                         {
                             Some(g.next_item_runtime_seq(&item.item_id))
                         } else {
@@ -16435,13 +16439,15 @@ async fn commit_acp_turn_outcome(
                     g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
                     let item_still_at_expected_seq =
                         g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq);
-                    let commit_seq = if item_still_at_expected_seq {
-                        let s = g.next_item_runtime_seq(item_id);
-                        expected_item_seq = s;
-                        s
-                    } else {
-                        expected_item_seq
-                    };
+                    let workspace_still_at_expected_seq = g.runtime_seq == expected_item_seq;
+                    let commit_seq =
+                        if item_still_at_expected_seq && workspace_still_at_expected_seq {
+                            let s = g.next_item_runtime_seq(item_id);
+                            expected_item_seq = s;
+                            s
+                        } else {
+                            expected_item_seq
+                        };
                     (
                         g.session_cursor.clone(),
                         g.data_repo_branch.clone(),
@@ -16518,6 +16524,7 @@ async fn commit_acp_turn_outcome(
                                     && g.instance_token == instance_token
                                     && g.item_transition_seqs.get(item_id).copied()
                                         == Some(expected_item_seq)
+                                    && g.runtime_seq == expected_item_seq
                                 {
                                     g.status = WorkspaceStatus::Blocked;
                                     g.items_runtime_summary.insert(
@@ -16563,6 +16570,7 @@ async fn commit_acp_turn_outcome(
                     if g.epoch == epoch
                         && g.instance_token == instance_token
                         && g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq)
+                        && g.runtime_seq == expected_item_seq
                     {
                         g.status = WorkspaceStatus::Blocked;
                         g.items_runtime_summary
@@ -22712,6 +22720,290 @@ while True:
                 "synthetic completed_session without baseline must not inject turn_data_repo_advanced, got {ov:?}"
             );
         }
+
+        server_task.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn commit_acp_turn_outcome_keeps_stale_seq_when_another_item_advanced_workspace_runtime_seq()
+     {
+        use super::commit_acp_turn_outcome;
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        use taskflow_proto::{
+            CommitWorkspaceStateRequest, ReportWorkspaceStatusRequest, WorkspaceContextFile,
+        };
+
+        #[derive(Clone)]
+        struct CausalMockState {
+            states: Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>>,
+            reports: Arc<StdMutex<Vec<ReportWorkspaceStatusRequest>>>,
+            state_resp: Arc<StdMutex<(StatusCode, String)>>,
+        }
+
+        let mock_state = CausalMockState {
+            states: Arc::new(StdMutex::new(Vec::new())),
+            reports: Arc::new(StdMutex::new(Vec::new())),
+            state_resp: Arc::new(StdMutex::new((StatusCode::OK, "{}".to_string()))),
+        };
+        let app_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(
+                    |State(st): State<CausalMockState>,
+                     Json(body): Json<ReportWorkspaceStatusRequest>| async move {
+                        st.reports.lock().unwrap().push(body);
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(
+                    |State(st): State<CausalMockState>,
+                     Json(body): Json<CommitWorkspaceStateRequest>| async move {
+                        st.states.lock().unwrap().push(body);
+                        let (code, resp_body) = st.state_resp.lock().unwrap().clone();
+                        (code, resp_body)
+                    },
+                ),
+            )
+            .with_state(mock_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app_router).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let bare = tmp.path().join("bare.git");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow/outcomes")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let run_git_cmd = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git_cmd(&bare, &["init", "--bare"]);
+        run_git_cmd(&ws_dir, &["init"]);
+        run_git_cmd(&ws_dir, &["config", "user.name", "TaskFlow Test"]);
+        run_git_cmd(&ws_dir, &["config", "user.email", "test@localhost"]);
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-CAUSAL-SEQ".into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "test cross-item seq causality".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &init_ctx)
+            .await
+            .unwrap();
+        run_git_cmd(&ws_dir, &["add", "-A"]);
+        run_git_cmd(&ws_dir, &["commit", "-m", "init ws"]);
+        run_git_cmd(&ws_dir, &["branch", "-M", "ws/WS-CAUSAL-SEQ/epoch-1"]);
+        run_git_cmd(
+            &ws_dir,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-causal-seq".into(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let (task, item) = make_test_task_and_item(
+            "WS-CAUSAL-SEQ",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "run".into(),
+                ..Default::default()
+            },
+        );
+        let (rt, _) = make_test_runtime(
+            "WS-CAUSAL-SEQ",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+
+        // 1) Item 1 finishes at seq1, then distinct item ITM-PTY-2 advances workspace runtime_seq to seq2.
+        // commit_acp_turn_outcome for item 1 must keep seq1 (NOT allocate seq2 + 1), leave runtime_seq = seq2,
+        // and still transmit its SessionIdle + structured_outcome + item_status_already_reported=true.
+        let (seq1, seq2) = {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+            g.context_revision = 0;
+            let s1 = g.next_item_runtime_seq(&item.item_id);
+            let s2 = g.next_item_runtime_seq("ITM-PTY-2");
+            g.status = WorkspaceStatus::Active;
+            (s1, s2)
+        };
+        commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CAUSAL-SEQ",
+            1,
+            "tok-unit-1",
+            seq1,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::SessionIdle,
+            100,
+            Some(json!({"turn": 1})),
+            None,
+            false,
+            true,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+
+        {
+            let states = mock_state.states.lock().unwrap();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].runtime_seq, seq1);
+            assert_eq!(states[0].item_status, Some(TaskItemStatus::SessionIdle));
+            assert!(states[0].item_status_already_reported);
+            assert_eq!(states[0].structured_outcome, Some(json!({"turn": 1})));
+            assert!(mock_state.reports.lock().unwrap().is_empty());
+        }
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.runtime_seq, seq2);
+            assert_eq!(g.status, WorkspaceStatus::Active);
+        }
+
+        // 2) If state_commit fails while another item holds workspace runtime_seq,
+        // fallback must NOT flip workspace status to Blocked or emit a Blocked status report.
+        *mock_state.state_resp.lock().unwrap() = (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "forced commit failure".to_string(),
+        );
+        let (seq3, seq4) = {
+            let mut g = rt.lock().await;
+            let s3 = g.next_item_runtime_seq(&item.item_id);
+            let s4 = g.next_item_runtime_seq("ITM-PTY-2");
+            g.status = WorkspaceStatus::Active;
+            (s3, s4)
+        };
+        commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CAUSAL-SEQ",
+            1,
+            "tok-unit-1",
+            seq3,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::Completed,
+            100,
+            Some(json!({"turn": 2})),
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.status, WorkspaceStatus::Active);
+            assert_eq!(g.runtime_seq, seq4);
+        }
+        assert!(mock_state.reports.lock().unwrap().is_empty());
+
+        // 3) Same protection when checkpoint_push fails while another item holds workspace runtime_seq.
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = tmp
+                .path()
+                .join("missing-bare.git")
+                .to_string_lossy()
+                .to_string();
+        }
+        commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CAUSAL-SEQ",
+            1,
+            "tok-unit-1",
+            seq3,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::SessionIdle,
+            100,
+            Some(json!({"turn": 3})),
+            None,
+            false,
+            true,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+        {
+            let g = rt.lock().await;
+            assert_eq!(g.status, WorkspaceStatus::Active);
+            assert_eq!(g.runtime_seq, seq4);
+        }
+        assert!(mock_state.reports.lock().unwrap().is_empty());
 
         server_task.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;

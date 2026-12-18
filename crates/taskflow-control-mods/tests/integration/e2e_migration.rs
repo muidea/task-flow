@@ -9965,7 +9965,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     // Poll deterministically until serialized dispatch/runtime settles cleanly to IDLE / Skipped.
     let mut converged = false;
-    for _ in 0..100 {
+    let mut last_diag = String::new();
+    for _ in 0..160 {
         let det_final: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(admin_tok)
@@ -9987,11 +9988,23 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        let pty2_skipped = det_final
+        let pty2_item = det_final.items.iter().find(|i| i.item_id == pty2.item_id);
+        let acp_item = det_final
             .items
             .iter()
-            .find(|i| i.item_id == pty2.item_id)
-            .is_some_and(|i| i.status == TaskItemStatus::Skipped);
+            .find(|i| i.item_id == acp_out.item_id);
+        let pty2_skipped = pty2_item.is_some_and(|i| i.status == TaskItemStatus::Skipped);
+        last_diag = format!(
+            "r_status={}, ws_status={:?}, ws_active_item={:?}, ws_runtime_seq={}, pty2_status={:?}, acp_status={:?}, snap_status={:?}, snap_active_item={:?}",
+            r_res.status(),
+            det_final.workspace.status,
+            det_final.workspace.active_item_id,
+            det_final.workspace.runtime_seq,
+            pty2_item.map(|i| i.status),
+            acp_item.map(|i| i.status),
+            snap_final.workspace_status,
+            snap_final.active_item_id,
+        );
         if det_final.workspace.status == WorkspaceStatus::Idle
             && det_final.workspace.active_item_id.as_deref() != Some(pty2.item_id.as_str())
             && det_final.workspace.active_item_id.is_none()
@@ -10006,7 +10019,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     }
     assert!(
         converged,
-        "workspace and runtime must deterministically converge to IDLE after concurrent Resume+Skip"
+        "workspace and runtime must deterministically converge to IDLE after concurrent Resume+Skip: {last_diag}"
     );
 
     // Follow-up ACP turn proves zero orphan PTY process or leaked dispatch lock remains.

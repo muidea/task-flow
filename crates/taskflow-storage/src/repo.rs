@@ -7682,24 +7682,27 @@ impl TaskFlowRepo {
             )));
         }
 
+        let mut trigger_item_cur_status: Option<TaskItemStatus> = None;
+        let mut trigger_item_allow_status_update = true;
         if let Some(ref item_id) = req.trigger_item_id {
+            let cur_item_row: Option<(String,)> = sqlx::query_as(
+                "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+            )
+            .bind(item_id)
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let cur_item_st = cur_item_row
+                .as_ref()
+                .and_then(|(s,)| TaskItemStatus::parse(s));
+            trigger_item_cur_status = cur_item_st;
             if req.item_status.is_some()
                 || req.item_progress_pct.is_some()
                 || req.structured_outcome.is_some()
                 || req.item_error.is_some()
                 || !req.guard_runs.is_empty()
             {
-                let cur_item_row: Option<(String,)> = sqlx::query_as(
-                    "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
-                )
-                .bind(item_id)
-                .bind(workspace_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-                let cur_item_st = cur_item_row
-                    .as_ref()
-                    .and_then(|(s,)| TaskItemStatus::parse(s));
                 let distinct_item_late_terminal_outcome = stale_runtime_seq
                     && req.commit_reason == CommitReason::TaskOutcome
                     && req.item_status.is_some_and(|s| s.is_terminal())
@@ -7712,6 +7715,11 @@ impl TaskFlowRepo {
                                 | TaskItemStatus::AwaitingInput
                         )
                     );
+                let distinct_item_late_idle_outcome = stale_runtime_seq
+                    && req.commit_reason == CommitReason::IdleSuspend
+                    && req.item_status == Some(TaskItemStatus::SessionIdle)
+                    && ws_active_item_id.as_deref() != Some(item_id.as_str())
+                    && cur_item_st == Some(TaskItemStatus::SessionIdle);
                 let pre_reported_session_idle_over_running = req.item_status
                     == Some(TaskItemStatus::SessionIdle)
                     && cur_item_st == Some(TaskItemStatus::Running)
@@ -7719,7 +7727,8 @@ impl TaskFlowRepo {
                         || (req.runtime_seq > 0 && req.runtime_seq == db_runtime_seq));
                 let causal_item_update_allowed = (!stale_runtime_seq
                     && !pre_reported_session_idle_over_running)
-                    || distinct_item_late_terminal_outcome;
+                    || distinct_item_late_terminal_outcome
+                    || distinct_item_late_idle_outcome;
                 let allow_status_update = causal_item_update_allowed
                     && match (cur_item_st, req.item_status) {
                         (Some(cur_st), Some(next_st)) => {
@@ -7731,6 +7740,7 @@ impl TaskFlowRepo {
                         }
                         _ => true,
                     };
+                trigger_item_allow_status_update = allow_status_update;
                 let allow_meta_enrichment = cur_item_st != Some(TaskItemStatus::Skipped)
                     && causal_item_update_allowed
                     && (allow_status_update || req.item_status.is_none());
@@ -7940,15 +7950,40 @@ impl TaskFlowRepo {
         }
 
         let commit_seq_bind = req.runtime_seq.min(i64::MAX as u64) as i64;
-        let active_task_bind = if stale_runtime_seq {
-            None
-        } else {
+        let req_is_active_item_status = matches!(
+            req.item_status,
+            Some(TaskItemStatus::Running | TaskItemStatus::AwaitingInput)
+        );
+        let distinct_active_item_protected = req.trigger_item_id.as_deref().is_some_and(|tid| {
+            ws_active_item_id.as_deref().is_some_and(|aid| aid != tid) && !req_is_active_item_status
+        });
+        let already_settled_idle_resurrection = req.trigger_item_id.as_deref().is_some_and(|tid| {
+            ws_active_item_id.as_deref() != Some(tid)
+                && ((req.item_status == Some(TaskItemStatus::SessionIdle)
+                    && (req.item_status_already_reported
+                        || trigger_item_cur_status == Some(TaskItemStatus::SessionIdle)))
+                    || (req.item_status.is_none()
+                        && req.commit_reason == CommitReason::IdleSuspend))
+        });
+        let blocked_by_rejected_or_paused_item = req.trigger_item_id.is_some()
+            && ((!trigger_item_allow_status_update && req.item_status.is_some())
+                || matches!(
+                    trigger_item_cur_status,
+                    Some(TaskItemStatus::Skipped | TaskItemStatus::Paused)
+                ));
+        let update_active_pointer = !stale_runtime_seq
+            && !distinct_active_item_protected
+            && !already_settled_idle_resurrection
+            && !blocked_by_rejected_or_paused_item;
+        let active_task_bind = if update_active_pointer {
             req.trigger_task_id.as_ref()
-        };
-        let active_item_bind = if stale_runtime_seq {
-            None
         } else {
+            None
+        };
+        let active_item_bind = if update_active_pointer {
             req.trigger_item_id.as_ref()
+        } else {
+            None
         };
         let invalidate_audit = req.context_revision > current_rev
             || req
