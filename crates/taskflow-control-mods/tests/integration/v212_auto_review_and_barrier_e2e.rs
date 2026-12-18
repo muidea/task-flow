@@ -2896,6 +2896,34 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
     repo.close().await;
 
     let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
+
+    // P1-1: AutoScheduler runs while agent tunnel is transiently reconnecting (!node_ok).
+    // Must defer Completed replay instead of downgrading valid LGTM into AwaitingHuman.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let during_reconnect: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url2}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cyc3_offline = during_reconnect
+        .review_cycles
+        .iter()
+        .find(|c| c.cycle_id == cyc3.cycle_id)
+        .unwrap();
+    assert_eq!(
+        cyc3_offline.status,
+        WorkspaceReviewCycleStatus::Reviewing,
+        "Completed review replay must wait while assigned agent node is transiently reconnecting"
+    );
+
     let (st2, tunnel_guard2) =
         spawn_mock_agent_tunnel(&client, &ctrl_url2, "node-v212-p0-fixes").await;
     st2.set_git(

@@ -1366,6 +1366,20 @@ test('v2.12 review_barrier clock uses review timestamps, suppresses stall/stop c
     },
   });
 
+  // P2-3: Before detail hydrates (no reviewActiveItem & no active_review_cycle), reviewRunningSess alone yields elapsedSec: null instead of a resetting 00:00 clock.
+  const preHydrate = {
+    open: state.liveConsole.open,
+    wsId: state.liveConsole.wsId,
+    detail: { workspace: state.liveConsole.detail.workspace, items: [], active_review_cycle: null, review_cycles: [] },
+  };
+  const savedDetail = state.liveConsole.detail;
+  state.liveConsole.detail = preHydrate.detail;
+  const stPreDetail = hooks.deriveAcpExecutionStatus();
+  assert.equal(stPreDetail.code, 'review_barrier');
+  assert.equal(stPreDetail.elapsedSec, null);
+  assert.ok(stPreDetail.silentSec >= 0 && stPreDetail.silentSec <= 30);
+  state.liveConsole.detail = savedDetail;
+
   // P1-1: review_barrier elapsedSec & silentSec reflect the review item/session (NOT 9-day main started_at), and never trigger stall alert.
   const stRev = hooks.deriveAcpExecutionStatus();
   assert.equal(stRev.code, 'review_barrier');

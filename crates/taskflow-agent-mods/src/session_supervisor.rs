@@ -8486,19 +8486,22 @@ where
     }
 }
 
-fn collect_exact_turn_changed_files(
+#[allow(clippy::too_many_arguments)]
+fn collect_turn_changed_files_filtered(
     ws_paths: &[String],
     data_paths: &[(Option<String>, String)],
     pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
     ws_dir: &Path,
     data_dir: Option<&Path>,
     redactor: &SecretRedactor,
+    want_existing: bool,
+    max_entries: usize,
 ) -> Vec<String> {
     let is_multi = pds.is_some_and(|c| c.enabled && c.is_multi_repo());
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push_if_safe = |cand: String, exists_on_disk: bool| {
-        if out.len() >= 128 || !exists_on_disk || cand.is_empty() {
+        if out.len() >= max_entries || exists_on_disk != want_existing || cand.is_empty() {
             return;
         }
         let redacted = redactor.redact_str(&cand);
@@ -8543,6 +8546,32 @@ fn collect_exact_turn_changed_files(
         }
     }
     out
+}
+
+fn collect_exact_turn_changed_files(
+    ws_paths: &[String],
+    data_paths: &[(Option<String>, String)],
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+    ws_dir: &Path,
+    data_dir: Option<&Path>,
+    redactor: &SecretRedactor,
+) -> Vec<String> {
+    collect_turn_changed_files_filtered(
+        ws_paths, data_paths, pds, ws_dir, data_dir, redactor, true, 128,
+    )
+}
+
+fn collect_deleted_turn_changed_files(
+    ws_paths: &[String],
+    data_paths: &[(Option<String>, String)],
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+    ws_dir: &Path,
+    data_dir: Option<&Path>,
+    redactor: &SecretRedactor,
+) -> Vec<String> {
+    collect_turn_changed_files_filtered(
+        ws_paths, data_paths, pds, ws_dir, data_dir, redactor, false, 64,
+    )
 }
 
 fn resolve_repo_mount_prefix(
@@ -15109,11 +15138,20 @@ async fn launch_acp_turn(
                 .as_deref()
                 .is_ok_and(|sr| !sr.eq_ignore_ascii_case("cancelled"))
                 && !cancel_requested;
-            let (acp_guard_runs, acp_changed_paths, acp_pds_snap, acp_changed_files): (
+            let (
+                acp_guard_runs,
+                acp_changed_paths,
+                acp_pds_snap,
+                acp_changed_files,
+                acp_deleted_files,
+                acp_changed_files_err,
+            ): (
                 Vec<GuardRunEvidence>,
                 RoutingDirtyPaths,
                 Option<taskflow_proto::ProcessDataStoreConfig>,
                 Vec<String>,
+                Vec<String>,
+                bool,
             ) = if acp_turn_succeeded {
                 let (ws_snap, data_snap, pds_snap, gov_snap, redactor_snap) = {
                     let g = rt.lock().await;
@@ -15259,25 +15297,35 @@ async fn launch_acp_turn(
                         let _ = finished_tx.send(());
                         return Ok(());
                     }
-                    let (changed_norm, exact_files) = if changed_files_err.is_none() {
-                        (
-                            normalize_changed_paths_for_routing(
-                                &ws_changed,
-                                &data_changed,
-                                pds_snap.as_ref(),
-                            ),
-                            collect_exact_turn_changed_files(
-                                &ws_changed,
-                                &data_changed,
-                                pds_snap.as_ref(),
-                                &ws_snap,
-                                data_snap.as_deref(),
-                                &redactor_snap,
-                            ),
-                        )
-                    } else {
-                        (dirty_paths_snap, Vec::new())
-                    };
+                    let (changed_norm, exact_files, deleted_files, had_changed_err) =
+                        if changed_files_err.is_none() {
+                            (
+                                normalize_changed_paths_for_routing(
+                                    &ws_changed,
+                                    &data_changed,
+                                    pds_snap.as_ref(),
+                                ),
+                                collect_exact_turn_changed_files(
+                                    &ws_changed,
+                                    &data_changed,
+                                    pds_snap.as_ref(),
+                                    &ws_snap,
+                                    data_snap.as_deref(),
+                                    &redactor_snap,
+                                ),
+                                collect_deleted_turn_changed_files(
+                                    &ws_changed,
+                                    &data_changed,
+                                    pds_snap.as_ref(),
+                                    &ws_snap,
+                                    data_snap.as_deref(),
+                                    &redactor_snap,
+                                ),
+                                false,
+                            )
+                        } else {
+                            (dirty_paths_snap, Vec::new(), Vec::new(), true)
+                        };
                     if matches!(post_guard_stop, Some(StopReason::Cancel)) {
                         cancel_requested = true;
                         acp_turn_succeeded = false;
@@ -15286,15 +15334,36 @@ async fn launch_acp_turn(
                             true,
                             Ok("cancelled".to_string()),
                         );
-                        (Vec::new(), changed_norm, pds_snap, exact_files)
+                        (
+                            Vec::new(),
+                            changed_norm,
+                            pds_snap,
+                            exact_files,
+                            deleted_files,
+                            had_changed_err,
+                        )
                     } else {
-                        (runs, changed_norm, pds_snap, exact_files)
+                        (
+                            runs,
+                            changed_norm,
+                            pds_snap,
+                            exact_files,
+                            deleted_files,
+                            had_changed_err,
+                        )
                     }
                 } else {
-                    (Vec::new(), dirty_paths_snap, pds_snap, Vec::new())
+                    (
+                        Vec::new(),
+                        dirty_paths_snap,
+                        pds_snap,
+                        Vec::new(),
+                        Vec::new(),
+                        true,
+                    )
                 }
             } else {
-                (Vec::new(), dirty_paths_snap, None, Vec::new())
+                (Vec::new(), dirty_paths_snap, None, Vec::new(), Vec::new(), false)
             };
             let (
                 turn_count,
@@ -15533,6 +15602,19 @@ async fn launch_acp_turn(
                                 if let Some(raw_block) = raw_block_opt {
                                     obj.insert("review_report_raw".to_string(), json!(raw_block));
                                 }
+                            }
+                            if !acp_deleted_files.is_empty()
+                                && let Some(obj) = outcome.as_object_mut()
+                            {
+                                obj.insert(
+                                    "turn_deleted_files".to_string(),
+                                    json!(acp_deleted_files),
+                                );
+                            }
+                            if acp_changed_files_err
+                                && let Some(obj) = outcome.as_object_mut()
+                            {
+                                obj.insert("turn_changed_files_error".to_string(), json!(true));
                             }
                             if session_mode == SessionMode::MultiTurn {
                                 let pct = g.live_progress_pct.clamp(25, 95);
@@ -28117,6 +28199,33 @@ for raw in sys.stdin:
             vec![
                 "artifacts/design_AuthFlow.md".to_string(),
                 "services/api/src/Handler.rs".to_string(),
+            ]
+        );
+
+        let deleted = super::collect_deleted_turn_changed_files(
+            &[
+                "artifacts/design_AuthFlow.md".into(),
+                "artifacts/deleted_Old.md".into(),
+                "artifacts/DELETED_OLD.md".into(),
+            ],
+            &[
+                (Some("backend".into()), "src/Handler.rs".into()),
+                (Some("backend".into()), "src/deleted.rs".into()),
+                (
+                    Some("backend".into()),
+                    "SuperSecretPath/deleted_secret.rs".into(),
+                ),
+            ],
+            Some(&pds),
+            ws_tmp.path(),
+            Some(data_tmp.path()),
+            &redactor,
+        );
+        assert_eq!(
+            deleted,
+            vec![
+                "artifacts/deleted_Old.md".to_string(),
+                "services/api/src/deleted.rs".to_string(),
             ]
         );
 

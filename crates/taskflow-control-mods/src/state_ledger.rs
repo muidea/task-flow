@@ -1437,64 +1437,71 @@ impl SerialHandler for StateLedgerHandler {
                 // Acquire eval_gate_guard BEFORE committing terminal/SessionIdle state so concurrent
                 // HTTP/Proxy callers cannot observe settled state while Stage 0/1 still needs to run,
                 // and avoid holding it at all when neither Stage 0 nor Stage 1 is eligible.
-                let (stage0_candidate, stage1_candidate, mut eval_gate_guard) = if item_done
-                    || item_session_idle
-                    || item_terminal_fail
-                {
-                    let s0 = !was_explicitly_destroyed
-                        && !is_synthetic_session_close
-                        && is_multiturn_guard_autofix_candidate(
-                            msg.req.trigger_item_id.as_deref(),
-                            msg.req.item_status,
-                            msg.req.commit_reason,
-                            &msg.req.guard_runs,
-                            msg.req.structured_outcome.as_ref(),
-                            msg.req.item_error.as_deref(),
-                        );
-                    let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
-                        if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
-                            && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
-                        {
-                            if lease
-                                .find_active_review_cycle_by_item(
-                                    &msg.workspace_id,
-                                    trigger_item_id,
-                                )
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some()
-                                || lease
-                                    .get_blocking_review_cycle(&msg.workspace_id)
+                let (stage0_candidate, stage1_candidate, pre_commit_commits, mut eval_gate_guard) =
+                    if item_done || item_session_idle || item_terminal_fail {
+                        let s0 = !was_explicitly_destroyed
+                            && !is_synthetic_session_close
+                            && is_multiturn_guard_autofix_candidate(
+                                msg.req.trigger_item_id.as_deref(),
+                                msg.req.item_status,
+                                msg.req.commit_reason,
+                                &msg.req.guard_runs,
+                                msg.req.structured_outcome.as_ref(),
+                                msg.req.item_error.as_deref(),
+                            );
+                        let mut pre_commits = std::collections::BTreeMap::new();
+                        let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
+                            if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
+                                && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
+                            {
+                                pre_commits =
+                                    crate::review_orchestrator::target_commits_from_snapshots(
+                                        &crate::review_orchestrator::fallback_snapshots_from_ws(
+                                            &ws,
+                                        ),
+                                    );
+                                if lease
+                                    .find_active_review_cycle_by_item(
+                                        &msg.workspace_id,
+                                        trigger_item_id,
+                                    )
                                     .await
                                     .ok()
                                     .flatten()
                                     .is_some()
-                            {
-                                true
+                                    || lease
+                                        .get_blocking_review_cycle(&msg.workspace_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                {
+                                    true
+                                } else {
+                                    crate::review_orchestrator::resolve_effective_review_policy(
+                                        &lease, &ws,
+                                    )
+                                    .await
+                                    .map(|p| {
+                                        p.auto_review_mode != taskflow_proto::AutoReviewMode::Off
+                                    })
+                                    .unwrap_or(false)
+                                }
                             } else {
-                                crate::review_orchestrator::resolve_effective_review_policy(
-                                    &lease, &ws,
-                                )
-                                .await
-                                .map(|p| p.auto_review_mode != taskflow_proto::AutoReviewMode::Off)
-                                .unwrap_or(false)
+                                false
                             }
                         } else {
                             false
-                        }
+                        };
+                        let guard = if s0 || s1 {
+                            Some(lease.acquire_review_eval_gate(&msg.workspace_id))
+                        } else {
+                            None
+                        };
+                        (s0, s1, pre_commits, guard)
                     } else {
-                        false
+                        (false, false, std::collections::BTreeMap::new(), None)
                     };
-                    let guard = if s0 || s1 {
-                        Some(lease.acquire_review_eval_gate(&msg.workspace_id))
-                    } else {
-                        None
-                    };
-                    (s0, s1, guard)
-                } else {
-                    (false, false, None)
-                };
                 let res = lease
                     .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
                     .await;
@@ -1707,6 +1714,8 @@ impl SerialHandler for StateLedgerHandler {
                                     req_turn_harvest: req_turn_harvest.as_ref(),
                                     req_item_error: req_item_error.as_deref(),
                                     req_turn_changed_files: &req_turn_changed_files,
+                                    req_pre_commit_commits: (!pre_commit_commits.is_empty())
+                                        .then_some(&pre_commit_commits),
                                 },
                             ))
                             .await

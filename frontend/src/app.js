@@ -11117,8 +11117,7 @@ function deriveAcpExecutionStatus() {
       reviewActiveItem?.started_at ||
         activeReviewCycle?.updated_at ||
         activeReviewCycle?.created_at ||
-        reviewActiveItem?.updated_at ||
-        reviewRunningSess?.last_activity_at
+        reviewActiveItem?.updated_at
     );
     const reviewLastEvMs = parseTimestampMs(
       reviewRunningSess?.last_activity_at ||
