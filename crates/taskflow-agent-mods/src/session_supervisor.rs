@@ -3357,7 +3357,8 @@ fn backfill_harvest_deliverables_after_archive(
                     pre_turn_data_head_sha.is_some_and(|pre| !sha_matches_prev(fin, pre))
                 }));
         if advanced && let Some(fin) = final_sha {
-            let should_backfill = existing_commit_clean.is_none()
+            let should_backfill = archive.auto_committed
+                || existing_commit_clean.is_none()
                 || existing_commit_clean.as_deref().is_some_and(|ex| {
                     pre_turn_data_head_sha.is_some_and(|pre| sha_matches_prev(ex, pre))
                 });
@@ -9256,7 +9257,100 @@ fn prompt_looks_like_question(prompt: &str) -> bool {
     if trimmed.contains('?') || trimmed.contains('？') {
         return true;
     }
+    if [
+        "请问",
+        "帮我解释",
+        "请解释",
+        "帮我说明",
+        "请说明",
+        "帮我讲解",
+        "请讲解",
+        "请帮我解释",
+        "请帮我说明",
+        "请帮我讲解",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p))
+    {
+        return true;
+    }
+    let mut imperative_check = trimmed;
+    for polite in ["请帮我", "帮我", "麻烦", "请"] {
+        if let Some(rest) = imperative_check.strip_prefix(polite) {
+            imperative_check = rest.trim_start();
+            break;
+        }
+    }
     let lower = trimmed.to_ascii_lowercase();
+    if [
+        "修复",
+        "实现",
+        "补齐",
+        "补充",
+        "优化",
+        "重构",
+        "新增",
+        "添加",
+        "修改",
+        "更新",
+        "删除",
+        "移除",
+        "清理",
+        "迁移",
+        "升级",
+        "发布",
+        "提交",
+        "回滚",
+        "合并",
+        "同步",
+        "执行",
+        "实施",
+        "推进",
+        "收口",
+        "排查并修复",
+        "检查并修复",
+        "继续",
+        "同意",
+        "确认",
+        "按选项",
+        "按方案",
+        "按上述",
+        "选项",
+    ]
+    .iter()
+    .any(|p| imperative_check.starts_with(p))
+        || [
+            "fix ",
+            "implement ",
+            "add ",
+            "update ",
+            "refactor ",
+            "optimize ",
+            "remove ",
+            "delete ",
+            "clean ",
+            "migrate ",
+            "upgrade ",
+            "release ",
+            "commit ",
+            "merge ",
+            "continue ",
+            "proceed ",
+            "apply ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return false;
+    }
+
+    let mut zh_head = imperative_check;
+    for q_prefix in ["想问下", "想问一下", "请教", "顺便问下"] {
+        if let Some(rest) = zh_head.strip_prefix(q_prefix) {
+            zh_head = rest.trim_start();
+            break;
+        }
+    }
     if [
         "为什么",
         "为何",
@@ -9276,35 +9370,56 @@ fn prompt_looks_like_question(prompt: &str) -> bool {
         "解释",
         "说明一下",
         "讲解一下",
-        "请问",
-        "什么原因",
         "多大",
         "多少",
     ]
     .iter()
-    .any(|cue| trimmed.contains(cue))
+    .any(|p| zh_head.starts_with(p))
     {
         return true;
     }
-    lower.starts_with("why ")
-        || lower.starts_with("how ")
-        || lower.starts_with("what ")
-        || lower.starts_with("which ")
-        || lower.starts_with("when ")
-        || lower.starts_with("where ")
-        || lower.starts_with("who ")
-        || lower.starts_with("can you ")
-        || lower.starts_with("could you ")
-        || lower.starts_with("would you ")
-        || lower.starts_with("do we ")
-        || lower.starts_with("does ")
-        || lower.starts_with("is there ")
-        || lower.starts_with("are there ")
-        || lower.starts_with("explain ")
-        || lower.contains(" why ")
-        || lower.contains(" how does ")
-        || lower.contains(" how to ")
-        || lower.contains(" explain ")
+
+    if trimmed.chars().count() <= 40
+        && !is_short_option_selection_prompt(trimmed)
+        && (trimmed.ends_with('吗')
+            || trimmed.ends_with('呢')
+            || [
+                "为什么",
+                "为何",
+                "什么原因",
+                "是不是",
+                "有没有",
+                "解释一下",
+                "说明一下",
+                "讲解一下",
+                "请问",
+            ]
+            .iter()
+            .any(|cue| trimmed.contains(cue)))
+    {
+        return true;
+    }
+
+    [
+        "why ",
+        "how ",
+        "what ",
+        "which ",
+        "when ",
+        "where ",
+        "who ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "do we ",
+        "does ",
+        "is there ",
+        "are there ",
+        "explain ",
+        "please explain ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
 }
 
 fn is_short_option_selection_prompt(trimmed: &str) -> bool {
@@ -9736,7 +9851,11 @@ fn compose_continuation_policy_micro_anchor(
             t1_base.push_str(&format!(" Features: {fd}"));
         }
         if let Some(ref gd) = guard_desc {
-            t1_base.push_str(&format!(" | Guard: {gd}"));
+            if feat_desc.is_some() {
+                t1_base.push_str(&format!(" | Guard: {gd}"));
+            } else {
+                t1_base.push_str(&format!(" Guard: {gd}"));
+            }
         }
         let eff_retry = if feat_desc.is_none() && guard_desc.is_none() {
             retry_clause.as_deref().map(|c| c.replacen(" | ", " ", 1))
@@ -12302,15 +12421,7 @@ fn strip_release_tag_outer_parens(raw: &str) -> &str {
         .trim()
 }
 
-fn is_non_substantive_release_tag(raw: &str) -> bool {
-    let clean = strip_release_tag_outer_parens(raw);
-    let lower = clean.to_ascii_lowercase();
-    if lower.is_empty()
-        || !is_real_harvest_token(&lower)
-        || note_indicates_readonly_or_no_change(&lower)
-    {
-        return true;
-    }
+fn is_non_release_prose_phrase(lower: &str) -> bool {
     [
         "未发布",
         "无发布",
@@ -12327,6 +12438,25 @@ fn is_non_substantive_release_tag(raw: &str) -> bool {
         "not tagged",
         "not published",
         "no tag",
+        "to be released",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+fn is_non_substantive_release_tag(raw: &str) -> bool {
+    let clean = strip_release_tag_outer_parens(raw);
+    let lower = clean.to_ascii_lowercase();
+    if lower.is_empty()
+        || !is_real_harvest_token(&lower)
+        || note_indicates_readonly_or_no_change(&lower)
+    {
+        return true;
+    }
+    if is_non_release_prose_phrase(&lower) {
+        return true;
+    }
+    [
         "unreleased",
         "untagged",
         "unpushed",
@@ -12334,16 +12464,15 @@ fn is_non_substantive_release_tag(raw: &str) -> bool {
         "pending",
         "wip",
         "tbd",
-        "to be released",
         "draft",
     ]
     .iter()
-    .any(|m| lower.contains(m))
+    .any(|kw| taskflow_proto::keyword_matches_text(&lower, kw))
 }
 
 fn normalize_release_tag_token(raw: &str) -> Option<(String, bool)> {
     let clean = raw.trim();
-    if is_non_substantive_release_tag(clean) {
+    if clean.is_empty() {
         return None;
     }
     let leading_tok = clean
@@ -12352,17 +12481,22 @@ fn normalize_release_tag_token(raw: &str) -> Option<(String, bool)> {
         .unwrap_or("")
         .trim();
     if leading_tok.is_empty()
-        || is_non_substantive_release_tag(leading_tok)
+        || !is_real_harvest_token(leading_tok)
+        || note_indicates_readonly_or_no_change(leading_tok)
         || !taskflow_proto::is_non_placeholder_release_tag(leading_tok)
     {
         return None;
     }
     let rest = clean[leading_tok.len()..].trim();
-    let rest_readonly = !rest.is_empty() && is_non_substantive_release_tag(rest);
-    if rest_readonly {
+    if rest.is_empty() {
+        return Some((leading_tok.to_string(), false));
+    }
+    if is_non_release_prose_phrase(&clean.to_ascii_lowercase())
+        || is_non_substantive_release_tag(rest)
+    {
         return None;
     }
-    Some((leading_tok.to_string(), !rest.is_empty()))
+    Some((leading_tok.to_string(), true))
 }
 
 fn is_substantive_t2_delivery_with_repos_and_tag(
@@ -29663,6 +29797,92 @@ time.sleep(8)
             serde_json::from_value(out_multi_skip.as_ref().unwrap()["turn_harvest"].clone())
                 .unwrap();
         assert!(th_multi_skip.deliverables.data_repo_commits.is_empty());
+
+        // 5. P2-2: legitimate pre-release tags containing "draft"/"wip" substrings are preserved,
+        // while prose/placeholders ("to be released", "no release", "not tagged", "untagged") strip to None.
+        for (raw_tag, expected) in [
+            ("v0.2.0-draft.1", Some("v0.2.0-draft.1")),
+            ("v1.0.0-swipe", Some("v1.0.0-swipe")),
+            ("v0.2.0-draft.1 (newly tagged)", Some("v0.2.0-draft.1")),
+            ("to be released", None),
+            ("no release", None),
+            ("not tagged", None),
+            ("untagged", None),
+            ("pending user confirmation", None),
+            ("v0.2.0-rc.77 (WIP)", None),
+            ("v0.2.0-rc.77 (pending)", None),
+            ("v0.2.0-rc.77 (unreleased)", None),
+        ] {
+            assert_eq!(
+                super::normalize_release_tag_token(raw_tag)
+                    .map(|(t, _)| t)
+                    .as_deref(),
+                expected,
+                "normalize_release_tag_token mismatch for {raw_tag}"
+            );
+        }
+
+        // 6. P2-3b: single-repo manual commit followed by dirty auto_committed archive backfills final commit SHA;
+        // when auto_committed=false and manual commit differs from pre-turn HEAD, keeps manual commit SHA.
+        let mut out_manual_then_auto = mk_outcome(Some("bbb22220000000"), None, vec![]);
+        let archive_manual_then_auto = super::DataArchiveCheckpointOutcome {
+            anchor: Some(taskflow_proto::ProcessDataAnchor {
+                git_repo_url: String::new(),
+                data_repo_branch: "master".into(),
+                data_repo_head_sha: Some("ccc33330000000".into()),
+            }),
+            repo_anchors: vec![],
+            dirty_repos: BTreeMap::new(),
+            dirty_count: 0,
+            warning: None,
+            auto_committed: true,
+            has_pds: true,
+        };
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_manual_then_auto,
+            &archive_manual_then_auto,
+            Some("aaa11110000000"),
+            &BTreeMap::new(),
+            None,
+            false,
+        );
+        let th_manual_auto: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_manual_then_auto.as_ref().unwrap()["turn_harvest"].clone())
+                .unwrap();
+        assert_eq!(
+            th_manual_auto.deliverables.data_repo_commit.as_deref(),
+            Some("ccc33330000000")
+        );
+
+        let mut out_manual_only = mk_outcome(Some("bbb22220000000"), None, vec![]);
+        let archive_manual_only = super::DataArchiveCheckpointOutcome {
+            anchor: Some(taskflow_proto::ProcessDataAnchor {
+                git_repo_url: String::new(),
+                data_repo_branch: "master".into(),
+                data_repo_head_sha: Some("ccc33330000000".into()),
+            }),
+            repo_anchors: vec![],
+            dirty_repos: BTreeMap::new(),
+            dirty_count: 0,
+            warning: None,
+            auto_committed: false,
+            has_pds: true,
+        };
+        super::backfill_harvest_deliverables_after_archive(
+            &mut out_manual_only,
+            &archive_manual_only,
+            Some("aaa11110000000"),
+            &BTreeMap::new(),
+            None,
+            false,
+        );
+        let th_manual_only: taskflow_proto::TurnHarvestRecord =
+            serde_json::from_value(out_manual_only.as_ref().unwrap()["turn_harvest"].clone())
+                .unwrap();
+        assert_eq!(
+            th_manual_only.deliverables.data_repo_commit.as_deref(),
+            Some("bbb22220000000")
+        );
     }
 
     #[test]
@@ -29711,10 +29931,44 @@ time.sleep(8)
             "什么是 epoch fencing",
             "Can you explain why phase 2 failed",
             "解释一下这次改造的评审方案和落地影响范围",
+            "请问这个锁为什么会超时",
+            "帮我解释一下为什么这里没有触发重锚",
+            "这个接口有没有幂等保护",
+            "当前配置支持多仓吗",
         ] {
             assert!(
                 super::prompt_looks_like_question(qa_prompt),
                 "expected question cue: {qa_prompt}"
+            );
+        }
+        // P1-2: imperative coding prompts containing subordinate clauses ("是否"/"解释"/"能否"/"多少"/"how to"/"why")
+        // MUST NOT be misclassified as questions.
+        for imperative_with_clause in [
+            "修复登录拦截器判断用户是否过期的逻辑",
+            "补齐校验 token 是否失效的单测",
+            "优化 DSL 解释器性能",
+            "修复断线后能否自动重连的状态机 bug",
+            "实现分页计算总共有多少条记录的逻辑",
+            "Fix middleware handling of how to parse bearer header",
+            "Update doc explaining why lock ordering matters",
+        ] {
+            assert!(
+                !super::prompt_looks_like_question(imperative_with_clause),
+                "imperative prompt must NOT trigger question suppression: {imperative_with_clause}"
+            );
+        }
+        for cont_with_clause in [
+            "继续修复，确认是否全通过",
+            "按选项 A 实施，顺便检查有没有遗漏",
+            "1 + 2（确认是否需要发版）",
+        ] {
+            assert!(
+                super::is_short_continuation_prompt(cont_with_clause),
+                "expected short continuation: {cont_with_clause}"
+            );
+            assert!(
+                !super::prompt_looks_like_question(cont_with_clause),
+                "short continuation must NOT trigger question suppression: {cont_with_clause}"
             );
         }
 
@@ -29794,5 +30048,42 @@ time.sleep(8)
         assert!(micro_no_gov.contains("deliverables.data_repo_commits{}"));
         assert!(!micro_no_gov.contains("review_verdict"));
         assert!(!micro_no_gov.contains("severity_counts"));
+
+        // P2-4: empty inherited features with active auto_run guard rules must not emit stray `| Guard:`
+        let gov_with_guard = taskflow_proto::EffectiveGovernancePolicy {
+            guard_rules: vec![taskflow_proto::EffectiveGuardRule {
+                rule_id: "rust-clippy".into(),
+                name: "Clippy".into(),
+                source_profile_id: "GP-RUST".into(),
+                source_profile_slug: "rust-workspace".into(),
+                file_globs: vec!["**/*.rs".into()],
+                cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                repo_selector: None,
+                command: "cargo clippy".into(),
+                enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 120,
+                platforms: vec![],
+                required_tools: vec![],
+            }],
+            ..gov_policy
+        };
+        let micro_guard_only = super::compose_continuation_policy_micro_anchor(
+            &manifest,
+            &[],
+            Some(&gov_with_guard),
+            "TSK-5390CFDF",
+            false,
+            &[],
+        );
+        assert!(
+            micro_guard_only
+                .contains("[T1 Scope (Weight 80)] Guard: AgentManagedGuards(rust-clippy)"),
+            "unexpected guard-only line: {micro_guard_only}"
+        );
+        assert!(
+            !micro_guard_only.contains("[T1 Scope (Weight 80)] | Guard:"),
+            "stray pipe separator in {micro_guard_only}"
+        );
     }
 }

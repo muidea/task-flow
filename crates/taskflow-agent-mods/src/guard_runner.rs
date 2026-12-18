@@ -2350,4 +2350,18 @@ mod tests {
             single_res[0].output_tail_redacted
         );
     }
+
+    #[test]
+    fn guard_executed_at_now_formats_rfc3339_millis_utc() {
+        let ts = super::guard_executed_at_now();
+        assert!(ts.ends_with('Z'), "expected UTC Z suffix: {ts}");
+        assert_eq!(ts.len(), 24, "expected YYYY-MM-DDTHH:MM:SS.mmmZ: {ts}");
+        assert_eq!(ts.as_bytes()[19], b'.', "expected millis dot: {ts}");
+        assert!(
+            ts.as_bytes()[20..23].iter().all(u8::is_ascii_digit),
+            "expected 3 millisecond digits: {ts}"
+        );
+        chrono::DateTime::parse_from_rfc3339(&ts)
+            .unwrap_or_else(|e| panic!("invalid RFC3339 timestamp '{ts}': {e}"));
+    }
 }

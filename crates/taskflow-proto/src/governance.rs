@@ -2190,6 +2190,9 @@ pub fn is_non_placeholder_release_tag(val: &str) -> bool {
             | "-"
             | "unchanged"
             | "unreleased"
+            | "untagged"
+            | "unpushed"
+            | "unpublished"
             | "no-release"
             | "not-released"
             | "no_release"
@@ -2422,11 +2425,11 @@ fn contains_compound_actionable_clause(clean: &str, lower: &str) -> bool {
 /// Hardened shared predicate matching pure user-approval / confirmation / manual-draft-completion
 /// deferrals while rejecting technical gaps, compound actionable clauses, and severity tags.
 pub fn is_human_confirmation_open_item(item: &str) -> bool {
-    let head = strip_open_item_leading_prefix(item);
-    if head.is_empty() {
+    let raw_clean = strip_bullet_prefix(item);
+    if raw_clean.is_empty() {
         return false;
     }
-    let upper = head.to_ascii_uppercase();
+    let raw_upper = raw_clean.to_ascii_uppercase();
     for tech in [
         "P0",
         "P1",
@@ -2444,19 +2447,19 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
         "UNFIXED",
         "BROKEN",
     ] {
-        if contains_ascii_word_ci(&upper, tech) {
+        if contains_ascii_word_ci(&raw_upper, tech) {
             return false;
         }
     }
     if ["阻断", "阻塞", "失败", "缺陷", "未修复"]
         .iter()
-        .any(|cn| head.contains(cn))
+        .any(|cn| raw_clean.contains(cn))
     {
         return false;
     }
 
-    let lower = head.to_ascii_lowercase();
-    if contains_compound_actionable_clause(head, &lower) {
+    let raw_lower = raw_clean.to_ascii_lowercase();
+    if contains_compound_actionable_clause(raw_clean, &raw_lower) {
         return false;
     }
 
@@ -2478,15 +2481,21 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
     ];
     if DEFECT_OR_WORK_SIGNALS
         .iter()
-        .any(|sig| head.contains(sig) || lower.contains(sig))
+        .any(|sig| raw_clean.contains(sig) || raw_lower.contains(sig))
     {
         return false;
     }
 
-    if (head.starts_with("保持 dispatched")
-        || head.starts_with("保持dispatched")
-        || head.starts_with("保持 DISPATCHED")
-        || head.starts_with("保持DISPATCHED"))
+    let head = strip_open_item_leading_prefix(raw_clean);
+    if head.is_empty() {
+        return false;
+    }
+    let lower = head.to_ascii_lowercase();
+
+    if (lower.starts_with("保持 dispatched")
+        || lower.starts_with("保持dispatched")
+        || lower.starts_with("保持 `dispatched`")
+        || lower.starts_with("保持`dispatched`"))
         && ["用户", "人工", "确认", "验收", "审批"]
             .iter()
             .any(|k| head.contains(k))
@@ -2550,8 +2559,10 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
 
     if words[0].starts_with("drf-")
         && (lower.contains("remains dispatched")
-            || head.contains("保持 dispatched")
-            || head.contains("保持dispatched"))
+            || lower.contains("保持 dispatched")
+            || lower.contains("保持dispatched")
+            || lower.contains("保持 `dispatched`")
+            || lower.contains("保持`dispatched`"))
         && ([
             "confirm",
             "confirmation",
@@ -2751,12 +2762,18 @@ pub fn reconcile_harvest_governance_fields(
                         }
                     }
                 }
-                None if harvest.review_verdict.as_deref() == Some("LGTM")
-                    && (has_blocking_sev || !harvest.open_items.is_empty()) =>
-                {
+                None if has_blocking_sev || !harvest.open_items.is_empty() => {
                     harvest.review_verdict = Some("NEEDS_FIX".to_string());
+                    harvest.goal_alignment = Some("PARTIAL".to_string());
                 }
                 _ => {}
+            }
+        }
+        if harvest.goal_alignment.is_none() {
+            if harvest.review_verdict.as_deref() == Some("BLOCKED") {
+                harvest.goal_alignment = Some("BLOCKED".to_string());
+            } else if harvest.review_verdict.as_deref() == Some("NEEDS_FIX") {
+                harvest.goal_alignment = Some("PARTIAL".to_string());
             }
         }
         if harvest.goal_alignment.is_some() {
@@ -3418,14 +3435,20 @@ mod tests {
         ));
         assert!(!is_p2_or_info_open_item("补齐 P2 任务可选字段的校验与单测"));
 
-        // P1-2 release tag validation
+        // P1-2 / P2-2 release tag validation
         assert!(is_non_placeholder_release_tag("v0.2.0-rc.76"));
+        assert!(is_non_placeholder_release_tag("v0.2.0-draft.1"));
+        assert!(is_non_placeholder_release_tag("v1.0.0-swipe"));
         assert!(!is_non_placeholder_release_tag("pending"));
         assert!(!is_non_placeholder_release_tag("WIP"));
         assert!(!is_non_placeholder_release_tag("unreleased"));
+        assert!(!is_non_placeholder_release_tag("untagged"));
+        assert!(!is_non_placeholder_release_tag("unpushed"));
+        assert!(!is_non_placeholder_release_tag("unpublished"));
         assert!(!is_non_placeholder_release_tag("pending user confirmation"));
 
-        // P0-2 adversarial technical gaps MUST NOT be stripped by is_human_confirmation_open_item
+        // P0-2 & P1-1 adversarial technical gaps (including bracketed severity/defect prefixes)
+        // MUST NOT be stripped by is_human_confirmation_open_item
         for adversarial_gap in [
             "Fix user review modal crash",
             "Update manual input validation",
@@ -3447,6 +3470,13 @@ mod tests {
             "补齐 E2E 回归测试，待用户确认后发布",
             "实现数据库迁移脚本，确认后再上线",
             "待人工审批列表接口 500 报错需修复",
+            "[P0] 待用户确认紧急回滚方案",
+            "[P1] Awaiting user confirmation on schema rollback",
+            "[BLOCKED] Pending user approval for DB permission",
+            "【阻断】待用户确认生产配置",
+            "[BUG] 待用户确认复现路径",
+            "【单测失败】请用户确认",
+            "- [P0] [BLOCKED] Awaiting user decision",
         ] {
             assert!(
                 !is_human_confirmation_open_item(adversarial_gap),
@@ -3454,11 +3484,16 @@ mod tests {
             );
         }
 
-        // Genuine confirmations & non-technical deferrals MUST be filtered on clean PASS turns
+        // Genuine confirmations & non-technical deferrals (including benign brackets and DRF uppercase)
+        // MUST be filtered on clean PASS turns
         let cleaned = filter_harvest_open_items(
             vec![
                 "Await user confirmation before committing/releasing".to_string(),
                 "DRF-20261217-19F684 remains DISPATCHED pending user confirmation".to_string(),
+                "DRF-20261217-19F684 保持 DISPATCHED 待用户人工验收".to_string(),
+                "DRF-20261217-19F684 保持 `DISPATCHED` 待用户确认".to_string(),
+                "[确认项] 待用户确认发布窗口".to_string(),
+                "【人工终验】待用户确认是否提交".to_string(),
                 "待用户确认后提交并发布".to_string(),
                 "需要用户确认是否实施方案 A".to_string(),
                 "需要人工确认上线窗口".to_string(),
@@ -3686,6 +3721,88 @@ mod tests {
             explicit_lgtm_blocked.review_verdict.as_deref(),
             Some("BLOCKED")
         );
+
+        // P1-1: bracketed severity prefix + confirmation phrasing must be preserved and downgrade PASS -> NEEDS_FIX/PARTIAL
+        let mut bracket_p0_confirm = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: Some("PASS".to_string()),
+            summary: "Bracketed blocker".to_string(),
+            open_items: vec!["[P0] 待用户确认紧急回滚方案".to_string()],
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: None,
+            severity_counts: None,
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut bracket_p0_confirm, &[], Some(&policy));
+        assert_eq!(bracket_p0_confirm.open_items.len(), 1);
+        assert_eq!(
+            bracket_p0_confirm.review_verdict.as_deref(),
+            Some("NEEDS_FIX")
+        );
+        assert_eq!(
+            bracket_p0_confirm.goal_alignment.as_deref(),
+            Some("PARTIAL")
+        );
+
+        // P2-3a: goal_alignment=None + review_verdict=None with P0/P1 or technical open_items reconciles symmetrically;
+        // goal_alignment=None + review_verdict=BLOCKED reconciles goal_alignment=BLOCKED; all-empty stays None.
+        let mut none_ga_with_p0 = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: None,
+            summary: "Missing ga with p0".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: None,
+            severity_counts: Some(ReviewSeverityCounts {
+                p0: 1,
+                p1: 0,
+                p2: 0,
+            }),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut none_ga_with_p0, &[], Some(&policy));
+        assert_eq!(none_ga_with_p0.review_verdict.as_deref(), Some("NEEDS_FIX"));
+        assert_eq!(none_ga_with_p0.goal_alignment.as_deref(), Some("PARTIAL"));
+
+        let mut none_ga_with_gap = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: None,
+            summary: "Missing ga with gap".to_string(),
+            open_items: vec!["Fix missing migration guard".to_string()],
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: None,
+            severity_counts: None,
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut none_ga_with_gap, &[], Some(&policy));
+        assert_eq!(
+            none_ga_with_gap.review_verdict.as_deref(),
+            Some("NEEDS_FIX")
+        );
+        assert_eq!(none_ga_with_gap.goal_alignment.as_deref(), Some("PARTIAL"));
+
+        let mut none_ga_blocked = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: None,
+            summary: "Missing ga blocked".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: Some("BLOCKED".to_string()),
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut none_ga_blocked, &[], Some(&policy));
+        assert_eq!(none_ga_blocked.goal_alignment.as_deref(), Some("BLOCKED"));
+
+        let mut none_ga_clean = crate::model::TurnHarvestRecord {
+            scope: Some("TSK-1".to_string()),
+            goal_alignment: None,
+            summary: "Missing ga clean".to_string(),
+            source_kind: "STRUCTURED_BLOCK".to_string(),
+            review_verdict: None,
+            severity_counts: None,
+            ..Default::default()
+        };
+        reconcile_harvest_governance_fields(&mut none_ga_clean, &[], Some(&policy));
+        assert_eq!(none_ga_clean.goal_alignment, None);
+        assert_eq!(none_ga_clean.review_verdict, None);
 
         // Non-STRUCTURED_BLOCK leaves omitted review_verdict None.
         let mut fallback_harvest = crate::model::TurnHarvestRecord {
