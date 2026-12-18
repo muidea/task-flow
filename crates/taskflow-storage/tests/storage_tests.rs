@@ -22552,6 +22552,169 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         tgt3
     );
 
+    // 2b. P2-09: Some("") clears prior NEEDS_FIX last_summary on PASSED, while None preserves it.
+    let now3 = "2026-12-18T12:06:00Z".to_string();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-SUM-3".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reverifying,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec![],
+        review_base_commits: tgt3.clone(),
+        review_target_commits: tgt3.clone(),
+        dirty_fingerprint_before: Some("fp-sum-3".into()),
+        current_review_item_id: Some(item.item_id.clone()),
+        current_review_session_key: Some("review-rcysum3".into()),
+        current_remediate_item_id: None,
+        remediate_round: 1,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 1,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: Some("初评发现 P0 并发问题".into()),
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now3.clone(),
+        updated_at: now3.clone(),
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    let cleared = repo
+        .complete_review_cycle_passed_and_advance_commits_with_summary(
+            &ws.workspace_id,
+            "RCY-SUM-3",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            0,
+            vec![],
+            Some(""),
+            &tgt3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.last_summary, None);
+
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-SUM-4".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reverifying,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec![],
+        review_base_commits: tgt3.clone(),
+        review_target_commits: tgt3.clone(),
+        dirty_fingerprint_before: Some("fp-sum-4".into()),
+        current_review_item_id: Some(item.item_id.clone()),
+        current_review_session_key: Some("review-rcysum4".into()),
+        current_remediate_item_id: None,
+        remediate_round: 1,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 1,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: Some("保留旧摘要供兼容包装使用".into()),
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now3.clone(),
+        updated_at: now3.clone(),
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    let preserved = repo
+        .complete_review_cycle_passed_and_advance_commits(
+            &ws.workspace_id,
+            "RCY-SUM-4",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            0,
+            vec![],
+            &tgt3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        preserved.last_summary.as_deref(),
+        Some("保留旧摘要供兼容包装使用")
+    );
+
+    // 2c. P2-10: cancel_review_cycle_by_user_with_baseline_commits populates empty target_commits and reports real baseline_advanced.
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-SUM-5".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::AwaitingHuman,
+        trigger_tier: ReviewTriggerTier::Tier1,
+        trigger_reasons: vec![],
+        review_base_commits: tgt3.clone(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: Some("fp-sum-5".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: Some("escalation".into()),
+        last_summary: None,
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now3.clone(),
+        updated_at: now3,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    let (skip_noop, adv_noop) = repo
+        .cancel_review_cycle_by_user_with_baseline_commits(
+            &ws.workspace_id,
+            "RCY-SUM-5",
+            Some("skipped by user (baseline advanced)"),
+            Some(&tgt3),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !adv_noop,
+        "already at tgt3 must report baseline_advanced=false"
+    );
+    assert_eq!(skip_noop.review_target_commits, tgt3);
+
     // 3. commit_authoritative_state_with_item_applied returns false on stale runtime_seq or Skipped -> Completed.
     let node_id = "node-item-applied".to_string();
     repo.upsert_node(CreateNodeRequest {

@@ -63,6 +63,8 @@ fn no_proxy_client() -> reqwest::Client {
 }
 
 async fn start_control(root: &Path, scan_secs: u64) -> (ApplicationHandle, String, String) {
+    taskflow_control_mods::review_orchestrator::enable_review_test_hooks();
+    taskflow_control_mods::state_ledger::enable_state_commit_test_hooks();
     let db_path = root.join("control.db");
     let git_dir = root.join("git-repos");
     let upd_cache = root.join("updates/cache");
@@ -740,8 +742,37 @@ async fn wait_for_review_recovery_cycle_scan(cycle_id: &str, before: u64) {
     );
 }
 
+async fn wait_for_state_commit_eval_rev(ws_id: &str, target_rev: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        if taskflow_control_mods::state_ledger::state_commit_eval_max_context_rev_for_workspace(
+            ws_id,
+        ) >= target_rev
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for state_commit eval max_context_rev >= {target_rev} in {ws_id}");
+}
+
+async fn wait_for_new_review_exec(
+    st: &MockAgentState,
+    before_len: usize,
+) -> ExecuteWorkspaceItemRequest {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        let execs = st.executed_review_items();
+        if execs.len() > before_len {
+            return execs.last().cloned().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for new ACP_REVIEW execution (before_len={before_len})");
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn commit_item_state_with_flags(
+async fn commit_item_state_with_flags_and_files(
     client: &reqwest::Client,
     ctrl_url: &str,
     ws_id: &str,
@@ -754,15 +785,17 @@ async fn commit_item_state_with_flags(
     guard_runs: Vec<GuardRunEvidence>,
     runtime_seq_override: Option<u64>,
     item_status_already_reported: bool,
-) {
+    turn_changed_files: Vec<String>,
+) -> i64 {
     let detail = get_detail(client, ctrl_url, ws_id).await;
     let ws = detail.workspace;
+    let target_rev = ws.context_revision + 1;
     let runtime_seq = runtime_seq_override.unwrap_or(ws.runtime_seq + 1);
     client
         .post(format!("{ctrl_url}/internal/v1/workspaces/{ws_id}/states"))
         .json(&CommitWorkspaceStateRequest {
             epoch: ws.current_epoch,
-            context_revision: ws.context_revision + 1,
+            context_revision: target_rev,
             instance_token: ws.instance_token.clone().unwrap_or_default(),
             git_branch: "master".into(),
             git_commit_sha: git_commit_sha.to_string(),
@@ -783,13 +816,47 @@ async fn commit_item_state_with_flags(
             data_repos_snapshot: Vec::new(),
             runtime_seq,
             item_status_already_reported,
-            turn_changed_files: Vec::new(),
+            turn_changed_files,
         })
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
+    target_rev
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_item_state_with_flags(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    ws_id: &str,
+    item_id: &str,
+    task_id: &str,
+    commit_reason: CommitReason,
+    item_status: TaskItemStatus,
+    git_commit_sha: &str,
+    structured_outcome: Option<Value>,
+    guard_runs: Vec<GuardRunEvidence>,
+    runtime_seq_override: Option<u64>,
+    item_status_already_reported: bool,
+) -> i64 {
+    commit_item_state_with_flags_and_files(
+        client,
+        ctrl_url,
+        ws_id,
+        item_id,
+        task_id,
+        commit_reason,
+        item_status,
+        git_commit_sha,
+        structured_outcome,
+        guard_runs,
+        runtime_seq_override,
+        item_status_already_reported,
+        Vec::new(),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -804,7 +871,7 @@ async fn commit_item_state(
     git_commit_sha: &str,
     structured_outcome: Option<Value>,
     guard_runs: Vec<GuardRunEvidence>,
-) {
+) -> i64 {
     commit_item_state_with_flags(
         client,
         ctrl_url,
@@ -819,7 +886,7 @@ async fn commit_item_state(
         None,
         false,
     )
-    .await;
+    .await
 }
 
 async fn create_ws_with_override(
@@ -2635,10 +2702,6 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
 
     // P0-1a: pre_checkpoint fast status report sets ACP_REVIEW to SessionIdle while BuiltinGit pushes checkpoint.
     // AutoScheduler (scan_secs = 1) runs recover_stalled_review_cycles and MUST spare it during handoff grace.
-    let scans_before_pre_ckpt =
-        taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(
-            &cyc1.cycle_id,
-        );
     client
         .post(format!(
             "{ctrl_url}/internal/v1/workspaces/{}/report",
@@ -2665,7 +2728,11 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
         .error_for_status()
         .unwrap();
 
-    wait_for_review_recovery_cycle_scan(&cyc1.cycle_id, scans_before_pre_ckpt).await;
+    let scans_after_report =
+        taskflow_control_mods::review_orchestrator::review_recovery_cycle_scan_count(
+            &cyc1.cycle_id,
+        );
+    wait_for_review_recovery_cycle_scan(&cyc1.cycle_id, scans_after_report + 1).await;
     let cycles_during_grace: ListWorkspaceReviewCyclesResponse = client
         .get(format!(
             "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
@@ -4752,11 +4819,7 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
             Some(StatusCode::INTERNAL_SERVER_ERROR);
 
         let err_sent_before_p3 = st.activate_error_sent_count.load(Ordering::SeqCst);
-        let eval_done_before_p3 =
-            taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-                &ws.workspace_id,
-            );
-        commit_item_state(
+        let target_rev_p3 = commit_item_state(
             &client,
             &ctrl_url,
             &ws.workspace_id,
@@ -4774,13 +4837,13 @@ async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed
         .await;
 
         let mut healed_live_remediating = false;
-        for _ in 0..160 {
+        for _ in 0..240 {
             let err_sent_after =
                 st.activate_error_sent_count.load(Ordering::SeqCst) > err_sent_before_p3;
             let eval_done_after =
-                taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                taskflow_control_mods::state_ledger::state_commit_eval_max_context_rev_for_workspace(
                     &ws.workspace_id,
-                ) > eval_done_before_p3;
+                ) >= target_rev_p3;
             if err_sent_after && eval_done_after {
                 let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
                 let cycs_resp: ListWorkspaceReviewCyclesResponse = client
@@ -5034,11 +5097,7 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             executed_at: "2026-12-18T00:00:00Z".into(),
         };
         let err_sent_before_stage0 = st.activate_error_sent_count.load(Ordering::SeqCst);
-        let eval_done_before_stage0 =
-            taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-                &ws.workspace_id,
-            );
-        commit_item_state(
+        let target_rev_stage0 = commit_item_state(
             &client,
             &ctrl_url,
             &ws.workspace_id,
@@ -5057,15 +5116,15 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
         .await;
 
         let mut stage0_healed_running = false;
-        for _ in 0..160 {
+        for _ in 0..240 {
             let act_seen = st.activated_items.lock().unwrap().len() > act_before_stage0;
             let err_consumed = st.activate_error_after_report_once.lock().unwrap().is_none();
             let err_sent_after =
                 st.activate_error_sent_count.load(Ordering::SeqCst) > err_sent_before_stage0;
             let eval_done_after =
-                taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                taskflow_control_mods::state_ledger::state_commit_eval_max_context_rev_for_workspace(
                     &ws.workspace_id,
-                ) > eval_done_before_stage0;
+                ) >= target_rev_stage0;
             if act_seen && err_consumed && err_sent_after && eval_done_after {
                 let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
                 if det.workspace.status == WorkspaceStatus::Active
@@ -5147,11 +5206,7 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
             Some(StatusCode::INTERNAL_SERVER_ERROR);
 
         let err_sent_before_rem = st.activate_error_sent_count.load(Ordering::SeqCst);
-        let eval_done_before_rem =
-            taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-                &ws.workspace_id,
-            );
-        commit_item_state(
+        let target_rev_rem = commit_item_state(
             &client,
             &ctrl_url,
             &ws.workspace_id,
@@ -5169,15 +5224,15 @@ async fn v212_e2e_rc80_live_running_reactivate_500_heals_active_and_keeps_remedi
         .await;
 
         let mut remediate_healed_running = false;
-        for _ in 0..160 {
+        for _ in 0..240 {
             let act_seen = st.activated_items.lock().unwrap().len() > act_before_remediate;
             let err_consumed = st.activate_error_after_report_once.lock().unwrap().is_none();
             let err_sent_after =
                 st.activate_error_sent_count.load(Ordering::SeqCst) > err_sent_before_rem;
             let eval_done_after =
-                taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
+                taskflow_control_mods::state_ledger::state_commit_eval_max_context_rev_for_workspace(
                     &ws.workspace_id,
-                ) > eval_done_before_rem;
+                ) >= target_rev_rem;
             if act_seen && err_consumed && err_sent_after && eval_done_after {
                 let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
                 let cycs_resp: ListWorkspaceReviewCyclesResponse = client
@@ -6016,11 +6071,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
     .await;
     let (_, rev1) =
         wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
-    let eval_before_rev1 =
-        taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-            &ws.workspace_id,
-        );
-    commit_item_state(
+    let rev_after_rev1 = commit_item_state(
         &client,
         &ctrl_url,
         &ws.workspace_id,
@@ -6045,15 +6096,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
     .await;
     assert_eq!(passed1.cycle_id, cyc1.cycle_id);
     assert_eq!(passed1.last_summary.as_deref(), Some("初始基线通过"));
-    for _ in 0..160 {
-        if taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-            &ws.workspace_id,
-        ) > eval_before_rev1
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_for_state_commit_eval_rev(&ws.workspace_id, rev_after_rev1).await;
 
     // Turn 2: Pure Cargo internal version bump (no unreviewed code backlog) -> skips review AND auto-advances baseline to sha2!
     let sha2 = "2".repeat(40);
@@ -6063,11 +6106,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         Some(" Cargo.toml | 2 +-\n Cargo.lock | 14 +++++++-------\n README.md | 2 +-\n 3 files changed, 9 insertions(+), 9 deletions(-)\n"),
         Some(true),
     );
-    let eval_before_bump =
-        taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-            &ws.workspace_id,
-        );
-    commit_item_state(
+    let rev_after_bump = commit_item_state(
         &client,
         &ctrl_url,
         &ws.workspace_id,
@@ -6086,15 +6125,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         vec![],
     )
     .await;
-    for _ in 0..160 {
-        if taskflow_control_mods::state_ledger::state_commit_eval_done_count_for_workspace(
-            &ws.workspace_id,
-        ) > eval_before_bump
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_for_state_commit_eval_rev(&ws.workspace_id, rev_after_bump).await;
     let det_after_bump = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
     assert_eq!(
         det_after_bump
@@ -6174,12 +6205,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
     .await;
     assert_ne!(cyc2.cycle_id, cyc1.cycle_id);
     assert_eq!(cyc2.trigger_tier, ReviewTriggerTier::Tier2);
-    for _ in 0..80 {
-        if st.executed_review_items().len() > revs_before_c2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let _c2_exec = wait_for_new_review_exec(&st, revs_before_c2).await;
 
     // Split skip with advance_baseline: false keeps last_reviewed_commits at sha2.
     let skip_no_adv: ReviewCycleActionResponse = client
@@ -6208,6 +6234,80 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
             .get("workspace")
             .map(String::as_str),
         Some(sha2.as_str())
+    );
+
+    // Turn 3b: With unreviewed code backlog sha3 still open (baseline=sha2), a pure Cargo bump turn
+    // hits per-turn short-circuit -> NO new cycle, baseline preserved at sha2, exemption records backlog_preserved=true.
+    let sha3b = "b".repeat(40);
+    st.set_git_with_cargo_bump(
+        &sha3b,
+        "fp-sa-3b-cargo-backlog",
+        Some(" Cargo.toml | 2 +-\n Cargo.lock | 14 +++++++-------\n 2 files changed, 8 insertions(+), 8 deletions(-)\n"),
+        Some(true),
+    );
+    let rev_3b = commit_item_state_with_flags_and_files(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha3b,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 31,
+            "turn_data_repo_advanced": true,
+            "turn_harvest": { "change_kind": "REFACTOR_OPS", "summary": "backlog cargo bump" }
+        })),
+        vec![],
+        None,
+        false,
+        vec!["Cargo.toml".into(), "Cargo.lock".into()],
+    )
+    .await;
+    wait_for_state_commit_eval_rev(&ws.workspace_id, rev_3b).await;
+    let det_after_3b = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_after_3b
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha2.as_str()),
+        "per-turn Cargo bump exemption under open backlog must preserve baseline at sha2"
+    );
+    let cycs_after_3b: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cycs_after_3b.review_cycles.len(), 2);
+    let m1_3b = det_after_3b
+        .items
+        .iter()
+        .find(|i| i.item_id == m1.item_id)
+        .unwrap();
+    let ex_3b = m1_3b
+        .structured_outcome
+        .as_ref()
+        .and_then(|v| v.get("review_exemption"))
+        .expect("backlog Cargo bump should record review_exemption");
+    assert_eq!(
+        ex_3b.get("baseline_advanced").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        ex_3b.get("backlog_preserved").and_then(Value::as_bool),
+        Some(true)
     );
 
     // Turn 4: New code commit sha4 triggers Cycle 3 -> split skip with advance_baseline: true advances baseline to sha4.
@@ -6243,12 +6343,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         WorkspaceReviewCycleStatus::Reviewing,
     )
     .await;
-    for _ in 0..80 {
-        if st.executed_review_items().len() > revs_before_c3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let _c3_exec = wait_for_new_review_exec(&st, revs_before_c3).await;
     let skip_adv: ReviewCycleActionResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
@@ -6310,16 +6405,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         WorkspaceReviewCycleStatus::Reviewing,
     )
     .await;
-    let mut c4_exec = None;
-    for _ in 0..80 {
-        let execs = st.executed_review_items();
-        if execs.len() > revs_before_c4 {
-            c4_exec = execs.last().cloned();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let c4_exec = c4_exec.expect("expected Cycle 4 ACP_REVIEW execution");
+    let c4_exec = wait_for_new_review_exec(&st, revs_before_c4).await;
     commit_item_state(
         &client,
         &ctrl_url,
@@ -6336,13 +6422,22 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         vec![],
     )
     .await;
-    wait_for_cycle_status(
+    let rem_cyc4 = wait_for_cycle_status(
         &client,
         &ctrl_url,
         &ws.workspace_id,
         WorkspaceReviewCycleStatus::Remediating,
     )
     .await;
+    assert_eq!(rem_cyc4.last_summary.as_deref(), Some("P1 边界问题"));
+
+    // Remediation advances git to a new fix commit sha6 -> Reverifying prompt uses frozen sha5..sha6 range.
+    let sha6 = "6".repeat(40);
+    st.set_git(
+        &sha6,
+        "fp-sa-6",
+        Some(" crates/b/src/lib.rs | 12 ++++\n 1 file changed, 4 insertions(+)\n"),
+    );
     let revs_before_reverify = st.executed_review_items().len();
     commit_item_state(
         &client,
@@ -6352,7 +6447,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         &m1.task_id,
         CommitReason::IdleSuspend,
         TaskItemStatus::SessionIdle,
-        &sha5,
+        &sha6,
         Some(json!({
             "driver": "ACP_AGENT",
             "turn_count": 6,
@@ -6376,16 +6471,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         WorkspaceReviewCycleStatus::Reverifying,
     )
     .await;
-    let mut reverify_req = None;
-    for _ in 0..80 {
-        let execs = st.executed_review_items();
-        if execs.len() > revs_before_reverify {
-            reverify_req = execs.last().cloned();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let reverify_req = reverify_req.expect("expected Reverifying ACP_REVIEW item execution");
+    let reverify_req = wait_for_new_review_exec(&st, revs_before_reverify).await;
     let reverify_prompt = reverify_req
         .item
         .acp_driver_config()
@@ -6395,7 +6481,11 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         reverify_prompt.contains("[SCOPE_FREEZE=true]"),
         "Reverifying prompt must enforce recheck_scope_freeze when enabled: {reverify_prompt}"
     );
-    commit_item_state(
+    assert!(
+        reverify_prompt.contains(&format!("{sha5}..{sha6}")),
+        "Reverifying frozen prompt must diff sha5..sha6: {reverify_prompt}"
+    );
+    let rev_after_reverify = commit_item_state(
         &client,
         &ctrl_url,
         &ws.workspace_id,
@@ -6403,7 +6493,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         &reverify_req.item.task_id,
         CommitReason::TaskOutcome,
         TaskItemStatus::Completed,
-        &sha5,
+        &sha6,
         Some(json!({
             "driver": "ACP_AGENT",
             "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"复核全部修复通过\",\"findings\":[]}"
@@ -6413,7 +6503,7 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
     .await;
     let cycs_final: ListWorkspaceReviewCyclesResponse = {
         let mut found = None;
-        for _ in 0..100 {
+        for _ in 0..240 {
             let r: ListWorkspaceReviewCyclesResponse = client
                 .get(format!(
                     "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
@@ -6443,6 +6533,386 @@ async fn v212_e2e_scheme_a_cargo_bump_split_skip_scope_freeze_and_last_summary_i
         .find(|c| c.cycle_id == cyc4.cycle_id)
         .unwrap();
     assert_eq!(final_c4.last_summary.as_deref(), Some("复核全部修复通过"));
+    wait_for_state_commit_eval_rev(&ws.workspace_id, rev_after_reverify).await;
+    let det_final = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_final
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha6.as_str()),
+        "post-REVERIFYING LGTM must advance last_reviewed_commits to sha6"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify() {
+    Box::pin(async {
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner(),
+        )
+        .await
+        .expect("non-PDS BuiltinGit + unfrozen reverify E2E timed out")
+    })
+    .await;
+}
+
+async fn v212_e2e_non_pds_checkpoint_head_advance_and_unfrozen_reverify_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 5).await;
+    let client = no_proxy_client();
+    let node_id = "node-v212-nonpds";
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+    let prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .json(&CreateGovernanceProfileRequest {
+            slug: "v212-unfrozen-prof".into(),
+            name: "v2.12 Unfrozen Non-PDS".into(),
+            category: GovernanceProfileCategory::Core,
+            owner_group: "qa".into(),
+            tags: vec![],
+            enabled: true,
+            description: "Unfrozen reverify & non-PDS BuiltinGit test profile".into(),
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 2,
+                    recheck_scope_freeze: false,
+                    auto_review_mode: AutoReviewMode::Adaptive,
+                    auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                    max_review_fix_rounds: 2,
+                    max_total_auto_rounds: 4,
+                    ..Default::default()
+                },
+                guard_rules: vec![],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "WS Non-PDS BuiltinGit".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify P0-02 non-PDS BuiltinGit and recheck_scope_freeze=false".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: prof.profile_id.clone(),
+                version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Part A (P0-02): Non-PDS BuiltinGit workspace whose HEAD advances during ACP_REVIEW due to
+    // .taskflow/ checkpoint commits MUST PASS when non-.taskflow/ dirty_fingerprint stays identical.
+    let sha0 = "a".repeat(40);
+    st.set_git(
+        &sha0,
+        "fp-nonpds-merkle-0",
+        Some(" crates/x/src/lib.rs | 130 ++++++\n 1 file changed, 130 insertions(+)\n"),
+    );
+    let _t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement non-pds feature".into(),
+            target_node_id: Some(node_id.into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha0,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 1,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files_error": true,
+        })),
+        vec![],
+    )
+    .await;
+    let cyc1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Simulate .taskflow/ checkpoint/purge commit advancing workspace HEAD while non-.taskflow/ Merkle fingerprint stays identical.
+    let sha0_ckpt = "b".repeat(40);
+    st.set_git(
+        &sha0_ckpt,
+        "fp-nonpds-merkle-0",
+        Some(" crates/x/src/lib.rs | 130 ++++++\n 1 file changed, 130 insertions(+)\n"),
+    );
+    let rev_c1_done = commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha0_ckpt,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"non-PDS passed\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    let passed1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    assert_eq!(passed1.cycle_id, cyc1.cycle_id);
+    wait_for_state_commit_eval_rev(&ws.workspace_id, rev_c1_done).await;
+    let det_c1 = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_c1
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha0_ckpt.as_str()),
+        "P0-02: non-PDS BuiltinGit with unchanged non-.taskflow/ fingerprint must pass and advance baseline"
+    );
+
+    // Part B (recheck_scope_freeze=false) + Part C (dirty_fingerprint tamper fails closed):
+    let sha1 = "c".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-nonpds-merkle-1",
+        Some(" crates/x/src/lib.rs | 140 ++++++\n 1 file changed, 140 insertions(+)\n"),
+    );
+    let revs_before_c2 = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 2,
+            "turn_data_repo_advanced": true,
+            "turn_changed_files_error": true,
+        })),
+        vec![],
+    )
+    .await;
+    let cyc2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let rev2 = wait_for_new_review_exec(&st, revs_before_c2).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev2.item.item_id,
+        &rev2.item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 defect\",\"findings\":[{\"id\":\"F-NP1\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/x/src/lib.rs\",\"line_start\":5,\"title\":\"Fix bug\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    let (_, m1_rem) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    assert_eq!(m1_rem.item_id, m1.item_id);
+
+    let sha2 = "d".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-nonpds-merkle-2",
+        Some(" crates/x/src/lib.rs | 12 ++++\n 1 file changed, 12 insertions(+)\n"),
+    );
+    let revs_before_reverify = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 3,
+            "review_auto_fix": {
+                "cycle_id": cyc2.cycle_id,
+                "round": 1,
+                "max_rounds": 2,
+                "blocking_finding_ids": ["F-NP1"],
+                "p0_count": 0,
+                "p1_count": 1,
+                "p2_count": 0
+            }
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let reverify_req = wait_for_new_review_exec(&st, revs_before_reverify).await;
+    let unfrozen_prompt = reverify_req
+        .item
+        .acp_driver_config()
+        .map(|c| c.prompt)
+        .unwrap_or_default();
+    assert!(
+        !unfrozen_prompt.contains("[SCOPE_FREEZE=true]"),
+        "recheck_scope_freeze=false must omit [SCOPE_FREEZE=true]: {unfrozen_prompt}"
+    );
+    assert!(
+        unfrozen_prompt.contains(&format!("{sha0_ckpt}..{sha2}")),
+        "recheck_scope_freeze=false must keep full base..target range {sha0_ckpt}..{sha2}: {unfrozen_prompt}"
+    );
+
+    // Part C: Tamper non-.taskflow/ dirty_fingerprint during read-only reverify -> fails closed with [READ_ONLY_REVIEW_VIOLATION].
+    st.set_git(
+        &sha2,
+        "fp-nonpds-merkle-2-tampered",
+        Some(" crates/x/src/lib.rs | 12 ++++\n 1 file changed, 12 insertions(+)\n"),
+    );
+    let rev_tampered = commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &reverify_req.item.item_id,
+        &reverify_req.item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    let failed_c2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Failed,
+    )
+    .await;
+    assert!(
+        failed_c2
+            .escalation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("[READ_ONLY_REVIEW_VIOLATION]")),
+        "expected [READ_ONLY_REVIEW_VIOLATION], got {:?}",
+        failed_c2.escalation_reason
+    );
+    wait_for_state_commit_eval_rev(&ws.workspace_id, rev_tampered).await;
+    let det_tampered = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    assert_eq!(
+        det_tampered
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha0_ckpt.as_str()),
+        "failed read-only verification must NOT advance last_reviewed_commits"
+    );
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

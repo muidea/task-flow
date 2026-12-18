@@ -5268,58 +5268,120 @@ impl GitWorkspaceService {
         status.head_sha = head_sha.clone();
         if let Some(ref dirty_entries) = dirty_entries_for_fp {
             let mut hasher = Sha256::new();
-            hasher.update(head_sha.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b"\n--cached-raw--\n");
-            if let Ok(cached_raw) = self
-                .run_git_raw_with_timeout(
-                    dir,
-                    &[],
-                    &["--no-optional-locks", "diff", "--raw", "-z", "--cached"],
-                    Duration::from_secs(2),
-                )
-                .await
-            {
-                hasher.update(cached_raw.as_bytes());
-            }
-            if head_sha.is_some() {
-                hasher.update(b"\n--worktree-raw--\n");
-                if let Ok(worktree_raw) = self
+            let mut fp_valid = true;
+            if opts.scope == GitRepoScope::Workspace {
+                hasher.update(b"workspace-merkle-v1\n");
+                if head_sha.is_some() {
+                    if let Ok(raw_tree) = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &["--no-optional-locks", "ls-tree", "-r", "-z", "HEAD"],
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    {
+                        for rec in raw_tree.split('\0') {
+                            if rec.is_empty() {
+                                continue;
+                            }
+                            if let Some((_meta, raw_path)) = rec.split_once('\t') {
+                                let norm = raw_path.trim_end_matches('/').replace('\\', "/");
+                                if !norm.is_empty() && is_internal_taskflow_runtime_path(&norm) {
+                                    continue;
+                                }
+                            }
+                            hasher.update(rec.as_bytes());
+                            hasher.update(b"\0");
+                        }
+                    } else {
+                        fp_valid = false;
+                    }
+                } else {
+                    hasher.update(b"UNBORN\0");
+                }
+                hasher.update(b"\n--cached-raw--\n");
+                if let Ok(cached_raw) = self
                     .run_git_raw_with_timeout(
                         dir,
                         &[],
-                        &["--no-optional-locks", "diff", "--raw", "-z"],
+                        &["--no-optional-locks", "diff", "--raw", "-z", "--cached"],
                         Duration::from_secs(2),
                     )
                     .await
                 {
-                    hasher.update(worktree_raw.as_bytes());
+                    Self::hash_filtered_raw_git_diff_z(&mut hasher, &cached_raw, true);
+                }
+                if head_sha.is_some() {
+                    hasher.update(b"\n--worktree-raw--\n");
+                    if let Ok(worktree_raw) = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &["--no-optional-locks", "diff", "--raw", "-z"],
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    {
+                        Self::hash_filtered_raw_git_diff_z(&mut hasher, &worktree_raw, true);
+                    }
+                }
+            } else {
+                hasher.update(head_sha.as_deref().unwrap_or("").as_bytes());
+                hasher.update(b"\n--cached-raw--\n");
+                if let Ok(cached_raw) = self
+                    .run_git_raw_with_timeout(
+                        dir,
+                        &[],
+                        &["--no-optional-locks", "diff", "--raw", "-z", "--cached"],
+                        Duration::from_secs(2),
+                    )
+                    .await
+                {
+                    hasher.update(cached_raw.as_bytes());
+                }
+                if head_sha.is_some() {
+                    hasher.update(b"\n--worktree-raw--\n");
+                    if let Ok(worktree_raw) = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &["--no-optional-locks", "diff", "--raw", "-z"],
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    {
+                        hasher.update(worktree_raw.as_bytes());
+                    }
                 }
             }
-            hasher.update(b"\n--entries--\n");
-            for (rel_path, (code, orig_opt)) in dirty_entries {
-                hasher.update(code.as_bytes());
-                hasher.update(b"\t");
-                hasher.update(rel_path.as_bytes());
-                if let Some(orig) = orig_opt {
-                    hasher.update(b"\t<-");
-                    hasher.update(orig.as_bytes());
+            if fp_valid {
+                hasher.update(b"\n--entries--\n");
+                for (rel_path, (code, orig_opt)) in dirty_entries {
+                    hasher.update(code.as_bytes());
+                    hasher.update(b"\t");
+                    hasher.update(rel_path.as_bytes());
+                    if let Some(orig) = orig_opt {
+                        hasher.update(b"\t<-");
+                        hasher.update(orig.as_bytes());
+                    }
+                    let abs = dir.join(rel_path);
+                    if let Ok(meta) = tokio::fs::symlink_metadata(&abs).await {
+                        let mtime_ns = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        hasher.update(format!("\t{}\t{}\n", meta.len(), mtime_ns).as_bytes());
+                    } else {
+                        hasher.update(b"\tMISSING\n");
+                    }
                 }
-                let abs = dir.join(rel_path);
-                if let Ok(meta) = tokio::fs::symlink_metadata(&abs).await {
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    hasher.update(format!("\t{}\t{}\n", meta.len(), mtime_ns).as_bytes());
-                } else {
-                    hasher.update(b"\tMISSING\n");
-                }
+                let digest = hasher.finalize();
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                status.dirty_fingerprint = Some(format!("sha256:{hex}"));
             }
-            let digest = hasher.finalize();
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            status.dirty_fingerprint = Some(format!("sha256:{hex}"));
         }
         if opts.include_diff_stat {
             status.diff_stat_summary = self
@@ -5931,21 +5993,25 @@ impl GitWorkspaceService {
             {
                 let is_valid_hex = (7..=40).contains(&raw_base.len())
                     && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
-                if is_valid_hex
-                    && let Ok(resolved) = self
-                        .run_git_with_timeout(
-                            dir,
-                            &[],
-                            &["rev-parse", "--verify", &format!("{raw_base}^{{commit}}")],
-                            DIFF_TIMEOUT,
-                        )
-                        .await
-                {
-                    let trimmed = resolved.trim();
-                    if !trimmed.is_empty() {
-                        resolved_base_ref = Some(trimmed.to_string());
-                    }
+                if !is_valid_hex {
+                    return None;
                 }
+                let Ok(resolved) = self
+                    .run_git_with_timeout(
+                        dir,
+                        &[],
+                        &["rev-parse", "--verify", &format!("{raw_base}^{{commit}}")],
+                        DIFF_TIMEOUT,
+                    )
+                    .await
+                else {
+                    return None;
+                };
+                let trimmed = resolved.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                resolved_base_ref = Some(trimmed.to_string());
             }
             let mut args: Vec<&str> = if head_sha.is_some() {
                 vec![
@@ -6058,6 +6124,48 @@ impl GitWorkspaceService {
         ))
     }
 
+    fn hash_filtered_raw_git_diff_z(hasher: &mut Sha256, raw: &str, filter_runtime: bool) {
+        if !filter_runtime {
+            hasher.update(raw.as_bytes());
+            return;
+        }
+        let mut iter = raw.split('\0');
+        while let Some(meta) = iter.next() {
+            if meta.is_empty() {
+                continue;
+            }
+            let status_tok = meta.rsplit(' ').next().unwrap_or("");
+            if status_tok.starts_with('R') || status_tok.starts_with('C') {
+                let p1 = iter.next().unwrap_or("");
+                let p2 = iter.next().unwrap_or("");
+                let n1 = p1.trim_end_matches('/').replace('\\', "/");
+                let n2 = p2.trim_end_matches('/').replace('\\', "/");
+                if is_internal_taskflow_runtime_path(&n1) && is_internal_taskflow_runtime_path(&n2)
+                {
+                    continue;
+                }
+                hasher.update(meta.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(p1.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(p2.as_bytes());
+                hasher.update(b"\0");
+            } else if let Some(p) = iter.next() {
+                let norm = p.trim_end_matches('/').replace('\\', "/");
+                if !norm.is_empty() && is_internal_taskflow_runtime_path(&norm) {
+                    continue;
+                }
+                hasher.update(meta.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(p.as_bytes());
+                hasher.update(b"\0");
+            } else {
+                hasher.update(meta.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
+    }
+
     async fn collect_cargo_manifest_version_bump_only(
         &self,
         dir: &Path,
@@ -6068,12 +6176,25 @@ impl GitWorkspaceService {
         const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
         let is_cargo_manifest_file = |rel: &str| {
             let norm = rel.trim_end_matches('/').replace('\\', "/");
-            !norm.is_empty()
-                && !is_internal_taskflow_runtime_path(&norm)
-                && (norm == "Cargo.toml" || norm.ends_with("/Cargo.toml") || norm == "Cargo.lock")
+            if norm.is_empty() || is_internal_taskflow_runtime_path(&norm) {
+                return false;
+            }
+            let lower = norm.to_ascii_lowercase();
+            lower == "cargo.toml"
+                || lower.ends_with("/cargo.toml")
+                || lower == "cargo.lock"
+                || lower.ends_with("/cargo.lock")
+        };
+        let is_cargo_lock_path = |rel: &str| {
+            let lower = rel
+                .trim_end_matches('/')
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            lower == "cargo.lock" || lower.ends_with("/cargo.lock")
         };
 
         let mut dirty_cargo = std::collections::BTreeSet::new();
+        let mut staged_cargo = std::collections::BTreeSet::new();
         if dirty_count > 0 {
             let Ok(raw_porcelain) = self
                 .run_git_raw_with_timeout(
@@ -6121,6 +6242,9 @@ impl GitWorkspaceService {
                     {
                         return Some(false);
                     }
+                    if b[0] != b' ' {
+                        staged_cargo.insert(path.clone());
+                    }
                     dirty_cargo.insert(path);
                 }
             }
@@ -6130,126 +6254,91 @@ impl GitWorkspaceService {
             return (!dirty_cargo.is_empty()).then_some(false);
         };
 
-        let mut committed_cargo = std::collections::BTreeSet::new();
-        let mut resolved_base_opt: Option<String> = None;
-        if let Some(raw_base) = base_sha.map(str::trim) {
-            if raw_base.is_empty() {
-                // Explicit empty baseline (unborn repo history): any Cargo manifest present is newly added.
-                if !dirty_cargo.is_empty() {
-                    return Some(false);
-                }
-                if let Ok(raw_tree) = self
-                    .run_git_raw_with_timeout(
-                        dir,
-                        &[],
-                        &[
-                            "--no-optional-locks",
-                            "ls-tree",
-                            "-r",
-                            "--name-only",
-                            "-z",
-                            head,
-                        ],
-                        DIFF_TIMEOUT,
-                    )
-                    .await
-                    && raw_tree.split('\0').any(is_cargo_manifest_file)
-                {
-                    return Some(false);
-                }
-                return None;
+        let Some(raw_base) = base_sha.map(str::trim) else {
+            // P1-02: Never fall back to HEAD~1 or HEAD when no review baseline exists.
+            return (!dirty_cargo.is_empty()).then_some(false);
+        };
+        if raw_base.is_empty() {
+            // Explicit empty baseline (unborn repo history): any Cargo manifest present is newly added.
+            if !dirty_cargo.is_empty() {
+                return Some(false);
             }
-            let is_valid_hex = (7..=40).contains(&raw_base.len())
-                && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
-            if is_valid_hex
-                && let Ok(resolved) = self
-                    .run_git_with_timeout(
-                        dir,
-                        &[],
-                        &["rev-parse", "--verify", &format!("{raw_base}^{{commit}}")],
-                        DIFF_TIMEOUT,
-                    )
-                    .await
-            {
-                let trimmed = resolved.trim();
-                if !trimmed.is_empty() {
-                    resolved_base_opt = Some(trimmed.to_string());
-                }
-            }
-        } else if dirty_count == 0
-            && let Ok(parent) = self
-                .run_git_with_timeout(
+            if let Ok(raw_tree) = self
+                .run_git_raw_with_timeout(
                     dir,
                     &[],
-                    &["rev-parse", "--verify", "HEAD~1^{commit}"],
+                    &[
+                        "--no-optional-locks",
+                        "ls-tree",
+                        "-r",
+                        "--name-only",
+                        "-z",
+                        head,
+                    ],
                     DIFF_TIMEOUT,
                 )
                 .await
-        {
-            let trimmed = parent.trim();
-            if !trimmed.is_empty() {
-                resolved_base_opt = Some(trimmed.to_string());
-            }
-        }
-
-        if let Some(ref resolved_base) = resolved_base_opt {
-            if !resolved_base.eq_ignore_ascii_case(head) {
-                let range = format!("{resolved_base}..{head}");
-                let Ok(raw_ns) = self
-                    .run_git_raw_with_timeout(
-                        dir,
-                        &[],
-                        &["--no-optional-locks", "diff", "--name-status", "-z", &range],
-                        DIFF_TIMEOUT,
-                    )
-                    .await
-                else {
-                    return None;
-                };
-                let mut iter = raw_ns.split('\0');
-                while let Some(status) = iter.next() {
-                    if status.is_empty() {
-                        continue;
-                    }
-                    if status.starts_with('R') || status.starts_with('C') {
-                        let p1 = iter.next().unwrap_or("");
-                        let p2 = iter.next().unwrap_or("");
-                        if is_cargo_manifest_file(p1) || is_cargo_manifest_file(p2) {
-                            return Some(false);
-                        }
-                    } else if let Some(p) = iter.next() {
-                        if is_cargo_manifest_file(p) {
-                            if status != "M" {
-                                return Some(false);
-                            }
-                            committed_cargo.insert(p.trim_end_matches('/').replace('\\', "/"));
-                        }
-                    }
-                }
-            }
-        } else if dirty_count == 0 {
-            // No valid base commit and initial commit had no parent: fail closed if Cargo files exist in HEAD.
-            if base_sha.is_none()
-                && let Ok(raw_tree) = self
-                    .run_git_raw_with_timeout(
-                        dir,
-                        &[],
-                        &[
-                            "--no-optional-locks",
-                            "ls-tree",
-                            "-r",
-                            "--name-only",
-                            "-z",
-                            head,
-                        ],
-                        DIFF_TIMEOUT,
-                    )
-                    .await
                 && raw_tree.split('\0').any(is_cargo_manifest_file)
             {
                 return Some(false);
             }
             return None;
+        }
+        let is_valid_hex =
+            (7..=40).contains(&raw_base.len()) && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_valid_hex {
+            return (!dirty_cargo.is_empty()).then_some(false);
+        }
+        let Ok(resolved_base) = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["rev-parse", "--verify", &format!("{raw_base}^{{commit}}")],
+                DIFF_TIMEOUT,
+            )
+            .await
+        else {
+            return (!dirty_cargo.is_empty()).then_some(false);
+        };
+        let resolved_base = resolved_base.trim().to_string();
+        if resolved_base.is_empty() {
+            return (!dirty_cargo.is_empty()).then_some(false);
+        }
+
+        let mut committed_cargo = std::collections::BTreeSet::new();
+        if !resolved_base.eq_ignore_ascii_case(head) {
+            let range = format!("{resolved_base}..{head}");
+            let Ok(raw_ns) = self
+                .run_git_raw_with_timeout(
+                    dir,
+                    &[],
+                    &["--no-optional-locks", "diff", "--name-status", "-z", &range],
+                    DIFF_TIMEOUT,
+                )
+                .await
+            else {
+                return None;
+            };
+            let mut iter = raw_ns.split('\0');
+            while let Some(status) = iter.next() {
+                if status.is_empty() {
+                    continue;
+                }
+                if status.starts_with('R') || status.starts_with('C') {
+                    let p1 = iter.next().unwrap_or("");
+                    let p2 = iter.next().unwrap_or("");
+                    if is_cargo_manifest_file(p1) || is_cargo_manifest_file(p2) {
+                        return Some(false);
+                    }
+                } else if let Some(p) = iter.next()
+                    && is_cargo_manifest_file(p)
+                {
+                    if status != "M" {
+                        return Some(false);
+                    }
+                    committed_cargo.insert(p.trim_end_matches('/').replace('\\', "/"));
+                }
+            }
         }
 
         let mut all_cargo = dirty_cargo;
@@ -6258,70 +6347,153 @@ impl GitWorkspaceService {
             return None;
         }
 
-        let diff_base = resolved_base_opt.as_deref().unwrap_or("HEAD");
+        let diff_base = resolved_base.as_str();
         for path in &all_cargo {
-            let diff_res = if dirty_count > 0 {
-                self.run_git_raw_with_timeout(
+            let Ok(old_content) = self
+                .run_git_raw_with_timeout(
                     dir,
                     &[],
                     &[
                         "--no-optional-locks",
-                        "diff",
-                        "--no-ext-diff",
-                        "-U8",
-                        diff_base,
-                        "--",
-                        path,
+                        "show",
+                        &format!("{diff_base}:{path}"),
                     ],
                     DIFF_TIMEOUT,
                 )
                 .await
+            else {
+                return Some(false);
+            };
+            let new_content_opt = if dirty_count > 0 {
+                tokio::fs::read_to_string(dir.join(path)).await.ok()
             } else {
-                let range = format!("{diff_base}..{head}");
                 self.run_git_raw_with_timeout(
                     dir,
                     &[],
-                    &[
-                        "--no-optional-locks",
-                        "diff",
-                        "--no-ext-diff",
-                        "-U8",
-                        &range,
-                        "--",
-                        path,
-                    ],
+                    &["--no-optional-locks", "show", &format!("{head}:{path}")],
                     DIFF_TIMEOUT,
                 )
                 .await
+                .ok()
             };
-            let Ok(diff_text) = diff_res else {
+            let Some(new_content) = new_content_opt else {
                 return Some(false);
             };
-            if diff_text.trim().is_empty() {
-                return Some(false);
-            }
-            if path == "Cargo.lock" {
-                if !is_cargo_diff_internal_version_bump_only("", "", &diff_text) {
+
+            if is_cargo_lock_path(path) {
+                if !verify_cargo_lock_contents_internal_version_only(&old_content, &new_content) {
                     return Some(false);
                 }
+                if staged_cargo.contains(path) {
+                    let Ok(idx_content) = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &["--no-optional-locks", "show", &format!(":{path}")],
+                            DIFF_TIMEOUT,
+                        )
+                        .await
+                    else {
+                        return Some(false);
+                    };
+                    if idx_content != old_content
+                        && !verify_cargo_lock_contents_internal_version_only(
+                            &old_content,
+                            &idx_content,
+                        )
+                    {
+                        return Some(false);
+                    }
+                }
             } else {
-                let toml_content = if dirty_count > 0 {
-                    tokio::fs::read_to_string(dir.join(path)).await.ok()
-                } else {
+                let diff_res = if dirty_count > 0 {
                     self.run_git_raw_with_timeout(
                         dir,
                         &[],
-                        &["--no-optional-locks", "show", &format!("{head}:{path}")],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--no-ext-diff",
+                            "-U0",
+                            diff_base,
+                            "--",
+                            path,
+                        ],
                         DIFF_TIMEOUT,
                     )
                     .await
-                    .ok()
+                } else {
+                    let range = format!("{diff_base}..{head}");
+                    self.run_git_raw_with_timeout(
+                        dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--no-ext-diff",
+                            "-U0",
+                            &range,
+                            "--",
+                            path,
+                        ],
+                        DIFF_TIMEOUT,
+                    )
+                    .await
                 };
-                let Some(toml_text) = toml_content else {
+                let Ok(diff_text) = diff_res else {
                     return Some(false);
                 };
-                if !is_cargo_diff_internal_version_bump_only(&toml_text, &diff_text, "") {
+                if diff_text.trim().is_empty()
+                    || !verify_cargo_toml_diff_internal_version_only_with_old(
+                        Some(&old_content),
+                        &new_content,
+                        &diff_text,
+                    )
+                {
                     return Some(false);
+                }
+                if staged_cargo.contains(path) {
+                    let index_spec = format!(":{path}");
+                    let Ok(idx_content) = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &["--no-optional-locks", "show", &index_spec],
+                            DIFF_TIMEOUT,
+                        )
+                        .await
+                    else {
+                        return Some(false);
+                    };
+                    let Ok(idx_diff) = self
+                        .run_git_raw_with_timeout(
+                            dir,
+                            &[],
+                            &[
+                                "--no-optional-locks",
+                                "diff",
+                                "--no-ext-diff",
+                                "-U0",
+                                diff_base,
+                                "--cached",
+                                "--",
+                                path,
+                            ],
+                            DIFF_TIMEOUT,
+                        )
+                        .await
+                    else {
+                        return Some(false);
+                    };
+                    if !idx_diff.trim().is_empty()
+                        && !verify_cargo_toml_diff_internal_version_only_with_old(
+                            Some(&old_content),
+                            &idx_content,
+                            &idx_diff,
+                        )
+                    {
+                        return Some(false);
+                    }
                 }
             }
         }
@@ -6654,6 +6826,20 @@ impl GitWorkspaceService {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     agg_status.dirty_fingerprint = Some(format!("sha256:{hex}"));
                 }
+                // P2-05: Aggregate cargo_manifest_version_bump_only across all writable sub-repos.
+                let writable_flags: Vec<Option<bool>> = named_statuses
+                    .iter()
+                    .filter(|nr| nr.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                    .map(|nr| nr.status.cargo_manifest_version_bump_only)
+                    .collect();
+                agg_status.cargo_manifest_version_bump_only =
+                    if writable_flags.contains(&Some(false)) {
+                        Some(false)
+                    } else if writable_flags.contains(&Some(true)) {
+                        Some(true)
+                    } else {
+                        None
+                    };
                 Ok((agg_status, named_statuses))
             }
         };
@@ -10024,56 +10210,129 @@ fn strip_toml_inline_comment(line: &str) -> &str {
     line
 }
 
-fn build_toml_line_sections(cargo_toml_content: &str) -> Vec<String> {
+fn build_toml_line_sections(cargo_toml_content: &str) -> (Vec<String>, Vec<bool>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LexState {
+        Normal,
+        BasicString,
+        LiteralString,
+        MultilineBasic,
+        MultilineLiteral,
+    }
+
     let mut sections = vec![String::new()];
+    let mut line_has_multiline = vec![false];
     let mut current_section = String::new();
-    let mut in_multiline_double = false;
-    let mut in_multiline_single = false;
+    let mut lex_state = LexState::Normal;
 
     for raw_line in cargo_toml_content.lines() {
-        let trimmed = raw_line.trim();
-        if in_multiline_double {
-            if trimmed.contains("\"\"\"") {
-                in_multiline_double = false;
-            }
-            sections.push(current_section.clone());
-            continue;
-        }
-        if in_multiline_single {
-            if trimmed.contains("'''") {
-                in_multiline_single = false;
-            }
-            sections.push(current_section.clone());
-            continue;
-        }
+        let bytes = raw_line.as_bytes();
+        let line_started_normal = lex_state == LexState::Normal;
+        let mut touches_multiline = !line_started_normal;
 
-        let no_comment = strip_toml_inline_comment(trimmed).trim();
-        if no_comment.starts_with('[') && no_comment.ends_with(']') {
-            current_section = no_comment
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-                .to_ascii_lowercase();
-        } else {
-            let dbl_cnt = no_comment.matches("\"\"\"").count();
-            if dbl_cnt % 2 == 1 {
-                in_multiline_double = true;
-            } else {
-                let sgl_cnt = no_comment.matches("'''").count();
-                if sgl_cnt % 2 == 1 {
-                    in_multiline_single = true;
+        let mut i = 0usize;
+        let mut normal_end = bytes.len();
+        while i < bytes.len() {
+            match lex_state {
+                LexState::Normal => match bytes[i] {
+                    b'#' => {
+                        normal_end = i;
+                        break;
+                    }
+                    b'"' => {
+                        if bytes[i..].starts_with(b"\"\"\"") {
+                            lex_state = LexState::MultilineBasic;
+                            touches_multiline = true;
+                            i += 3;
+                        } else {
+                            lex_state = LexState::BasicString;
+                            i += 1;
+                        }
+                    }
+                    b'\'' => {
+                        if bytes[i..].starts_with(b"'''") {
+                            lex_state = LexState::MultilineLiteral;
+                            touches_multiline = true;
+                            i += 3;
+                        } else {
+                            lex_state = LexState::LiteralString;
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                },
+                LexState::BasicString => match bytes[i] {
+                    b'\\' => i = (i + 2).min(bytes.len()),
+                    b'"' => {
+                        lex_state = LexState::Normal;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+                LexState::LiteralString => {
+                    if bytes[i] == b'\'' {
+                        lex_state = LexState::Normal;
+                    }
+                    i += 1;
+                }
+                LexState::MultilineBasic => {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i..].starts_with(b"\"\"\"") {
+                        let q_run = bytes[i..].iter().take_while(|&&b| b == b'"').count().min(5);
+                        lex_state = LexState::Normal;
+                        i += q_run;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::MultilineLiteral => {
+                    if bytes[i..].starts_with(b"'''") {
+                        let q_run = bytes[i..]
+                            .iter()
+                            .take_while(|&&b| b == b'\'')
+                            .count()
+                            .min(5);
+                        lex_state = LexState::Normal;
+                        i += q_run;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
         }
+
+        // Single-line strings cannot span newlines in TOML; recover cleanly on malformed lines.
+        if matches!(lex_state, LexState::BasicString | LexState::LiteralString) {
+            lex_state = LexState::Normal;
+        }
+
+        if line_started_normal && !touches_multiline && lex_state == LexState::Normal {
+            let trimmed = raw_line[..normal_end].trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                current_section = trimmed
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+            }
+        }
+
         sections.push(current_section.clone());
+        line_has_multiline.push(touches_multiline);
     }
-    sections
+
+    (sections, line_has_multiline)
 }
 
-fn parse_diff_hunk_new_start(hunk_header: &str) -> Option<usize> {
+fn parse_diff_hunk_starts(hunk_header: &str) -> Option<(usize, usize)> {
+    let minus_part = hunk_header.split_once(" -")?.1;
+    let old_token = minus_part.split([' ', ',']).next()?;
+    let old_start = old_token.parse::<usize>().ok()?;
     let plus_part = hunk_header.split_once(" +")?.1;
-    let num_token = plus_part.split([' ', ',']).next()?;
-    num_token.parse::<usize>().ok()
+    let new_token = plus_part.split([' ', ',']).next()?;
+    let new_start = new_token.parse::<usize>().ok()?;
+    Some((old_start, new_start))
 }
 
 fn has_disallowed_git_diff_meta_header(diff: &str) -> bool {
@@ -10089,11 +10348,21 @@ fn has_disallowed_git_diff_meta_header(diff: &str) -> bool {
 }
 
 fn verify_cargo_toml_diff_internal_version_only(cargo_toml_content: &str, diff: &str) -> bool {
+    verify_cargo_toml_diff_internal_version_only_with_old(None, cargo_toml_content, diff)
+}
+
+fn verify_cargo_toml_diff_internal_version_only_with_old(
+    old_toml_content: Option<&str>,
+    new_toml_content: &str,
+    diff: &str,
+) -> bool {
     if has_disallowed_git_diff_meta_header(diff) {
         return false;
     }
-    let sections = build_toml_line_sections(cargo_toml_content);
+    let (new_sections, new_ml) = build_toml_line_sections(new_toml_content);
+    let old_parsed = old_toml_content.map(build_toml_line_sections);
     let mut saw_hunk = false;
+    let mut cur_old_line: Option<usize> = None;
     let mut cur_new_line: Option<usize> = None;
     let mut minus_cnt = 0usize;
     let mut plus_cnt = 0usize;
@@ -10101,9 +10370,12 @@ fn verify_cargo_toml_diff_internal_version_only(cargo_toml_content: &str, diff: 
     for line in diff.lines() {
         if line.starts_with("@@ ") {
             saw_hunk = true;
-            cur_new_line = parse_diff_hunk_new_start(line);
-            if cur_new_line.is_none() {
-                return false;
+            match parse_diff_hunk_starts(line) {
+                Some((o, n)) => {
+                    cur_old_line = Some(o);
+                    cur_new_line = Some(n);
+                }
+                None => return false,
             }
             continue;
         }
@@ -10115,16 +10387,20 @@ fn verify_cargo_toml_diff_internal_version_only(cargo_toml_content: &str, diff: 
         {
             continue;
         }
-        let Some(n) = cur_new_line else {
+        let (Some(o), Some(n)) = (cur_old_line, cur_new_line) else {
             continue;
         };
         if line.starts_with(' ') {
+            cur_old_line = Some(o + 1);
             cur_new_line = Some(n + 1);
         } else if let Some(added) = line.strip_prefix('+') {
             if !is_pure_cargo_version_assignment(added.trim()) {
                 return false;
             }
-            let sec = sections.get(n).map(String::as_str);
+            if new_ml.get(n).copied().unwrap_or(true) {
+                return false;
+            }
+            let sec = new_sections.get(n).map(String::as_str);
             if !matches!(sec, Some("[package]" | "[workspace.package]")) {
                 return false;
             }
@@ -10134,18 +10410,116 @@ fn verify_cargo_toml_diff_internal_version_only(cargo_toml_content: &str, diff: 
             if !is_pure_cargo_version_assignment(removed.trim()) {
                 return false;
             }
-            let sec_idx = n.min(sections.len().saturating_sub(1));
-            let sec = sections.get(sec_idx).map(String::as_str);
-            if !matches!(sec, Some("[package]" | "[workspace.package]")) {
-                return false;
+            if let Some((ref old_sections, ref old_ml)) = old_parsed {
+                if old_ml.get(o).copied().unwrap_or(true) {
+                    return false;
+                }
+                let sec = old_sections.get(o).map(String::as_str);
+                if !matches!(sec, Some("[package]" | "[workspace.package]")) {
+                    return false;
+                }
+            } else {
+                let sec_idx = n.min(new_sections.len().saturating_sub(1));
+                if new_ml.get(sec_idx).copied().unwrap_or(true) {
+                    return false;
+                }
+                let sec = new_sections.get(sec_idx).map(String::as_str);
+                if !matches!(sec, Some("[package]" | "[workspace.package]")) {
+                    return false;
+                }
             }
             minus_cnt += 1;
+            cur_old_line = Some(o + 1);
         } else {
             return false;
         }
     }
 
     saw_hunk && minus_cnt > 0 && minus_cnt == plus_cnt
+}
+
+fn verify_cargo_lock_contents_internal_version_only(old_lock: &str, new_lock: &str) -> bool {
+    fn split_lock_sections(text: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
+        let mut preamble = Vec::new();
+        let mut sections: Vec<Vec<&str>> = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t == "[[package]]" || (t.starts_with('[') && t.ends_with(']')) {
+                sections.push(vec![line]);
+            } else if let Some(cur) = sections.last_mut() {
+                cur.push(line);
+            } else {
+                preamble.push(line);
+            }
+        }
+        (preamble, sections)
+    }
+
+    let (old_pre, old_secs) = split_lock_sections(old_lock);
+    let (new_pre, new_secs) = split_lock_sections(new_lock);
+    if old_pre != new_pre || old_secs.len() != new_secs.len() {
+        return false;
+    }
+
+    let mut changed_blocks = 0usize;
+    for (old_blk, new_blk) in old_secs.iter().zip(new_secs.iter()) {
+        if old_blk == new_blk {
+            continue;
+        }
+        changed_blocks += 1;
+        if old_blk.first().map(|s| s.trim()) != Some("[[package]]")
+            || new_blk.first().map(|s| s.trim()) != Some("[[package]]")
+            || old_blk.len() != new_blk.len()
+        {
+            return false;
+        }
+        let has_external_marker = |blk: &[&str]| {
+            blk.iter().any(|l| {
+                let no_c = strip_toml_inline_comment(l.trim()).trim();
+                no_c.strip_prefix("source")
+                    .is_some_and(|r| r.trim_start().starts_with('='))
+                    || no_c
+                        .strip_prefix("checksum")
+                        .is_some_and(|r| r.trim_start().starts_with('='))
+            })
+        };
+        if has_external_marker(old_blk) || has_external_marker(new_blk) {
+            return false;
+        }
+        let extract_name = |blk: &[&str]| -> Option<String> {
+            blk.iter().find_map(|l| {
+                let no_c = strip_toml_inline_comment(l.trim()).trim();
+                let rest = no_c
+                    .strip_prefix("name")?
+                    .trim_start()
+                    .strip_prefix('=')?
+                    .trim();
+                Some(rest.to_string())
+            })
+        };
+        let (Some(oname), Some(nname)) = (extract_name(old_blk), extract_name(new_blk)) else {
+            return false;
+        };
+        if oname != nname || oname.is_empty() {
+            return false;
+        }
+        let mut ver_changes = 0usize;
+        for (o, n) in old_blk.iter().zip(new_blk.iter()) {
+            if o != n {
+                if !is_pure_cargo_version_assignment(o.trim())
+                    || !is_pure_cargo_version_assignment(n.trim())
+                {
+                    return false;
+                }
+                ver_changes += 1;
+            }
+        }
+        if ver_changes == 0 {
+            return false;
+        }
+    }
+
+    changed_blocks > 0
 }
 
 fn verify_cargo_lock_diff_internal_version_only(diff: &str) -> bool {
@@ -15122,5 +15496,220 @@ serde = "1.0.219"
             feature_tweak,
             ""
         ));
+
+        // P1-03a: description = '"""' must not break subsequent section parsing.
+        let trap_toml = r#"[package]
+name = "taskflow-agent"
+version = "0.2.0-rc.82"
+description = '"""'
+
+[dependencies.foo]
+version = "9.9.9"
+"#;
+        let trap_diff = r#"@@ -4,4 +4,4 @@ description = '"""'
+ 
+ [dependencies.foo]
+-version = "1.0.0"
++version = "9.9.9"
+"#;
+        assert!(!is_cargo_diff_internal_version_bump_only(
+            trap_toml, trap_diff, ""
+        ));
+
+        // P1-03b: deleted dependency version right before [package] must fail when verified with old_toml.
+        let old_dep_first = r#"[dependencies.foo]
+path = "../foo"
+version = "1.0.0"
+
+[workspace.package]
+version = "0.2.0-rc.81"
+"#;
+        let new_dep_removed = r#"[dependencies.foo]
+path = "../foo"
+
+[workspace.package]
+version = "0.2.0-rc.82"
+"#;
+        let dep_del_diff = r#"@@ -2,5 +2,4 @@ path = "../foo"
+-version = "1.0.0"
+ 
+ [workspace.package]
+-version = "0.2.0-rc.81"
++version = "0.2.0-rc.82"
+"#;
+        assert!(!verify_cargo_toml_diff_internal_version_only_with_old(
+            Some(old_dep_first),
+            new_dep_removed,
+            dep_del_diff,
+        ));
+
+        // P1-03d: full-file Cargo.lock check catches source="git+..." separated by >10 lines of dependencies.
+        let old_lock_git = r#"version = 4
+
+[[package]]
+name = "ext-git-crate"
+version = "0.1.0"
+dependencies = [
+ "a",
+ "b",
+ "c",
+ "d",
+ "e",
+ "f",
+ "g",
+ "h",
+ "i",
+ "j",
+]
+source = "git+https://example.com/repo.git#111"
+"#;
+        let new_lock_git = old_lock_git.replace("0.1.0", "0.2.0");
+        assert!(!verify_cargo_lock_contents_internal_version_only(
+            old_lock_git,
+            &new_lock_git
+        ));
+        let old_lock_int =
+            old_lock_git.replace("source = \"git+https://example.com/repo.git#111\"\n", "");
+        let new_lock_int = old_lock_int.replace("0.1.0", "0.2.0");
+        assert!(verify_cargo_lock_contents_internal_version_only(
+            &old_lock_int,
+            &new_lock_int
+        ));
+    }
+
+    #[tokio::test]
+    async fn workspace_merkle_fingerprint_and_cargo_bump_sublock_staged_and_missing_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let repo_dir = tmp.path().join("ws-repo");
+        std::fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".taskflow/outcomes")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("sub")).unwrap();
+        let git_exec = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_exec(&["init", "-b", "master"]);
+        git_exec(&["config", "user.email", "t@example.com"]);
+        git_exec(&["config", "user.name", "Test"]);
+        std::fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("sub/Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"ext\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/ext#1\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join(".taskflow/context.json"), "{\"rev\":1}\n").unwrap();
+        git_exec(&["add", "."]);
+        git_exec(&["commit", "-m", "init"]);
+        let base_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            git_user_name: "Test".into(),
+            git_user_email: "t@example.com".into(),
+            ..Default::default()
+        });
+        let ws_opts = InspectRepoGitStatusOpts {
+            workspace_id: "WS-MERKLE".into(),
+            scope: GitRepoScope::Workspace,
+            refresh_remote: false,
+            force_refresh: true,
+            expected_branch: Some("master".into()),
+            fallback_base_ref: Some("master".into()),
+            git_repo_url_for_auth: None,
+            scoped_git_token: None,
+            include_diff_stat: true,
+            base_sha: Some(base_sha.clone()),
+        };
+
+        let st0 = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        // P0-02: Committing only .taskflow/ runtime/outcome/session files changes head_sha but NOT workspace dirty_fingerprint!
+        std::fs::write(repo_dir.join(".taskflow/context.json"), "{\"rev\":2}\n").unwrap();
+        std::fs::write(
+            repo_dir.join(".taskflow/outcomes/ITM-REV.json"),
+            "{\"verdict\":\"LGTM\"}\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join(".taskflow/sessions/review-1.jsonl"), "{}\n").unwrap();
+        git_exec(&["add", ".taskflow"]);
+        git_exec(&["commit", "-m", "checkpoint(TASK_OUTCOME)"]);
+        let st1 = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        assert_ne!(st0.head_sha, st1.head_sha);
+        assert_eq!(st0.dirty_fingerprint, st1.dirty_fingerprint);
+
+        // P1-02: missing base_sha or invalid base_sha fails closed rather than falling back to HEAD~1/HEAD.
+        assert_eq!(
+            svc.collect_cargo_manifest_version_bump_only(
+                &repo_dir,
+                st1.head_sha.as_deref(),
+                None,
+                0
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            svc.collect_repo_diff_stat(
+                "WS-MERKLE",
+                &repo_dir,
+                0,
+                st1.head_sha.as_deref(),
+                Some("deadbeefdeadbeef"),
+                None,
+                &[],
+            )
+            .await,
+            None
+        );
+
+        // P1-01: sub/Cargo.lock dependency tamper fails closed even if root Cargo.toml is bumped.
+        std::fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("sub/Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"ext\"\nversion = \"1.0.1\"\nsource = \"git+https://example.com/ext#1\"\n",
+        )
+        .unwrap();
+        git_exec(&["add", "."]);
+        git_exec(&["commit", "-m", "sublock bump"]);
+        let st2 = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        assert_eq!(st2.cargo_manifest_version_bump_only, Some(false));
+
+        // P1-03c: MM state where index has dep change and worktree reverts dep + bumps version must fail closed.
+        git_exec(&["reset", "--hard", &base_sha]);
+        std::fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        git_exec(&["add", "Cargo.toml"]);
+        std::fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.1\"\n",
+        )
+        .unwrap();
+        let st_mm = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        assert_eq!(st_mm.cargo_manifest_version_bump_only, Some(false));
     }
 }

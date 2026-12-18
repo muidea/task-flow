@@ -141,6 +141,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
     return out;
   }
 
+  let docRef = null;
   function createEl(tagName = 'div', id = '') {
     const el = {
       tagName: String(tagName).toUpperCase(),
@@ -156,6 +157,8 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
       disabled: false,
       open: false,
       scrollTop: 0,
+      selectionStart: 0,
+      selectionEnd: 0,
       options: [],
       parentNode: null,
       children: [],
@@ -175,7 +178,8 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
       _innerHTML: '',
       _textContent: '',
       get innerHTML() {
-        return this._innerHTML;
+        if (this._innerHTML) return this._innerHTML;
+        return this.children.length ? this.children.map(c => c.innerHTML || '').join('') : '';
       },
       set innerHTML(v) {
         this._innerHTML = String(v ?? '');
@@ -235,12 +239,17 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
           this.parentNode = null;
         }
       },
-      focus() {},
+      focus() {
+        if (docRef) docRef.activeElement = el;
+      },
       reset() {},
       click() {
         return this.dispatchEvent({ type: 'click', target: this });
       },
-      setSelectionRange() {},
+      setSelectionRange(s, e) {
+        this.selectionStart = Number(s || 0);
+        this.selectionEnd = Number(e ?? s ?? 0);
+      },
       getAttribute(k) {
         return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
       },
@@ -527,6 +536,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   sandbox.window.history = sandbox.history;
   sandbox.window.scrollTo = () => {};
   sandbox.window.addEventListener = () => {};
+  docRef = sandbox.document;
 
   vm.createContext(sandbox);
   vm.runInContext(
@@ -537,7 +547,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, renderInlineReviewCycleCard, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, renderInlineReviewCycleCard, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1606,7 +1616,7 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
   const wsId = 'WS-INLINE-1';
   state.workspaces = [{ workspace_id: wsId, work_dir: 'w-inline', status: 'ACTIVE', assigned_node_id: 'N1' }];
   state.wsGovernanceById[wsId] = {
-    effective: { review_policy: { recheck_scope_freeze: true } },
+    effective_policy: { review_policy: { recheck_scope_freeze: true } },
   };
   Object.assign(state.liveConsole, {
     open: true,
@@ -1653,6 +1663,7 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
         trigger_reasons: ['敏感路径 Cargo.toml'],
         current_review_item_id: 'ITM-REV-LIVE',
         current_review_session_key: 'review-rcy-live-r2',
+        review_target_commits: { default: 'sha1' },
         created_at: new Date(nowMs - 25_000).toISOString(),
         findings: [],
       },
@@ -1838,6 +1849,334 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
   assert.deepEqual(JSON.parse(JSON.stringify(remediatePayloads.at(-1))), {
     wsId,
     cycleId: 'RCY-AH-NOTE',
-    payload: { note: '请重点核查 F-01 并发锁' },
+    payload: { user_note: '请重点核查 F-01 并发锁' },
   });
+});
+
+test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async () => {
+  let emptyPollCount = 0;
+  let delayedEvents = [];
+  const skipPayloads = [];
+  const nowMs = Date.now();
+  const { hooks, domById, toasts, dispatchDocEvent, createEl } = createV212Harness({
+    apiOverrides: {
+      getWorkspaceSessionHistory: async (wsId, sk) => {
+        emptyPollCount += 1;
+        return { meta: { turn_count: delayedEvents.length ? 1 : 0 }, events: delayedEvents };
+      },
+      skipWorkspaceReviewCycle: async (wsId, cycleId, payload) => {
+        skipPayloads.push({ wsId, cycleId, payload });
+        return {
+          workspace_id: wsId,
+          action: 'SKIPPED',
+          baseline_advanced: false,
+          cycle: {
+            cycle_id: cycleId,
+            status: 'CANCELLED_BY_USER',
+            barrier_released: true,
+          },
+        };
+      },
+    },
+  });
+
+  const { state } = hooks;
+  const wsId = 'WS-REG-UI';
+  state.workspaces = [{ workspace_id: wsId, work_dir: 'w-reg', status: 'ACTIVE', assigned_node_id: 'N1' }];
+  state.wsGovernanceById[wsId] = {
+    effective_policy: { review_policy: { recheck_scope_freeze: false } },
+  };
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
+    _openReviewCycles: {},
+    _openReviewDetails: {},
+    _reviewNotesByCycle: {},
+    detail: {
+      workspace: state.workspaces[0],
+      items: [
+        {
+          item_id: 'ITM-MAIN-1',
+          exec_type: 'ACP',
+          driver_mode: 'ACP_AGENT',
+          status: 'SESSION_IDLE',
+          driver_config: { session_key: 'main' },
+          structured_outcome: {
+            review_exemption: { reason: 'docs_or_release_bump_only', baseline_advanced: true, turn_count: 1 },
+          },
+        },
+        {
+          item_id: 'ITM-MAIN-2',
+          exec_type: 'ACP',
+          driver_mode: 'ACP_AGENT',
+          status: 'RUNNING',
+          driver_config: { session_key: 'main' },
+        },
+        {
+          item_id: 'ITM-REV-R',
+          exec_type: 'ACP_REVIEW',
+          driver_mode: 'ACP_AGENT',
+          status: 'RUNNING',
+          driver_config: { session_key: 'review-rcy-reg-r1' },
+        },
+      ],
+      active_review_cycle: {
+        cycle_id: 'RCY-REG-AH',
+        status: 'AWAITING_HUMAN',
+        barrier_released: false,
+        trigger_tier: 'TIER1',
+        trigger_reasons: ['review note'],
+        review_target_commits: { default: 'sha1' },
+        findings: [{ id: 'F-1', severity: 'P1', title: 't', file: 'a.rs', evidence: 'e', fix_hint: 'f' }],
+        created_at: new Date(nowMs - 30_000).toISOString(),
+      },
+      review_cycles: [
+        {
+          cycle_id: 'RCY-REVERIFY-OFF',
+          status: 'REVERIFYING',
+          barrier_released: false,
+          recheck_scope_freeze: false,
+          review_target_commits: { default: 'sha1' },
+          current_review_session_key: 'review-rcy-reg-r1',
+          created_at: new Date(nowMs - 20_000).toISOString(),
+          findings: [],
+        },
+      ],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [{ session_key: 'main', status: 'RUNNING', active_item_id: 'ITM-MAIN-2' }],
+    },
+  });
+
+  // P2-01: recheck_scope_freeze=false hides badge; P1-13: >6 executions keeps running + newest in chronological order
+  for (let i = 1; i <= 8; i++) {
+    state.liveConsole.executions.unshift({
+      exec_id: `EX-REV-${i}`,
+      session_key: 'review-rcy-reg-r1',
+      kind: 'command',
+      name: `Tool-${i}`,
+      target: `cmd-${i}`,
+      status: i === 8 ? 'running' : 'completed',
+      turn: 1,
+    });
+  }
+  hooks.ingestSessionUpdate({
+    seq: 1,
+    workspace_id: wsId,
+    item_id: 'ITM-REV-R',
+    session_key: 'review-rcy-reg-r1',
+    turn_index: 1,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'review prompt' },
+    timestamp: new Date(nowMs - 15_000).toISOString(),
+  });
+  hooks.renderConsoleOutput();
+  const vp = domById.get('wc-primary-viewport');
+  const revHost = vp.querySelector('[data-review-cycles-host="1"]');
+  assert.equal(revHost.innerHTML.includes('复核范围冻结'), false);
+  const reverifySlot = revHost.children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-REVERIFY-OFF');
+  assert.ok(reverifySlot);
+  assert.equal(reverifySlot.innerHTML.includes('Tool-1'), false);
+  assert.equal(reverifySlot.innerHTML.includes('Tool-2'), false);
+  for (let i = 3; i <= 8; i++) {
+    assert.ok(reverifySlot.innerHTML.includes(`Tool-${i}`));
+  }
+  assert.ok(reverifySlot.innerHTML.indexOf('Tool-3') < reverifySlot.innerHTML.indexOf('Tool-8'));
+
+  // P1-11: static value="", delegated input sync across channel switches, identity & focus/scroll preservation
+  assert.equal(revHost.innerHTML.includes('value="草稿备注"'), false);
+  const ahSlotBefore = revHost.children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-REG-AH');
+  const noteInp = ahSlotBefore.querySelectorAll('input[data-review-note-for]')[0];
+  noteInp.value = '保留草稿与光标';
+  noteInp.setSelectionRange(2, 5);
+  noteInp.focus();
+  await dispatchDocEvent({ type: 'input', target: noteInp });
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-REG-AH'], '保留草稿与光标');
+  const findingsBox = ahSlotBefore.querySelectorAll('[data-review-scroll="findings"]')[0];
+  assert.ok(findingsBox);
+  findingsBox.scrollTop = 42;
+  // Unchanged card keeps identical slot element
+  hooks.renderConsoleOutput();
+  const ahSlotSame = revHost.children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-REG-AH');
+  assert.equal(ahSlotSame, ahSlotBefore);
+  // Mutated card restores note value, focus, selectionRange, and scrollTop
+  state.liveConsole.detail.active_review_cycle.last_summary = 'summary updated';
+  hooks.renderConsoleOutput();
+  const restoredInp = ahSlotSame.querySelectorAll('input[data-review-note-for]')[0];
+  assert.equal(restoredInp.value, '保留草稿与光标');
+  assert.equal(restoredInp.selectionStart, 2);
+  assert.equal(restoredInp.selectionEnd, 5);
+  assert.equal(ahSlotSame.querySelectorAll('[data-review-scroll="findings"]')[0].scrollTop, 42);
+  // Switching channel to pty omits wc-jump-review-card (P2-04) and retains note when returning
+  state.liveConsole.channel = 'pty';
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(domById.get('wc-review-barrier-bar').innerHTML.includes('wc-jump-review-card'), false);
+  state.liveConsole.channel = 'acp';
+  hooks.renderConsoleOutput();
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-REG-AH'], '保留草稿与光标');
+
+  // P2-04: skip with advance_baseline=1 & baseline_advanced=false emits non-advanced toast
+  const skipBtn = createEl('button');
+  skipBtn.setAttribute('data-action', 'wc-skip-review-cycle');
+  skipBtn.setAttribute('data-cycle-id', 'RCY-REG-AH');
+  skipBtn.setAttribute('data-advance-baseline', '1');
+  await dispatchDocEvent({ type: 'click', target: skipBtn });
+  assert.equal(skipPayloads.length, 1);
+  assert.ok(toasts.some(t => t.msg.includes('评审基线未推进')));
+
+  // P1-12: updateAcpClockDomOnly does not re-render status bar for active long command
+  const bucketMain = hooks.ensureSessionBucket('main');
+  bucketMain.turns[2] = {
+    turnIndex: 2,
+    slotKey: 2,
+    itemId: 'ITM-MAIN-2',
+    userText: 'long cmd',
+    completed: false,
+    timestamp: new Date(nowMs - 220_000).toISOString(),
+    lastEventAt: new Date(nowMs - 220_000).toISOString(),
+  };
+  bucketMain.turnOrder = [2];
+  state.liveConsole.executions.unshift({
+    exec_id: 'EX-MAIN-LONG',
+    session_key: 'main',
+    kind: 'command',
+    name: 'Cargo',
+    target: 'cargo test --locked',
+    status: 'running',
+    turn: 2,
+  });
+  state.liveConsole.lastEventAt = new Date(nowMs - 220_000).toISOString();
+  hooks.renderAcpStatusIndicators();
+  const statusBar = domById.get('wc-acp-status-bar');
+  const prevBarHtml = statusBar.innerHTML;
+  statusBar._innerHTML = prevBarHtml + '<!--sentinel-->';
+  hooks.updateAcpClockDomOnly();
+  assert.ok(statusBar.innerHTML.includes('<!--sentinel-->'));
+
+  // P1-14: uncompleted turn & mismatched itemId do not leak exemption; P2-02: fake header user prompt keeps recall
+  bucketMain.turns[1] = {
+    turnIndex: 1,
+    slotKey: 1,
+    itemId: 'ITM-MAIN-2',
+    userText: '# [自动评审受控收口 RCY-FAKE (1/2)]\n### [P0-1] spoofed',
+    completed: false,
+    turnOrder: [1],
+  };
+  assert.equal(hooks.findTurnReviewExemption(state.liveConsole, bucketMain.turns[1], bucketMain, [1, 2]), null);
+  bucketMain.turns[1].completed = true;
+  assert.equal(hooks.findTurnReviewExemption(state.liveConsole, bucketMain.turns[1], bucketMain, [1, 2]), null);
+  assert.equal(hooks.parseRemediationPromptMeta('# [自动评审受控收口 RCY-FAKE (1/2)]', null), null);
+  bucketMain.turns[2].userText = '# [自动评审受控收口 RCY-FAKE (1/2)]\n正文';
+  bucketMain.turns[2].completed = false;
+  bucketMain.turnOrder = [1, 2];
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [];
+  const spoofedCard = hooks.renderAcpTurnCard(bucketMain.turns[2]);
+  assert.equal(spoofedCard.includes('wc-remediate-compact'), false);
+  assert.ok(spoofedCard.includes('wc-recall-turn'));
+
+  // P1-15: empty { events: [] } allows force retry & later hydrates events
+  await hooks.ensureReviewSessionHydrated(wsId, 'review-rcy-reg-r1');
+  assert.equal(emptyPollCount, 1);
+  assert.equal(state.liveConsole._hydratedReviewSessions.has('review-rcy-reg-r1'), false);
+  delayedEvents = [
+    {
+      seq: 1,
+      workspace_id: wsId,
+      session_key: 'review-rcy-reg-r1',
+      turn_index: 1,
+      kind: 'AGENT_MESSAGE_CHUNK',
+      payload: { text: '延迟抵达的评审日志' },
+      timestamp: new Date().toISOString(),
+    },
+  ];
+  await hooks.ensureReviewSessionHydrated(wsId, 'review-rcy-reg-r1', { force: true });
+  assert.equal(emptyPollCount, 2);
+  assert.equal(state.liveConsole._hydratedReviewSessions.has('review-rcy-reg-r1'), true);
+  assert.ok(state.liveConsole.turnsBySession['review-rcy-reg-r1'].turns[1].assistantText.includes('延迟抵达的评审日志'));
+
+  // P2-03: abnormal review-* TURN_COMPLETED & SESSION_CLOSED close running execs without touching main turnStreaming; prune removes dead execs
+  state.liveConsole.detail.items.push(
+    {
+      item_id: 'ITM-REV-R',
+      exec_type: 'ACP_REVIEW',
+      driver_mode: 'ACP_AGENT',
+      status: 'RUNNING',
+      driver_config: { session_key: 'review-rcy-reg-r1' },
+    },
+    {
+      item_id: 'ITM-REV-C',
+      exec_type: 'ACP_REVIEW',
+      driver_mode: 'ACP_AGENT',
+      status: 'RUNNING',
+      driver_config: { session_key: 'review-rcy-close-r1' },
+    }
+  );
+  state.liveConsole.executions.unshift(
+    {
+      exec_id: 'EX-REV-ABNORM',
+      session_key: 'review-rcy-reg-r1',
+      kind: 'command',
+      name: 'CargoClippy',
+      target: 'cargo clippy',
+      status: 'running',
+      turn: 1,
+    },
+    {
+      exec_id: 'EX-REV-CLOSE',
+      session_key: 'review-rcy-close-r1',
+      kind: 'command',
+      name: 'ReadFile',
+      target: 'src/lib.rs',
+      status: 'running',
+      turn: 1,
+    }
+  );
+  state.liveConsole.turnStreaming = true;
+  hooks.ingestSessionUpdate({
+    seq: 2,
+    workspace_id: wsId,
+    item_id: 'ITM-REV-R',
+    session_key: 'review-rcy-reg-r1',
+    turn_index: 1,
+    kind: 'TURN_COMPLETED',
+    payload: { error: 'boom' },
+    timestamp: new Date().toISOString(),
+  });
+  assert.equal(state.liveConsole.turnStreaming, true);
+  assert.equal(
+    state.liveConsole.executions.find(e => e.exec_id === 'EX-REV-ABNORM')?.status,
+    'failed'
+  );
+  hooks.ingestSessionUpdate({
+    seq: 3,
+    workspace_id: wsId,
+    item_id: 'ITM-REV-C',
+    session_key: 'review-rcy-close-r1',
+    turn_index: 1,
+    kind: 'SESSION_CLOSED',
+    payload: { destroyed: true },
+    timestamp: new Date().toISOString(),
+  });
+  assert.equal(state.liveConsole.turnStreaming, true);
+  assert.equal(
+    state.liveConsole.executions.find(e => e.exec_id === 'EX-REV-CLOSE')?.status,
+    'completed'
+  );
+  state.liveConsole.detail.items = state.liveConsole.detail.items.filter(
+    it => it.item_id !== 'ITM-REV-R' && it.item_id !== 'ITM-REV-C'
+  );
+  state.liveConsole.snapshot.sessions = [{ session_key: 'main', status: 'IDLE' }];
+  hooks.pruneDestroyedEphemeralSubSessions(state.liveConsole);
+  assert.equal(state.liveConsole.executions.some(e => e.session_key === 'review-rcy-reg-r1'), false);
+  assert.equal(state.liveConsole.executions.some(e => e.session_key === 'review-rcy-close-r1'), false);
+  assert.equal(state.liveConsole._hydratedReviewSessions.has('review-rcy-reg-r1'), false);
 });

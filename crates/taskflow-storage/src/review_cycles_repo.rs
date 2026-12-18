@@ -649,7 +649,7 @@ impl TaskFlowRepo {
             let msg = err.to_string();
             if msg.contains("UNIQUE constraint failed") {
                 TaskFlowError::Conflict(format!(
-                    "workspace '{workspace_id}' already holds another blocking review cycle"
+                    "conflict updating last_reviewed_commits for workspace '{workspace_id}'"
                 ))
             } else {
                 db_err(err)
@@ -716,7 +716,7 @@ impl TaskFlowRepo {
             let msg = err.to_string();
             if msg.contains("UNIQUE constraint failed") {
                 TaskFlowError::Conflict(format!(
-                    "workspace '{workspace_id}' already holds another blocking review cycle"
+                    "conflict updating last_reviewed_commits for workspace '{workspace_id}'"
                 ))
             } else {
                 db_err(err)
@@ -813,11 +813,13 @@ impl TaskFlowRepo {
         let findings_json = serde_json::to_string(&findings).unwrap_or_else(|_| "[]".into());
         let target_commits_json =
             serde_json::to_string(target_commits).unwrap_or_else(|_| "{}".into());
-        let eff_summary = last_summary
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(current.last_summary);
+        let eff_summary = match last_summary {
+            Some(raw) => {
+                let clean = raw.trim();
+                (!clean.is_empty()).then(|| clean.to_string())
+            }
+            None => current.last_summary,
+        };
 
         let res = sqlx::query(
             r#"
@@ -856,7 +858,7 @@ impl TaskFlowRepo {
             let msg = err.to_string();
             if msg.contains("UNIQUE constraint failed") {
                 TaskFlowError::Conflict(format!(
-                    "workspace '{workspace_id}' already holds another blocking review cycle"
+                    "conflict updating last_reviewed_commits for workspace '{workspace_id}'"
                 ))
             } else {
                 db_err(err)
@@ -1021,11 +1023,20 @@ impl TaskFlowRepo {
         let escalation_reason = reason
             .map(|r| Some(r.trim().to_string()))
             .unwrap_or(current.escalation_reason);
+        let eff_target_commits_json = if let Some(commits) = advance_commits
+            && current.review_target_commits.is_empty()
+            && commits.values().any(|s| !s.trim().is_empty())
+        {
+            serde_json::to_string(commits).unwrap_or_else(|_| "{}".into())
+        } else {
+            serde_json::to_string(&current.review_target_commits).unwrap_or_else(|_| "{}".into())
+        };
         let res = sqlx::query(
             r#"
             UPDATE workspace_review_cycles
             SET status = 'CANCELLED_BY_USER',
                 escalation_reason = ?,
+                review_target_commits_json = ?,
                 barrier_released = 1,
                 updated_at = ?,
                 finished_at = ?
@@ -1035,6 +1046,7 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(escalation_reason)
+        .bind(eff_target_commits_json)
         .bind(&now)
         .bind(&now)
         .bind(workspace_id)
@@ -1050,7 +1062,6 @@ impl TaskFlowRepo {
         }
         let baseline_advanced = if let Some(commits) = advance_commits {
             Self::merge_workspace_reviewed_commits_tx(&mut tx, workspace_id, commits, &now).await?
-                || commits.values().any(|s| !s.trim().is_empty())
         } else {
             false
         };

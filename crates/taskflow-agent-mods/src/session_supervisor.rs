@@ -619,6 +619,7 @@ pub struct HostedWorkspaceRuntime {
     state_io_lock: Arc<Mutex<()>>,
     runtime_fs_lock: Arc<Mutex<()>>,
     fenced: bool,
+    last_exec_start_seq: u64,
     committing_outcome_item_id: Arc<StdMutex<Option<String>>>,
     committing_outcome_notify: Arc<Notify>,
 }
@@ -803,6 +804,9 @@ fn can_report_item_commit_failure(
         && !g.fenced
         && !g.quiescing
         && !another_item_advanced
+        && g.last_exec_start_seq <= expected_item_seq
+        && g.committing_outcome_item_id()
+            .is_none_or(|id| id == item_id)
         && g.item_transition_seqs.get(item_id).copied() == Some(expected_item_seq)
         && g.active_run.is_none()
         && g.active_acp_turn.is_none()
@@ -1603,6 +1607,56 @@ impl SerialHandler for SessionSupervisorHandler {
     }
 }
 
+fn check_existing_runtime_activation(
+    guard: &mut HostedWorkspaceRuntime,
+    req: &ActivateWorkspaceRequest,
+) -> TaskFlowResult<Option<taskflow_proto::ActivateWorkspaceResponse>> {
+    if req.new_epoch < guard.epoch {
+        return Err(TaskFlowError::EpochFenced(format!(
+            "stale activate epoch {} < current {} for workspace {}",
+            req.new_epoch, guard.epoch, req.workspace_id
+        )));
+    }
+    if guard.epoch == req.new_epoch && guard.instance_token == req.instance_token {
+        if guard.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} epoch {} is already fenced",
+                req.workspace_id, req.new_epoch
+            )));
+        }
+        guard.runtime_seq = guard.runtime_seq.max(req.initial_runtime_seq);
+        return Ok(Some(taskflow_proto::ActivateWorkspaceResponse {
+            workspace_id: req.workspace_id.clone(),
+            epoch: req.new_epoch,
+            git_branch: format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch),
+            checked_out_sha: guard.local_head_sha.clone().unwrap_or_default(),
+            context_digest_sha256: String::new(),
+            context_revision: guard.context_revision,
+            status: guard.status,
+            pid: guard
+                .active_run
+                .as_ref()
+                .and_then(|r| r.process.pid)
+                .or_else(|| {
+                    guard
+                        .active_acp_turn
+                        .as_ref()
+                        .and_then(|t| t.client.as_ref().and_then(|c| c.pid()))
+                }),
+            active_data_dir: guard
+                .active_data_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            data_repo_branch: guard.data_repo_branch.clone(),
+            checked_out_data_sha: guard.data_repo_head_sha.clone(),
+            data_repo_dirty_count: guard.data_repo_dirty_count,
+            data_disk_used_mb: guard.data_disk_used_mb,
+            data_repos_state: guard.data_repos_state.clone(),
+        }));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn activate_workspace_session(
     workspaces: &WorkspaceMap,
@@ -1619,36 +1673,8 @@ async fn activate_workspace_session(
     let existing_rt = workspaces.read().await.get(&req.workspace_id).cloned();
     if let Some(existing_rt) = existing_rt {
         let mut guard = existing_rt.lock().await;
-        if guard.epoch == req.new_epoch && guard.instance_token == req.instance_token {
-            guard.runtime_seq = guard.runtime_seq.max(req.initial_runtime_seq);
-            return Ok(taskflow_proto::ActivateWorkspaceResponse {
-                workspace_id: req.workspace_id.clone(),
-                epoch: req.new_epoch,
-                git_branch: format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch),
-                checked_out_sha: guard.local_head_sha.clone().unwrap_or_default(),
-                context_digest_sha256: String::new(),
-                context_revision: guard.context_revision,
-                status: guard.status,
-                pid: guard
-                    .active_run
-                    .as_ref()
-                    .and_then(|r| r.process.pid)
-                    .or_else(|| {
-                        guard
-                            .active_acp_turn
-                            .as_ref()
-                            .and_then(|t| t.client.as_ref().and_then(|c| c.pid()))
-                    }),
-                active_data_dir: guard
-                    .active_data_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                data_repo_branch: guard.data_repo_branch.clone(),
-                checked_out_data_sha: guard.data_repo_head_sha.clone(),
-                data_repo_dirty_count: guard.data_repo_dirty_count,
-                data_disk_used_mb: guard.data_disk_used_mb,
-                data_repos_state: guard.data_repos_state.clone(),
-            });
+        if let Some(resp) = check_existing_runtime_activation(&mut guard, req)? {
+            return Ok(resp);
         }
         // Replacing an older epoch hosted previously on this node -> fence and terminate local run first!
         guard.fenced = true;
@@ -1847,6 +1873,7 @@ async fn activate_workspace_session(
         state_io_lock: Arc::new(Mutex::new(())),
         runtime_fs_lock: Arc::new(Mutex::new(())),
         fenced: false,
+        last_exec_start_seq: 0,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
     }));
@@ -3172,9 +3199,12 @@ struct DataArchiveCheckpointOutcome {
     has_pds: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn archive_or_refresh_data_repo_for_task_checkpoint(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     git_lease: &GitWorkspaceService,
+    expected_epoch: i64,
+    expected_token: &str,
     task_id: &str,
     item_id: &str,
     reason: CommitReason,
@@ -3182,6 +3212,9 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
 ) -> DataArchiveCheckpointOutcome {
     let (workspace_id, work_dir, pds_opt, active_data_dir) = {
         let g = rt.lock().await;
+        if g.fenced || g.epoch != expected_epoch || g.instance_token != expected_token {
+            return DataArchiveCheckpointOutcome::default();
+        }
         (
             g.workspace_id.clone(),
             g.work_dir.clone(),
@@ -3207,6 +3240,9 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
         let (anchor, anchors) = refresh_live_data_anchor_for_checkpoint(rt, git_lease).await;
         let (dirty_count, dirty_repos) = {
             let g = rt.lock().await;
+            if g.fenced || g.epoch != expected_epoch || g.instance_token != expected_token {
+                return DataArchiveCheckpointOutcome::default();
+            }
             let map = if pds.is_multi_repo() {
                 g.data_repos_state
                     .iter()
@@ -3228,6 +3264,12 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
         };
     }
 
+    {
+        let g = rt.lock().await;
+        if g.fenced || g.epoch != expected_epoch || g.instance_token != expected_token {
+            return DataArchiveCheckpointOutcome::default();
+        }
+    }
     let commit_msg =
         format!("taskflow({workspace_id}): archive data changes for task {task_id} item {item_id}");
     match git_lease
@@ -3252,6 +3294,9 @@ async fn archive_or_refresh_data_repo_for_task_checkpoint(
                 .map(|s| (s.repo_id.clone(), s.dirty_count))
                 .collect();
             let mut g = rt.lock().await;
+            if g.fenced || g.epoch != expected_epoch || g.instance_token != expected_token {
+                return DataArchiveCheckpointOutcome::default();
+            }
             g.data_repo_branch = Some(res.anchor.data_repo_branch.clone());
             g.data_repo_head_sha = res.anchor.data_repo_head_sha.clone();
             g.data_repo_dirty_count = res.dirty_count;
@@ -3604,7 +3649,10 @@ async fn wait_for_outcome_commit_grace(
                     "workspace {workspace_id} already has an active running TaskItem"
                 )));
             }
-            return Ok(());
+            if committing_item.is_none() && idle_cnt.load(std::sync::atomic::Ordering::Acquire) == 0
+            {
+                return Ok(());
+            }
         }
         let idle_pending = idle_cnt.load(std::sync::atomic::Ordering::Acquire) > 0;
         if committing_item.is_none() && !idle_pending {
@@ -3910,6 +3958,7 @@ async fn spawn_item_into_runtime(
         .insert(item.item_id.clone(), (TaskItemStatus::Running, 0));
     guard.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let start_runtime_seq = guard.next_item_runtime_seq(&item.item_id);
+    guard.last_exec_start_seq = start_runtime_seq;
     guard.active_run = Some(ActiveItemRun {
         process: process.clone(),
         ipc: ipc_server.clone(),
@@ -4460,11 +4509,19 @@ async fn spawn_item_into_runtime(
 
         {
             let _ckpt_guard = ckpt_lock.lock_owned().await;
+            {
+                let g = rt_clone.lock().await;
+                if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+                    return Ok(());
+                }
+            }
             let git_lease_opt = git_handle.acquire().ok();
             let data_archive = if let Some(ref git_lease) = git_lease_opt {
                 archive_or_refresh_data_repo_for_task_checkpoint(
                     &rt_clone,
                     git_lease,
+                    epoch,
+                    &instance_token,
                     &task.task_id,
                     &item.item_id,
                     CommitReason::TaskOutcome,
@@ -4474,6 +4531,12 @@ async fn spawn_item_into_runtime(
             } else {
                 DataArchiveCheckpointOutcome::default()
             };
+            {
+                let g = rt_clone.lock().await;
+                if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+                    return Ok(());
+                }
+            }
             attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
             if effective_ok_exit {
                 let (pty_writable_repo_ids, _) =
@@ -4500,6 +4563,12 @@ async fn spawn_item_into_runtime(
             }
             let anchor_for_ckpt = data_archive.anchor;
             let repo_anchors_for_ckpt = data_archive.repo_anchors;
+            {
+                let g = rt_clone.lock().await;
+                if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+                    return Ok(());
+                }
+            }
             let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
                 GitWorkspaceService::write_task_outcome_atomic(
                     &workspace_dir,
@@ -4592,6 +4661,9 @@ async fn spawn_item_into_runtime(
                         )
                     };
 
+                    if rt_clone.lock().await.fenced {
+                        break;
+                    }
                     match post_workspace_state_commit(
                         &http,
                         &config,
@@ -5388,6 +5460,11 @@ async fn quiesce_workspace_inner(
                 "workspace {workspace_id} token mismatch"
             )));
         }
+        if g.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is fenced"
+            )));
+        }
         if let Some(av) = expected_action_version
             && g.last_action_version > av
         {
@@ -5536,6 +5613,11 @@ async fn quiesce_workspace_inner_impl(
                 )));
             }
         }
+        if g.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is fenced"
+            )));
+        }
         if let Some(pds_override) = override_process_data_store {
             g.process_data_store = Some(pds_override.clone());
         }
@@ -5642,6 +5724,11 @@ async fn quiesce_workspace_inner_impl(
     let _ = tokio::fs::remove_dir_all(tmp_dir_for_quiesce.join("runs")).await;
     if !keep_workspace_active {
         let mut g = rt.lock().await;
+        if g.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is fenced"
+            )));
+        }
         g.synced_resource_digest = None;
         g.resource_env_vars.clear();
     }
@@ -5691,6 +5778,11 @@ async fn quiesce_workspace_inner_impl(
         {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {workspace_id} token mismatch"
+            )));
+        }
+        if g.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is fenced"
             )));
         }
         if let Some(av) = expected_action_version
@@ -5803,6 +5895,11 @@ async fn quiesce_workspace_inner_impl(
         && pds.enabled
         && (!pds.git_repo_url.trim().is_empty() || pds.is_multi_repo())
     {
+        if rt.lock().await.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is fenced before data_repo push"
+            )));
+        }
         let data_push_res = if let Some(deadline) = quiescent_deadline {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             let data_budget = (rem / 2).min(Duration::from_secs(4));
@@ -5925,6 +6022,11 @@ async fn quiesce_workspace_inner_impl(
                         "workspace {workspace_id} token mismatch"
                     )));
                 }
+                if g.fenced {
+                    return Err(TaskFlowError::EpochFenced(format!(
+                        "workspace {workspace_id} is fenced"
+                    )));
+                }
                 g.context_revision += 1;
                 g.context_revision
             };
@@ -6025,6 +6127,14 @@ async fn quiesce_workspace_inner_impl(
 
         let quiesce_seq = {
             let mut g = rt.lock().await;
+            if g.fenced
+                || expected_epoch.is_some_and(|ep| g.epoch != ep)
+                || expected_token.is_some_and(|tok| g.instance_token != tok)
+            {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} is fenced after checkpoint_push"
+                )));
+            }
             if let Some(av) = expected_action_version
                 && g.last_action_version > av
             {
@@ -6104,6 +6214,11 @@ async fn quiesce_workspace_inner_impl(
         } else {
             (active_task_id.clone(), active_item_id.clone())
         };
+        if rt.lock().await.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is fenced before state commit"
+            )));
+        }
         match post_workspace_state_commit(
             http,
             config,
@@ -7048,7 +7163,6 @@ async fn handle_workspace_input_inner(
                     active_item_id = ?active_item_id,
                     "ignoring Interrupt for non-active item_id"
                 );
-                commit_dedup_key(&mut g, &idempotency_key, dedup_sig);
                 return Ok(WorkspaceInputAck {
                     accepted: false,
                     deduplicated: false,
@@ -7247,6 +7361,14 @@ async fn checkpoint_push_with_token_refresh_anchors(
     let mut auth_refreshed = false;
     let mut transient_attempts = 0usize;
     loop {
+        {
+            let g = rt.lock().await;
+            if g.fenced || g.epoch != epoch || g.instance_token != instance_token {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} epoch fenced before checkpoint_push"
+                )));
+            }
+        }
         match git_lease
             .checkpoint_push_with_anchors(
                 workspace_id,
@@ -7805,6 +7927,7 @@ async fn recover_workspace_after_restart(
         state_io_lock: Arc::new(Mutex::new(())),
         runtime_fs_lock: Arc::new(Mutex::new(())),
         fenced: false,
+        last_exec_start_seq: 0,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
     }));
@@ -13454,6 +13577,7 @@ async fn launch_acp_turn(
             finished_rx: Some(finished_rx),
         });
         let start_seq = g.next_item_runtime_seq(&item.item_id);
+        g.last_exec_start_seq = start_seq;
         {
             let mut r = g.ring.lock().unwrap();
             r.push_system_note(format!(
@@ -15526,8 +15650,14 @@ async fn launch_acp_turn(
                         tokio::sync::watch::channel(false);
                     let (guard_stop_tx, guard_stop_rx) =
                         tokio::sync::watch::channel::<Option<StopReason>>(None);
+                    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+                    impl Drop for AbortOnDrop {
+                        fn drop(&mut self) {
+                            self.0.abort();
+                        }
+                    }
                     let cancel_bridge_app = app_cancel.clone();
-                    let guard_cancel_bridge = tokio::spawn(async move {
+                    let _guard_cancel_bridge_drop = AbortOnDrop(tokio::spawn(async move {
                         tokio::select! {
                             _ = cancel_bridge_app.cancelled() => {
                                 let _ = guard_stop_tx.send(Some(StopReason::Quiesce));
@@ -15546,7 +15676,7 @@ async fn launch_acp_turn(
                                 }
                             }
                         }
-                    });
+                    }));
                     let guard_tool_call_id = format!("guard-runner-turn-{turn_index}");
                     if has_auto_run {
                         let mut payload = json!({
@@ -15582,16 +15712,33 @@ async fn launch_acp_turn(
                     }
                     let keepalive_rt = rt.clone();
                     let keepalive_sk = session_key.clone();
-                    let guard_keepalive_task = tokio::spawn(async move {
+                    let mut keepalive_cancel_rx = guard_cancel_rx.clone();
+                    let guard_keepalive_drop = AbortOnDrop(tokio::spawn(async move {
                         let mut tick = tokio::time::interval(Duration::from_secs(30));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         tick.tick().await;
                         loop {
-                            tick.tick().await;
-                            let mut g = keepalive_rt.lock().await;
-                            touch_active_session_activity(&mut g, &keepalive_sk, Utc::now());
+                            tokio::select! {
+                                _ = keepalive_cancel_rx.changed() => {
+                                    if *keepalive_cancel_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tick.tick() => {
+                                    let mut g = keepalive_rt.lock().await;
+                                    if g.fenced
+                                        || g.quiescing
+                                        || g.active_acp_turn
+                                            .as_ref()
+                                            .is_none_or(|t| t.session_key != keepalive_sk)
+                                    {
+                                        break;
+                                    }
+                                    touch_active_session_activity(&mut g, &keepalive_sk, Utc::now());
+                                }
+                            }
                         }
-                    });
+                    }));
                     let (ws_changed, data_changed, changed_files_err) =
                         await_changed_files_with_cancel(
                             git_lease_acp.list_changed_files_for_guards(
@@ -15628,8 +15775,8 @@ async fn launch_acp_turn(
                     } else {
                         Vec::new()
                     };
-                    guard_keepalive_task.abort();
-                    guard_cancel_bridge.abort();
+                    drop(guard_keepalive_drop);
+                    drop(_guard_cancel_bridge_drop);
                     let post_guard_stop = *guard_stop_rx.borrow();
                     if matches!(post_guard_stop, Some(StopReason::Fenced)) {
                         let _ = client.session_cancel(&acp_session_id);
@@ -16563,6 +16710,11 @@ async fn commit_acp_turn_outcome(
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
+        if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+            drop(g);
+            drop(idle_data_archive_guard.take());
+            return;
+        }
         let redactor = g.ring.lock().unwrap().redactor();
         if let Some(ref mut ov) = outcome_val {
             redactor.redact_json_value(ov);
@@ -16598,6 +16750,11 @@ async fn commit_acp_turn_outcome(
 
     let ckpt_lock = {
         let g = rt.lock().await;
+        if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+            drop(g);
+            drop(idle_data_archive_guard.take());
+            return;
+        }
         let r = g.ring.lock().unwrap();
         r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
             workspace_id: ws_id.to_string(),
@@ -16633,6 +16790,8 @@ async fn commit_acp_turn_outcome(
             archive_or_refresh_data_repo_for_task_checkpoint(
                 rt,
                 git_lease,
+                epoch,
+                instance_token,
                 task_id,
                 item_id,
                 reason,
@@ -16704,6 +16863,14 @@ async fn commit_acp_turn_outcome(
         } else {
             None
         };
+        {
+            let g = rt.lock().await;
+            if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
+                drop(g);
+                drop(idle_data_archive_guard.take());
+                return;
+            }
+        }
         let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
             GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
                 .await
@@ -16810,6 +16977,10 @@ async fn commit_acp_turn_outcome(
                         item_still_at_expected_seq,
                     )
                 };
+                if rt.lock().await.fenced {
+                    drop(idle_data_archive_guard.take());
+                    break;
+                }
                 match post_workspace_state_commit(
                     http,
                     config,
@@ -17410,7 +17581,7 @@ async fn handle_acp_append_turn(
         )));
     }
     taskflow_proto::validate_turn_attachments(attachments)?;
-    let clean_sk = sanitize_session_key(session_key);
+    let clean_sk = validate_and_sanitize_session_key(session_key)?;
     let (epoch, append_tx) = {
         let g = rt.lock().await;
         if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
@@ -17571,6 +17742,7 @@ async fn handle_acp_complete_session_turn(
             return Ok(ack);
         }
     }
+    let loop_deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
     let (
         epoch,
         instance_token,
@@ -17585,13 +17757,19 @@ async fn handle_acp_complete_session_turn(
         outcome_commit_guard,
         prev_ckpt_guard,
     ) = loop {
+        let now = tokio::time::Instant::now();
+        if now >= loop_deadline {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} timed out waiting for prior checkpoint commit"
+            )));
+        }
         wait_for_outcome_commit_grace(
             rt,
             workspace_id,
             cmd.expected_epoch,
             None,
             true,
-            Duration::from_millis(2500),
+            loop_deadline - now,
         )
         .await?;
         let ckpt_lock = {
@@ -17613,6 +17791,7 @@ async fn handle_acp_complete_session_turn(
         {
             drop(g);
             drop(prev_ckpt_guard);
+            tokio::time::sleep(Duration::from_millis(15)).await;
             continue;
         }
         if g.is_busy_for_new_execution() {
@@ -17757,7 +17936,7 @@ async fn handle_acp_set_session_config_option(
             "ACP config option value cannot be empty".into(),
         ));
     }
-    let clean_sk = sanitize_session_key(session_key);
+    let clean_sk = validate_and_sanitize_session_key(session_key)?;
 
     let (
         epoch,
@@ -18271,7 +18450,7 @@ async fn commit_idle_maintenance_checkpoint(
             Ok(ckpt) => {
                 let (cursor, dbranch, dsha, purge_seq) = {
                     let mut g = rt.lock().await;
-                    if g.epoch != expected_epoch || g.instance_token != instance_token {
+                    if g.fenced || g.epoch != expected_epoch || g.instance_token != instance_token {
                         return Ok(false);
                     }
                     g.local_head_sha = Some(ckpt.git_commit_sha.clone());
@@ -18285,6 +18464,9 @@ async fn commit_idle_maintenance_checkpoint(
                         purge_seq,
                     )
                 };
+                if rt.lock().await.fenced {
+                    return Ok(false);
+                }
                 match post_workspace_state_commit(
                     http,
                     config,
@@ -18362,7 +18544,7 @@ async fn handle_acp_close_session(
     purge: bool,
     reclaim_record: Option<Value>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
-    let clean_sk = sanitize_session_key(session_key);
+    let clean_sk = validate_and_sanitize_session_key(session_key)?;
     if purge && !taskflow_proto::is_ephemeral_subsession_key(&clean_sk) {
         return Err(TaskFlowError::InvalidRequest(format!(
             "cannot purge non-ephemeral ACP session '{clean_sk}'"
@@ -18374,6 +18556,7 @@ async fn handle_acp_close_session(
             return Ok(ack);
         }
     }
+    let loop_deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
     let (
         epoch,
         instance_token,
@@ -18389,13 +18572,19 @@ async fn handle_acp_close_session(
         close_outcome_guard,
         prev_ckpt_guard,
     ) = loop {
+        let now = tokio::time::Instant::now();
+        if now >= loop_deadline {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} timed out waiting for prior checkpoint commit before CloseSession"
+            )));
+        }
         wait_for_outcome_commit_grace(
             rt,
             workspace_id,
             cmd.expected_epoch,
             None,
             false,
-            Duration::from_millis(2500),
+            loop_deadline - now,
         )
         .await?;
         let ckpt_lock = {
@@ -18417,6 +18606,7 @@ async fn handle_acp_close_session(
         {
             drop(g);
             drop(prev_ckpt_guard);
+            tokio::time::sleep(Duration::from_millis(15)).await;
             continue;
         }
         if g.active_acp_turn
@@ -19537,6 +19727,7 @@ while True:
             state_io_lock: Arc::new(Mutex::new(())),
             runtime_fs_lock: Arc::new(Mutex::new(())),
             fenced: false,
+            last_exec_start_seq: 0,
             committing_outcome_item_id: Arc::new(StdMutex::new(None)),
             committing_outcome_notify: Arc::new(Notify::new()),
         }));
@@ -32239,5 +32430,268 @@ time.sleep(8)
             summary_ts, "2020-01-01T00:00:00Z",
             "F-07: AnswerInteraction must refresh session_summaries.last_activity_at"
         );
+    }
+
+    #[tokio::test]
+    async fn review_fix_p1_05_p1_06_p2_07_p2_08_activation_failure_guard_session_key_and_interrupt_dedup()
+     {
+        use super::{
+            ActiveAcpTurn, OutcomeCommitGuard, can_report_item_commit_failure,
+            check_existing_runtime_activation, handle_workspace_input_inner,
+        };
+        use taskflow_proto::{ActivateWorkspaceRequest, WorkspaceRetentionPolicy};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-ss-fixes");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (rt, _) = make_test_runtime("WS-SS-FIX", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-ss-fix".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+
+        // P1-05: stale epoch (< current) and fenced same-epoch idempotency must reject with EpochFenced
+        {
+            let mut g = rt.lock().await;
+            g.epoch = 5;
+            g.instance_token = "tok-5".into();
+            let runtime_spec = taskflow_proto::WorkspaceRuntimeSpec {
+                name: "unit-ws".into(),
+                work_dir: None,
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_repo_url: String::new(),
+                git_base_ref: "master".into(),
+                disk_quota_mb: 0,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                active_task: None,
+                active_item: None,
+                completed_task_refs: BTreeMap::new(),
+                process_data_store: None,
+                expected_data_branch: None,
+                expected_data_sha: None,
+                expected_data_repos: Vec::new(),
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                orchestrator_api_url: None,
+                orchestrator_token: None,
+                context_manifest: None,
+                metadata_version: 1,
+                governance_policy_revision: 0,
+                effective_governance_policy: None,
+            };
+            let base_req = ActivateWorkspaceRequest {
+                workspace_id: "WS-SS-FIX".into(),
+                new_epoch: 4,
+                instance_token: "tok-4".into(),
+                checkout_sha: None,
+                expected_context_revision: None,
+                expected_context_digest: None,
+                source_branch: None,
+                mode: taskflow_proto::MigrationMode::ColdTakeover,
+                runtime_spec: runtime_spec.clone(),
+                scoped_git_token: None,
+                resolved_resources: None,
+                initial_runtime_seq: 1,
+            };
+            let err_stale = check_existing_runtime_activation(&mut g, &base_req).unwrap_err();
+            assert!(matches!(err_stale, TaskFlowError::EpochFenced(_)));
+            g.fenced = true;
+            let same_req = ActivateWorkspaceRequest {
+                new_epoch: 5,
+                instance_token: "tok-5".into(),
+                ..base_req
+            };
+            let err_fenced = check_existing_runtime_activation(&mut g, &same_req).unwrap_err();
+            assert!(matches!(err_fenced, TaskFlowError::EpochFenced(_)));
+            g.fenced = false;
+            g.epoch = 1;
+            g.instance_token = "tok-unit-1".into();
+        }
+
+        // P1-06: committing_outcome_item_id & last_exec_start_seq block old item failure report
+        {
+            let mut g = rt.lock().await;
+            let seq = g.next_item_runtime_seq("ITM-OLD");
+            g.last_exec_start_seq = seq;
+            assert!(can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-OLD",
+                seq
+            ));
+            let cg = OutcomeCommitGuard::acquire(
+                &g.committing_outcome_item_id,
+                &g.committing_outcome_notify,
+                "ITM-NEW",
+            );
+            assert!(!can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-OLD",
+                seq
+            ));
+            drop(cg);
+            let seq_new = g.next_item_runtime_seq("ITM-NEW");
+            g.last_exec_start_seq = seq_new;
+            assert!(!can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-OLD",
+                seq
+            ));
+            assert!(can_report_item_commit_failure(
+                &g,
+                1,
+                "tok-unit-1",
+                "ITM-NEW",
+                seq_new
+            ));
+        }
+
+        // P2-07: "!!!" rejected on CloseSession, AppendTurn, SetSessionConfigOption instead of aliasing "main"
+        let (_app, deps) = start_test_harness(&tmp.path().join("ws-harness")).await;
+        let err_close = super::handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-SS-FIX",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "bad-sk-0".into(),
+                payload: WorkspaceInputPayload::CloseSession {
+                    session_key: "!!!".into(),
+                    purge: false,
+                    reclaim_record: None,
+                },
+            },
+            "!!!",
+            false,
+            None,
+        )
+        .await
+        .expect_err("all-invalid session_key on CloseSession must return InvalidRequest");
+        assert!(
+            matches!(err_close, TaskFlowError::InvalidRequest(_)),
+            "{err_close:?}"
+        );
+
+        let err_append = super::handle_acp_append_turn(
+            &rt,
+            "WS-SS-FIX",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "bad-sk-1".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "!!!".into(),
+                    item_id: None,
+                    prompt: "hi".into(),
+                    attachments: vec![],
+                    turn_id: None,
+                },
+            },
+            "!!!",
+            None,
+            "hi",
+            &[],
+            None,
+        )
+        .await
+        .expect_err("all-invalid session_key on AppendTurn must return InvalidRequest");
+        assert!(
+            matches!(err_append, TaskFlowError::InvalidRequest(_)),
+            "{err_append:?}"
+        );
+
+        let err_cfg = super::handle_acp_set_session_config_option(
+            &rt,
+            "WS-SS-FIX",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "bad-sk-2".into(),
+                payload: WorkspaceInputPayload::SetSessionConfigOption {
+                    session_key: "!!!".into(),
+                    config_id: "model".into(),
+                    value: "m1".into(),
+                },
+            },
+            "!!!",
+            "model",
+            "m1",
+        )
+        .await
+        .expect_err("all-invalid session_key on SetSessionConfigOption must return InvalidRequest");
+        assert!(
+            matches!(err_cfg, TaskFlowError::InvalidRequest(_)),
+            "{err_cfg:?}"
+        );
+
+        // P2-08: rejected mismatched Interrupt must NOT poison dedup_keys for subsequent retries
+        let (_, item) = make_test_task_and_item("WS-SS-FIX", AcpDriverConfig::default());
+        let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut g = rt.lock().await;
+            g.active_item = Some(item.clone());
+            g.active_acp_turn = Some(ActiveAcpTurn {
+                session_key: "main".into(),
+                client: None,
+                acp_session_id: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                stop_tx: Some(stop_tx),
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        let ack1 = handle_workspace_input_inner(
+            &rt,
+            &http,
+            &cfg,
+            "WS-SS-FIX",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "retry-int".into(),
+                payload: WorkspaceInputPayload::Interrupt {
+                    item_id: Some("ITM-WRONG".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!ack1.accepted);
+        let ack2 = handle_workspace_input_inner(
+            &rt,
+            &http,
+            &cfg,
+            "WS-SS-FIX",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "retry-int".into(),
+                payload: WorkspaceInputPayload::Interrupt {
+                    item_id: Some(item.item_id.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ack2.accepted);
+        assert!(!ack2.deduplicated);
+        assert_eq!(stop_rx.try_recv().ok(), Some(super::StopReason::Cancel));
     }
 }

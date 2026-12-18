@@ -9980,7 +9980,13 @@ async fn skip_workspace_review_cycle(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| "skipped by user".to_string());
+        .unwrap_or_else(|| {
+            if req.advance_baseline {
+                "skipped by user (baseline advanced)".to_string()
+            } else {
+                "skipped by user".to_string()
+            }
+        });
     let res = dispatch_review_cycle_action_command(
         &s,
         crate::messages::WorkspaceReviewCycleActionMsg {
@@ -10662,6 +10668,19 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     &heads_map,
                 )
                 .await;
+        }
+
+        if lease.is_review_eval_in_flight(&ws_id)
+            || lease
+                .get_blocking_review_cycle(&ws_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return Err(AppHttpError(TaskFlowError::Conflict(
+                "review evaluation or barrier active; retry or queue".into(),
+            )));
         }
 
         let marked_running_seq = lease

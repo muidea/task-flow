@@ -51,27 +51,54 @@ pub const CONTROL_WORKSPACES_RECOVER_REVIEW_CYCLES: &str =
 pub const CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION: &str =
     "control/workspaces/review-cycle-action/v1";
 
-static STATE_COMMIT_EVAL_DONE_BY_WS: std::sync::OnceLock<Mutex<HashMap<String, u64>>> =
+static STATE_COMMIT_TEST_HOOKS_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static STATE_COMMIT_EVAL_DONE_BY_WS: std::sync::OnceLock<Mutex<HashMap<String, (u64, i64)>>> =
     std::sync::OnceLock::new();
 
 #[doc(hidden)]
+pub fn enable_state_commit_test_hooks() {
+    STATE_COMMIT_TEST_HOOKS_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[doc(hidden)]
 pub fn state_commit_eval_done_count_for_workspace(workspace_id: &str) -> u64 {
+    STATE_COMMIT_TEST_HOOKS_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
     STATE_COMMIT_EVAL_DONE_BY_WS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(workspace_id)
-        .copied()
+        .map(|(cnt, _)| *cnt)
         .unwrap_or(0)
 }
 
-fn record_state_commit_eval_done(workspace_id: &str) {
+#[doc(hidden)]
+pub fn state_commit_eval_max_context_rev_for_workspace(workspace_id: &str) -> i64 {
+    STATE_COMMIT_TEST_HOOKS_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    STATE_COMMIT_EVAL_DONE_BY_WS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(workspace_id)
+        .map(|(_, rev)| *rev)
+        .unwrap_or(0)
+}
+
+fn record_state_commit_eval_done(workspace_id: &str, context_revision: i64) {
+    if !STATE_COMMIT_TEST_HOOKS_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut guard = STATE_COMMIT_EVAL_DONE_BY_WS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let entry = guard.entry(workspace_id.to_string()).or_insert(0);
-    *entry = entry.saturating_add(1);
+    if guard.len() >= 1024 && !guard.contains_key(workspace_id) {
+        guard.clear();
+    }
+    let entry = guard.entry(workspace_id.to_string()).or_insert((0, 0));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = entry.1.max(context_revision);
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1739,7 +1766,7 @@ impl StateLedgerHandler {
                         req_data_repos_snapshot,
                     }))
                     .await;
-                    record_state_commit_eval_done(&ws_id_done);
+                    record_state_commit_eval_done(&ws_id_done, req_context_revision);
                     Ok(())
                 })
             });
@@ -1993,10 +2020,7 @@ impl StateLedgerHandler {
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|c| {
-                    Some(pref_id.as_str()) != c.current_review_item_id.as_deref()
-                        && Some(pref_id.as_str()) != c.current_remediate_item_id.as_deref()
-                });
+                .is_some_and(|c| !is_item_allowed_for_blocking_review_cycle(&c, pref_id));
             let busy_now = ws_awaiting_input
                 || review_blocking
                 || items.into_iter().any(|it| it.is_blocking_serial_dispatch());
@@ -2014,10 +2038,7 @@ impl StateLedgerHandler {
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|c| {
-                    c.current_review_item_id.as_deref() == Some(pref_id.as_str())
-                        || c.current_remediate_item_id.as_deref() == Some(pref_id.as_str())
-                })
+                .is_some_and(|c| is_item_allowed_for_blocking_review_cycle(&c, pref_id))
         } else {
             false
         };
@@ -2112,6 +2133,7 @@ impl StateLedgerHandler {
             &self.dispatch_locks,
             &self.transport,
             self.config.control_advertise_url.as_deref(),
+            Some(&self.inflight_reclaims),
         ))
         .await;
         reply_result(Ok(serde_json::json!({ "ok": true })))
@@ -2136,6 +2158,7 @@ impl StateLedgerHandler {
                     &self.dispatch_locks,
                     &self.transport,
                     self.config.control_advertise_url.as_deref(),
+                    Some(&self.inflight_reclaims),
                     &msg.workspace_id,
                     &msg.cycle_id,
                     reason.as_deref(),
@@ -2184,6 +2207,7 @@ impl StateLedgerHandler {
                     &self.dispatch_locks,
                     &self.transport,
                     self.config.control_advertise_url.as_deref(),
+                    Some(&self.inflight_reclaims),
                     &msg.workspace_id,
                     &msg.cycle_id,
                 )
@@ -2854,15 +2878,8 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         .flatten();
     if let Some(ref cycle) = blocking_review {
         let allowed = only_preferred
-            && preferred_item_id.is_some_and(|pid| {
-                (matches!(
-                    cycle.status,
-                    taskflow_proto::WorkspaceReviewCycleStatus::Reviewing
-                        | taskflow_proto::WorkspaceReviewCycleStatus::Reverifying
-                ) && cycle.current_review_item_id.as_deref() == Some(pid))
-                    || (cycle.status == taskflow_proto::WorkspaceReviewCycleStatus::Remediating
-                        && cycle.current_remediate_item_id.as_deref() == Some(pid))
-            });
+            && preferred_item_id
+                .is_some_and(|pid| is_item_allowed_for_blocking_review_cycle(cycle, pid));
         if !allowed {
             return Ok(DispatchAttempt::Busy);
         }
@@ -2913,15 +2930,8 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         .flatten();
     if let Some(ref cycle) = post_blocking_review {
         let allowed = only_preferred
-            && preferred_item_id.is_some_and(|pid| {
-                (matches!(
-                    cycle.status,
-                    taskflow_proto::WorkspaceReviewCycleStatus::Reviewing
-                        | taskflow_proto::WorkspaceReviewCycleStatus::Reverifying
-                ) && cycle.current_review_item_id.as_deref() == Some(pid))
-                    || (cycle.status == taskflow_proto::WorkspaceReviewCycleStatus::Remediating
-                        && cycle.current_remediate_item_id.as_deref() == Some(pid))
-            });
+            && preferred_item_id
+                .is_some_and(|pid| is_item_allowed_for_blocking_review_cycle(cycle, pid));
         if !allowed {
             return Ok(DispatchAttempt::Busy);
         }
@@ -3069,7 +3079,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 effective_adv.as_deref(),
             )
             .await;
-            reactivate_fenced_workspace(
+            let reactivated = reactivate_fenced_workspace(
                 repo_handle,
                 transport,
                 effective_adv.as_deref(),
@@ -3083,14 +3093,28 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
                 scoped_tok,
                 preferred_item_id,
             )
-            .await
-            .map(|reactivated| {
-                if reactivated {
+            .await?;
+            if !reactivated {
+                return Ok(DispatchAttempt::IdleOrSkipped);
+            }
+            if only_preferred {
+                let target_id = preferred_item_id.unwrap_or(&req.item.item_id);
+                let started = lease.get_task_item(target_id).await.is_ok_and(|it| {
+                    matches!(
+                        it.status,
+                        TaskItemStatus::Running
+                            | TaskItemStatus::AwaitingInput
+                            | TaskItemStatus::SessionIdle
+                            | TaskItemStatus::Completed
+                    )
+                });
+                return Ok(if started {
                     DispatchAttempt::Dispatched
                 } else {
-                    DispatchAttempt::IdleOrSkipped
-                }
-            })
+                    DispatchAttempt::Busy
+                });
+            }
+            Ok(DispatchAttempt::Dispatched)
         }
         Ok(resp) => {
             let st = resp.status();
@@ -3918,8 +3942,21 @@ async fn dispatch_next_queued_turn_unlocked(
     Ok(DispatchAttempt::IdleOrSkipped)
 }
 
+pub(crate) fn is_item_allowed_for_blocking_review_cycle(
+    cycle: &taskflow_proto::WorkspaceReviewCycle,
+    item_id: &str,
+) -> bool {
+    (matches!(
+        cycle.status,
+        taskflow_proto::WorkspaceReviewCycleStatus::Reviewing
+            | taskflow_proto::WorkspaceReviewCycleStatus::Reverifying
+    ) && cycle.current_review_item_id.as_deref() == Some(item_id))
+        || (cycle.status == taskflow_proto::WorkspaceReviewCycleStatus::Remediating
+            && cycle.current_remediate_item_id.as_deref() == Some(item_id))
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
+pub(crate) async fn replay_deferred_post_commit_for_review_cycle_source(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
@@ -3927,22 +3964,13 @@ pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
     control_advertise_url: Option<&str>,
     inflight_reclaims: Option<&crate::subsession_lifecycle::WorkspaceReclaimLocks>,
     ws_id: &str,
-    rev_item_id: &str,
+    source_item_id: &str,
     reclaimed_main_review: bool,
 ) {
     let Ok(lease) = repo_handle.acquire() else {
         return;
     };
-    let Ok(cycles) = lease.list_workspace_review_cycles(ws_id, 5).await else {
-        return;
-    };
-    let Some(passed_cyc) = cycles.into_iter().find(|c| {
-        c.status == taskflow_proto::WorkspaceReviewCycleStatus::Passed
-            && c.current_review_item_id.as_deref() == Some(rev_item_id)
-    }) else {
-        return;
-    };
-    let Ok(src_item) = lease.get_task_item(&passed_cyc.source_item_id).await else {
+    let Ok(src_item) = lease.get_task_item(source_item_id).await else {
         return;
     };
     let Ok(fresh_ws) = lease.get_workspace(ws_id).await else {
@@ -4025,6 +4053,48 @@ pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    inflight_reclaims: Option<&crate::subsession_lifecycle::WorkspaceReclaimLocks>,
+    ws_id: &str,
+    rev_item_id: &str,
+    reclaimed_main_review: bool,
+) {
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let Ok(cycles) = lease.list_workspace_review_cycles(ws_id, 5).await else {
+        return;
+    };
+    let Some(released_cyc) = cycles.into_iter().find(|c| {
+        matches!(
+            c.status,
+            taskflow_proto::WorkspaceReviewCycleStatus::Passed
+                | taskflow_proto::WorkspaceReviewCycleStatus::Failed
+        ) && c.current_review_item_id.as_deref() == Some(rev_item_id)
+    }) else {
+        return;
+    };
+    drop(lease);
+    Box::pin(replay_deferred_post_commit_for_review_cycle_source(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        transport,
+        control_advertise_url,
+        inflight_reclaims,
+        ws_id,
+        &released_cyc.source_item_id,
+        reclaimed_main_review,
+    ))
+    .await;
+}
+
 pub(crate) async fn resolve_activation_runnable_item(
     lease: &TaskFlowRepo,
     workspace_id: &str,
@@ -4053,10 +4123,7 @@ pub(crate) async fn resolve_activation_runnable_item(
         false
     };
     let preferred_allowed_during_review = blocking_review.as_ref().is_some_and(|cycle| {
-        preferred_item_id.is_some_and(|pid| {
-            cycle.current_review_item_id.as_deref() == Some(pid)
-                || cycle.current_remediate_item_id.as_deref() == Some(pid)
-        })
+        preferred_item_id.is_some_and(|pid| is_item_allowed_for_blocking_review_cycle(cycle, pid))
     }) || preferred_is_guard_autofix;
     let review_eval_in_flight = lease.is_review_eval_in_flight(workspace_id);
     if review_eval_in_flight && !preferred_allowed_during_review {
@@ -4081,12 +4148,10 @@ pub(crate) async fn resolve_activation_runnable_item(
     if review_eval_in_flight && preferred_item_id != Some(i.item_id.as_str()) {
         return (None, None);
     }
-    if let Some(ref cycle) = blocking_review {
-        let allowed = cycle.current_review_item_id.as_deref() == Some(i.item_id.as_str())
-            || cycle.current_remediate_item_id.as_deref() == Some(i.item_id.as_str());
-        if !allowed {
-            return (None, None);
-        }
+    if let Some(ref cycle) = blocking_review
+        && !is_item_allowed_for_blocking_review_cycle(cycle, &i.item_id)
+    {
+        return (None, None);
     }
     (Some(t), Some(i))
 }

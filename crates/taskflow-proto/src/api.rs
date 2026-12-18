@@ -1546,7 +1546,7 @@ pub struct SkipReviewCycleRequest {
 pub struct RemediateReviewCycleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::governance::AutoRemediateMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "note")]
     pub user_note: Option<String>,
 }
 

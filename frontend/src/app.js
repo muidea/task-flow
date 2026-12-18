@@ -420,6 +420,8 @@ const state = {
     _openReviewDetails: {},
     _reviewNotesByCycle: {},
     _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -9218,10 +9220,9 @@ function formatAcpCommandPreview(rawCmd) {
 }
 
 function parseRemediationPromptMeta(rawText, reviewFixMeta) {
+  if (!reviewFixMeta) return null;
   const raw = String(rawText || '').trim();
-  if (!raw && !reviewFixMeta) return null;
   const hdr = /^#\s*\[自动评审受控收口\s+([A-Za-z0-9_-]+)\s*\((\d+)\s*\/\s*(\d+)\)\]/.exec(raw);
-  if (!reviewFixMeta && !hdr) return null;
   const cycleId = reviewFixMeta?.cycleId || hdr?.[1] || '';
   const round = Number(reviewFixMeta?.round || hdr?.[2] || 1);
   const maxRounds = Number(reviewFixMeta?.maxRounds || hdr?.[3] || Math.max(1, round));
@@ -9243,7 +9244,7 @@ function parseRemediationPromptMeta(rawText, reviewFixMeta) {
 }
 
 function findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder) {
-  if (!turn || !lc) return null;
+  if (!turn || !turn.completed || !lc) return null;
   const direct = turn.structuredOutcome?.review_exemption;
   if (direct && typeof direct === 'object') return direct;
   const items = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
@@ -9268,12 +9269,15 @@ function findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder) {
     .filter(k => bucketForTurn?.turns?.[k]?.completed)
     .at(-1);
   const turnCardKey = turn.slotKey ?? turn.turnIndex;
-  const isLatestCompleted = Boolean(turn.completed && latestCompletedSlot != null && turnCardKey === latestCompletedSlot);
-  const preferredList = turn.itemId
-    ? sessionItems.filter(it => it.item_id === turn.itemId).concat(sessionItems.filter(it => it.item_id !== turn.itemId))
-    : sessionItems;
-  for (let i = preferredList.length - 1; i >= 0; i--) {
-    const ex = preferredList[i].structured_outcome.review_exemption;
+  const isLatestCompleted = Boolean(
+    turn.completed && latestCompletedSlot != null && turnCardKey === latestCompletedSlot
+  );
+  const scopedItems =
+    turn.itemId && items.some(it => it.item_id === turn.itemId)
+      ? sessionItems.filter(it => it.item_id === turn.itemId)
+      : sessionItems;
+  for (let i = scopedItems.length - 1; i >= 0; i--) {
+    const ex = scopedItems[i].structured_outcome.review_exemption;
     if (ex.turn_count != null) {
       if (Number(ex.turn_count) === Number(turn.turnIndex)) {
         return ex;
@@ -10503,6 +10507,8 @@ function ingestSessionUpdate(rec, opts = {}) {
         workspaceStatus: 'IDLE',
         itemStatus: 'COMPLETED',
       });
+    } else if (!fromHistory && isReviewSubsessionKey(skey)) {
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: Boolean(payload?.error) });
     }
     if (!fromHistory) {
       renderConsoleSubSessionsBar();
@@ -10937,6 +10943,8 @@ function ingestSessionUpdate(rec, opts = {}) {
         workspaceStatus: isEffectiveError ? 'BLOCKED' : 'IDLE',
         itemStatus: isEffectiveError ? 'FAILED' : 'SESSION_IDLE',
       });
+    } else if (!fromHistory && isReviewSubsessionKey(skey)) {
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: isEffectiveError });
     }
     if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
       renderConsoleSubSessionsBar();
@@ -12783,8 +12791,9 @@ function renderAcpStatusIndicators() {
 
   const st = deriveAcpExecutionStatus();
   const isStalled = isCurrentSessionStalled(st);
+  const isLongCmd = isActiveLongToolCommand(st);
   const stalledMins = isStalled ? Math.floor((st.silentSec || 180) / 60) : 0;
-  lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${isStalled}:${stalledMins}:${st.tone}`;
+  lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${isLongCmd}:${isStalled}:${stalledMins}:${st.tone}`;
   const pillToneCls =
     st.tone === 'emerald'
       ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
@@ -12945,6 +12954,7 @@ async function refreshConsoleRuntimeSnapshotAsync(wsId, opts = {}) {
     applyFetchedConsoleState(wsId, detail, snap);
     if (opts.reloadHistory) {
       await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
+      hydrateActiveReviewSessionsForConsole(wsId, lc, { force: true });
     }
     if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
     reconcileActiveAcpRuntimeState();
@@ -13579,9 +13589,9 @@ function renderAcpTurnCard(turn) {
           <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
           ${canStopAutoFix ? '<button type="button" data-action="wc-stop-autofix-turn" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="立即中断本轮门禁自动修复">⏹ 中止修复</button>' : ''}
         </div>`
-    : reviewFixMeta || remPromptMeta
+    : reviewFixMeta
       ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
-            <span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-semibold">🔧 自动评审收口 ${esc(String((reviewFixMeta || remPromptMeta).round))}/${esc(String((reviewFixMeta || remPromptMeta).maxRounds))}</span>
+            <span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-semibold">🔧 自动评审收口 ${esc(String(reviewFixMeta.round))}/${esc(String(reviewFixMeta.maxRounds))}</span>
             ${(reviewFixMeta?.p0Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-800 font-semibold">P0:${esc(String(reviewFixMeta.p0Count))}</span>` : ''}
             ${(reviewFixMeta?.p1Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 font-semibold">P1:${esc(String(reviewFixMeta.p1Count))}</span>` : ''}
             ${(reviewFixMeta?.p2Count || 0) > 0 ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 font-semibold">P2:${esc(String(reviewFixMeta.p2Count))}</span>` : ''}
@@ -14256,9 +14266,90 @@ function renderConsoleOutput() {
         if (qHost !== expectedQueuePos) {
           vp.insertBefore(qHost, expectedQueuePos);
         }
-        const revHostHtml = visibleReviewCycles.map(c => renderInlineReviewCycleCard(c, lc)).join('');
-        revHost.classList.toggle('hidden', !revHostHtml);
-        setInnerHtmlIfChanged(revHost, revHostHtml);
+        const existingRevSlots = new Map();
+        Array.from(revHost.children || []).forEach(node => {
+          const cid = node.getAttribute?.('data-review-card-slot');
+          if (cid) existingRevSlots.set(cid, node);
+        });
+        const visibleRevIds = new Set(visibleReviewCycles.map(c => String(c.cycle_id || '')));
+        existingRevSlots.forEach((node, cid) => {
+          if (!visibleRevIds.has(cid)) node.remove();
+        });
+        let prevRevSlot = null;
+        visibleReviewCycles.forEach(cycle => {
+          const cid = String(cycle.cycle_id || '');
+          const cardHtml = renderInlineReviewCycleCard(cycle, lc);
+          let slotNode = existingRevSlots.get(cid);
+          if (!slotNode) {
+            slotNode = document.createElement('div');
+            slotNode.setAttribute('data-review-card-slot', cid);
+          }
+          const expectedSlotCursor = prevRevSlot
+            ? prevRevSlot.nextElementSibling
+            : revHost.firstElementChild;
+          if (slotNode !== expectedSlotCursor) {
+            revHost.insertBefore(slotNode, expectedSlotCursor);
+          }
+          prevRevSlot = slotNode;
+          const findNoteInp = root =>
+            Array.from(root.querySelectorAll?.('input[data-review-note-for]') || []).find(
+              el => el.getAttribute?.('data-review-note-for') === cid
+            ) || null;
+          const savedNote = String(lc._reviewNotesByCycle?.[cid] ?? '');
+          if (slotNode._reviewCardSig !== cardHtml) {
+            const activeEl = document.activeElement;
+            const focusedNote =
+              activeEl &&
+              typeof slotNode.contains === 'function' &&
+              slotNode.contains(activeEl) &&
+              activeEl.getAttribute?.('data-review-note-for') === cid
+                ? {
+                    hadFocus: true,
+                    selStart: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
+                    selEnd: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null,
+                  }
+                : null;
+            if (focusedNote && activeEl.value != null) {
+              lc._reviewNotesByCycle = lc._reviewNotesByCycle || {};
+              lc._reviewNotesByCycle[cid] = String(activeEl.value || '');
+            }
+            const scrollPositions = {};
+            slotNode.querySelectorAll?.('[data-review-scroll]')?.forEach(sc => {
+              const sk = sc.getAttribute?.('data-review-scroll');
+              if (sk) scrollPositions[sk] = Number(sc.scrollTop || 0);
+            });
+            setInnerHtmlIfChanged(slotNode, cardHtml);
+            slotNode._reviewCardSig = cardHtml;
+            const newInp = findNoteInp(slotNode);
+            const restoredNote = String(lc._reviewNotesByCycle?.[cid] ?? '');
+            if (newInp) {
+              newInp.value = restoredNote;
+            }
+            slotNode.querySelectorAll?.('[data-review-scroll]')?.forEach(sc => {
+              const sk = sc.getAttribute?.('data-review-scroll');
+              if (sk && scrollPositions[sk] != null) {
+                sc.scrollTop = scrollPositions[sk];
+              }
+            });
+            if (focusedNote?.hadFocus && newInp) {
+              if (typeof newInp.focus === 'function') {
+                newInp.focus({ preventScroll: true });
+              }
+              if (focusedNote.selStart != null && typeof newInp.setSelectionRange === 'function') {
+                newInp.setSelectionRange(
+                  focusedNote.selStart,
+                  focusedNote.selEnd ?? focusedNote.selStart
+                );
+              }
+            }
+          } else {
+            const existingInp = findNoteInp(slotNode);
+            if (existingInp && document.activeElement !== existingInp && existingInp.value !== savedNote) {
+              existingInp.value = savedNote;
+            }
+          }
+        });
+        revHost.classList.toggle('hidden', visibleReviewCycles.length === 0);
         let pendingBufHtml = '';
         if (pendingBuf) {
           const attChipsHtml =
@@ -14678,12 +14769,22 @@ function pruneDestroyedEphemeralSubSessions(lc) {
 
   const nextKeys = [];
   let activeWasDestroyed = false;
+  const prunedReviewKeys = new Set();
+  const clearPrunedReviewSessionState = sk => {
+    prunedReviewKeys.add(sk);
+    if (lc.turnsBySession && lc.turnsBySession[sk]) {
+      delete lc.turnsBySession[sk];
+    }
+    lc._hydratedReviewSessions?.delete?.(sk);
+    lc._hydratingReviewSessions?.delete?.(sk);
+    if (lc._reviewHydrateRetryAt) delete lc._reviewHydrateRetryAt[sk];
+  };
   const currentKeys = Array.isArray(lc.sessionKeys) ? lc.sessionKeys : ['main'];
   currentKeys.forEach(sk => {
     if (!sk) return;
     if (isReviewSubsessionKey(sk)) {
-      if (!activeReviewSkSet.has(sk) && lc.turnsBySession && lc.turnsBySession[sk]) {
-        delete lc.turnsBySession[sk];
+      if (!activeReviewSkSet.has(sk)) {
+        clearPrunedReviewSessionState(sk);
       }
       if (lc.sessionKey === sk) {
         activeWasDestroyed = true;
@@ -14714,9 +14815,12 @@ function pruneDestroyedEphemeralSubSessions(lc) {
   });
   Object.keys(lc.turnsBySession || {}).forEach(sk => {
     if (isReviewSubsessionKey(sk) && !activeReviewSkSet.has(sk)) {
-      delete lc.turnsBySession[sk];
+      clearPrunedReviewSessionState(sk);
     }
   });
+  if (prunedReviewKeys.size > 0 && Array.isArray(lc.executions)) {
+    lc.executions = lc.executions.filter(ex => !prunedReviewKeys.has(ex?.session_key));
+  }
   if (!nextKeys.includes('main')) nextKeys.unshift('main');
   lc.sessionKeys = nextKeys;
   if (activeWasDestroyed) {
@@ -15253,34 +15357,53 @@ function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = fal
         </div>
         ${reasons.length ? `<div class="text-[11px] text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
         ${cycle.escalation_reason ? `<div class="text-[11px] text-rose-800 bg-rose-50/80 border border-rose-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">升级说明：</span>${esc(String(cycle.escalation_reason))}</div>` : ''}
-        <div class="space-y-1.5 max-h-56 overflow-y-auto">${findingsHtml}</div>
+        <div data-review-scroll="findings" class="space-y-1.5 max-h-56 overflow-y-auto">${findingsHtml}</div>
       </div>
     </details>`;
 }
 
-async function ensureReviewSessionHydrated(wsId, reviewSk) {
+const REVIEW_HYDRATE_EMPTY_COOLDOWN_MS = 2000;
+async function ensureReviewSessionHydrated(wsId, reviewSk, opts = {}) {
   const lc = state.liveConsole;
   const sk = String(reviewSk || '').trim();
+  const force = Boolean(opts?.force);
   if (!lc || !lc.open || lc.wsId !== wsId || !sk || !isReviewSubsessionKey(sk)) return null;
-  lc._hydratedReviewSessions = lc._hydratedReviewSessions || new Set();
-  if (lc._hydratedReviewSessions.has(sk)) return null;
-  lc._hydratedReviewSessions.add(sk);
   if (typeof api.getWorkspaceSessionHistory !== 'function') return null;
-  const hist = await loadSessionHistoryIntoConsole(wsId, sk);
-  if (!hist) {
+  lc._hydratedReviewSessions = lc._hydratedReviewSessions || new Set();
+  lc._hydratingReviewSessions = lc._hydratingReviewSessions || new Set();
+  lc._reviewHydrateRetryAt = lc._reviewHydrateRetryAt || {};
+  if (lc._hydratingReviewSessions.has(sk)) return null;
+  if (!force && lc._hydratedReviewSessions.has(sk)) return null;
+  const retryAt = Number(lc._reviewHydrateRetryAt[sk] || 0);
+  if (!force && retryAt > Date.now()) return null;
+  lc._hydratingReviewSessions.add(sk);
+  let hist = null;
+  try {
+    hist = await loadSessionHistoryIntoConsole(wsId, sk);
+  } finally {
     if (state.liveConsole === lc && lc.wsId === wsId) {
-      lc._hydratedReviewSessions.delete(sk);
+      lc._hydratingReviewSessions.delete(sk);
     }
+  }
+  if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return null;
+  if (!hist) {
+    lc._reviewHydrateRetryAt[sk] = Date.now() + REVIEW_HYDRATE_EMPTY_COOLDOWN_MS;
     return null;
   }
-  if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
-    renderConsoleOutput();
-    renderAcpStatusIndicators();
+  const evLen = Array.isArray(hist.events) ? hist.events.length : 0;
+  if (evLen > 0) {
+    lc._hydratedReviewSessions.add(sk);
+    delete lc._reviewHydrateRetryAt[sk];
+  } else {
+    lc._hydratedReviewSessions.delete(sk);
+    lc._reviewHydrateRetryAt[sk] = Date.now() + REVIEW_HYDRATE_EMPTY_COOLDOWN_MS;
   }
+  renderConsoleOutput();
+  renderAcpStatusIndicators();
   return hist;
 }
 
-function hydrateActiveReviewSessionsForConsole(wsId, lc) {
+function hydrateActiveReviewSessionsForConsole(wsId, lc, opts = {}) {
   if (!lc || !lc.open || lc.wsId !== wsId) return;
   const keys = new Set();
   const activeCy = lc.detail?.active_review_cycle;
@@ -15297,7 +15420,7 @@ function hydrateActiveReviewSessionsForConsole(wsId, lc) {
     if (s?.session_key && isReviewSubsessionKey(s.session_key)) keys.add(s.session_key);
   });
   keys.forEach(sk => {
-    void ensureReviewSessionHydrated(wsId, sk);
+    void ensureReviewSessionHydrated(wsId, sk, opts);
   });
 }
 
@@ -15396,10 +15519,22 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
          </div>`
       : '';
 
-  const execChipsHtml = execs.length
+  const pickedExecs = new Set();
+  for (const ex of execs) {
+    if (ex.status === 'running') {
+      pickedExecs.add(ex);
+      if (pickedExecs.size >= 6) break;
+    }
+  }
+  for (const ex of execs) {
+    if (pickedExecs.size >= 6) break;
+    pickedExecs.add(ex);
+  }
+  const visibleExecs = execs.filter(ex => pickedExecs.has(ex)).reverse();
+
+  const execChipsHtml = visibleExecs.length
     ? `<div class="flex flex-wrap gap-1.5 items-center">
-         ${execs
-           .slice(-6)
+         ${visibleExecs
            .map(ex => {
              const preview =
                ex.kind === 'command'
@@ -15434,7 +15569,7 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
 
   const ansText = String(turn?.assistantText || '').trim();
   const ansHtml = ansText
-    ? `<div class="rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-2 text-[11px] text-slate-800 leading-relaxed whitespace-pre-wrap break-words max-h-48 overflow-y-auto">${esc(ansText)}</div>`
+    ? `<div data-review-scroll="stream" class="rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-2 text-[11px] text-slate-800 leading-relaxed whitespace-pre-wrap break-words max-h-48 overflow-y-auto">${esc(ansText)}</div>`
     : '';
 
   if (!planHtml && !execChipsHtml && !thoughtHtml && !ansHtml) return '';
@@ -15508,11 +15643,12 @@ function renderInlineReviewCycleCard(cycle, lc) {
             ? '⚠ 自动独立评审异常中止'
             : '🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）';
 
-  const govPolicy = state.wsGovernanceById?.[lc.wsId]?.effective?.review_policy || null;
+  const govPolicy = state.wsGovernanceById?.[lc.wsId]?.effective_policy?.review_policy || null;
   const scopeFrozen =
     statusUpper === 'REVERIFYING' &&
     cycle.recheck_scope_freeze !== false &&
-    govPolicy?.recheck_scope_freeze !== false;
+    govPolicy?.recheck_scope_freeze !== false &&
+    Object.keys(cycle.review_target_commits || {}).length > 0;
   const activeReviewItem = (Array.isArray(lc.detail?.items) ? lc.detail.items : []).find(
     it => it.item_id === cycle.current_review_item_id
   );
@@ -15529,12 +15665,11 @@ function renderInlineReviewCycleCard(cycle, lc) {
     openByDefault: statusUpper === 'AWAITING_HUMAN' && !cycle.barrier_released,
   });
 
-  const savedNote = lc._reviewNotesByCycle?.[cid] || '';
   const actionsHtml =
     statusUpper === 'AWAITING_HUMAN'
       ? `<div class="pt-2 border-t border-rose-200/70 space-y-2">
            <div class="flex flex-wrap items-center gap-2">
-             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="${esc(savedNote)}" placeholder="输入附加修复说明给受控收口智能体（可选）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
+             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入附加修复说明给受控收口智能体（可选）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
              <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cid)}" ${inFlight || !hasFindings ? 'disabled' : ''}${!hasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              ${!cycle.barrier_released ? `<button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>` : ''}
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
@@ -15603,7 +15738,10 @@ function renderConsoleReviewBarrierBar() {
     const diagHasFindings = Array.isArray(latestCycle.findings) && latestCycle.findings.length > 0;
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
-    const jumpBtn = `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(diagId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`;
+    const jumpBtn =
+      lc.channel === 'acp'
+        ? `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(diagId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`
+        : '';
     const diagHtml = isFailedDiag
       ? `<div class="flex flex-wrap items-center justify-between gap-2 text-rose-900">
            <div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -15648,7 +15786,10 @@ function renderConsoleReviewBarrierBar() {
     queuedTotal > 0
       ? `<span class="px-2 py-0.5 rounded-full bg-white/90 border border-slate-300 text-slate-700 font-medium">已挂起 ${esc(String(queuedTotal))} 项待办防插队</span>`
       : '';
-  const jumpBtn = `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(cycleId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`;
+  const jumpBtn =
+    lc.channel === 'acp'
+      ? `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(cycleId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`
+      : '';
 
   let bannerHtml = '';
   if (['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING'].includes(statusUpper)) {
@@ -15979,6 +16120,7 @@ async function connectConsoleSse(isRetry = false) {
       if (!guardOrCloseStale()) return;
       lc.reconnectAttempts = 0;
       setSseBadge('SSE 实时连接中', 'border-emerald-200 bg-emerald-50 text-emerald-700');
+      hydrateActiveReviewSessionsForConsole(wsId, lc, { force: true });
     };
 
     es.addEventListener('output', ev => {
@@ -16328,6 +16470,8 @@ async function openLiveConsole(wsId, opts = {}) {
     _openReviewDetails: {},
     _reviewNotesByCycle: {},
     _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -16593,6 +16737,8 @@ function closeLiveConsole() {
   state.liveConsole._openReviewDetails = {};
   state.liveConsole._reviewNotesByCycle = {};
   state.liveConsole._hydratedReviewSessions = new Set();
+  state.liveConsole._hydratingReviewSessions = new Set();
+  state.liveConsole._reviewHydrateRetryAt = {};
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
   renderConsoleReviewBarrierBar();
@@ -22381,7 +22527,7 @@ document.addEventListener('click', async e => {
     } else if (action === 'wc-jump-review-card') {
       const cycleId = String(btn.dataset.cycleId || '').trim();
       const lc = state.liveConsole;
-      if (!cycleId || !lc) return;
+      if (!cycleId || !lc || lc.channel !== 'acp') return;
       lc.autoFollow = false;
       const card = Array.from(document.querySelectorAll('[data-review-card]') || []).find(
         el => el.getAttribute('data-review-card') === cycleId
@@ -22428,7 +22574,7 @@ document.addEventListener('click', async e => {
             }
           : action === 'wc-remediate-review-cycle'
             ? {
-                call: () => api.remediateWorkspaceReviewCycle(wsId, cycleId, remNote ? { note: remNote } : {}),
+                call: () => api.remediateWorkspaceReviewCycle(wsId, cycleId, remNote ? { user_note: remNote } : {}),
                 okMsg: '已触发一键按评审意见自动收口',
                 errLabel: '触发一键收口失败',
               }
@@ -22503,7 +22649,11 @@ document.addEventListener('click', async e => {
         const toastMsg =
           action === 'wc-skip-review-cycle' && res?.baseline_advanced === true
             ? '已跳过当前评审周期并推进评审基线'
-            : meta.okMsg;
+            : action === 'wc-skip-review-cycle' &&
+                skipPayload?.advance_baseline === true &&
+                res?.baseline_advanced === false
+              ? '已跳过当前评审周期（评审基线未推进），继续执行待办队列'
+              : meta.okMsg;
         toastForConsoleWorkspace(wsId, lc, toastMsg);
       } catch (err) {
         if (state.liveConsole === lc && lc.wsId === wsId) {
@@ -29202,6 +29352,16 @@ document.addEventListener('change', e => {
 });
 
 document.addEventListener('input', e => {
+  const reviewNoteInp = e.target.closest?.('input[data-review-note-for]');
+  if (reviewNoteInp) {
+    const cid =
+      reviewNoteInp.getAttribute?.('data-review-note-for') || reviewNoteInp.dataset?.reviewNoteFor;
+    if (cid && state.liveConsole) {
+      state.liveConsole._reviewNotesByCycle = state.liveConsole._reviewNotesByCycle || {};
+      state.liveConsole._reviewNotesByCycle[cid] = String(reviewNoteInp.value || '');
+    }
+    return;
+  }
   const haRepoAttr = e.target.getAttribute?.('data-ha-repo-sha') || e.target.dataset?.haRepoSha;
   if (e.target.id === 'ha-sync-commit-inp' || e.target.id === 'ha-sync-tag-inp' || haRepoAttr) {
     const wsId = state.wsHarvestAuditModalWsId;
