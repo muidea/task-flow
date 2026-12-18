@@ -1262,7 +1262,55 @@ button.ws-switcher-opt.is-archived:focus-visible {
   opacity: 1;
 }
 
-button.ws-switcher-opt[data-ws-status="ACTIVE"] {
+tr.ws-table-row {
+  background-color: var(--ws-row-bg, #ffffff);
+  border-bottom: 1px solid var(--ws-row-border, #f1f5f9);
+}
+
+tr.ws-table-row:hover {
+  background-color: var(--ws-row-hover, #f8fafc);
+}
+
+tr.ws-table-row > td:first-child {
+  box-shadow: inset 3px 0 0 0 var(--ws-rail, #94a3b8);
+}
+
+tbody#workspaces-tbody > tr.ws-table-row:last-child {
+  border-bottom: 0;
+}
+
+tr.ws-table-row.is-archived,
+div.ws-kanban-card.is-archived {
+  opacity: 0.92;
+}
+
+tr.ws-table-row.is-archived:hover,
+tr.ws-table-row.is-archived:focus-within,
+div.ws-kanban-card.is-archived:hover,
+div.ws-kanban-card.is-archived:focus-within {
+  opacity: 1;
+}
+
+div.kanban-col[data-ws-status] {
+  border-top: 3px solid var(--ws-rail, #94a3b8);
+}
+
+div.ws-kanban-card {
+  border: 1px solid var(--ws-row-border, #e2e8f0);
+  border-left: 3px solid var(--ws-rail, #94a3b8);
+  background-color: var(--ws-row-bg, #ffffff);
+}
+
+div.ws-kanban-card:hover {
+  background-color: var(--ws-row-hover, #f8fafc);
+  border-color: var(--ws-row-hover-border, var(--ws-row-border, #cbd5e1));
+  border-left-color: var(--ws-rail, #94a3b8);
+}
+
+button.ws-switcher-opt[data-ws-status="ACTIVE"],
+tr.ws-table-row[data-ws-status="ACTIVE"],
+div.ws-kanban-card[data-ws-status="ACTIVE"],
+div.kanban-col[data-ws-status="ACTIVE"] {
   --ws-rail: #10b981;
   --ws-row-bg: rgba(236, 253, 245, 0.72);
   --ws-row-border: #a7f3d0;
@@ -1270,7 +1318,10 @@ button.ws-switcher-opt[data-ws-status="ACTIVE"] {
   --ws-row-hover-border: #6ee7b7;
 }
 
-button.ws-switcher-opt[data-ws-status="AWAITING_INPUT"] {
+button.ws-switcher-opt[data-ws-status="AWAITING_INPUT"],
+tr.ws-table-row[data-ws-status="AWAITING_INPUT"],
+div.ws-kanban-card[data-ws-status="AWAITING_INPUT"],
+div.kanban-col[data-ws-status="AWAITING_INPUT"] {
   --ws-rail: #7c3aed;
   --ws-row-bg: rgba(245, 243, 255, 0.78);
   --ws-row-border: #ddd6fe;
@@ -1278,7 +1329,10 @@ button.ws-switcher-opt[data-ws-status="AWAITING_INPUT"] {
   --ws-row-hover-border: #c4b5fd;
 }
 
-button.ws-switcher-opt[data-ws-status="BLOCKED"] {
+button.ws-switcher-opt[data-ws-status="BLOCKED"],
+tr.ws-table-row[data-ws-status="BLOCKED"],
+div.ws-kanban-card[data-ws-status="BLOCKED"],
+div.kanban-col[data-ws-status="BLOCKED"] {
   --ws-rail: #e11d48;
   --ws-row-bg: rgba(255, 241, 242, 0.82);
   --ws-row-border: #fecdd3;
@@ -1286,7 +1340,10 @@ button.ws-switcher-opt[data-ws-status="BLOCKED"] {
   --ws-row-hover-border: #fda4af;
 }
 
-button.ws-switcher-opt[data-ws-status="MIGRATING"] {
+button.ws-switcher-opt[data-ws-status="MIGRATING"],
+tr.ws-table-row[data-ws-status="MIGRATING"],
+div.ws-kanban-card[data-ws-status="MIGRATING"],
+div.kanban-col[data-ws-status="MIGRATING"] {
   --ws-rail: #0284c7;
   --ws-row-bg: rgba(240, 249, 255, 0.76);
   --ws-row-border: #bae6fd;
@@ -1294,7 +1351,10 @@ button.ws-switcher-opt[data-ws-status="MIGRATING"] {
   --ws-row-hover-border: #7dd3fc;
 }
 
-button.ws-switcher-opt[data-ws-status="UNBOUND"] {
+button.ws-switcher-opt[data-ws-status="UNBOUND"],
+tr.ws-table-row[data-ws-status="UNBOUND"],
+div.ws-kanban-card[data-ws-status="UNBOUND"],
+div.kanban-col[data-ws-status="UNBOUND"] {
   --ws-rail: #d97706;
   --ws-row-bg: rgba(255, 251, 235, 0.68);
   --ws-row-border: #fde68a;
@@ -1302,7 +1362,10 @@ button.ws-switcher-opt[data-ws-status="UNBOUND"] {
   --ws-row-hover-border: #fcd34d;
 }
 
-button.ws-switcher-opt[data-ws-status="IDLE"] {
+button.ws-switcher-opt[data-ws-status="IDLE"],
+tr.ws-table-row[data-ws-status="IDLE"],
+div.ws-kanban-card[data-ws-status="IDLE"],
+div.kanban-col[data-ws-status="IDLE"] {
   --ws-rail: #0891b2;
   --ws-row-bg: #ffffff;
   --ws-row-border: #e2e8f0;
@@ -1310,7 +1373,10 @@ button.ws-switcher-opt[data-ws-status="IDLE"] {
   --ws-row-hover-border: #cbd5e1;
 }
 
-button.ws-switcher-opt[data-ws-status="PAUSED"] {
+button.ws-switcher-opt[data-ws-status="PAUSED"],
+tr.ws-table-row[data-ws-status="PAUSED"],
+div.ws-kanban-card[data-ws-status="PAUSED"],
+div.kanban-col[data-ws-status="PAUSED"] {
   --ws-rail: #64748b;
   --ws-row-bg: rgba(241, 245, 249, 0.85);
   --ws-row-border: #cbd5e1;
@@ -1318,7 +1384,10 @@ button.ws-switcher-opt[data-ws-status="PAUSED"] {
   --ws-row-hover-border: #94a3b8;
 }
 
-button.ws-switcher-opt[data-ws-status="COMPLETED"] {
+button.ws-switcher-opt[data-ws-status="COMPLETED"],
+tr.ws-table-row[data-ws-status="COMPLETED"],
+div.ws-kanban-card[data-ws-status="COMPLETED"],
+div.kanban-col[data-ws-status="COMPLETED"] {
   --ws-rail: #0d9488;
   --ws-row-bg: rgba(248, 250, 252, 0.78);
   --ws-row-border: #e2e8f0;

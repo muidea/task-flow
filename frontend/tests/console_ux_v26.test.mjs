@@ -309,6 +309,7 @@ function createConsoleUxHarness(apiOverrides = {}) {
         WS_STATUS_META,
         getWorkspaceStatusMeta,
         normalizeWorkspaceStatusKey,
+        renderWorkspaceStatusBadgeHtml,
         renderWorkspaces,
         renderWorkspaceSwitcher,
         setWorkspaceSwitcherOpen,
@@ -2327,7 +2328,11 @@ test('top workspace switcher (wc & fe) displays 8-state badges, keeps 3A stable 
   ];
   app.renderWorkspaces();
   const tbodyHtml = domById.get('workspaces-tbody').innerHTML;
-  assert.ok(tbodyHtml.includes(app.WS_STATUS_META.BLOCKED.badge));
+  assert.ok(tbodyHtml.includes(app.WS_STATUS_META.BLOCKED.switcherBadge));
+  assert.ok(tbodyHtml.includes('data-ws-status="BLOCKED"'));
+  assert.ok(tbodyHtml.includes('data-ws-indicator="BLOCKED"'));
+  assert.ok(tbodyHtml.includes('data-ws-status-badge="BLOCKED"'));
+  assert.ok(tbodyHtml.includes('data-ws-status="UNKNOWN"'));
   assert.equal(tbodyHtml.includes('undefined'), false);
 });
 
@@ -2974,4 +2979,245 @@ test('openLiveConsole does not force ACTIVE empty snapshot into PTY and #wc-pty-
   assert.ok(domById.get('wc-truncation-banner').textContent.includes('切换 ACP 对话'));
   assert.ok(domById.get('wc-composer-input').placeholder.includes('切换 ACP 对话'));
   pendingTimers.clear();
+});
+
+test('task workspaces list (table & kanban) matches top dropdown 8-state status display, edge cases, XSS escaping, and shared CSS rules', async () => {
+  const { app, doc, domById, createEl } = createConsoleUxHarness();
+  const wcMock = wireWorkspaceSwitcherDomMock(doc, domById, createEl, 'wc');
+
+  const eightStateWorkspaces = [
+    { workspace_id: 'WS-1', name: 'alpha-run', status: 'ACTIVE', assigned_node_id: 'node-a', current_epoch: 2, context_revision: 3, version: 1, priority: 'P1', common_goal: 'goal active', active_item_id: 'ITM-1' },
+    { workspace_id: 'WS-2', name: 'beta-wait', status: 'AWAITING_INPUT', assigned_node_id: 'node-b', current_epoch: 1, context_revision: 1, version: 1, priority: 'P0', common_goal: 'goal await', pending_interaction: { id: 'pi-1' } },
+    { workspace_id: 'WS-3', name: 'gamma-blk', status: 'BLOCKED', assigned_node_id: 'node-c', current_epoch: 1, context_revision: 2, version: 1, priority: 'P0', common_goal: 'goal blocked', blocked_reason: 'node tunnel offline' },
+    { workspace_id: 'WS-4', name: 'eps-mig', status: 'MIGRATING', assigned_node_id: 'node-b', current_epoch: 1, context_revision: 1, version: 1, priority: 'P1', common_goal: 'goal migrate' },
+    { workspace_id: 'WS-5', name: 'theta-unb', status: 'UNBOUND', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: 'goal unbound' },
+    { workspace_id: 'WS-6', name: 'delta-idle', status: 'IDLE', assigned_node_id: 'node-a', current_epoch: 3, context_revision: 4, version: 1, priority: 'P2', common_goal: 'goal idle' },
+    { workspace_id: 'WS-7', name: 'zeta-pause', status: 'PAUSED', assigned_node_id: 'node-a', current_epoch: 1, context_revision: 1, version: 1, priority: 'P3', common_goal: 'goal pause' },
+    { workspace_id: 'WS-8', name: 'eta-done', status: 'COMPLETED', assigned_node_id: null, current_epoch: 1, context_revision: 5, version: 1, priority: 'P2', common_goal: 'goal done' },
+  ];
+
+  function extractRowsByWsId(tbodyHtml) {
+    const map = new Map();
+    const rowRe = /<tr\b([^>]*)>([\s\S]*?)<\/tr>/g;
+    let m;
+    while ((m = rowRe.exec(tbodyHtml)) !== null) {
+      const attrs = m[1];
+      const idM = /data-ws-id="([^"]*)"/.exec(attrs);
+      const stM = /data-ws-status="([^"]*)"/.exec(attrs);
+      const clsM = /class="([^"]*)"/.exec(attrs);
+      if (idM) {
+        map.set(idM[1], {
+          attrs,
+          status: stM ? stM[1] : '',
+          className: clsM ? clsM[1] : '',
+          body: m[2],
+        });
+      }
+    }
+    return map;
+  }
+
+  function extractKanbanCardBlocks(kanbanHtml) {
+    // Parse each card via splitting on <div data-ws-id="..."> while tracking ws-kanban-card class
+    const map = new Map();
+    const chunks = kanbanHtml.split(/(?=<div\b[^>]*\bclass="ws-kanban-card\b)/g);
+    for (const chunk of chunks) {
+      if (!chunk.startsWith('<div')) continue;
+      const openM = /^<div\b([^>]*)>([\s\S]*)$/.exec(chunk);
+      if (!openM) continue;
+      const attrs = openM[1];
+      const idM = /data-ws-id="([^"]*)"/.exec(attrs);
+      const stM = /data-ws-status="([^"]*)"/.exec(attrs);
+      const clsM = /class="([^"]*)"/.exec(attrs);
+      if (idM) {
+        map.set(idM[1], {
+          attrs,
+          status: stM ? stM[1] : '',
+          className: clsM ? clsM[1] : '',
+          body: openM[2],
+        });
+      }
+    }
+    return map;
+  }
+
+  function extractKanbanCols(kanbanHtml) {
+    const map = new Map();
+    const chunks = kanbanHtml.split(/(?=<div\b[^>]*\bclass="kanban-col\b)/g);
+    for (const chunk of chunks) {
+      if (!chunk.startsWith('<div')) continue;
+      const openM = /^<div\b([^>]*)>([\s\S]*)$/.exec(chunk);
+      if (!openM) continue;
+      const attrs = openM[1];
+      const stM = /data-ws-status="([^"]*)"/.exec(attrs);
+      if (stM) map.set(stM[1], { attrs, body: openM[2] });
+    }
+    return map;
+  }
+
+  // 1. Static CSS checks for shared 8-state table row, kanban column & kanban card rules
+  for (const st of Object.keys(app.WS_STATUS_META)) {
+    assert.ok(stylesCssRaw.includes(`tr.ws-table-row[data-ws-status="${st}"]`), `missing tr.ws-table-row CSS for ${st}`);
+    assert.ok(stylesCssRaw.includes(`div.ws-kanban-card[data-ws-status="${st}"]`), `missing div.ws-kanban-card CSS for ${st}`);
+    assert.ok(stylesCssRaw.includes(`div.kanban-col[data-ws-status="${st}"]`), `missing div.kanban-col CSS for ${st}`);
+  }
+  assert.match(stylesCssRaw, /tr\.ws-table-row\s*>\s*td:first-child\s*\{[^}]*box-shadow:\s*inset\s+3px\s+0\s+0\s+0\s+var\(--ws-rail/);
+  assert.match(stylesCssRaw, /tr\.ws-table-row\.is-archived:focus-within[\s\S]*?opacity:\s*1;/);
+  assert.match(stylesCssRaw, /div\.ws-kanban-card\.is-archived:focus-within[\s\S]*?opacity:\s*1;/);
+  assert.match(stylesCssRaw, /div\.ws-kanban-card\s*\{[^}]*border-left:\s*3px\s+solid\s+var\(--ws-rail/);
+
+  // 2. Render both top dropdown switcher and Task Workspaces list (table + kanban)
+  app.state.allWorkspaces = eightStateWorkspaces.map(w => ({ ...w }));
+  app.state.workspaces = eightStateWorkspaces.map(w => ({ ...w }));
+  app.state.kanbanHideEmpty = false;
+  app.renderWorkspaceSwitcher('wc', { currentWsId: 'WS-1', currentWs: eightStateWorkspaces[0] });
+  app.renderWorkspaces();
+
+  const wcOpts = wcMock.getOptions();
+  const tbodyHtml = domById.get('workspaces-tbody').innerHTML;
+  const kanbanHtml = domById.get('workspaces-kanban-wrap').innerHTML;
+  const rowMap = extractRowsByWsId(tbodyHtml);
+  const colMap = extractKanbanCols(kanbanHtml);
+  const cardMap = extractKanbanCardBlocks(kanbanHtml);
+  assert.equal(rowMap.size, 8);
+  assert.equal(colMap.size, 8);
+  assert.equal(cardMap.size, 8);
+
+  for (const ws of eightStateWorkspaces) {
+    const meta = app.WS_STATUS_META[ws.status];
+    const shouldPulse = ['ACTIVE', 'AWAITING_INPUT', 'MIGRATING'].includes(ws.status);
+    const wcOpt = wcOpts.find(o => o.dataset.wsId === ws.workspace_id);
+    assert.ok(wcOpt, `missing top switcher opt for ${ws.workspace_id}`);
+    const badgeInOpt = /<span data-ws-status-badge="[^"]+"[\s\S]*?<\/span>/.exec(wcOpt.innerHTML);
+    assert.ok(badgeInOpt, `top switcher missing data-ws-status-badge for ${ws.workspace_id}`);
+
+    // Table row parity
+    const row = rowMap.get(ws.workspace_id);
+    assert.ok(row, `missing table row for ${ws.workspace_id}`);
+    assert.equal(row.status, ws.status);
+    assert.ok(row.className.split(/\s+/).includes('ws-table-row'));
+    assert.equal(row.className.split(/\s+/).includes('is-archived'), ws.status === 'COMPLETED');
+    assert.ok(row.body.includes(`class="ws-st-indicator" data-ws-indicator="${ws.status}" aria-hidden="true"`));
+    assert.equal(row.body.includes('acp-pulse-dot'), shouldPulse);
+    assert.equal(row.body.includes('ws-st-halo'), shouldPulse);
+    assert.ok(row.body.includes(`data-ws-status-badge="${ws.status}"`));
+    assert.ok(row.body.includes(meta.switcherBadge), `table row missing switcherBadge for ${ws.status}`);
+    assert.ok(row.body.includes(meta.label), `table row missing label for ${ws.status}`);
+    assert.ok(row.body.includes(meta.titleCls), `table row missing titleCls for ${ws.status}`);
+    const rowBadgeMatch = /<span data-ws-status-badge="[^"]+"[\s\S]*?<\/span>/.exec(row.body);
+    assert.ok(rowBadgeMatch);
+    assert.equal(rowBadgeMatch[0].replace('text-[11px]', 'text-[10px]'), badgeInOpt[0]);
+
+    // Kanban column & card parity
+    const col = colMap.get(ws.status);
+    assert.ok(col, `missing kanban column for ${ws.status}`);
+    assert.ok(col.body.includes(`data-ws-status-badge="${ws.status}"`));
+    assert.ok(col.body.includes(meta.switcherBadge));
+    const card = cardMap.get(ws.workspace_id);
+    assert.ok(card, `missing kanban card for ${ws.workspace_id}`);
+    assert.equal(card.status, ws.status);
+    assert.equal(card.className.split(/\s+/).includes('is-archived'), ws.status === 'COMPLETED');
+    assert.ok(card.body.includes(`class="ws-st-indicator" data-ws-indicator="${ws.status}" aria-hidden="true"`));
+    assert.equal(card.body.includes('acp-pulse-dot'), shouldPulse);
+    assert.equal(card.body.includes('ws-st-halo'), shouldPulse);
+    assert.ok(card.body.includes(meta.titleCls));
+    const btnTags = card.body.match(/<button\b[^>]*>/g) || [];
+    assert.ok(btnTags.length >= 3);
+    for (const tag of btnTags) {
+      assert.ok(tag.includes('type="button"'), `kanban button missing type="button": ${tag}`);
+    }
+  }
+
+  for (const html of [tbodyHtml, kanbanHtml]) {
+    const svgs = html.match(/<svg\b[^>]*>/g) || [];
+    assert.ok(svgs.length >= 8);
+    for (const tag of svgs) {
+      assert.ok(tag.includes('aria-hidden="true"'), `svg missing aria-hidden: ${tag}`);
+    }
+  }
+
+  // 3. Edge cases: untrimmed/lowercase, kanbanHideEmpty, prototype keys, blank/null, XSS escaping
+  app.state.kanbanHideEmpty = true;
+  app.state.workspaces = [
+    { workspace_id: 'WS-TRIM', name: 'trim-active', status: ' active ', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P1', common_goal: 'g' },
+    { workspace_id: 'WS-PROTO', name: 'proto-ws', status: '__proto__', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: 'g' },
+    { workspace_id: 'WS-CTOR', name: 'ctor-ws', status: 'constructor', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: 'g' },
+    { workspace_id: 'WS-TOSTR', name: 'tostr-ws', status: 'toString', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: 'g' },
+    { workspace_id: 'WS-BLANK', name: 'blank-ws', status: '   ', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: 'g' },
+    { workspace_id: 'WS-NULL', name: 'null-ws', status: null, assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: 'g' },
+    { workspace_id: 'WS-XSS', name: 'xss<img src=x onerror=alert(1)>', status: 'CUSTOM<img src=x onerror=alert(1)>', assigned_node_id: null, current_epoch: 1, context_revision: 1, version: 1, priority: 'P2', common_goal: '<svg onload=alert(1)>' },
+  ];
+  app.renderWorkspaces();
+
+  const edgeTbody = domById.get('workspaces-tbody').innerHTML;
+  const edgeRows = extractRowsByWsId(edgeTbody);
+  assert.equal(edgeRows.get('WS-TRIM').status, 'ACTIVE');
+  assert.ok(edgeRows.get('WS-TRIM').body.includes(app.WS_STATUS_META.ACTIVE.switcherBadge));
+  assert.ok(edgeRows.get('WS-TRIM').body.includes('acp-pulse-dot'));
+  for (const id of ['WS-PROTO', 'WS-CTOR', 'WS-TOSTR', 'WS-BLANK', 'WS-NULL', 'WS-XSS']) {
+    const r = edgeRows.get(id);
+    assert.equal(r.status, 'UNKNOWN');
+    assert.ok(r.body.includes('bg-slate-100 text-slate-700 border-slate-200'));
+    assert.ok(r.body.includes('data-ws-indicator="UNKNOWN"'));
+  }
+  assert.ok(edgeRows.get('WS-BLANK').body.includes('>--<'));
+  assert.ok(edgeRows.get('WS-NULL').body.includes('>--<'));
+  assert.equal(edgeTbody.includes('undefined'), false);
+  assert.equal(edgeTbody.includes('<img'), false);
+  assert.ok(edgeRows.get('WS-XSS').body.includes('xss&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(edgeRows.get('WS-XSS').body.includes('CUSTOM&lt;img src=x onerror=alert(1)&gt;'));
+
+  const edgeCols = extractKanbanCols(domById.get('workspaces-kanban-wrap').innerHTML);
+  assert.deepEqual(Array.from(edgeCols.keys()), ['ACTIVE']);
+  assert.equal(domById.get('workspaces-kanban-wrap').innerHTML.includes('<img'), false);
+
+  // 4. Live status transition updates table & kanban atomically
+  app.state.kanbanHideEmpty = false;
+  app.state.workspaces = [
+    { workspace_id: 'WS-LIVE', name: 'live-ws', status: 'IDLE', assigned_node_id: 'node-1', current_epoch: 1, context_revision: 1, version: 1, priority: 'P1', common_goal: 'g' },
+  ];
+  app.renderWorkspaces();
+  assert.equal(extractRowsByWsId(domById.get('workspaces-tbody').innerHTML).get('WS-LIVE').status, 'IDLE');
+
+  for (const nextSt of ['ACTIVE', 'COMPLETED', 'BLOCKED']) {
+    app.state.workspaces = [
+      {
+        workspace_id: 'WS-LIVE',
+        name: 'live-ws',
+        status: nextSt,
+        assigned_node_id: 'node-1',
+        current_epoch: 1,
+        context_revision: 1,
+        version: 2,
+        priority: 'P1',
+        common_goal: 'g',
+        blocked_reason: nextSt === 'BLOCKED' ? 'blocked reason check' : '',
+      },
+    ];
+    app.renderWorkspaces();
+    const liveRow = extractRowsByWsId(domById.get('workspaces-tbody').innerHTML).get('WS-LIVE');
+    const liveCard = extractKanbanCardBlocks(domById.get('workspaces-kanban-wrap').innerHTML).get('WS-LIVE');
+    assert.equal(liveRow.status, nextSt);
+    assert.equal(liveCard.status, nextSt);
+    assert.equal(liveRow.className.split(/\s+/).includes('is-archived'), nextSt === 'COMPLETED');
+    assert.equal(liveCard.className.split(/\s+/).includes('is-archived'), nextSt === 'COMPLETED');
+    assert.ok(liveRow.body.includes(app.WS_STATUS_META[nextSt].switcherBadge));
+    if (nextSt === 'BLOCKED') {
+      assert.ok(liveRow.body.includes('blocked reason check'));
+    }
+  }
+
+  // 5. Empty list vs filtered empty states
+  app.state.workspaces = [];
+  domById.get('filter-q').value = '';
+  app.renderWorkspaces();
+  assert.ok(domById.get('workspaces-tbody').innerHTML.includes('暂无工作区'));
+  assert.equal(domById.get('workspaces-tbody').innerHTML.includes('无符合筛选条件的工作区'), false);
+
+  domById.get('filter-q').value = 'no-such-ws';
+  app.renderWorkspaces();
+  assert.ok(domById.get('workspaces-tbody').innerHTML.includes('无符合筛选条件的工作区，可点击重置'));
+  app.state.kanbanHideEmpty = true;
+  app.renderWorkspaces();
+  assert.ok(domById.get('workspaces-kanban-wrap').innerHTML.includes('暂无匹配的工作区'));
 });

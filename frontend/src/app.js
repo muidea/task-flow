@@ -4076,6 +4076,20 @@ function renderWorkspaceStatusBadgeIconSvg(statusKey) {
   return `<svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 16 16" aria-hidden="true">${paths}</svg>`;
 }
 
+function renderWorkspaceStatusBadgeHtml(status, opts = {}) {
+  const statusKey = normalizeWorkspaceStatusKey(status);
+  const sm = getWorkspaceStatusMeta(status);
+  const badgeIcon = renderWorkspaceStatusBadgeIconSvg(statusKey);
+  const sizeCls = opts.sizeCls || 'text-[11px]';
+  const extraCls = opts.extraCls ? ` ${opts.extraCls}` : '';
+  const badgeCls = sm.switcherBadge || sm.badge;
+  return (
+    `<span data-ws-status-badge="${esc(statusKey)}" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${sizeCls} font-semibold leading-tight whitespace-nowrap shrink-0 ${badgeCls}${extraCls}">` +
+    `${badgeIcon}${esc(sm.label)}` +
+    `</span>`
+  );
+}
+
 function renderWorkspaceStatusIndicatorHtml(statusKey, sm) {
   let inner = `<span class="w-2 h-2 rounded-full ${sm.dot}"></span>`;
   if (sm.indicatorKind === 'pulse-dot') {
@@ -4237,7 +4251,7 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
           const isSelected = x.workspace_id === currentWsId;
           const isTabbable = isSelected || (!hasSelectedInFiltered && idx === 0);
           const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
-          const badgeIcon = renderWorkspaceStatusBadgeIconSvg(statusKey);
+          const statusBadgeHtml = renderWorkspaceStatusBadgeHtml(x.status, { sizeCls: 'text-[10px]' });
           const nodeMeta = x.assigned_node_id ? ` · ${esc(x.assigned_node_id)}` : '';
           const titleText = `${x.name} · ${x.workspace_id} · ${sm.label}${
             x.assigned_node_id ? ` · ${x.assigned_node_id}` : ''
@@ -4271,9 +4285,7 @@ function renderWorkspaceSwitcher(kind, opts = {}) {
             `<span class="block text-[10px] ${isSelected ? 'text-indigo-700' : 'text-slate-600'} font-mono truncate">${esc(x.workspace_id)}${nodeMeta}</span>` +
             `</span>` +
             `</span>` +
-            `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold leading-tight whitespace-nowrap shrink-0 ${
-              sm.switcherBadge || sm.badge
-            }">${badgeIcon}${esc(sm.label)}</span>` +
+            statusBadgeHtml +
             `</button>`
           );
         })
@@ -5870,7 +5882,10 @@ function renderWorkspaces() {
   const tbody = document.getElementById('workspaces-tbody');
   if (tbody) {
     tbody.innerHTML = visibleWorkspaces.map(w => {
+      const statusKey = normalizeWorkspaceStatusKey(w.status);
       const sm = getWorkspaceStatusMeta(w.status);
+      const indicatorHtml = renderWorkspaceStatusIndicatorHtml(statusKey, sm);
+      const statusBadgeHtml = renderWorkspaceStatusBadgeHtml(w.status);
       const gitLabel = w.git_source?.source === 'EXTERNAL'
         ? `外部仓库: ${w.git_source.repo_url || '-'}`
         : `内置仓库 (${w.git_source?.base_ref || 'main'})`;
@@ -5879,32 +5894,37 @@ function renderWorkspaces() {
         : '仅保留上下文';
       const headShort = w.head_commit_sha ? w.head_commit_sha.slice(0, 8) : '--';
       const digestShort = w.context_digest_sha256 ? w.context_digest_sha256.slice(0, 8) : '--';
-      const blockedDetail = w.status === 'BLOCKED' ? getWorkspaceBlockedDetail(w) : '';
+      const blockedDetail = statusKey === 'BLOCKED' ? getWorkspaceBlockedDetail(w) : '';
       return `
-        <tr class="border-b border-slate-100 text-xs hover:bg-slate-50/70">
-          <td class="py-3 px-3 max-w-[340px] xl:max-w-md min-w-[190px]">
-            <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group inline-flex flex-wrap items-center gap-1.5 text-left max-w-full" title="点击打开文件浏览">
-              <span class="badge-mono font-bold text-indigo-700 group-hover:underline shrink-0">${esc(w.workspace_id)}</span>
-              <span class="font-semibold text-slate-900 group-hover:text-indigo-700 group-hover:underline truncate">${esc(w.name)}</span>
-            </button>
-            <div class="text-[11px] text-slate-600 truncate mt-0.5" title="${esc(w.common_goal)}">${esc(w.common_goal)}</div>
-            <div class="badge-mono text-[10px] text-slate-400 truncate mt-0.5">${esc(gitLabel)} · workspaces/${esc(w.work_dir || w.workspace_id)} · ${esc(policyLabel)}</div>
+        <tr data-ws-id="${esc(w.workspace_id)}" data-ws-status="${esc(statusKey)}" class="ws-table-row text-xs transition-colors${statusKey === 'COMPLETED' ? ' is-archived' : ''}">
+          <td class="py-3 pl-3.5 pr-3 max-w-[340px] xl:max-w-md min-w-[190px]">
+            <div class="flex items-start gap-2 min-w-0">
+              <span class="mt-0.5 shrink-0">${indicatorHtml}</span>
+              <div class="min-w-0 flex-1">
+                <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group inline-flex flex-wrap items-center gap-1.5 text-left max-w-full" title="点击打开文件浏览">
+                  <span class="badge-mono font-bold text-indigo-700 group-hover:underline shrink-0">${esc(w.workspace_id)}</span>
+                  <span class="${sm.titleCls} group-hover:text-indigo-700 group-hover:underline truncate">${esc(w.name)}</span>
+                </button>
+                <div class="text-[11px] text-slate-600 truncate mt-0.5" title="${esc(w.common_goal)}">${esc(w.common_goal)}</div>
+                <div class="badge-mono text-[10px] text-slate-500 truncate mt-0.5">${esc(gitLabel)} · workspaces/${esc(w.work_dir || w.workspace_id)} · ${esc(policyLabel)}</div>
+              </div>
+            </div>
           </td>
           <td class="py-3 px-3 whitespace-nowrap">
             <div class="flex items-center gap-1">
-              <span class="px-2 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
-              ${w.owner_group ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px]">${esc(w.owner_group)}</span>` : ''}
+              <span class="px-2 py-0.5 rounded bg-white/80 border border-slate-200/80 text-slate-700 font-semibold">${esc(w.priority)}</span>
+              ${w.owner_group ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200/70 text-indigo-700 text-[10px]">${esc(w.owner_group)}</span>` : ''}
             </div>
-            <div class="text-[11px] text-slate-500 mt-1">Epoch ${w.current_epoch} · v${w.context_revision}</div>
+            <div class="text-[11px] text-slate-600 mt-1">Epoch ${w.current_epoch} · v${w.context_revision}</div>
           </td>
           <td class="py-3 px-3 whitespace-nowrap">
-            <span class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}">${esc(sm.label)}</span>
+            ${statusBadgeHtml}
             ${w.pending_interaction ? '<div class="text-[10px] text-violet-700 font-semibold mt-1">等待人工响应</div>' : ''}
-            ${blockedDetail ? `<div class="text-[10px] text-rose-600 mt-1 max-w-[190px] truncate" title="${esc(blockedDetail)}">${esc(blockedDetail)}</div>` : ''}
-            ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-500 mt-0.5 max-w-[160px] truncate" title="${esc(w.active_item_id)}">当前项: ${esc(w.active_item_id)}</div>` : ''}
+            ${blockedDetail ? `<div class="text-[10px] text-rose-700 mt-1 max-w-[190px] truncate" title="${esc(blockedDetail)}">${esc(blockedDetail)}</div>` : ''}
+            ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-600 mt-0.5 max-w-[160px] truncate" title="${esc(w.active_item_id)}">当前项: ${esc(w.active_item_id)}</div>` : ''}
           </td>
           <td class="py-3 px-3 badge-mono whitespace-nowrap">
-            ${w.assigned_node_id ? `<button type="button" data-action="inspect-node" data-id="${esc(w.assigned_node_id)}" class="inline-block max-w-[150px] xl:max-w-[200px] truncate align-bottom text-indigo-700 hover:underline font-semibold" title="${esc(w.assigned_node_id)}">${esc(w.assigned_node_id)}</button>` : '<span class="text-amber-600">待调度池</span>'}
+            ${w.assigned_node_id ? `<button type="button" data-action="inspect-node" data-id="${esc(w.assigned_node_id)}" class="inline-block max-w-[150px] xl:max-w-[200px] truncate align-bottom text-indigo-700 hover:underline font-semibold" title="${esc(w.assigned_node_id)}">${esc(w.assigned_node_id)}</button>` : '<span class="text-amber-700 font-medium">待调度池</span>'}
           </td>
           <td class="hidden 2xl:table-cell py-3 px-3 badge-mono text-[11px] text-slate-600 whitespace-nowrap">
             <div>SHA: ${esc(headShort)}</div>
@@ -5921,37 +5941,44 @@ function renderWorkspaces() {
   const kanban = document.getElementById('workspaces-kanban-wrap');
   if (kanban) {
     const colsToShow = state.kanbanHideEmpty
-      ? WORKSPACE_STATES.filter(st => visibleWorkspaces.some(w => w.status === st))
+      ? WORKSPACE_STATES.filter(st => visibleWorkspaces.some(w => normalizeWorkspaceStatusKey(w.status) === st))
       : WORKSPACE_STATES;
     kanban.innerHTML = colsToShow.map(st => {
-      const sm = getWorkspaceStatusMeta(st);
-      const list = visibleWorkspaces.filter(w => w.status === st);
+      const list = visibleWorkspaces.filter(w => normalizeWorkspaceStatusKey(w.status) === st);
       return `
-        <div class="kanban-col bg-slate-100/70 border border-slate-200 rounded-2xl p-2.5 flex flex-col gap-2">
+        <div data-ws-status="${esc(st)}" class="kanban-col bg-slate-100/70 border border-slate-200 rounded-2xl p-2.5 flex flex-col gap-2">
           <div class="flex items-center justify-between px-1 py-1">
-            <span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}">${esc(sm.label)}</span>
-            <span class="text-xs font-bold text-slate-500">${list.length}</span>
+            ${renderWorkspaceStatusBadgeHtml(st)}
+            <span class="text-xs font-bold text-slate-600">${list.length}</span>
           </div>
           <div class="space-y-2 flex-1">
-            ${list.map(w => `
-              <div class="bg-white p-2.5 rounded-xl border border-slate-200 shadow-sm space-y-1.5 text-xs">
-                <div class="flex items-center justify-between">
-                  <span class="badge-mono font-bold text-indigo-700">${esc(w.workspace_id)}</span>
-                  <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
+            ${list.map(w => {
+              const cardStatusKey = normalizeWorkspaceStatusKey(w.status);
+              const cardSm = getWorkspaceStatusMeta(w.status);
+              const cardIndicator = renderWorkspaceStatusIndicatorHtml(cardStatusKey, cardSm);
+              return `
+              <div data-ws-id="${esc(w.workspace_id)}" data-ws-status="${esc(cardStatusKey)}" class="ws-kanban-card${cardStatusKey === 'COMPLETED' ? ' is-archived' : ''} p-2.5 rounded-xl shadow-sm space-y-1.5 text-xs transition-colors">
+                <div class="flex items-center justify-between gap-1.5">
+                  <span class="inline-flex items-center gap-1.5 min-w-0">
+                    ${cardIndicator}
+                    <span class="badge-mono font-bold text-indigo-700 truncate">${esc(w.workspace_id)}</span>
+                  </span>
+                  <span class="text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200/80 text-slate-700 font-semibold shrink-0">${esc(w.priority)}</span>
                 </div>
-                <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="font-semibold text-slate-900 hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击打开文件浏览">${esc(w.name)}</button>
-                <div class="text-[11px] text-slate-500 truncate">${esc(w.common_goal)}</div>
-                <div class="text-[11px] text-slate-500 flex justify-between gap-1">
+                <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="${cardSm.titleCls} hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击打开文件浏览">${esc(w.name)}</button>
+                <div class="text-[11px] text-slate-600 truncate">${esc(w.common_goal)}</div>
+                <div class="text-[11px] text-slate-600 flex justify-between gap-1">
                   <span>Epoch ${w.current_epoch} · v${w.context_revision}</span>
-                  ${w.assigned_node_id ? `<button type="button" data-action="inspect-node" data-id="${esc(w.assigned_node_id)}" class="badge-mono text-indigo-700 hover:underline truncate max-w-[110px]">${esc(w.assigned_node_id)}</button>` : '<span class="badge-mono text-amber-600">待调度</span>'}
+                  ${w.assigned_node_id ? `<button type="button" data-action="inspect-node" data-id="${esc(w.assigned_node_id)}" class="badge-mono text-indigo-700 hover:underline truncate max-w-[110px]">${esc(w.assigned_node_id)}</button>` : '<span class="badge-mono text-amber-700 font-medium">待调度</span>'}
                 </div>
                 <div class="flex gap-1 pt-1">
-                  <button data-action="open-files" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium">文件</button>
-                  <button data-action="open-detail" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-slate-200 text-[11px]">编排</button>
-                  <button data-action="open-console" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-slate-900 text-white text-[11px]">${w.status === 'AWAITING_INPUT' ? '响应' : '控制台'}</button>
+                  <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium">文件</button>
+                  <button type="button" data-action="open-detail" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-slate-200 bg-white text-slate-700 text-[11px]">编排</button>
+                  <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-slate-900 text-white text-[11px]">${cardStatusKey === 'AWAITING_INPUT' ? '响应' : '控制台'}</button>
                 </div>
               </div>
-            `).join('') || '<div class="text-[11px] text-slate-400 text-center py-4">空</div>'}
+            `;
+            }).join('') || '<div class="text-[11px] text-slate-400 text-center py-4">空</div>'}
           </div>
         </div>
       `;
