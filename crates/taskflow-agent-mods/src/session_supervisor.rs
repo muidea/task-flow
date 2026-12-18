@@ -14786,6 +14786,13 @@ async fn launch_acp_turn(
                                     &item.item_id,
                                     format!("{line}\n").as_bytes(),
                                 );
+                                if last_activity_touch
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                                {
+                                    let mut g = rt.lock().await;
+                                    touch_active_session_activity(&mut g, &session_key, Utc::now());
+                                    last_activity_touch = Some(tokio::time::Instant::now());
+                                }
                             }
                             None => {
                                 stderr_open = false;
@@ -14813,6 +14820,7 @@ async fn launch_acp_turn(
                         };
                         let perm_seq = {
                             let mut g = rt.lock().await;
+                            touch_active_session_activity(&mut g, &session_key, now);
                             g.status = WorkspaceStatus::AwaitingInput;
                             g.pending_interaction = Some(interaction.clone());
                             g.pending_acp_permissions.insert(
@@ -14832,6 +14840,7 @@ async fn launch_acp_turn(
                             );
                             g.next_item_runtime_seq(&item.item_id)
                         };
+                        last_activity_touch = Some(tokio::time::Instant::now());
                         jsonl_batcher.flush().await;
                         let _ = tokio::time::timeout(
                             Duration::from_secs(3),

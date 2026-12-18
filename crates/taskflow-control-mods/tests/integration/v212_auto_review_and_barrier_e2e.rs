@@ -201,6 +201,7 @@ impl Default for MockGitSnapshot {
 
 #[derive(Clone, Default)]
 struct MockAgentState {
+    activated_items: Arc<Mutex<Vec<Option<taskflow_proto::TaskItem>>>>,
     executed_items: Arc<Mutex<Vec<ExecuteWorkspaceItemRequest>>>,
     send_turns: Arc<Mutex<Vec<Value>>>,
     close_sessions: Arc<Mutex<Vec<(String, bool)>>>,
@@ -271,8 +272,13 @@ async fn spawn_mock_agent_tunnel(
     let rt_node_id = node_id.to_string();
 
     async fn handle_activate(
+        AxumState(st): AxumState<MockAgentState>,
         Json(req): Json<ActivateWorkspaceRequest>,
     ) -> Json<ActivateWorkspaceResponse> {
+        st.activated_items
+            .lock()
+            .unwrap()
+            .push(req.runtime_spec.active_item.clone());
         let initial_status = if req.runtime_spec.active_item.is_some() {
             WorkspaceStatus::Active
         } else {
@@ -3465,4 +3471,460 @@ async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_bac
     assert_eq!(cyc2_escalated.cycle_id, cyc2_ah.cycle_id);
 
     let _ = handle3.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_completed_pre_checkpoint_defer()
+ {
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        Box::pin(
+            v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_completed_pre_checkpoint_defer_inner(),
+        ),
+    )
+    .await
+    .expect("v212 404 reactivate / guard autofix fallback / Completed pre_checkpoint defer E2E timed out");
+}
+
+async fn v212_e2e_remediation_404_reactivate_guard_autofix_fallback_and_completed_pre_checkpoint_defer_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 60).await;
+    let client = no_proxy_client();
+    let node_id = "node-v212-404-reactivate";
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+    let prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .json(&CreateGovernanceProfileRequest {
+            slug: "v212-404-reactivate-prof".into(),
+            name: "404 Reactivate & Guard Fallback".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "qa".into(),
+            tags: vec![],
+            description: "Covers P0-1 reactivate, P1-1 guard fallback, and P1-2 Completed defer"
+                .into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec![],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    blocking_severities: vec!["P0".into(), "P1".into()],
+                    p2_as_info: true,
+                    allow_lgtm: true,
+                    max_fix_rounds: 2,
+                    recheck_scope_freeze: true,
+                    auto_review_mode: AutoReviewMode::Adaptive,
+                    auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                    max_review_fix_rounds: 1,
+                    max_total_auto_rounds: 3,
+                    ..Default::default()
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "rust-p1-check".into(),
+                    name: "Rust P1 Check".into(),
+                    file_globs: vec![],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    command: "echo check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 15,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "WS P0-1 Reactivate & Guard Fallback".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify P0-1, P1-1, P1-2".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: prof.profile_id.clone(),
+                version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 0,
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let sha1 = "d".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-404-react-1",
+        Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+    );
+
+    let _t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement core change".into(),
+            target_node_id: Some(node_id.into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let (_, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Part A (P0-1): /input 404 -> /items/execute 404 -> Pause/Resume/reactivate_fenced_workspace
+    // while eval_gate_guard is held MUST still pass m1 + review_auto_fix in /activate and land m1 as Running.
+    st.activated_items.lock().unwrap().clear();
+    *st.input_error_once.lock().unwrap() = Some((
+        StatusCode::NOT_FOUND,
+        json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+    ));
+    *st.execute_error_once.lock().unwrap() = Some((
+        StatusCode::NOT_FOUND,
+        json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+    ));
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 defect\",\"findings\":[{\"id\":\"F-R1\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":8,\"title\":\"Fix reactivate\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+
+    let cyc1_rem = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    let activated_remed = {
+        let mut found = None;
+        for _ in 0..80 {
+            found = st
+                .activated_items
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .find(|it| it.item_id == m1.item_id)
+                .cloned();
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        found.expect("404 reactivate_fenced_workspace must pass source_item in active_item despite eval_gate_guard")
+    };
+    assert_eq!(
+        activated_remed
+            .acp_driver_config()
+            .unwrap()
+            .review_auto_fix
+            .as_ref()
+            .expect("reactivated item must carry review_auto_fix")
+            .cycle_id,
+        cyc1_rem.cycle_id
+    );
+    let (det_after_reactivate, running_m1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    assert_eq!(running_m1.item_id, m1.item_id);
+    assert_eq!(running_m1.status, TaskItemStatus::Running);
+    assert_eq!(
+        det_after_reactivate
+            .active_review_cycle
+            .as_ref()
+            .map(|c| c.status),
+        Some(WorkspaceReviewCycleStatus::Remediating),
+        "cycle must remain Remediating after successful /items/execute 404 reactivation"
+    );
+
+    // Part B (P1-1): Stage 0 maybe_auto_fix_multiturn_guard_failure fallback via /items/execute on 409
+    // MUST clear stale cfg.review_auto_fix while setting guard_auto_fix.
+    st.executed_items.lock().unwrap().clear();
+    *st.input_error_once.lock().unwrap() = Some((
+        StatusCode::CONFLICT,
+        json!({
+            "code": "ERR_CONFLICT",
+            "message": format!("conflict: workspace {} has no active MultiTurn ACP item", ws.workspace_id)
+        }),
+    ));
+    let fail_guard = GuardRunEvidence {
+        rule_id: "rust-p1-check".into(),
+        rule_name: "Rust P1 Check".into(),
+        enforcement: GuardEnforcementMode::Required,
+        status: GuardRunStatus::Failed,
+        exit_code: Some(1),
+        duration_ms: 10,
+        output_tail_redacted: "assertion failed".into(),
+        matched_files: vec!["crates/a/src/lib.rs".into()],
+        source_profile_slug: prof.slug.clone(),
+        repo_id: None,
+        executed_at: "2026-12-18T00:00:00Z".into(),
+    };
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 2,
+            "review_auto_fix": {
+                "cycle_id": cyc1_rem.cycle_id,
+                "round": 1,
+                "max_rounds": 1,
+                "blocking_finding_ids": ["F-R1"],
+                "p0_count": 0,
+                "p1_count": 1,
+                "p2_count": 0
+            },
+            "guard_runs": [fail_guard.clone()]
+        })),
+        vec![fail_guard],
+    )
+    .await;
+
+    let mut guard_exec = None;
+    for _ in 0..80 {
+        guard_exec = st
+            .executed_items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|req| req.item.item_id == m1.item_id && req.item.exec_type != "ACP_REVIEW")
+            .cloned();
+        if guard_exec.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let guard_exec = guard_exec.expect("guard auto-fix 409 must fall back to /items/execute");
+    let gf_cfg = guard_exec.item.acp_driver_config().unwrap();
+    assert!(
+        gf_cfg.guard_auto_fix.is_some(),
+        "guard auto-fix fallback must carry guard_auto_fix"
+    );
+    assert!(
+        gf_cfg.review_auto_fix.is_none(),
+        "P1-1: guard auto-fix fallback must clear stale review_auto_fix"
+    );
+
+    // Finish guard auto-fix cleanly -> transitions cycle to Reverifying (rev2).
+    let pass_guard = GuardRunEvidence {
+        rule_id: "rust-p1-check".into(),
+        rule_name: "Rust P1 Check".into(),
+        enforcement: GuardEnforcementMode::Required,
+        status: GuardRunStatus::Passed,
+        exit_code: Some(0),
+        duration_ms: 12,
+        output_tail_redacted: "ok".into(),
+        matched_files: vec!["crates/a/src/lib.rs".into()],
+        source_profile_slug: prof.slug.clone(),
+        repo_id: None,
+        executed_at: "2026-12-18T00:01:00Z".into(),
+    };
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 3,
+            "guard_runs": [pass_guard.clone()]
+        })),
+        vec![pass_guard],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let (det_rev2, rev2) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Part C (P1-2): Completed item with structured_outcome == None (e.g. pre_checkpoint awaiting
+    // delayed STATE_COMMIT) must still be spared during bounded reconnect deferral.
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: det_rev2.workspace.current_epoch,
+            context_revision: det_rev2.workspace.context_revision + 1,
+            instance_token: det_rev2
+                .workspace
+                .instance_token
+                .clone()
+                .unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: sha1.clone(),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(rev2.task_id.clone()),
+            trigger_item_id: Some(rev2.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: det_rev2.workspace.assigned_node_id.clone(),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: det_rev2.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    repo.set_task_item_updated_at_for_test(&rev2.item_id, "2020-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    repo.close().await;
+
+    let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
+    client
+        .post(format!("{ctrl_url2}/internal/v1/nodes/{node_id}/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 11,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let spared_cyc: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url2}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        spared_cyc
+            .review_cycles
+            .iter()
+            .find(|c| c.cycle_id == cyc1_rem.cycle_id)
+            .unwrap()
+            .status,
+        WorkspaceReviewCycleStatus::Reverifying,
+        "P1-2: Completed item without structured_outcome must still defer during bounded reconnect grace"
+    );
+
+    taskflow_control_mods::review_orchestrator::backdate_reconnect_defer_for_test(
+        &cyc1_rem.cycle_id,
+        200,
+    );
+    let escalated = wait_for_cycle_status(
+        &client,
+        &ctrl_url2,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(escalated.cycle_id, cyc1_rem.cycle_id);
+
+    let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
 }

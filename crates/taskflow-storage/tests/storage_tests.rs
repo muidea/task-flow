@@ -21466,7 +21466,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
         SessionMode::MultiTurn
     );
 
-    // Simulate Pause + Resume leaving item in READY and clearing active_item_id before reactivate fails.
+    // Simulate Pause + Resume leaving item in READY, then rollback_workspace_start_action setting Blocked + last_error.
     repo.apply_task_item_action(&item.item_id, TaskItemAction::Pause, None)
         .await
         .unwrap();
@@ -21477,8 +21477,22 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
         repo.get_task_item(&item.item_id).await.unwrap().status,
         TaskItemStatus::Ready
     );
+    repo.rollback_workspace_start_action(
+        &ws.workspace_id,
+        WorkspaceStatus::Blocked,
+        Some("n-gate-rev"),
+        Some(ws_cur.current_epoch),
+        ws_cur.instance_token.as_deref(),
+        "injected reactivate error",
+        &[],
+    )
+    .await
+    .unwrap();
+    let blocked_ws = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(blocked_ws.status, WorkspaceStatus::Blocked);
+    assert!(blocked_ws.last_error.is_some());
 
-    // Normal revert refuses READY; revert_autofix_item_after_reactivate_failure restores SESSION_IDLE + outcome.
+    // Normal revert refuses READY; revert_autofix_item_after_reactivate_failure restores SESSION_IDLE + outcome + clears last_error.
     assert!(
         !repo
             .revert_review_remediation_item_to_session_idle(&ws.workspace_id, &item.item_id, &snap)
@@ -21500,4 +21514,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
             .review_auto_fix
             .is_none()
     );
+    let healed_ws = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(healed_ws.status, WorkspaceStatus::Idle);
+    assert!(healed_ws.last_error.is_none());
 }

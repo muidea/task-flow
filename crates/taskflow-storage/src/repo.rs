@@ -6499,6 +6499,7 @@ impl TaskFlowRepo {
                 UPDATE workspaces
                 SET active_task_id = ?,
                     active_item_id = ?,
+                    last_error = NULL,
                     updated_at = ?
                 WHERE workspace_id = ?
                   AND (active_item_id = ? OR active_item_id IS NULL)

@@ -3716,14 +3716,20 @@ pub(crate) async fn resolve_activation_runnable_item(
     Option<taskflow_proto::WorkTask>,
     Option<taskflow_proto::TaskItem>,
 ) {
-    if lease.is_review_eval_in_flight(workspace_id) {
-        return (None, None);
-    }
     let blocking_review = lease
         .get_blocking_review_cycle(workspace_id)
         .await
         .ok()
         .flatten();
+    let preferred_allowed_during_review = blocking_review.as_ref().is_some_and(|cycle| {
+        preferred_item_id.is_some_and(|pid| {
+            cycle.current_review_item_id.as_deref() == Some(pid)
+                || cycle.current_remediate_item_id.as_deref() == Some(pid)
+        })
+    });
+    if lease.is_review_eval_in_flight(workspace_id) && !preferred_allowed_during_review {
+        return (None, None);
+    }
     let candidate = if let Some(pref_id) = preferred_item_id
         && let Ok(Some((t, i))) = lease
             .next_runnable_item_preferring(workspace_id, Some(pref_id))
@@ -5107,6 +5113,7 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     cfg.system_context = None;
     cfg.turn_id = None;
     cfg.guard_auto_fix = Some(auto_fix_meta.clone());
+    cfg.review_auto_fix = None;
 
     let Ok(next_cfg_json) = serde_json::to_string(&cfg) else {
         return false;

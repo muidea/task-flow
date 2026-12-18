@@ -2122,6 +2122,7 @@ async fn dispatch_review_remediation(
             && src_item.is_multiturn_acp()
             && src_item.status == TaskItemStatus::SessionIdle
         {
+            let source_task = lease.get_work_task(&src_item.task_id).await?;
             let snap = lease
                 .prepare_session_idle_item_for_review_remediation(
                     workspace_id,
@@ -2173,8 +2174,43 @@ async fn dispatch_review_remediation(
                     .await;
                 return Err(err);
             }
-            let source_task = lease.get_work_task(&src_item.task_id).await?;
-            let prepared_item = lease.get_task_item(&src_item.item_id).await?;
+            let prepared_item = match lease.get_task_item(&src_item.item_id).await {
+                Ok(it) => it,
+                Err(err) => {
+                    let _ = lease
+                        .revert_review_remediation_item_to_session_idle(
+                            workspace_id,
+                            &src_item.item_id,
+                            &snap,
+                        )
+                        .await;
+                    let _ = lease
+                        .transition_review_cycle_status_checked(
+                            workspace_id,
+                            cycle_id,
+                            &[WorkspaceReviewCycleStatus::Remediating],
+                            review_cycles_repo_patch(
+                                Some(cycle.status),
+                                None,
+                                None,
+                                Some(prev_remediate_item_id.clone()),
+                                Some(prev_remediate_round),
+                                Some(prev_total_auto_rounds),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(cycle.escalation_reason.clone()),
+                                None,
+                                None,
+                                Some(cycle.barrier_released),
+                            ),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
             let sk = src_item
                 .acp_driver_config()
                 .and_then(|c| c.session_key)
@@ -2367,24 +2403,39 @@ async fn dispatch_review_remediation(
                                     )
                                     .await;
                                     let prepared = if let Ok(lease) = repo_handle.acquire() {
-                                        let ws_res = lease.get_workspace(workspace_id).await;
                                         let node_res = lease.get_node(node_id).await;
-                                        if let (Ok(fresh_ws), Ok(node_view)) = (ws_res, node_res) {
-                                            let _ = lease
+                                        if let Ok(node_view) = node_res {
+                                            if let Err(err) = lease
                                                 .apply_task_item_action(
                                                     &source_item.item_id,
                                                     TaskItemAction::Pause,
                                                     None,
                                                 )
-                                                .await;
-                                            let _ = lease
+                                                .await
+                                            {
+                                                reason = format!(
+                                                    "发送自动收口轮失败 ({st}): Pause 回退项失败 {err}"
+                                                );
+                                                None
+                                            } else if let Err(err) = lease
                                                 .apply_task_item_action(
                                                     &source_item.item_id,
                                                     TaskItemAction::Resume,
                                                     None,
                                                 )
-                                                .await;
-                                            Some((fresh_ws, node_view.node.endpoint))
+                                                .await
+                                            {
+                                                reason = format!(
+                                                    "发送自动收口轮失败 ({st}): Resume 回退项失败 {err}"
+                                                );
+                                                None
+                                            } else if let Ok(fresh_ws) =
+                                                lease.get_workspace(workspace_id).await
+                                            {
+                                                Some((fresh_ws, node_view.node.endpoint))
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -2424,7 +2475,27 @@ async fn dispatch_review_remediation(
                                         )
                                         .await
                                         {
-                                            Ok(true) => reactivate_ok = true,
+                                            Ok(true) => {
+                                                let confirmed_running =
+                                                    if let Ok(lease) = repo_handle.acquire() {
+                                                        lease
+                                                            .get_task_item(&source_item.item_id)
+                                                            .await
+                                                            .ok()
+                                                            .is_some_and(|it| {
+                                                                it.status == TaskItemStatus::Running
+                                                            })
+                                                    } else {
+                                                        false
+                                                    };
+                                                if confirmed_running {
+                                                    reactivate_ok = true;
+                                                } else {
+                                                    reason = format!(
+                                                        "发送自动收口轮失败 ({st}): 节点重激活后收口项未进入 RUNNING"
+                                                    );
+                                                }
+                                            }
                                             Ok(false) => {
                                                 reason = format!(
                                                     "发送自动收口轮失败 ({st}): 节点重激活未接收收口项"
@@ -3860,6 +3931,20 @@ pub fn snapshot_confirms_review_item_live(
     if snapshot.epoch != expected_epoch {
         return false;
     }
+    let awaiting_input_on_tracked_item = snapshot.workspace_status
+        == WorkspaceStatus::AwaitingInput
+        && matches!(
+            snapshot.items_runtime_summary.get(tracked_item_id),
+            Some((TaskItemStatus::AwaitingInput, _))
+        )
+        && (snapshot.active_item_id.as_deref() == Some(tracked_item_id)
+            || snapshot
+                .pending_interaction
+                .as_ref()
+                .is_some_and(|p| p.item_id == tracked_item_id));
+    if awaiting_input_on_tracked_item {
+        return true;
+    }
     let mut matched_any_session = false;
     for s in &snapshot.sessions {
         let matches_target = match s.active_item_id.as_deref() {
@@ -3997,8 +4082,11 @@ async fn escalate_stalled_review_cycle(
         }
         ok
     };
-    if transitioned && let Some(sk) = purge_session_key {
-        purge_review_subsession_best_effort(transport, ws, sk).await;
+    if transitioned {
+        clear_reconnect_defer_tracking(cycle_id);
+        if let Some(sk) = purge_session_key {
+            purge_review_subsession_best_effort(transport, ws, sk).await;
+        }
     }
     transitioned
 }
@@ -4237,15 +4325,14 @@ pub async fn recover_stalled_review_cycles(
                     Some(ref it) if it.status == TaskItemStatus::Completed => {
                         if item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS {
                             // pre_checkpoint / STATE_COMMIT handoff in flight
+                        } else if !node_ok && defer_reconnect {
+                            tracing::debug!(
+                                workspace_id = %ws_id,
+                                cycle_id = %cycle.cycle_id,
+                                "deferring Completed review handling until reconnecting agent tunnel finishes"
+                            );
+                            continue;
                         } else if it.structured_outcome.is_some() {
-                            if !node_ok && defer_reconnect {
-                                tracing::debug!(
-                                    workspace_id = %ws_id,
-                                    cycle_id = %cycle.cycle_id,
-                                    "deferring Completed review replay until reconnecting agent tunnel finishes"
-                                );
-                                continue;
-                            }
                             let Some(eval_gate_guard) =
                                 repo_handle.acquire().ok().and_then(|lease| {
                                     lease.try_acquire_review_eval_gate_if_idle(ws_id)
@@ -4538,15 +4625,14 @@ pub async fn recover_stalled_review_cycles(
                 {
                     if item_age < REVIEW_COMMIT_HANDOFF_GRACE_SECS {
                         // STATE_COMMIT handoff in flight
+                    } else if !node_ok && defer_reconnect {
+                        tracing::debug!(
+                            workspace_id = %ws_id,
+                            cycle_id = %cycle.cycle_id,
+                            "deferring Completed remediation handling until reconnecting agent tunnel finishes"
+                        );
+                        continue;
                     } else if !it.is_multiturn_acp() && it.structured_outcome.is_some() {
-                        if !node_ok && defer_reconnect {
-                            tracing::debug!(
-                                workspace_id = %ws_id,
-                                cycle_id = %cycle.cycle_id,
-                                "deferring Completed remediation replay until reconnecting agent tunnel finishes"
-                            );
-                            continue;
-                        }
                         let Some(eval_gate_guard) = repo_handle
                             .acquire()
                             .ok()
@@ -5797,7 +5883,7 @@ mod tests {
             now
         ));
 
-        let mut summary_live = base_snap;
+        let mut summary_live = base_snap.clone();
         summary_live.sessions.clear();
         summary_live
             .items_runtime_summary
@@ -5806,6 +5892,37 @@ mod tests {
         assert!(snapshot_confirms_review_item_live(
             &summary_live,
             3,
+            "ITM-REV-1",
+            Some("review-cyc1-r1"),
+            now
+        ));
+
+        // P2-1: AwaitingInput on tracked_item_id remains live even with stale timestamps.
+        let mut awaiting_live = base_snap;
+        awaiting_live.workspace_status = WorkspaceStatus::AwaitingInput;
+        awaiting_live.active_item_id = Some("ITM-REV-1".into());
+        awaiting_live.last_activity_at = stale_ts.clone();
+        awaiting_live.sessions[0].last_activity_at = stale_ts;
+        awaiting_live
+            .items_runtime_summary
+            .insert("ITM-REV-1".into(), (TaskItemStatus::AwaitingInput, 50));
+        assert!(snapshot_confirms_review_item_live(
+            &awaiting_live,
+            3,
+            "ITM-REV-1",
+            Some("review-cyc1-r1"),
+            now
+        ));
+        assert!(!snapshot_confirms_review_item_live(
+            &awaiting_live,
+            3,
+            "ITM-OTHER",
+            Some("review-cyc1-r1"),
+            now
+        ));
+        assert!(!snapshot_confirms_review_item_live(
+            &awaiting_live,
+            99,
             "ITM-REV-1",
             Some("review-cyc1-r1"),
             now
