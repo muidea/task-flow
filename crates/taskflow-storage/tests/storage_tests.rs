@@ -21207,3 +21207,297 @@ async fn acquire_workspace_dispatch_lock_after_review_eval_breaks_abba_and_waits
     drop(guard_to);
     drop(held_forever);
 }
+
+#[tokio::test]
+async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invariants() {
+    use std::collections::BTreeMap;
+    use taskflow_proto::{
+        AcpPermissionMode, CommitReason, HostInfo, MigrateWorkspaceRequest, MigrationMode,
+        ReportWorkspaceStatusRequest, ReviewAutoFixMeta, ReviewTriggerTier, ReviewVerdict,
+        SessionMode, TaskItemAction, TaskItemStatus, TaskPriority, WorkspaceReviewCycle,
+        WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. try_acquire_review_eval_gate_if_idle is atomic with acquire_review_eval_gate.
+    assert!(!repo.is_review_eval_in_flight("WS-GATE-ATOMIC"));
+    let g1 = repo
+        .try_acquire_review_eval_gate_if_idle("WS-GATE-ATOMIC")
+        .expect("idle gate should acquire");
+    assert!(repo.is_review_eval_in_flight("WS-GATE-ATOMIC"));
+    assert!(
+        repo.try_acquire_review_eval_gate_if_idle("WS-GATE-ATOMIC")
+            .is_none(),
+        "concurrent try_acquire must return None while gate is held"
+    );
+    drop(g1);
+    assert!(!repo.is_review_eval_in_flight("WS-GATE-ATOMIC"));
+    let g2 = repo.acquire_review_eval_gate("WS-GATE-ATOMIC");
+    assert!(
+        repo.try_acquire_review_eval_gate_if_idle("WS-GATE-ATOMIC")
+            .is_none()
+    );
+    drop(g2);
+    let g3 = repo
+        .try_acquire_review_eval_gate_if_idle("WS-GATE-ATOMIC")
+        .expect("gate should reacquire after release");
+    drop(g3);
+
+    // 2. fail_review_cycle_from rejects mismatched states & revert_autofix_item_after_reactivate_failure restores READY -> SESSION_IDLE.
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-gate-rev".into()),
+        name: "Gate Rev Node".into(),
+        endpoint: "tunnel://n-gate-rev".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-GATE-REVERT".into()),
+                name: "ws-gate-revert".into(),
+                owner_group: "default".into(),
+                common_goal: "test gate & reactivate revert".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-gate-rev".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-gate-rev"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    let (task, item, _) = repo
+        .ensure_session_turn_item_with_context(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "initial user turn",
+            None,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 4,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: ws_bound.context_revision + 1,
+            instance_token: tok,
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_bound.current_epoch),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-gate-rev".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            structured_outcome: Some(json!({"turn_count": 2, "stop_reason": "end_turn"})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 4,
+            item_status_already_reported: true,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    let cyc = WorkspaceReviewCycle {
+        cycle_id: "CYC-GR-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task.task_id.clone(),
+        source_item_id: item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec![],
+        review_base_commits: BTreeMap::new(),
+        review_target_commits: BTreeMap::new(),
+        dirty_fingerprint_before: Some("fp-gr-1".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: Some(item.item_id.clone()),
+        remediate_round: 1,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 2,
+        created_at: "2026-12-18T00:00:00Z".into(),
+        updated_at: "2026-12-18T00:00:00Z".into(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&cyc).await.unwrap();
+
+    let conflict = repo
+        .fail_review_cycle_from(
+            &ws.workspace_id,
+            &cyc.cycle_id,
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            "stale branch must not overwrite Remediating",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, TaskFlowError::Conflict(_)));
+    assert_eq!(
+        repo.get_review_cycle(&ws.workspace_id, &cyc.cycle_id)
+            .await
+            .unwrap()
+            .status,
+        WorkspaceReviewCycleStatus::Remediating
+    );
+
+    let ws_cur = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let snap = repo
+        .prepare_session_idle_item_for_review_remediation(
+            &ws.workspace_id,
+            &item.item_id,
+            ws_cur.current_epoch,
+            ws_cur.context_revision,
+            ws_cur.runtime_seq,
+            ReviewAutoFixMeta {
+                cycle_id: cyc.cycle_id.clone(),
+                round: 1,
+                max_rounds: 2,
+                blocking_finding_ids: vec!["F-1".into()],
+                p0_count: 0,
+                p1_count: 1,
+                p2_count: 0,
+                source_turn_count: Some(2),
+            },
+            "Fix F-1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item.item_id)
+            .await
+            .unwrap()
+            .acp_driver_config()
+            .unwrap()
+            .session_mode,
+        SessionMode::MultiTurn
+    );
+
+    // Simulate Pause + Resume leaving item in READY and clearing active_item_id before reactivate fails.
+    repo.apply_task_item_action(&item.item_id, TaskItemAction::Pause, None)
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&item.item_id, TaskItemAction::Resume, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Ready
+    );
+
+    // Normal revert refuses READY; revert_autofix_item_after_reactivate_failure restores SESSION_IDLE + outcome.
+    assert!(
+        !repo
+            .revert_review_remediation_item_to_session_idle(&ws.workspace_id, &item.item_id, &snap)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.revert_autofix_item_after_reactivate_failure(&ws.workspace_id, &item.item_id, &snap)
+            .await
+            .unwrap()
+    );
+    let restored = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(restored.status, TaskItemStatus::SessionIdle);
+    assert!(restored.structured_outcome.is_some());
+    assert!(
+        restored
+            .acp_driver_config()
+            .unwrap()
+            .review_auto_fix
+            .is_none()
+    );
+}

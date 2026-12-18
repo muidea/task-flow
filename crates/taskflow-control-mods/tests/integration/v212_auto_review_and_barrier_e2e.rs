@@ -35,12 +35,12 @@ use taskflow_proto::{
     NodeHealthStatus, NodeHeartbeatRequest, PromoteWorkspaceQueuedTurnDeliveryMode,
     PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse,
     RemediateReviewCycleRequest, RepoGitStatus, ReportWorkspaceStatusRequest,
-    ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict, SubmitWorkspaceTurnRequest,
-    SubmitWorkspaceTurnResponse, TaskItemStatus, TaskPriority, WorkerNodeView, Workspace,
-    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceDetailResponse,
-    WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
-    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    ReviewCycleActionResponse, ReviewTriggerTier, ReviewVerdict, SessionMode,
+    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItemStatus, TaskPriority,
+    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceAutoReviewOverride,
+    WorkspaceDetailResponse, WorkspaceGitStatusResponse, WorkspaceGovernanceBindingInput,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
+    WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use tempfile::TempDir;
@@ -207,6 +207,8 @@ struct MockAgentState {
     interrupts: Arc<Mutex<Vec<Option<String>>>>,
     git_snapshot: Arc<Mutex<MockGitSnapshot>>,
     git_status_delay_ms: Arc<Mutex<u64>>,
+    input_error_once: Arc<Mutex<Option<(StatusCode, Value)>>>,
+    execute_error_once: Arc<Mutex<Option<(StatusCode, Value)>>>,
 }
 
 impl MockAgentState {
@@ -318,6 +320,9 @@ async fn spawn_mock_agent_tunnel(
         AxumPath(_ws_id): AxumPath<String>,
         Json(req): Json<ExecuteWorkspaceItemRequest>,
     ) -> (StatusCode, Json<Value>) {
+        if let Some((status, body)) = st.execute_error_once.lock().unwrap().take() {
+            return (status, Json(body));
+        }
         st.executed_items.lock().unwrap().push(req);
         (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
     }
@@ -327,6 +332,7 @@ async fn spawn_mock_agent_tunnel(
         AxumPath(_ws_id): AxumPath<String>,
         Json(cmd): Json<WorkspaceInputCommand>,
     ) -> (StatusCode, Json<Value>) {
+        let is_send_turn = matches!(cmd.payload, WorkspaceInputPayload::SendTurn { .. });
         match cmd.payload {
             WorkspaceInputPayload::SendTurn {
                 session_key,
@@ -353,6 +359,9 @@ async fn spawn_mock_agent_tunnel(
                 st.interrupts.lock().unwrap().push(item_id);
             }
             _ => {}
+        }
+        if is_send_turn && let Some((status, body)) = st.input_error_once.lock().unwrap().take() {
+            return (status, Json(body));
         }
         (
             StatusCode::OK,
@@ -2638,7 +2647,13 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
         .error_for_status()
         .unwrap();
 
-    // Commit zero-change RESEARCH_QA turn on SAME (sha2, fp-p0-2) -> must NOT re-trigger Cycle 3!
+    // P1-1: Commit non-PDS BuiltinGit checkpoint increment + RESEARCH_QA turn -> must NOT re-trigger Cycle 3!
+    let sha2_qa = format!("{}a", "4".repeat(39));
+    st.set_git(
+        &sha2_qa,
+        "fp-p0-2-qa",
+        Some(" crates/a/src/lib.rs | 175 ++++++\n"),
+    );
     let _t_qa: SubmitWorkspaceTurnResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/turns",
@@ -2665,7 +2680,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
         &m_qa.task_id,
         CommitReason::IdleSuspend,
         TaskItemStatus::SessionIdle,
-        &sha2,
+        &sha2_qa,
         Some(json!({
             "driver": "ACP_AGENT",
             "turn_count": 3,
@@ -2676,7 +2691,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
                 "summary": "read-only review",
                 "deliverables": {
                     "workspace_docs": [],
-                    "data_repo_commit": sha2,
+                    "data_repo_commit": sha2_qa,
                     "release_tag": null
                 },
                 "verification": ["ok"],
@@ -2704,10 +2719,15 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
     assert_eq!(
         after_qa.review_cycles.len(),
         2,
-        "pure RESEARCH_QA turn must not trigger a duplicate review cycle"
+        "pure RESEARCH_QA turn with BuiltinGit workspace checkpoint increment must not trigger a duplicate review cycle"
     );
 
     // Commit zero-change non-RESEARCH_QA turn on SAME (sha2, fp-p0-2) -> unchanged snapshot dedup still skips!
+    st.set_git(
+        &sha2,
+        "fp-p0-2",
+        Some(" crates/a/src/lib.rs | 175 ++++++\n"),
+    );
     let _t_noop: SubmitWorkspaceTurnResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/turns",
@@ -2933,7 +2953,7 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
     );
 
     let mut cyc3_replayed = None;
-    for _ in 0..100 {
+    for _ in 0..240 {
         let resp: ListWorkspaceReviewCyclesResponse = client
             .get(format!(
                 "{ctrl_url2}/api/v1/workspaces/{}/review-cycles",
@@ -2963,4 +2983,486 @@ async fn v212_e2e_stall_recovery_spares_pre_checkpoint_and_replays_completed_rev
 
     tunnel_guard2.shutdown().await;
     let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_back_rounds_on_hard_failure()
+ {
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        Box::pin(
+            v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_back_rounds_on_hard_failure_inner(),
+        ),
+    )
+    .await
+    .expect("v212 console remediation fallback/rollback/reconnect E2E timed out");
+}
+
+async fn v212_e2e_console_remediation_falls_back_to_execute_on_409_and_rolls_back_rounds_on_hard_failure_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let client = no_proxy_client();
+    let node_id = "node-v212-remed";
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Console Remediation Fallback",
+        AutoReviewMode::Adaptive,
+        vec![],
+    )
+    .await;
+
+    // Scenario A: /input returns recoverable 409 Conflict -> fallback to /items/execute -> Reverifying -> Passed.
+    let sha1 = "a".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-remed-a1",
+        Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+    );
+    let _t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement handler".into(),
+            target_node_id: Some(node_id.into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let (_, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // Inject recoverable 409 Conflict before finishing ACP_REVIEW with a P1 finding.
+    *st.input_error_once.lock().unwrap() = Some((
+        StatusCode::CONFLICT,
+        json!({
+            "code": "ERR_CONFLICT",
+            "message": format!("conflict: workspace {} has no active MultiTurn ACP item", ws.workspace_id)
+        }),
+    ));
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 bug\",\"findings\":[{\"id\":\"F-A1\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":10,\"title\":\"Fix edge case\",\"evidence\":\"missing check\",\"fix_hint\":\"add guard\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+
+    let cyc1_rem = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    assert_eq!(cyc1_rem.remediate_round, 1);
+    assert_eq!(cyc1_rem.total_auto_rounds_used, 1);
+
+    let mut fallback_exec = None;
+    for _ in 0..80 {
+        fallback_exec = st
+            .executed_items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|req| req.item.item_id == m1.item_id && req.item.exec_type != "ACP_REVIEW")
+            .cloned();
+        if fallback_exec.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let fallback_exec = fallback_exec
+        .expect("recoverable 409 on /input must fall back to /items/execute for source_item");
+    let fb_cfg = fallback_exec.item.acp_driver_config().unwrap();
+    assert_eq!(fb_cfg.session_mode, SessionMode::MultiTurn);
+    let fb_meta = fb_cfg
+        .review_auto_fix
+        .expect("fallback /items/execute must carry review_auto_fix metadata");
+    assert_eq!(fb_meta.cycle_id, cyc1_rem.cycle_id);
+    assert_eq!(fb_meta.round, 1);
+    assert_eq!(fb_meta.max_rounds, 1);
+
+    // Complete fallback remediation -> Reverifying -> LGTM -> Passed.
+    let sha1_fixed = "b".repeat(40);
+    st.set_git(
+        &sha1_fixed,
+        "fp-remed-a2",
+        Some(" crates/a/src/lib.rs | 162 ++++++\n 1 file changed, 162 insertions(+)"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m1.item_id,
+        &m1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1_fixed,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 2,
+            "review_auto_fix": fb_meta
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let (_, rev1_verify) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev1_verify.item_id,
+        &rev1_verify.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1_fixed,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"verified\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+
+    // Scenario B: /input 409 + /items/execute 500 hard failure -> rolls back rounds and source_item -> SessionIdle,
+    // allowing manual retry without leaking round budget.
+    let sha2 = "c".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-remed-b1",
+        Some(" crates/a/src/lib.rs | 190 ++++++\n 1 file changed, 190 insertions(+)"),
+    );
+    let _t2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "second change".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, m2) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &m2.item_id,
+        &m2.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 3 })),
+        vec![],
+    )
+    .await;
+    let (_, rev2) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    *st.input_error_once.lock().unwrap() = Some((
+        StatusCode::CONFLICT,
+        json!({
+            "code": "ERR_CONFLICT",
+            "message": format!("conflict: workspace {} has no active MultiTurn ACP item", ws.workspace_id)
+        }),
+    ));
+    *st.execute_error_once.lock().unwrap() = Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({
+            "code": "ERR_INTERNAL",
+            "message": "injected execute failure"
+        }),
+    ));
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev2.item_id,
+        &rev2.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 check\",\"findings\":[{\"id\":\"F-B1\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":20,\"title\":\"Fix B\",\"evidence\":\"bad branch\",\"fix_hint\":\"fix branch\",\"needs_human_decision\":false}]}"
+        })),
+        vec![],
+    )
+    .await;
+
+    let cyc2_ah = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(
+        cyc2_ah.remediate_round, 0,
+        "failed remediation dispatch must roll back remediate_round"
+    );
+    assert_eq!(
+        cyc2_ah.total_auto_rounds_used, 0,
+        "failed remediation dispatch must roll back total_auto_rounds_used"
+    );
+    assert!(cyc2_ah.current_remediate_item_id.is_none());
+    let det_b = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    let src_b = det_b
+        .items
+        .iter()
+        .find(|it| it.item_id == m2.item_id)
+        .unwrap();
+    assert_eq!(src_b.status, TaskItemStatus::SessionIdle);
+
+    // Manual retry must succeed with round 1 (proving zero leaked round budget).
+    let retry_resp: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws.workspace_id, cyc2_ah.cycle_id
+        ))
+        .json(&RemediateReviewCycleRequest {
+            scope: Some(AutoRemediateMode::BlockingOnly),
+            user_note: Some("manual retry after rollback".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.action, "REMEDIATING");
+    assert_eq!(retry_resp.cycle.remediate_round, 1);
+    assert_eq!(retry_resp.cycle.total_auto_rounds_used, 1);
+
+    // Scenario C:
+    // (1) P2-2a: ConsoleMultiturn Remediating + SessionIdle with matching review_auto_fix outcome replays to Reverifying.
+    let det_c1 = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: det_c1.workspace.current_epoch,
+            context_revision: det_c1.workspace.context_revision + 1,
+            instance_token: det_c1.workspace.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: sha2.clone(),
+            context_digest_sha256: "b".repeat(64),
+            trigger_task_id: Some(m2.task_id.clone()),
+            trigger_item_id: Some(m2.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: det_c1.workspace.assigned_node_id.clone(),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 4,
+                "review_auto_fix": {
+                    "cycle_id": cyc2_ah.cycle_id,
+                    "round": 1,
+                    "max_rounds": 1,
+                    "blocking_finding_ids": ["F-B1"],
+                    "p0_count": 0,
+                    "p1_count": 1,
+                    "p2_count": 0
+                }
+            })),
+            guard_runs: Vec::new(),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: Vec::new(),
+            runtime_seq: det_c1.workspace.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    repo.set_task_item_updated_at_for_test(&m2.item_id, "2020-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    repo.close().await;
+
+    let (handle2, ctrl_url2, _) = start_control(tmp.path(), 1).await;
+    let (st2, tunnel_guard2) = spawn_mock_agent_tunnel(&client, &ctrl_url2, node_id).await;
+    st2.set_git(
+        &sha2,
+        "fp-remed-c1",
+        Some(" crates/a/src/lib.rs | 190 ++++++\n"),
+    );
+    let cyc2_reverify = wait_for_cycle_status(
+        &client,
+        &ctrl_url2,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    assert_eq!(cyc2_reverify.cycle_id, cyc2_ah.cycle_id);
+    let (det_c2, rev2_verify) =
+        wait_for_running_item(&client, &ctrl_url2, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+    // (2) P1-3: Bound reconnect deferral so TUNNEL_OFFLINE exits after grace -> AwaitingHuman.
+    tunnel_guard2.shutdown().await;
+    let _ = handle2.shutdown_checked(ShutdownOptions::default()).await;
+
+    let repo2 = TaskFlowRepo::connect(&db_url).await.unwrap();
+    repo2
+        .commit_authoritative_state(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: det_c2.workspace.current_epoch,
+                context_revision: det_c2.workspace.context_revision + 1,
+                instance_token: det_c2.workspace.instance_token.clone().unwrap_or_default(),
+                git_branch: "master".into(),
+                git_commit_sha: sha2.clone(),
+                context_digest_sha256: "b".repeat(64),
+                trigger_task_id: Some(rev2_verify.task_id.clone()),
+                trigger_item_id: Some(rev2_verify.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                committed_by_node: det_c2.workspace.assigned_node_id.clone(),
+                commit_reason: CommitReason::IdleSuspend,
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(100),
+                structured_outcome: None,
+                guard_runs: Vec::new(),
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: Vec::new(),
+                runtime_seq: det_c2.workspace.runtime_seq + 1,
+                item_status_already_reported: false,
+                turn_changed_files: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    repo2
+        .set_task_item_updated_at_for_test(&rev2_verify.item_id, "2020-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    repo2.close().await;
+
+    let (handle3, ctrl_url3, _) = start_control(tmp.path(), 1).await;
+    // Keep node Healthy via heartbeat while leaving WebSocket tunnel disconnected (TUNNEL_OFFLINE).
+    client
+        .post(format!("{ctrl_url3}/internal/v1/nodes/{node_id}/heartbeat"))
+        .json(&NodeHeartbeatRequest {
+            report_seq: 9,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: Vec::new(),
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let cyc2_spared: ListWorkspaceReviewCyclesResponse = client
+        .get(format!(
+            "{ctrl_url3}/api/v1/workspaces/{}/review-cycles",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cyc2_spared
+            .review_cycles
+            .iter()
+            .find(|c| c.cycle_id == cyc2_ah.cycle_id)
+            .unwrap()
+            .status,
+        WorkspaceReviewCycleStatus::Reverifying,
+        "must defer briefly while TUNNEL_OFFLINE node is within bounded reconnect grace"
+    );
+
+    taskflow_control_mods::review_orchestrator::backdate_reconnect_defer_for_test(
+        &cyc2_ah.cycle_id,
+        200,
+    );
+    let cyc2_escalated = wait_for_cycle_status(
+        &client,
+        &ctrl_url3,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(cyc2_escalated.cycle_id, cyc2_ah.cycle_id);
+
+    let _ = handle3.shutdown_checked(ShutdownOptions::default()).await;
 }

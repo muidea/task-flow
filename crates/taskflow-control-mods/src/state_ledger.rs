@@ -2909,6 +2909,48 @@ pub(crate) fn is_recoverable_send_turn_conflict(msg: &str) -> bool {
         || lower.contains("is not acp_agent")
 }
 
+pub(crate) fn is_recoverable_agent_input_status(status: reqwest::StatusCode, body: &str) -> bool {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return true;
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        let classified = crate::hosting_proxy::classify_agent_input_conflict(body);
+        return matches!(
+            classified,
+            TaskFlowError::Conflict(ref msg) | TaskFlowError::EpochFenced(ref msg)
+                if is_recoverable_send_turn_conflict(msg)
+        );
+    }
+    false
+}
+
+pub(crate) async fn post_execute_item_rpc(
+    transport: &AgentTransport,
+    node_id: &str,
+    workspace_id: &str,
+    epoch: i64,
+    instance_token: Option<&str>,
+    task: taskflow_proto::WorkTask,
+    item: taskflow_proto::TaskItem,
+) -> Result<crate::agent_transport::AgentHttpResponse, crate::agent_transport::AgentTransportError>
+{
+    let exec_path = format!("/agent/v1/workspaces/{workspace_id}/items/execute");
+    let exec_req = ExecuteWorkspaceItemRequest {
+        epoch,
+        instance_token: instance_token.unwrap_or_default().to_string(),
+        task,
+        item,
+    };
+    transport
+        .post_json(
+            node_id,
+            &exec_path,
+            &exec_req,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_acp_driver_config_patch(
     cfg: &mut AcpDriverConfig,
@@ -3194,41 +3236,30 @@ async fn dispatch_next_queued_turn_unlocked(
                 Ok(resp) => {
                     let st = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    if st.as_u16() == 404 {
+                    if is_recoverable_agent_input_status(st, &body) {
                         true
                     } else if st.as_u16() == 409 {
-                        let classified = crate::hosting_proxy::classify_agent_input_conflict(&body);
-                        let is_recov = matches!(
-                            classified,
-                            TaskFlowError::Conflict(ref msg) | TaskFlowError::EpochFenced(ref msg)
-                                if is_recoverable_send_turn_conflict(msg)
-                        );
-                        if is_recov {
-                            true
-                        } else {
-                            if marked_running_seq.is_some() {
-                                let _ = lease
-                                    .revert_running_item_to_session_idle_with_seq(
-                                        workspace_id,
-                                        &updated_item.item_id,
-                                        marked_running_seq,
-                                    )
-                                    .await;
-                            }
-                            restore_idle_item_after_failed_queued_turn(
-                                lease,
-                                &updated_item.item_id,
-                                prev_cfg,
-                                prev_exec,
-                            )
-                            .await;
-                            let err_msg =
-                                format!("node {node_id} {input_path} returned {st}: {body}");
+                        if marked_running_seq.is_some() {
                             let _ = lease
-                                .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                                .revert_running_item_to_session_idle_with_seq(
+                                    workspace_id,
+                                    &updated_item.item_id,
+                                    marked_running_seq,
+                                )
                                 .await;
-                            return Ok(DispatchAttempt::Busy);
                         }
+                        restore_idle_item_after_failed_queued_turn(
+                            lease,
+                            &updated_item.item_id,
+                            prev_cfg,
+                            prev_exec,
+                        )
+                        .await;
+                        let err_msg = format!("node {node_id} {input_path} returned {st}: {body}");
+                        let _ = lease
+                            .release_workspace_queued_turn(&qt.queue_id, Some(&err_msg))
+                            .await;
+                        return Ok(DispatchAttempt::Busy);
                     } else {
                         if marked_running_seq.is_some() {
                             let _ = lease
@@ -3591,7 +3622,7 @@ async fn dispatch_next_queued_turn_unlocked(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn replay_deferred_draft_handover_on_review_pass(
+pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
@@ -5104,6 +5135,8 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
             return false;
         }
     };
+    let fallback_task = lease.get_work_task(&item.task_id).await.ok();
+    let fallback_item = lease.get_task_item(&item.item_id).await.ok();
     // Release DB lease before awaiting agent HTTP/tunnel RPC so graceful storage shutdown is never stalled.
     drop(lease);
 
@@ -5164,13 +5197,68 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            tracing::warn!(
-                workspace_id = %workspace_id,
-                item_id = %item.item_id,
-                status = %st,
-                body = %body,
-                "agent rejected multiturn guard auto-fix SendTurn; rolled back item state and evidence"
-            );
+            if is_recoverable_agent_input_status(st, &body)
+                && let (Some(ftask), Some(fitem)) = (fallback_task, fallback_item)
+            {
+                match post_execute_item_rpc(
+                    transport,
+                    node_id,
+                    workspace_id,
+                    ws.current_epoch,
+                    ws.instance_token.as_deref(),
+                    ftask,
+                    fitem,
+                )
+                .await
+                {
+                    Ok(exec_resp) if exec_resp.status().is_success() => {
+                        if in_active_remediation && let Ok(upd_lease) = repo_handle.acquire() {
+                            let _ = upd_lease
+                                .record_guard_autofix_round_on_active_review_cycle(workspace_id)
+                                .await;
+                        }
+                        tracing::info!(
+                            workspace_id = %workspace_id,
+                            item_id = %item.item_id,
+                            session_key = %session_key,
+                            round = next_round,
+                            max_rounds,
+                            rules = ?auto_fix_meta.failed_rule_ids,
+                            "triggered multiturn REQUIRED guard auto-fix turn via items/execute fallback"
+                        );
+                        return true;
+                    }
+                    Ok(exec_resp) => {
+                        let est = exec_resp.status();
+                        let ebody = exec_resp.text().await.unwrap_or_default();
+                        tracing::warn!(
+                            workspace_id = %workspace_id,
+                            item_id = %item.item_id,
+                            input_status = %st,
+                            exec_status = %est,
+                            exec_body = %ebody,
+                            "multiturn guard auto-fix items/execute fallback failed; rolling back"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %workspace_id,
+                            item_id = %item.item_id,
+                            input_status = %st,
+                            error = %err,
+                            "multiturn guard auto-fix items/execute fallback transport failed; rolling back"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    item_id = %item.item_id,
+                    status = %st,
+                    body = %body,
+                    "agent rejected multiturn guard auto-fix SendTurn; rolled back item state and evidence"
+                );
+            }
             if let Ok(rb_lease) = repo_handle.acquire() {
                 let _ = rb_lease
                     .revert_guard_autofix_item_to_session_idle(

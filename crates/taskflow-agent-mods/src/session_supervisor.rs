@@ -623,6 +623,21 @@ pub struct HostedWorkspaceRuntime {
     committing_outcome_notify: Arc<Notify>,
 }
 
+fn touch_active_session_activity(
+    g: &mut HostedWorkspaceRuntime,
+    session_key: &str,
+    now_utc: DateTime<Utc>,
+) {
+    let now_rfc = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    g.last_activity_at = now_rfc.clone();
+    if let Some(sess) = g.sessions.get_mut(session_key) {
+        sess.last_used_at = now_utc;
+    }
+    if let Some(summary) = g.session_summaries.get_mut(session_key) {
+        summary.last_activity_at = now_rfc;
+    }
+}
+
 fn build_guard_secret_redactor(
     base: &SecretRedactor,
     scoped_git_token: Option<&str>,
@@ -4098,74 +4113,106 @@ async fn spawn_item_into_runtime(
             )
         };
         let mut pty_changed_files: Vec<String> = Vec::new();
-        if effective_ok_exit && let Ok(git_lease_pty) = git_handle_for_pty.acquire() {
-            let has_auto_run = gov_pty_snap
-                .as_ref()
-                .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
-            let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
-            let cancel_bridge_app = app_cancel.clone();
-            let guard_cancel_bridge = tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel_bridge_app.cancelled() => {
-                        let _ = guard_cancel_tx.send(true);
-                    }
-                    res = stop_rx => {
-                        if res.is_ok() {
+        let mut pty_deleted_files: Vec<String> = Vec::new();
+        let mut pty_changed_files_err = false;
+        if effective_ok_exit {
+            if let Ok(git_lease_pty) = git_handle_for_pty.acquire() {
+                let has_auto_run = gov_pty_snap
+                    .as_ref()
+                    .is_some_and(|p| p.guard_rules.iter().any(|r| r.auto_run));
+                let (guard_cancel_tx, guard_cancel_rx) = tokio::sync::watch::channel(false);
+                let cancel_bridge_app = app_cancel.clone();
+                let guard_cancel_bridge = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel_bridge_app.cancelled() => {
                             let _ = guard_cancel_tx.send(true);
                         }
+                        res = stop_rx => {
+                            if res.is_ok() {
+                                let _ = guard_cancel_tx.send(true);
+                            }
+                        }
                     }
-                }
-            });
-            let (ws_changed, data_changed, changed_files_err) = await_changed_files_with_cancel(
-                git_lease_pty.list_changed_files_for_guards(
-                    &ws_dir_pty_snap,
-                    data_dir_pty_snap.as_deref(),
-                    pds_pty_snap.as_ref(),
-                    pre_pty_ws_sha.as_deref(),
-                    pre_pty_data_head.as_deref(),
-                    &pre_pty_repo_heads,
-                ),
-                has_auto_run,
-                guard_cancel_rx.clone(),
-            )
-            .await;
-            if changed_files_err.is_none() {
-                pty_changed_files = collect_exact_turn_changed_files(
-                    &ws_changed,
-                    &data_changed,
-                    pds_pty_snap.as_ref(),
-                    &ws_dir_pty_snap,
-                    data_dir_pty_snap.as_deref(),
-                    &redactor_pty_snap,
-                );
-            }
-            if let Some(ref gov_pol) = gov_pty_snap
-                && has_auto_run
-            {
-                let pty_guard_runs = run_governance_guards(GuardExecutionContext {
-                    policy: gov_pol,
-                    workspace_dir: &ws_dir_pty_snap,
-                    data_dir: data_dir_pty_snap.as_deref(),
-                    process_data_store: pds_pty_snap.as_ref(),
-                    ws_changed_files: &ws_changed,
-                    data_changed_files: &data_changed,
-                    changed_files_error: changed_files_err.as_deref(),
-                    secret_redactor: &redactor_pty_snap,
-                    filter_rule_ids: None,
-                    manual_run: false,
-                    cancel_rx: Some(guard_cancel_rx),
-                    host_env: None,
-                })
+                });
+                let (ws_changed, data_changed, changed_files_err) = await_changed_files_with_cancel(
+                    git_lease_pty.list_changed_files_for_guards(
+                        &ws_dir_pty_snap,
+                        data_dir_pty_snap.as_deref(),
+                        pds_pty_snap.as_ref(),
+                        pre_pty_ws_sha.as_deref(),
+                        pre_pty_data_head.as_deref(),
+                        &pre_pty_repo_heads,
+                    ),
+                    has_auto_run,
+                    guard_cancel_rx.clone(),
+                )
                 .await;
-                if !pty_guard_runs.is_empty() {
-                    let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
-                    if let Some(obj) = doc.as_object_mut() {
-                        obj.insert("guard_runs".to_string(), json!(pty_guard_runs));
+                if changed_files_err.is_none() {
+                    pty_changed_files = collect_exact_turn_changed_files(
+                        &ws_changed,
+                        &data_changed,
+                        pds_pty_snap.as_ref(),
+                        &ws_dir_pty_snap,
+                        data_dir_pty_snap.as_deref(),
+                        &redactor_pty_snap,
+                    );
+                    pty_deleted_files = collect_deleted_turn_changed_files(
+                        &ws_changed,
+                        &data_changed,
+                        pds_pty_snap.as_ref(),
+                        &ws_dir_pty_snap,
+                        data_dir_pty_snap.as_deref(),
+                        &redactor_pty_snap,
+                    );
+                } else {
+                    pty_changed_files_err = true;
+                }
+                if let Some(ref gov_pol) = gov_pty_snap
+                    && has_auto_run
+                {
+                    let pty_guard_runs = run_governance_guards(GuardExecutionContext {
+                        policy: gov_pol,
+                        workspace_dir: &ws_dir_pty_snap,
+                        data_dir: data_dir_pty_snap.as_deref(),
+                        process_data_store: pds_pty_snap.as_ref(),
+                        ws_changed_files: &ws_changed,
+                        data_changed_files: &data_changed,
+                        changed_files_error: changed_files_err.as_deref(),
+                        secret_redactor: &redactor_pty_snap,
+                        filter_rule_ids: None,
+                        manual_run: false,
+                        cancel_rx: Some(guard_cancel_rx),
+                        host_env: None,
+                    })
+                    .await;
+                    if !pty_guard_runs.is_empty() {
+                        let mut doc = outcome_val.take().unwrap_or_else(|| json!({}));
+                        if let Some(obj) = doc.as_object_mut() {
+                            obj.insert("guard_runs".to_string(), json!(pty_guard_runs));
+                        }
+                        outcome_val = Some(doc);
                     }
-                    outcome_val = Some(doc);
+                }
+                guard_cancel_bridge.abort();
+            } else {
+                pty_changed_files_err = true;
+            }
+        }
+        if !pty_deleted_files.is_empty() || pty_changed_files_err {
+            let mut doc = match outcome_val.take() {
+                Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                Some(other) => json!({ "result": other }),
+                None => json!({}),
+            };
+            if let Some(obj) = doc.as_object_mut() {
+                if !pty_deleted_files.is_empty() {
+                    obj.insert("turn_deleted_files".to_string(), json!(pty_deleted_files));
+                }
+                if pty_changed_files_err {
+                    obj.insert("turn_changed_files_error".to_string(), json!(true));
                 }
             }
-            guard_cancel_bridge.abort();
+            outcome_val = Some(doc);
         }
 
         let (ckpt_lock, end_runtime_seq, outcome_commit_guard) = {
@@ -14723,7 +14770,7 @@ async fn launch_acp_turn(
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                         {
                             let mut g = rt.lock().await;
-                            g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                            touch_active_session_activity(&mut g, &session_key, Utc::now());
                             last_activity_touch = Some(tokio::time::Instant::now());
                         }
                     }
@@ -30194,5 +30241,54 @@ time.sleep(8)
             !micro_guard_only.contains("[T1 Scope (Weight 80)] | Guard:"),
             "stray pipe separator in {micro_guard_only}"
         );
+    }
+
+    #[tokio::test]
+    async fn touch_active_session_activity_updates_only_target_session_and_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _map) = make_test_runtime(
+            "WS-TOUCH-ACT",
+            dir.path(),
+            None,
+            None,
+            WorkspaceStatus::Active,
+        );
+        let t_old = "2026-12-18T01:00:00Z";
+        let mk_summary = |sk: &str| taskflow_proto::HostedSessionSummary {
+            session_key: sk.to_string(),
+            agent_profile: "agy".to_string(),
+            acp_session_id: Some(format!("sid-{sk}")),
+            status: "RUNNING".to_string(),
+            turn_count: 1,
+            active_item_id: Some(format!("ITM-{sk}")),
+            last_activity_at: t_old.to_string(),
+            current_model: None,
+            current_model_name: None,
+            current_thought_level: None,
+            current_thought_level_name: None,
+            available_models: vec![],
+            available_thought_levels: vec![],
+        };
+        {
+            let mut g = rt.lock().await;
+            g.session_summaries
+                .insert("main".to_string(), mk_summary("main"));
+            g.session_summaries
+                .insert("review-cyc-1".to_string(), mk_summary("review-cyc-1"));
+        }
+
+        let t_new = chrono::DateTime::parse_from_rfc3339("2026-12-18T01:25:30Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        {
+            let mut g = rt.lock().await;
+            super::touch_active_session_activity(&mut g, "review-cyc-1", t_new);
+            assert_eq!(g.last_activity_at, "2026-12-18T01:25:30Z");
+            assert_eq!(
+                g.session_summaries["review-cyc-1"].last_activity_at,
+                "2026-12-18T01:25:30Z"
+            );
+            assert_eq!(g.session_summaries["main"].last_activity_at, t_old);
+        }
     }
 }

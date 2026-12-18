@@ -1119,23 +1119,48 @@ impl TaskFlowRepo {
     }
 
     pub fn acquire_review_eval_gate(&self, workspace_id: &str) -> ReviewEvalGateGuard {
-        let sender = {
-            let mut map = self
-                .review_eval_gates
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if map.len() > 2048 {
-                map.retain(|_, tx| Arc::strong_count(tx) > 1 || *tx.borrow() > 0);
-            }
-            map.entry(workspace_id.to_string())
-                .or_insert_with(|| Arc::new(watch::Sender::new(0)))
-                .clone()
-        };
+        let mut map = self
+            .review_eval_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2048 {
+            map.retain(|_, tx| Arc::strong_count(tx) > 1 || *tx.borrow() > 0);
+        }
+        let sender = map
+            .entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(watch::Sender::new(0)))
+            .clone();
         sender.send_modify(|cnt| *cnt = cnt.saturating_add(1));
         ReviewEvalGateGuard {
             workspace_id: workspace_id.to_string(),
             sender,
         }
+    }
+
+    /// Atomically acquires the workspace review evaluation gate only when no evaluation is in flight.
+    pub fn try_acquire_review_eval_gate_if_idle(
+        &self,
+        workspace_id: &str,
+    ) -> Option<ReviewEvalGateGuard> {
+        let mut map = self
+            .review_eval_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2048 {
+            map.retain(|_, tx| Arc::strong_count(tx) > 1 || *tx.borrow() > 0);
+        }
+        let sender = map
+            .entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(watch::Sender::new(0)))
+            .clone();
+        if *sender.borrow() > 0 {
+            return None;
+        }
+        sender.send_modify(|cnt| *cnt = cnt.saturating_add(1));
+        Some(ReviewEvalGateGuard {
+            workspace_id: workspace_id.to_string(),
+            sender,
+        })
     }
 
     pub fn is_review_eval_in_flight(&self, workspace_id: &str) -> bool {
@@ -6261,6 +6286,7 @@ impl TaskFlowRepo {
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<AcpDriverConfig>(raw).ok())
                     .unwrap_or_default();
+                cfg.session_mode = taskflow_proto::SessionMode::MultiTurn;
                 cfg.guard_auto_fix = None;
                 cfg.review_auto_fix = Some(meta);
                 cfg.prompt = prompt.to_string();
@@ -6359,6 +6385,29 @@ impl TaskFlowRepo {
         item_id: &str,
         snapshot: &SessionIdleAutofixPrepareSnapshot,
     ) -> TaskFlowResult<bool> {
+        self.revert_autofix_item_to_session_idle_inner(workspace_id, item_id, snapshot, false)
+            .await
+    }
+
+    /// Reverts a prepared auto-fix/remediation item back to `SESSION_IDLE` even after an interim
+    /// `Pause`/`Resume` reactivation fallback attempt left it in `PAUSED` or `READY`.
+    pub async fn revert_autofix_item_after_reactivate_failure(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        snapshot: &SessionIdleAutofixPrepareSnapshot,
+    ) -> TaskFlowResult<bool> {
+        self.revert_autofix_item_to_session_idle_inner(workspace_id, item_id, snapshot, true)
+            .await
+    }
+
+    async fn revert_autofix_item_to_session_idle_inner(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        snapshot: &SessionIdleAutofixPrepareSnapshot,
+        allow_paused_or_ready: bool,
+    ) -> TaskFlowResult<bool> {
         let mut tx = self.begin_write().await?;
         let cur_item_row: Option<(String,)> =
             sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
@@ -6370,19 +6419,41 @@ impl TaskFlowRepo {
         let Some((status_raw,)) = cur_item_row else {
             return Ok(false);
         };
-        if !TaskItemStatus::parse(&status_raw).is_some_and(|st| {
-            st == TaskItemStatus::Running
-                && crate::fsm::can_transition_task_item_status(
+        let status_ok = TaskItemStatus::parse(&status_raw).is_some_and(|st| {
+            if allow_paused_or_ready {
+                matches!(
                     st,
-                    TaskItemStatus::SessionIdle,
-                    crate::fsm::ItemTransitionSource::ControlDispatch,
+                    TaskItemStatus::Running | TaskItemStatus::Paused | TaskItemStatus::Ready
                 )
-        }) {
+            } else {
+                st == TaskItemStatus::Running
+                    && crate::fsm::can_transition_task_item_status(
+                        st,
+                        TaskItemStatus::SessionIdle,
+                        crate::fsm::ItemTransitionSource::ControlDispatch,
+                    )
+            }
+        });
+        if !status_ok {
             return Ok(false);
         }
 
         let now = now_utc_str();
-        let res = sqlx::query(
+        let update_sql = if allow_paused_or_ready {
+            r#"
+            UPDATE task_items
+            SET status = 'SESSION_IDLE',
+                driver_config_json = ?,
+                exec_command = ?,
+                structured_outcome_json = ?,
+                turn_harvest_json = ?,
+                guard_runs_json = COALESCE(?, '[]'),
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status IN ('RUNNING', 'PAUSED', 'READY')
+            "#
+        } else {
             r#"
             UPDATE task_items
             SET status = 'SESSION_IDLE',
@@ -6395,19 +6466,20 @@ impl TaskFlowRepo {
             WHERE item_id = ?
               AND workspace_id = ?
               AND status = 'RUNNING'
-            "#,
-        )
-        .bind(&snapshot.prev_driver_config_json)
-        .bind(&snapshot.prev_exec_command)
-        .bind(&snapshot.prev_structured_outcome_json)
-        .bind(&snapshot.prev_turn_harvest_json)
-        .bind(&snapshot.prev_guard_runs_json)
-        .bind(&now)
-        .bind(item_id)
-        .bind(workspace_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+            "#
+        };
+        let res = sqlx::query(update_sql)
+            .bind(&snapshot.prev_driver_config_json)
+            .bind(&snapshot.prev_exec_command)
+            .bind(&snapshot.prev_structured_outcome_json)
+            .bind(&snapshot.prev_turn_harvest_json)
+            .bind(&snapshot.prev_guard_runs_json)
+            .bind(&now)
+            .bind(item_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         let changed = res.rows_affected() == 1;
         if changed {
             if snapshot.marked_runtime_seq > 1
@@ -6422,7 +6494,16 @@ impl TaskFlowRepo {
                 .await
                 .map_err(db_err)?;
             }
-            sqlx::query(
+            let ws_update_sql = if allow_paused_or_ready {
+                r#"
+                UPDATE workspaces
+                SET active_task_id = ?,
+                    active_item_id = ?,
+                    updated_at = ?
+                WHERE workspace_id = ?
+                  AND (active_item_id = ? OR active_item_id IS NULL)
+                "#
+            } else {
                 r#"
                 UPDATE workspaces
                 SET active_task_id = ?,
@@ -6430,16 +6511,17 @@ impl TaskFlowRepo {
                     updated_at = ?
                 WHERE workspace_id = ?
                   AND active_item_id = ?
-                "#,
-            )
-            .bind(&snapshot.prev_active_task_id)
-            .bind(&snapshot.prev_active_item_id)
-            .bind(&now)
-            .bind(workspace_id)
-            .bind(item_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+                "#
+            };
+            sqlx::query(ws_update_sql)
+                .bind(&snapshot.prev_active_task_id)
+                .bind(&snapshot.prev_active_item_id)
+                .bind(&now)
+                .bind(workspace_id)
+                .bind(item_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
             crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
                 .await?;

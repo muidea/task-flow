@@ -898,16 +898,17 @@ impl TaskFlowRepo {
         .await
     }
 
-    pub async fn fail_review_cycle(
+    pub async fn fail_review_cycle_from(
         &self,
         workspace_id: &str,
         cycle_id: &str,
+        allowed_from: &[WorkspaceReviewCycleStatus],
         reason: &str,
     ) -> TaskFlowResult<WorkspaceReviewCycle> {
         self.transition_review_cycle_status_checked(
             workspace_id,
             cycle_id,
-            &[],
+            allowed_from,
             ReviewCycleTransitionPatch {
                 next_status: Some(WorkspaceReviewCycleStatus::Failed),
                 escalation_reason: Some(Some(reason.trim().to_string())),
@@ -916,6 +917,16 @@ impl TaskFlowRepo {
             },
         )
         .await
+    }
+
+    pub async fn fail_review_cycle(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        reason: &str,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        self.fail_review_cycle_from(workspace_id, cycle_id, &[], reason)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
