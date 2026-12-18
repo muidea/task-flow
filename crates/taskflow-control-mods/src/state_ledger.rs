@@ -1416,14 +1416,15 @@ impl StateLedgerHandler {
                         msg.req.structured_outcome.as_ref(),
                         msg.req.item_error.as_deref(),
                     );
-                let mut pre_commits = std::collections::BTreeMap::new();
+                let mut pre_commits: Option<std::collections::BTreeMap<String, String>> = None;
                 let s1 = if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
                     if let Ok(ws) = lease.get_workspace(&msg.workspace_id).await
                         && (msg.req.epoch == 0 || ws.current_epoch == msg.req.epoch)
                     {
-                        pre_commits = crate::review_orchestrator::target_commits_from_snapshots(
-                            &crate::review_orchestrator::fallback_snapshots_from_ws(&ws),
-                        );
+                        pre_commits =
+                            Some(crate::review_orchestrator::target_commits_from_snapshots(
+                                &crate::review_orchestrator::fallback_snapshots_from_ws(&ws),
+                            ));
                         if lease
                             .find_active_review_cycle_by_item(&msg.workspace_id, trigger_item_id)
                             .await
@@ -1457,7 +1458,7 @@ impl StateLedgerHandler {
                 };
                 (s0, s1, pre_commits, guard)
             } else {
-                (false, false, std::collections::BTreeMap::new(), None)
+                (false, false, None, None)
             };
         let res = lease
             .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
@@ -1625,8 +1626,10 @@ impl StateLedgerHandler {
                     if stage0_candidate && let Some(ref idle_item_id) = req_trigger_item_id {
                         guard_autofix_triggered = Box::pin(maybe_auto_fix_multiturn_guard_failure(
                             &repo_handle,
+                            git_handle.as_ref(),
                             &dispatch_locks,
                             &transport,
+                            advertise_url.as_deref(),
                             &ws_id,
                             idle_item_id,
                             req_epoch,
@@ -1666,8 +1669,7 @@ impl StateLedgerHandler {
                                     req_turn_harvest: req_turn_harvest.as_ref(),
                                     req_item_error: req_item_error.as_deref(),
                                     req_turn_changed_files: &req_turn_changed_files,
-                                    req_pre_commit_commits: (!pre_commit_commits.is_empty())
-                                        .then_some(&pre_commit_commits),
+                                    req_pre_commit_commits: pre_commit_commits.as_ref(),
                                 },
                             ),
                         )
@@ -3844,12 +3846,26 @@ pub(crate) async fn resolve_activation_runnable_item(
         .await
         .ok()
         .flatten();
+    let preferred_is_guard_autofix = if blocking_review.is_none()
+        && let Some(pid) = preferred_item_id
+    {
+        lease.get_task_item(pid).await.ok().is_some_and(|it| {
+            it.workspace_id == workspace_id
+                && matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending)
+                && it.is_multiturn_acp()
+                && it
+                    .acp_driver_config()
+                    .is_some_and(|cfg| cfg.guard_auto_fix.is_some())
+        })
+    } else {
+        false
+    };
     let preferred_allowed_during_review = blocking_review.as_ref().is_some_and(|cycle| {
         preferred_item_id.is_some_and(|pid| {
             cycle.current_review_item_id.as_deref() == Some(pid)
                 || cycle.current_remediate_item_id.as_deref() == Some(pid)
         })
-    });
+    }) || preferred_is_guard_autofix;
     if lease.is_review_eval_in_flight(workspace_id) && !preferred_allowed_during_review {
         return (None, None);
     }
@@ -5009,10 +5025,168 @@ pub(crate) fn is_multiturn_guard_autofix_candidate(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn fallback_reactivate_guard_autofix_item(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    node_id: &str,
+    item_id: &str,
+    prep_snap: &taskflow_storage::SessionIdleAutofixPrepareSnapshot,
+    in_active_remediation: bool,
+) -> bool {
+    let mut reactivate_ok = false;
+    let prepared = if let Ok(lease) = repo_handle.acquire() {
+        if let Ok(node_view) = lease.get_node(node_id).await
+            && lease
+                .apply_task_item_action(item_id, TaskItemAction::Pause, None)
+                .await
+                .is_ok()
+            && lease
+                .apply_task_item_action(item_id, TaskItemAction::Resume, None)
+                .await
+                .is_ok()
+            && let Ok(fresh_ws) = lease.get_workspace(workspace_id).await
+        {
+            Some((fresh_ws, node_view.node.endpoint))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((fresh_ws, ep)) = prepared {
+        let effective_adv = transport
+            .resolve_control_base_for_node(control_advertise_url, node_id)
+            .await;
+        let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
+            git_handle,
+            &fresh_ws.git_source,
+            workspace_id,
+            node_id,
+            fresh_ws.current_epoch,
+            effective_adv.as_deref(),
+        )
+        .await;
+        if let Ok(true) = Box::pin(reactivate_fenced_workspace(
+            repo_handle,
+            transport,
+            effective_adv.as_deref(),
+            &ep,
+            workspace_id,
+            node_id,
+            fresh_ws.current_epoch,
+            fresh_ws.instance_token.as_deref(),
+            repo_url,
+            base_ref,
+            scoped_tok,
+            Some(item_id),
+        ))
+        .await
+            && let Ok(lease) = repo_handle.acquire()
+            && lease.get_task_item(item_id).await.ok().is_some_and(|it| {
+                matches!(
+                    it.status,
+                    TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::SessionIdle
+                )
+            })
+        {
+            reactivate_ok = true;
+        }
+    }
+
+    if reactivate_ok {
+        if in_active_remediation && let Ok(upd_lease) = repo_handle.acquire() {
+            let _ = upd_lease
+                .record_guard_autofix_round_on_active_review_cycle(workspace_id)
+                .await;
+        }
+        return true;
+    }
+
+    if let Ok(rb_lease) = repo_handle.acquire() {
+        let reverted = rb_lease
+            .revert_autofix_item_after_reactivate_failure(workspace_id, item_id, prep_snap)
+            .await;
+        if matches!(reverted, Ok(false))
+            && rb_lease
+                .get_task_item(item_id)
+                .await
+                .ok()
+                .is_some_and(|it| {
+                    matches!(
+                        it.status,
+                        TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                    )
+                })
+        {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                item_id = %item_id,
+                "skipping guard auto-fix reactivation rollback because item already reached live or idle state"
+            );
+            if in_active_remediation {
+                let _ = rb_lease
+                    .record_guard_autofix_round_on_active_review_cycle(workspace_id)
+                    .await;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+async fn revert_guard_autofix_or_keep_live(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    workspace_id: &str,
+    item_id: &str,
+    prep_snap: &taskflow_storage::SessionIdleAutofixPrepareSnapshot,
+    in_active_remediation: bool,
+) -> bool {
+    let Ok(rb_lease) = repo_handle.acquire() else {
+        return false;
+    };
+    let reverted = rb_lease
+        .revert_guard_autofix_item_to_session_idle(workspace_id, item_id, prep_snap)
+        .await;
+    if matches!(reverted, Ok(false))
+        && rb_lease
+            .get_task_item(item_id)
+            .await
+            .ok()
+            .is_some_and(|it| {
+                matches!(
+                    it.status,
+                    TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                )
+            })
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            item_id = %item_id,
+            "skipping guard auto-fix rollback because item already reached live or idle state"
+        );
+        if in_active_remediation {
+            let _ = rb_lease
+                .record_guard_autofix_round_on_active_review_cycle(workspace_id)
+                .await;
+        }
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     dispatch_locks: &WorkspaceDispatchLocks,
     transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
     workspace_id: &str,
     idle_item_id: &str,
     req_epoch: i64,
@@ -5358,6 +5532,39 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                         );
                         return true;
                     }
+                    Ok(exec_resp) if exec_resp.status().as_u16() == 404 => {
+                        if Box::pin(fallback_reactivate_guard_autofix_item(
+                            repo_handle,
+                            git_handle,
+                            transport,
+                            control_advertise_url,
+                            workspace_id,
+                            node_id,
+                            &item.item_id,
+                            &prep_snap,
+                            in_active_remediation,
+                        ))
+                        .await
+                        {
+                            tracing::info!(
+                                workspace_id = %workspace_id,
+                                item_id = %item.item_id,
+                                session_key = %session_key,
+                                round = next_round,
+                                max_rounds,
+                                rules = ?auto_fix_meta.failed_rule_ids,
+                                "triggered multiturn REQUIRED guard auto-fix turn via 404 reactivation fallback"
+                            );
+                            return true;
+                        }
+                        tracing::warn!(
+                            workspace_id = %workspace_id,
+                            item_id = %item.item_id,
+                            input_status = %st,
+                            "multiturn guard auto-fix 404 reactivation fallback failed; rolled back"
+                        );
+                        return false;
+                    }
                     Ok(exec_resp) => {
                         let est = exec_resp.status();
                         let ebody = exec_resp.text().await.unwrap_or_default();
@@ -5389,16 +5596,14 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                     "agent rejected multiturn guard auto-fix SendTurn; rolled back item state and evidence"
                 );
             }
-            if let Ok(rb_lease) = repo_handle.acquire() {
-                let _ = rb_lease
-                    .revert_guard_autofix_item_to_session_idle(
-                        workspace_id,
-                        &item.item_id,
-                        &prep_snap,
-                    )
-                    .await;
-            }
-            false
+            revert_guard_autofix_or_keep_live(
+                repo_handle,
+                workspace_id,
+                &item.item_id,
+                &prep_snap,
+                in_active_remediation,
+            )
+            .await
         }
         Err(err) => {
             tracing::warn!(
@@ -5407,16 +5612,14 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                 error = %err,
                 "multiturn guard auto-fix SendTurn transport failed; rolled back item state and evidence"
             );
-            if let Ok(rb_lease) = repo_handle.acquire() {
-                let _ = rb_lease
-                    .revert_guard_autofix_item_to_session_idle(
-                        workspace_id,
-                        &item.item_id,
-                        &prep_snap,
-                    )
-                    .await;
-            }
-            false
+            revert_guard_autofix_or_keep_live(
+                repo_handle,
+                workspace_id,
+                &item.item_id,
+                &prep_snap,
+                in_active_remediation,
+            )
+            .await
         }
     }
 }

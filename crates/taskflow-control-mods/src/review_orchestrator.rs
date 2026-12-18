@@ -708,6 +708,15 @@ pub fn turn_changed_files_uncertain(ctx: &ReviewCommitContext<'_>) -> bool {
         == Some(true)
 }
 
+/// Returns `true` when Agent reported from its pre-turn snapshot that writable data repository
+/// commits advanced or were auto-committed during this turn.
+pub fn turn_reported_data_repo_advanced(ctx: &ReviewCommitContext<'_>) -> bool {
+    ctx.req_structured_outcome
+        .and_then(|v| v.get("turn_data_repo_advanced"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// Returns `true` when writable data repository head commits (excluding BuiltinGit `"workspace"`
 /// checkpoints) advanced during this turn relative to pre-commit.
 pub fn turn_advanced_repo_commits(
@@ -717,6 +726,9 @@ pub fn turn_advanced_repo_commits(
     let Some(pre) = pre_commits else {
         return false;
     };
+    if pre.contains_key("workspace") && pre.len() == 1 {
+        return false;
+    }
     let pre_data: BTreeMap<&str, &str> = pre
         .iter()
         .filter(|(k, _)| k.as_str() != "workspace")
@@ -727,7 +739,7 @@ pub fn turn_advanced_repo_commits(
         .filter(|(k, _)| k.as_str() != "workspace")
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    !pre_data.is_empty() && !post_data.is_empty() && pre_data != post_data
+    !post_data.is_empty() && pre_data != post_data
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2203,21 +2215,21 @@ async fn dispatch_review_remediation(
                             cycle_id,
                             &[WorkspaceReviewCycleStatus::Remediating],
                             review_cycles_repo_patch(
-                                Some(cycle.status),
+                                Some(WorkspaceReviewCycleStatus::AwaitingHuman),
                                 None,
                                 None,
                                 Some(prev_remediate_item_id.clone()),
                                 Some(prev_remediate_round),
                                 Some(prev_total_auto_rounds),
+                                Some(cycle.last_verdict),
+                                Some(cycle.last_p0_count),
+                                Some(cycle.last_p1_count),
+                                Some(cycle.last_p2_count),
+                                Some(cycle.findings.clone()),
+                                Some(Some(format!("准备自动收口源任务项失败：{err}"))),
                                 None,
                                 None,
-                                None,
-                                None,
-                                None,
-                                Some(cycle.escalation_reason.clone()),
-                                None,
-                                None,
-                                Some(cycle.barrier_released),
+                                Some(false),
                             ),
                         )
                         .await;
@@ -2407,7 +2419,7 @@ async fn execute_console_multiturn_remediation_plan(
         prev_remediate_item_id,
     } = args;
     let Some(ref node_id) = ws.assigned_node_id else {
-        let _ = revert_console_remediate(
+        let rolled_back = revert_console_remediate(
             repo_handle,
             dispatch_locks,
             workspace_id,
@@ -2420,18 +2432,23 @@ async fn execute_console_multiturn_remediation_plan(
             prev_remediate_item_id,
             "节点离线，无法发送自动收口轮",
         )
-        .await;
-        return Ok(false);
+        .await
+        .unwrap_or(true);
+        return Ok(!rolled_back);
     };
     let cfg = source_item.acp_driver_config().unwrap_or_default();
+    let attempt_nonce = Uuid::new_v4().simple().to_string();
+    let idempotency_key = format!(
+        "review-autofix-{workspace_id}-{cycle_id}-{session_key}-rev{}-r{}-{}",
+        ws.context_revision,
+        meta.round,
+        &attempt_nonce[..12]
+    );
     let cmd = WorkspaceInputCommand {
         expected_epoch: ws.current_epoch,
-        idempotency_key: format!(
-            "review-autofix-{workspace_id}-{}-{session_key}-r{}",
-            cycle_id, meta.round
-        ),
+        idempotency_key,
         payload: WorkspaceInputPayload::SendTurn {
-            session_key,
+            session_key: session_key.clone(),
             item_id: Some(source_item.item_id.clone()),
             prompt,
             model: cfg.model,
@@ -2440,7 +2457,7 @@ async fn execute_console_multiturn_remediation_plan(
             system_context: None,
             turn_id: None,
             guard_auto_fix: None,
-            review_auto_fix: Some(meta),
+            review_auto_fix: Some(meta.clone()),
         },
     };
     let input_path = format!("/agent/v1/workspaces/{workspace_id}/input");
@@ -2448,7 +2465,36 @@ async fn execute_console_multiturn_remediation_plan(
         .post_json(node_id, &input_path, &cmd, Some(Duration::from_secs(30)))
         .await
     {
-        Ok(resp) if resp.status().is_success() => Ok(true),
+        Ok(resp) if resp.status().is_success() => {
+            let ack: Option<taskflow_proto::WorkspaceInputAck> = resp.json().await.ok();
+            if ack.as_ref().is_some_and(|a| a.deduplicated) {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    cycle_id = %cycle_id,
+                    item_id = %source_item.item_id,
+                    session_key = %session_key,
+                    round = meta.round,
+                    "agent unexpectedly reported deduplicated for attempt-scoped console remediation SendTurn; rolling back instead of hanging"
+                );
+                let rolled_back = revert_console_remediate(
+                    repo_handle,
+                    dispatch_locks,
+                    workspace_id,
+                    &source_item.item_id,
+                    cycle_id,
+                    &snapshot,
+                    false,
+                    prev_remediate_round,
+                    prev_total_auto_rounds,
+                    prev_remediate_item_id,
+                    "发送自动收口轮被 Agent 静默去重（未拉起新回合）",
+                )
+                .await
+                .unwrap_or(true);
+                return Ok(!rolled_back);
+            }
+            Ok(true)
+        }
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -2487,7 +2533,7 @@ async fn execute_console_multiturn_remediation_plan(
                     Ok(exec_resp) => {
                         let est = exec_resp.status();
                         let ebody = exec_resp.text().await.unwrap_or_default();
-                        let _ = revert_console_remediate(
+                        let rolled_back = revert_console_remediate(
                             repo_handle,
                             dispatch_locks,
                             workspace_id,
@@ -2500,11 +2546,12 @@ async fn execute_console_multiturn_remediation_plan(
                             prev_remediate_item_id,
                             &format!("发送自动收口轮失败 ({st} -> execute {est}): {ebody}"),
                         )
-                        .await;
-                        return Ok(false);
+                        .await
+                        .unwrap_or(true);
+                        return Ok(!rolled_back);
                     }
                     Err(err) => {
-                        let _ = revert_console_remediate(
+                        let rolled_back = revert_console_remediate(
                             repo_handle,
                             dispatch_locks,
                             workspace_id,
@@ -2517,12 +2564,13 @@ async fn execute_console_multiturn_remediation_plan(
                             prev_remediate_item_id,
                             &format!("发送自动收口轮回退执行网络异常 ({st}): {err}"),
                         )
-                        .await;
-                        return Ok(false);
+                        .await
+                        .unwrap_or(true);
+                        return Ok(!rolled_back);
                     }
                 }
             }
-            let _ = revert_console_remediate(
+            let rolled_back = revert_console_remediate(
                 repo_handle,
                 dispatch_locks,
                 workspace_id,
@@ -2535,11 +2583,12 @@ async fn execute_console_multiturn_remediation_plan(
                 prev_remediate_item_id,
                 &format!("发送自动收口轮失败 ({st}): {body}"),
             )
-            .await;
-            Ok(false)
+            .await
+            .unwrap_or(true);
+            Ok(!rolled_back)
         }
         Err(err) => {
-            let _ = revert_console_remediate(
+            let rolled_back = revert_console_remediate(
                 repo_handle,
                 dispatch_locks,
                 workspace_id,
@@ -2552,8 +2601,9 @@ async fn execute_console_multiturn_remediation_plan(
                 prev_remediate_item_id,
                 &format!("发送自动收口轮网络异常：{err}"),
             )
-            .await;
-            Ok(false)
+            .await
+            .unwrap_or(true);
+            Ok(!rolled_back)
         }
     }
 }
@@ -2636,20 +2686,27 @@ async fn fallback_execute_or_reactivate_console_remediation(
             .await
             {
                 Ok(true) => {
-                    let confirmed_running = if let Ok(lease) = repo_handle.acquire() {
+                    let confirmed_launched = if let Ok(lease) = repo_handle.acquire() {
                         lease
                             .get_task_item(source_item_id)
                             .await
                             .ok()
-                            .is_some_and(|it| it.status == TaskItemStatus::Running)
+                            .is_some_and(|it| {
+                                matches!(
+                                    it.status,
+                                    TaskItemStatus::Running
+                                        | TaskItemStatus::AwaitingInput
+                                        | TaskItemStatus::SessionIdle
+                                )
+                            })
                     } else {
                         false
                     };
-                    if confirmed_running {
+                    if confirmed_launched {
                         reactivate_ok = true;
                     } else {
                         reason =
-                            format!("发送自动收口轮失败 ({st}): 节点重激活后收口项未进入 RUNNING");
+                            format!("发送自动收口轮失败 ({st}): 节点重激活后收口项未进入运行态");
                     }
                 }
                 Ok(false) => {
@@ -2664,7 +2721,7 @@ async fn fallback_execute_or_reactivate_console_remediation(
     if reactivate_ok {
         return Ok(true);
     }
-    let _ = revert_console_remediate(
+    let rolled_back = revert_console_remediate(
         repo_handle,
         dispatch_locks,
         workspace_id,
@@ -2677,8 +2734,9 @@ async fn fallback_execute_or_reactivate_console_remediation(
         prev_remediate_item_id,
         &reason,
     )
-    .await;
-    Ok(false)
+    .await
+    .unwrap_or(true);
+    Ok(!rolled_back)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2745,20 +2803,36 @@ async fn revert_console_remediate(
     prev_total_auto_rounds: u8,
     prev_remediate_item_id: Option<String>,
     reason: &str,
-) -> TaskFlowResult<()> {
+) -> TaskFlowResult<bool> {
     let _dispatch_guard =
         acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
     let lease = repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    if allow_paused_ready {
-        let _ = lease
+    let item_reverted = if allow_paused_ready {
+        lease
             .revert_autofix_item_after_reactivate_failure(workspace_id, item_id, snapshot)
-            .await;
+            .await
     } else {
-        let _ = lease
+        lease
             .revert_review_remediation_item_to_session_idle(workspace_id, item_id, snapshot)
-            .await;
+            .await
+    };
+    if matches!(item_reverted, Ok(false)) {
+        let cur_st = lease.get_task_item(item_id).await.ok().map(|it| it.status);
+        if matches!(
+            cur_st,
+            Some(TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle)
+        ) {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                cycle_id = %cycle_id,
+                item_id = %item_id,
+                item_status = ?cur_st,
+                "skipping console remediation cycle rollback because item is already live or idle-suspended"
+            );
+            return Ok(false);
+        }
     }
     let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
     if cycle.status == WorkspaceReviewCycleStatus::Remediating {
@@ -2787,7 +2861,7 @@ async fn revert_console_remediate(
             )
             .await;
     }
-    Ok(())
+    Ok(true)
 }
 
 enum CycleLookup {
@@ -3338,7 +3412,7 @@ async fn handle_review_finished_lifecycle(
         }
     }
 
-    let _ = Box::pin(dispatch_review_remediation(
+    if let Err(err) = Box::pin(dispatch_review_remediation(
         repo_handle,
         git_handle,
         dispatch_locks,
@@ -3350,7 +3424,39 @@ async fn handle_review_finished_lifecycle(
         policy.auto_remediate_mode,
         None,
     ))
-    .await;
+    .await
+    {
+        tracing::warn!(
+            workspace_id = %ctx.workspace_id,
+            cycle_id = %cycle.cycle_id,
+            error = %err,
+            "auto-remediation dispatch failed; escalating cycle to AwaitingHuman"
+        );
+        let _dispatch_guard =
+            acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
+        if let Ok(lease) = repo_handle.acquire()
+            && let Ok(fresh) = lease
+                .get_review_cycle(ctx.workspace_id, &cycle.cycle_id)
+                .await
+        {
+            let _ = lease
+                .mark_review_cycle_awaiting_human_from(
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    &[
+                        WorkspaceReviewCycleStatus::PendingRemediate,
+                        WorkspaceReviewCycleStatus::Remediating,
+                    ],
+                    &format!("自动派发评审收口失败：{err}"),
+                    fresh.last_verdict,
+                    fresh.last_p0_count,
+                    fresh.last_p1_count,
+                    fresh.last_p2_count,
+                    fresh.findings,
+                )
+                .await;
+        }
+    }
     ReviewCommitDisposition::BarrierHolding
 }
 
@@ -3640,7 +3746,8 @@ async fn handle_evaluate_new_review_trigger(
     );
 
     let turn_advanced_commits =
-        turn_advanced_repo_commits(ctx.req_pre_commit_commits, &target_commits);
+        turn_advanced_repo_commits(ctx.req_pre_commit_commits, &target_commits)
+            || turn_reported_data_repo_advanced(&ctx);
 
     let decision = evaluate_auto_review_trigger(
         &ws,
@@ -5837,11 +5944,42 @@ mod tests {
         post_c.insert("default".to_string(), "sha-new".to_string());
         assert!(turn_advanced_repo_commits(Some(&pre_c), &post_c));
         assert!(!turn_advanced_repo_commits(Some(&pre_c), &pre_c));
+        // F-04: Unborn data repository advancing to its first commit must return true,
+        // while non-PDS workspace-only pre_commits returning false stays intact.
+        assert!(turn_advanced_repo_commits(Some(&BTreeMap::new()), &post_c));
         let mut ws_pre = BTreeMap::new();
         ws_pre.insert("workspace".to_string(), "ws-sha-1".to_string());
         let mut ws_post = BTreeMap::new();
         ws_post.insert("workspace".to_string(), "ws-sha-2".to_string());
         assert!(!turn_advanced_repo_commits(Some(&ws_pre), &ws_post));
+        assert!(!turn_advanced_repo_commits(Some(&ws_pre), &post_c));
+
+        // F-04: Agent-reported turn_data_repo_advanced triggers RESEARCH_QA even when heartbeat raced pre_commits == target_commits.
+        let adv_outcome = serde_json::json!({ "turn_data_repo_advanced": true });
+        let ctx_qa_adv = ReviewCommitContext {
+            req_structured_outcome: Some(&adv_outcome),
+            ..ctx_qa_clean
+        };
+        assert!(turn_reported_data_repo_advanced(&ctx_qa_adv));
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &item,
+                &ctx_qa_adv,
+                &adaptive,
+                false,
+                0,
+                true,
+                turn_reported_data_repo_advanced(&ctx_qa_adv),
+                &tier2_metrics,
+            ),
+            TriggerDecision::Trigger {
+                tier: ReviewTriggerTier::Tier2,
+                ..
+            }
+        ));
 
         // 2. is_snapshot_already_handled_by_recent_cycle checks handled statuses & snapshot equality.
         let mut commits = BTreeMap::new();

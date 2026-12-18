@@ -4148,7 +4148,7 @@ async fn spawn_item_into_runtime(
                 )
                 .await;
                 if changed_files_err.is_none() {
-                    pty_changed_files = collect_exact_turn_changed_files(
+                    let (exact_files, exact_omitted) = collect_exact_turn_changed_files(
                         &ws_changed,
                         &data_changed,
                         pds_pty_snap.as_ref(),
@@ -4156,7 +4156,7 @@ async fn spawn_item_into_runtime(
                         data_dir_pty_snap.as_deref(),
                         &redactor_pty_snap,
                     );
-                    pty_deleted_files = collect_deleted_turn_changed_files(
+                    let (deleted_files, deleted_omitted) = collect_deleted_turn_changed_files(
                         &ws_changed,
                         &data_changed,
                         pds_pty_snap.as_ref(),
@@ -4164,6 +4164,9 @@ async fn spawn_item_into_runtime(
                         data_dir_pty_snap.as_deref(),
                         &redactor_pty_snap,
                     );
+                    pty_changed_files = exact_files;
+                    pty_deleted_files = deleted_files;
+                    pty_changed_files_err = exact_omitted || deleted_omitted;
                 } else {
                     pty_changed_files_err = true;
                 }
@@ -4282,6 +4285,22 @@ async fn spawn_item_into_runtime(
                 DataArchiveCheckpointOutcome::default()
             };
             attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
+            let (pty_writable_repo_ids, _) =
+                collect_writable_repo_ids_for_turn_check(pds_pty_snap.as_ref());
+            let pre_pty_repo_heads_btree: BTreeMap<String, String> = pre_pty_repo_heads
+                .iter()
+                .filter(|(_, v)| !v.trim().is_empty())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let pty_data_repo_advanced = compute_data_repo_turn_advanced(
+                data_archive.auto_committed,
+                data_archive.anchor.as_ref(),
+                &data_archive.repo_anchors,
+                pre_pty_data_head.as_deref().filter(|s| !s.trim().is_empty()),
+                &pre_pty_repo_heads_btree,
+                pty_writable_repo_ids.as_ref(),
+            );
+            attach_turn_data_repo_advanced_flag(&mut outcome_val, pty_data_repo_advanced);
             let anchor_for_ckpt = data_archive.anchor;
             let repo_anchors_for_ckpt = data_archive.repo_anchors;
             let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
@@ -8543,32 +8562,31 @@ fn collect_turn_changed_files_filtered(
     redactor: &SecretRedactor,
     want_existing: bool,
     max_entries: usize,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let is_multi = pds.is_some_and(|c| c.enabled && c.is_multi_repo());
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut omitted_any = false;
     let mut push_if_safe = |cand: String, exists_on_disk: bool| {
-        if out.len() >= max_entries || exists_on_disk != want_existing || cand.is_empty() {
+        if exists_on_disk != want_existing || cand.is_empty() {
             return;
         }
         let redacted = redactor.redact_str(&cand);
         if redacted != cand || redacted.contains("[REDACTED") {
+            omitted_any = true;
             return;
         }
-        if seen.insert(cand.to_ascii_lowercase()) {
-            out.push(cand);
+        if !seen.insert(cand.to_ascii_lowercase()) {
+            return;
         }
+        if out.len() >= max_entries {
+            omitted_any = true;
+            return;
+        }
+        out.push(cand);
     };
 
-    for raw in ws_paths {
-        let norm = normalize_rel_path_exact(raw);
-        if norm.is_empty() {
-            continue;
-        }
-        let exists = ws_dir.join(&norm).exists();
-        push_if_safe(norm, exists);
-    }
-
+    // Prioritize `$DATA` repository changes ahead of bulk `$WS` doc edits when truncating.
     for (repo_opt, rel) in data_paths {
         let clean_rel = normalize_rel_path_exact(rel);
         if clean_rel.is_empty() {
@@ -8592,7 +8610,16 @@ fn collect_turn_changed_files_filtered(
             push_if_safe(clean_rel, exists);
         }
     }
-    out
+
+    for raw in ws_paths {
+        let norm = normalize_rel_path_exact(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let exists = ws_dir.join(&norm).exists();
+        push_if_safe(norm, exists);
+    }
+    (out, omitted_any)
 }
 
 fn collect_exact_turn_changed_files(
@@ -8602,7 +8629,7 @@ fn collect_exact_turn_changed_files(
     ws_dir: &Path,
     data_dir: Option<&Path>,
     redactor: &SecretRedactor,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     collect_turn_changed_files_filtered(
         ws_paths, data_paths, pds, ws_dir, data_dir, redactor, true, 128,
     )
@@ -8615,7 +8642,7 @@ fn collect_deleted_turn_changed_files(
     ws_dir: &Path,
     data_dir: Option<&Path>,
     redactor: &SecretRedactor,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     collect_turn_changed_files_filtered(
         ws_paths, data_paths, pds, ws_dir, data_dir, redactor, false, 64,
     )
@@ -13701,25 +13728,7 @@ async fn launch_acp_turn(
                 )
             };
             let (writable_repo_ids_snap, single_root_readonly_snap) =
-                if let Some(ref pds) = pds_snap_for_hint
-                    && pds.enabled
-                {
-                    if pds.is_multi_repo() {
-                        let writable: std::collections::HashSet<String> = pds
-                            .effective_repos()
-                            .into_iter()
-                            .filter(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
-                            .map(|r| r.repo_id)
-                            .collect();
-                        (Some(writable), false)
-                    } else if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
-                        (Some(std::collections::HashSet::new()), true)
-                    } else {
-                        (None, false)
-                    }
-                } else {
-                    (None, false)
-                };
+                collect_writable_repo_ids_for_turn_check(pds_snap_for_hint.as_ref());
             let is_multi_repo_anchor = pds_snap_for_hint
                 .as_ref()
                 .is_some_and(|p| p.enabled && p.is_multi_repo());
@@ -15355,20 +15364,15 @@ async fn launch_acp_turn(
                     }
                     let (changed_norm, exact_files, deleted_files, had_changed_err) =
                         if changed_files_err.is_none() {
-                            (
-                                normalize_changed_paths_for_routing(
-                                    &ws_changed,
-                                    &data_changed,
-                                    pds_snap.as_ref(),
-                                ),
-                                collect_exact_turn_changed_files(
-                                    &ws_changed,
-                                    &data_changed,
-                                    pds_snap.as_ref(),
-                                    &ws_snap,
-                                    data_snap.as_deref(),
-                                    &redactor_snap,
-                                ),
+                            let (exact_files, exact_omitted) = collect_exact_turn_changed_files(
+                                &ws_changed,
+                                &data_changed,
+                                pds_snap.as_ref(),
+                                &ws_snap,
+                                data_snap.as_deref(),
+                                &redactor_snap,
+                            );
+                            let (deleted_files, deleted_omitted) =
                                 collect_deleted_turn_changed_files(
                                     &ws_changed,
                                     &data_changed,
@@ -15376,8 +15380,16 @@ async fn launch_acp_turn(
                                     &ws_snap,
                                     data_snap.as_deref(),
                                     &redactor_snap,
+                                );
+                            (
+                                normalize_changed_paths_for_routing(
+                                    &ws_changed,
+                                    &data_changed,
+                                    pds_snap.as_ref(),
                                 ),
-                                false,
+                                exact_files,
+                                deleted_files,
+                                exact_omitted || deleted_omitted,
                             )
                         } else {
                             (dirty_paths_snap, Vec::new(), Vec::new(), true)
@@ -15968,6 +15980,45 @@ async fn report_acp_turn_status_fast(
     }
 }
 
+fn collect_writable_repo_ids_for_turn_check(
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+) -> (Option<std::collections::HashSet<String>>, bool) {
+    if let Some(pds) = pds
+        && pds.enabled
+    {
+        if pds.is_multi_repo() {
+            let writable: std::collections::HashSet<String> = pds
+                .effective_repos()
+                .into_iter()
+                .filter(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                .map(|r| r.repo_id)
+                .collect();
+            (Some(writable), false)
+        } else if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+            (Some(std::collections::HashSet::new()), true)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    }
+}
+
+fn attach_turn_data_repo_advanced_flag(outcome_val: &mut Option<Value>, advanced: bool) {
+    if !advanced {
+        return;
+    }
+    let mut doc = match outcome_val.take() {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(other) => json!({ "result": other }),
+        None => json!({}),
+    };
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("turn_data_repo_advanced".to_string(), json!(true));
+    }
+    *outcome_val = Some(doc);
+}
+
 fn compute_data_repo_turn_advanced(
     data_auto_committed: bool,
     anchor_for_ckpt: Option<&ProcessDataAnchor>,
@@ -16153,6 +16204,7 @@ async fn commit_acp_turn_outcome(
             &pre_turn_repo_heads,
             writable_repo_ids.as_ref(),
         );
+        attach_turn_data_repo_advanced_flag(&mut outcome_val, data_repo_advanced);
         let mut backfill_t2 = if !already_recorded_t2
             && item_status == TaskItemStatus::SessionIdle
             && data_repo_advanced
@@ -24664,6 +24716,60 @@ while True:
             &pre_heads,
             Some(&writable),
         ));
+
+        // F-04: collect_writable_repo_ids_for_turn_check + SingleRoot unborn -> first commit & ReadOnlyPull.
+        let pds_single_rw = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::SingleRoot,
+            sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+            git_repo_url: "https://github.com/muidea/single.git".into(),
+            ..Default::default()
+        };
+        let (single_rw_ids, single_rw_ro) =
+            super::collect_writable_repo_ids_for_turn_check(Some(&pds_single_rw));
+        assert!(single_rw_ids.is_none() && !single_rw_ro);
+        let anchor_first = taskflow_proto::ProcessDataAnchor {
+            git_repo_url: "https://github.com/muidea/single.git".into(),
+            data_repo_branch: "master".into(),
+            data_repo_head_sha: Some("deadbeef".into()),
+        };
+        assert!(
+            super::compute_data_repo_turn_advanced(
+                false,
+                Some(&anchor_first),
+                &[],
+                None,
+                &BTreeMap::new(),
+                single_rw_ids.as_ref(),
+            ),
+            "unborn SingleRoot repo advancing to first commit must report advanced=true"
+        );
+
+        let pds_single_ro = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::SingleRoot,
+            sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+            git_repo_url: "https://github.com/muidea/ro.git".into(),
+            ..Default::default()
+        };
+        let (ro_ids, ro_flag) =
+            super::collect_writable_repo_ids_for_turn_check(Some(&pds_single_ro));
+        assert!(ro_ids.as_ref().is_some_and(|s| s.is_empty()) && ro_flag);
+        assert!(
+            !super::compute_data_repo_turn_advanced(
+                false,
+                Some(&anchor_first),
+                &[],
+                None,
+                &BTreeMap::new(),
+                ro_ids.as_ref(),
+            ),
+            "SingleRoot ReadOnlyPull must NEVER report data repo advanced"
+        );
+
+        let mut ov = Some(json!({ "driver": "ACP_AGENT" }));
+        super::attach_turn_data_repo_advanced_flag(&mut ov, true);
+        assert_eq!(ov.unwrap()["turn_data_repo_advanced"], json!(true));
     }
 
     #[tokio::test]
@@ -28235,7 +28341,7 @@ for raw in sys.stdin:
         )
         .unwrap();
 
-        let collected = super::collect_exact_turn_changed_files(
+        let (collected, collected_omitted) = super::collect_exact_turn_changed_files(
             &[
                 "artifacts/design_AuthFlow.md".into(),
                 "artifacts/deleted_Old.md".into(),
@@ -28253,12 +28359,16 @@ for raw in sys.stdin:
         assert_eq!(
             collected,
             vec![
-                "artifacts/design_AuthFlow.md".to_string(),
                 "services/api/src/Handler.rs".to_string(),
+                "artifacts/design_AuthFlow.md".to_string(),
             ]
         );
+        assert!(
+            collected_omitted,
+            "redacted existing path must set omitted flag so trigger fails closed"
+        );
 
-        let deleted = super::collect_deleted_turn_changed_files(
+        let (deleted, deleted_omitted) = super::collect_deleted_turn_changed_files(
             &[
                 "artifacts/design_AuthFlow.md".into(),
                 "artifacts/deleted_Old.md".into(),
@@ -28280,9 +28390,55 @@ for raw in sys.stdin:
         assert_eq!(
             deleted,
             vec![
-                "artifacts/deleted_Old.md".to_string(),
                 "services/api/src/deleted.rs".to_string(),
+                "artifacts/deleted_Old.md".to_string(),
             ]
+        );
+        assert!(
+            deleted_omitted,
+            "redacted deleted path must set omitted flag so trigger fails closed"
+        );
+
+        let (clean_collected, clean_omitted) = super::collect_exact_turn_changed_files(
+            &["artifacts/design_AuthFlow.md".into()],
+            &[(Some("backend".into()), "src/Handler.rs".into())],
+            Some(&pds),
+            ws_tmp.path(),
+            Some(data_tmp.path()),
+            &redactor,
+        );
+        assert_eq!(
+            clean_collected,
+            vec![
+                "services/api/src/Handler.rs".to_string(),
+                "artifacts/design_AuthFlow.md".to_string(),
+            ]
+        );
+        assert!(!clean_omitted);
+
+        // F-03: >=128 `$WS` docs plus a `$DATA` source edit must prioritize `$DATA` AND still flag omitted=true.
+        let mut many_ws_docs = Vec::new();
+        for i in 0..130 {
+            let rel = format!("artifacts/doc_{i:03}.md");
+            std::fs::write(ws_tmp.path().join(&rel), "doc").unwrap();
+            many_ws_docs.push(rel);
+        }
+        let (capped_files, capped_omitted) = super::collect_exact_turn_changed_files(
+            &many_ws_docs,
+            &[(Some("backend".into()), "src/Handler.rs".into())],
+            Some(&pds),
+            ws_tmp.path(),
+            Some(data_tmp.path()),
+            &redactor,
+        );
+        assert_eq!(capped_files.len(), 128);
+        assert!(
+            capped_files.contains(&"services/api/src/Handler.rs".to_string()),
+            "F-03: data_paths must be prioritized before bulk ws_paths"
+        );
+        assert!(
+            capped_omitted,
+            "F-03: truncating changed files at 128 must set omitted flag"
         );
 
         let exp_manifest = taskflow_proto::WorkspaceContextManifest {
