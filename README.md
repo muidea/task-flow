@@ -1,6 +1,6 @@
 # TaskFlow
 
-> **当前发布基线**：`v0.2.0-rc.81`（`master`）
+> **当前发布基线**：`v0.2.0-rc.82`（`master`）
 
 TaskFlow 是一个**统一任务进展管理、ACP 智能体协同与跨计算节点调度迁移平台**，用于在多台计算节点之间集中编排长耗时工作区任务与临时草案流转，支持暂停恢复、在线版本升级以及跨节点迁移接力。
 
@@ -163,4 +163,4 @@ cargo test --workspace --locked
 - [v2.2 共享基础资源、多凭据托管与动态挂载方案](docs/design_v2.2_shared_resources_and_credentials.md)
 - [v2.3 L0 草案收件箱、自动整理与附件交接方案](docs/design_v2.3_draft_inbox_and_triage.md)
 - [v2.4 草案执行终态联动、全生命周期与终态清理方案](docs/design_v2.4_draft_lifecycle_and_cleanup.md)
-- [最新发行说明：v0.2.0-rc.81](docs/releases/v0.2.0-rc.81.md)（完整发布历史见 [`docs/releases/`](docs/releases/)）
+- [最新发行说明：v0.2.0-rc.82](docs/releases/v0.2.0-rc.82.md)（完整发布历史见 [`docs/releases/`](docs/releases/)）
