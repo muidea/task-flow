@@ -708,13 +708,42 @@ pub fn turn_changed_files_uncertain(ctx: &ReviewCommitContext<'_>) -> bool {
         == Some(true)
 }
 
-/// Returns `true` when Agent reported from its pre-turn snapshot that writable data repository
-/// commits advanced or were auto-committed during this turn.
-pub fn turn_reported_data_repo_advanced(ctx: &ReviewCommitContext<'_>) -> bool {
+/// Returns `Some(true)` / `Some(false)` when Agent explicitly reported whether writable data
+/// repository commits advanced during this turn, or `None` for legacy Agents / synthetic closes.
+pub fn turn_reported_data_repo_advanced(ctx: &ReviewCommitContext<'_>) -> Option<bool> {
     ctx.req_structured_outcome
         .and_then(|v| v.get("turn_data_repo_advanced"))
         .and_then(Value::as_bool)
-        == Some(true)
+}
+
+/// Returns `true` when any writable data repository present in BOTH `pre_commits` and
+/// `target_commits` (excluding BuiltinGit `"workspace"` checkpoints) changed head commit during
+/// this turn. Used when Agent already explicitly reported `turn_data_repo_advanced == false`
+/// so unsynchronized DB pre-commit metadata (`pre_data` missing a repo) cannot trigger false
+/// positives on zero-change `RESEARCH_QA` turns.
+pub fn turn_advanced_existing_repo_commits(
+    pre_commits: Option<&BTreeMap<String, String>>,
+    target_commits: &BTreeMap<String, String>,
+) -> bool {
+    let Some(pre) = pre_commits else {
+        return false;
+    };
+    if pre.contains_key("workspace") && pre.len() == 1 {
+        return false;
+    }
+    let pre_data: BTreeMap<&str, &str> = pre
+        .iter()
+        .filter(|(k, _)| k.as_str() != "workspace")
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let post_data: BTreeMap<&str, &str> = target_commits
+        .iter()
+        .filter(|(k, _)| k.as_str() != "workspace")
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pre_data
+        .iter()
+        .any(|(k, pre_sha)| post_data.get(k).is_some_and(|post_sha| post_sha != pre_sha))
 }
 
 /// Returns `true` when writable data repository head commits (excluding BuiltinGit `"workspace"`
@@ -2432,8 +2461,7 @@ async fn execute_console_multiturn_remediation_plan(
             prev_remediate_item_id,
             "节点离线，无法发送自动收口轮",
         )
-        .await
-        .unwrap_or(true);
+        .await?;
         return Ok(!rolled_back);
     };
     let cfg = source_item.acp_driver_config().unwrap_or_default();
@@ -2489,8 +2517,7 @@ async fn execute_console_multiturn_remediation_plan(
                     prev_remediate_item_id,
                     "发送自动收口轮被 Agent 静默去重（未拉起新回合）",
                 )
-                .await
-                .unwrap_or(true);
+                .await?;
                 return Ok(!rolled_back);
             }
             Ok(true)
@@ -2546,8 +2573,7 @@ async fn execute_console_multiturn_remediation_plan(
                             prev_remediate_item_id,
                             &format!("发送自动收口轮失败 ({st} -> execute {est}): {ebody}"),
                         )
-                        .await
-                        .unwrap_or(true);
+                        .await?;
                         return Ok(!rolled_back);
                     }
                     Err(err) => {
@@ -2564,8 +2590,7 @@ async fn execute_console_multiturn_remediation_plan(
                             prev_remediate_item_id,
                             &format!("发送自动收口轮回退执行网络异常 ({st}): {err}"),
                         )
-                        .await
-                        .unwrap_or(true);
+                        .await?;
                         return Ok(!rolled_back);
                     }
                 }
@@ -2583,8 +2608,7 @@ async fn execute_console_multiturn_remediation_plan(
                 prev_remediate_item_id,
                 &format!("发送自动收口轮失败 ({st}): {body}"),
             )
-            .await
-            .unwrap_or(true);
+            .await?;
             Ok(!rolled_back)
         }
         Err(err) => {
@@ -2601,8 +2625,7 @@ async fn execute_console_multiturn_remediation_plan(
                 prev_remediate_item_id,
                 &format!("发送自动收口轮网络异常：{err}"),
             )
-            .await
-            .unwrap_or(true);
+            .await?;
             Ok(!rolled_back)
         }
     }
@@ -2631,27 +2654,58 @@ async fn fallback_execute_or_reactivate_console_remediation(
         let _dispatch_guard =
             acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
         let prepared = if let Ok(lease) = repo_handle.acquire() {
-            let node_res = lease.get_node(node_id).await;
-            if let Ok(node_view) = node_res {
-                if let Err(err) = lease
-                    .apply_task_item_action(source_item_id, TaskItemAction::Pause, None)
-                    .await
+            match lease.get_task_item(source_item_id).await {
+                Ok(it)
+                    if matches!(
+                        it.status,
+                        TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                    ) =>
                 {
-                    reason = format!("发送自动收口轮失败 ({st}): Pause 回退项失败 {err}");
-                    None
-                } else if let Err(err) = lease
-                    .apply_task_item_action(source_item_id, TaskItemAction::Resume, None)
-                    .await
-                {
-                    reason = format!("发送自动收口轮失败 ({st}): Resume 回退项失败 {err}");
-                    None
-                } else if let Ok(fresh_ws) = lease.get_workspace(workspace_id).await {
-                    Some((fresh_ws, node_view.node.endpoint))
-                } else {
+                    tracing::info!(
+                        workspace_id = %workspace_id,
+                        cycle_id = %cycle_id,
+                        item_id = %source_item_id,
+                        item_status = ?it.status,
+                        "skipping remediation Pause/Resume reactivation because source item already advanced"
+                    );
+                    reactivate_ok = true;
                     None
                 }
-            } else {
-                None
+                Ok(it) if it.status != TaskItemStatus::Running => {
+                    reason = format!(
+                        "发送自动收口轮失败 ({st}): 重激活前源项状态为 {:?}（非 RUNNING）",
+                        it.status
+                    );
+                    None
+                }
+                Err(err) => {
+                    reason = format!("发送自动收口轮失败 ({st}): 读取源项失败 {err}");
+                    None
+                }
+                Ok(_) => {
+                    let node_res = lease.get_node(node_id).await;
+                    if let Ok(node_view) = node_res {
+                        if let Err(err) = lease
+                            .apply_task_item_action(source_item_id, TaskItemAction::Pause, None)
+                            .await
+                        {
+                            reason = format!("发送自动收口轮失败 ({st}): Pause 回退项失败 {err}");
+                            None
+                        } else if let Err(err) = lease
+                            .apply_task_item_action(source_item_id, TaskItemAction::Resume, None)
+                            .await
+                        {
+                            reason = format!("发送自动收口轮失败 ({st}): Resume 回退项失败 {err}");
+                            None
+                        } else if let Ok(fresh_ws) = lease.get_workspace(workspace_id).await {
+                            Some((fresh_ws, node_view.node.endpoint))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
             }
         } else {
             None
@@ -2734,8 +2788,7 @@ async fn fallback_execute_or_reactivate_console_remediation(
         prev_remediate_item_id,
         &reason,
     )
-    .await
-    .unwrap_or(true);
+    .await?;
     Ok(!rolled_back)
 }
 
@@ -2812,18 +2865,23 @@ async fn revert_console_remediate(
     let item_reverted = if allow_paused_ready {
         lease
             .revert_autofix_item_after_reactivate_failure(workspace_id, item_id, snapshot)
-            .await
+            .await?
     } else {
         lease
             .revert_review_remediation_item_to_session_idle(workspace_id, item_id, snapshot)
-            .await
+            .await?
     };
-    if matches!(item_reverted, Ok(false)) {
-        let cur_st = lease.get_task_item(item_id).await.ok().map(|it| it.status);
+    if !item_reverted {
+        let cur_st = lease.get_task_item(item_id).await?.status;
         if matches!(
             cur_st,
-            Some(TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle)
+            TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
         ) {
+            if allow_paused_ready {
+                let _ = lease
+                    .heal_blocked_workspace_after_live_reactivate(workspace_id, item_id)
+                    .await;
+            }
             tracing::warn!(
                 workspace_id = %workspace_id,
                 cycle_id = %cycle_id,
@@ -2836,7 +2894,7 @@ async fn revert_console_remediate(
     }
     let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
     if cycle.status == WorkspaceReviewCycleStatus::Remediating {
-        let _ = lease
+        match lease
             .transition_review_cycle_status_checked(
                 workspace_id,
                 cycle_id,
@@ -2859,7 +2917,19 @@ async fn revert_console_remediate(
                     Some(false),
                 ),
             )
-            .await;
+            .await
+        {
+            Ok(_) => {}
+            Err(TaskFlowError::Conflict(_)) => {
+                let fresh = lease.get_review_cycle(workspace_id, cycle_id).await?;
+                if fresh.status == WorkspaceReviewCycleStatus::Remediating {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "review cycle '{cycle_id}' remained Remediating after rollback"
+                    )));
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(true)
 }
@@ -3745,9 +3815,13 @@ async fn handle_evaluate_new_review_trigger(
         current_dirty_fp.as_deref(),
     );
 
-    let turn_advanced_commits =
-        turn_advanced_repo_commits(ctx.req_pre_commit_commits, &target_commits)
-            || turn_reported_data_repo_advanced(&ctx);
+    let turn_advanced_commits = match turn_reported_data_repo_advanced(&ctx) {
+        Some(true) => true,
+        Some(false) => {
+            turn_advanced_existing_repo_commits(ctx.req_pre_commit_commits, &target_commits)
+        }
+        None => turn_advanced_repo_commits(ctx.req_pre_commit_commits, &target_commits),
+    };
 
     let decision = evaluate_auto_review_trigger(
         &ws,
@@ -5960,7 +6034,7 @@ mod tests {
             req_structured_outcome: Some(&adv_outcome),
             ..ctx_qa_clean
         };
-        assert!(turn_reported_data_repo_advanced(&ctx_qa_adv));
+        assert_eq!(turn_reported_data_repo_advanced(&ctx_qa_adv), Some(true));
         assert!(matches!(
             evaluate_auto_review_trigger(
                 &ws,
@@ -5972,13 +6046,48 @@ mod tests {
                 false,
                 0,
                 true,
-                turn_reported_data_repo_advanced(&ctx_qa_adv),
+                turn_reported_data_repo_advanced(&ctx_qa_adv) == Some(true),
                 &tier2_metrics,
             ),
             TriggerDecision::Trigger {
                 tier: ReviewTriggerTier::Tier2,
                 ..
             }
+        ));
+
+        // P2-2: Explicit turn_data_repo_advanced=false with empty DB pre_commits (unsynced DB) must
+        // keep turn_advanced_existing_repo_commits=false and skip zero-change RESEARCH_QA, whereas
+        // an existing tracked repo whose SHA actually changed still triggers, and None keeps legacy.
+        let non_adv_outcome = serde_json::json!({ "turn_data_repo_advanced": false });
+        let ctx_qa_non_adv = ReviewCommitContext {
+            req_structured_outcome: Some(&non_adv_outcome),
+            ..ctx_qa_clean
+        };
+        assert_eq!(
+            turn_reported_data_repo_advanced(&ctx_qa_non_adv),
+            Some(false)
+        );
+        assert!(!turn_advanced_existing_repo_commits(
+            Some(&BTreeMap::new()),
+            &post_c
+        ));
+        assert!(turn_advanced_existing_repo_commits(Some(&pre_c), &post_c));
+        assert!(!turn_advanced_existing_repo_commits(Some(&pre_c), &pre_c));
+        assert!(matches!(
+            evaluate_auto_review_trigger(
+                &ws,
+                true,
+                WorkspaceReviewSourceKind::ConsoleMultiturn,
+                &item,
+                &ctx_qa_non_adv,
+                &adaptive,
+                false,
+                0,
+                false,
+                turn_advanced_existing_repo_commits(Some(&BTreeMap::new()), &post_c),
+                &tier2_metrics,
+            ),
+            TriggerDecision::Skip("research_qa_without_code_changes")
         ));
 
         // 2. is_snapshot_already_handled_by_recent_cycle checks handled statuses & snapshot equality.

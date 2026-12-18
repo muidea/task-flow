@@ -213,6 +213,7 @@ struct MockAgentState {
     execute_error_once: Arc<Mutex<Option<(StatusCode, Value)>>>,
     input_deduplicated_once: Arc<Mutex<bool>>,
     activate_status_transition_once: Arc<Mutex<Option<(TaskItemStatus, WorkspaceStatus)>>>,
+    activate_error_after_report_once: Arc<Mutex<Option<StatusCode>>>,
     control_base_url: Arc<Mutex<Option<String>>>,
     http_client: Arc<Mutex<Option<reqwest::Client>>>,
 }
@@ -281,12 +282,14 @@ async fn spawn_mock_agent_tunnel(
     async fn handle_activate(
         AxumState(st): AxumState<MockAgentState>,
         Json(req): Json<ActivateWorkspaceRequest>,
-    ) -> Json<ActivateWorkspaceResponse> {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
         st.activated_items
             .lock()
             .unwrap()
             .push(req.runtime_spec.active_item.clone());
         let transition_opt = st.activate_status_transition_once.lock().unwrap().take();
+        let err_after_opt = st.activate_error_after_report_once.lock().unwrap().take();
         let ctrl_opt = st.control_base_url.lock().unwrap().clone();
         let http_opt = st.http_client.lock().unwrap().clone();
         if let Some((item_st, ws_st)) = transition_opt
@@ -319,6 +322,13 @@ async fn spawn_mock_agent_tunnel(
                 .error_for_status()
                 .unwrap();
         }
+        if let Some(err_st) = err_after_opt {
+            return (
+                err_st,
+                "injected activate error after live transition".to_string(),
+            )
+                .into_response();
+        }
         let initial_status = if req.runtime_spec.active_item.is_some() {
             WorkspaceStatus::Active
         } else {
@@ -342,6 +352,7 @@ async fn spawn_mock_agent_tunnel(
             data_disk_used_mb: 0,
             data_repos_state: Vec::new(),
         })
+        .into_response()
     }
 
     async fn handle_action(
@@ -4396,4 +4407,368 @@ async fn v212_e2e_rc79_fixes_reactivate_dedup_heartbeat_race_and_guard_404_inner
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_rc79_review_fixes_blocked_heal_guard_dedup_and_f03_fail_closed() {
+    Box::pin(async {
+        let tmp = TempDir::new().unwrap();
+        let (handle, ctrl_url, _db_url) = start_control(tmp.path(), 60).await;
+        let client = no_proxy_client();
+        let node_id = "node-v212-rc79-r2";
+        let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, node_id).await;
+
+        let prof: GovernanceProfile = client
+            .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+            .json(&CreateGovernanceProfileRequest {
+                slug: "prof-v212-rc79-r2".into(),
+                name: "Profile v2.12 RC79 R2".into(),
+                category: GovernanceProfileCategory::Custom,
+                owner_group: "qa".into(),
+                tags: vec![],
+                description: "verify P1-2, P2-4, F-03".into(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    charter_rules: vec![],
+                    preflight_checklist: vec![],
+                    review_policy: GovernanceReviewPolicy {
+                        blocking_severities: vec!["P0".into(), "P1".into()],
+                        p2_as_info: true,
+                        allow_lgtm: true,
+                        max_fix_rounds: 2,
+                        recheck_scope_freeze: true,
+                        auto_review_mode: AutoReviewMode::Adaptive,
+                        auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                        max_review_fix_rounds: 2,
+                        max_total_auto_rounds: 3,
+                        ..Default::default()
+                    },
+                    guard_rules: vec![GovernanceGuardRule {
+                        rule_id: "rust-rc79-r2".into(),
+                        name: "Rust RC79 R2".into(),
+                        file_globs: vec![],
+                        cwd_scope: GuardCwdScope::Workspace,
+                        repo_selector: None,
+                        command: "echo check".into(),
+                        enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 15,
+                        platforms: vec![],
+                        required_tools: vec![],
+                    }],
+                    playbook_markdown: String::new(),
+                },
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws: Workspace = client
+            .post(format!("{ctrl_url}/api/v1/workspaces"))
+            .json(&CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "WS RC79 R2".into(),
+                owner_group: "qa".into(),
+                common_goal: "verify P1-2, P2-4, F-03".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec!["Process".into()],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: prof.profile_id.clone(),
+                    version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    sort_order: 0,
+                }],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let sha1 = "f".repeat(40);
+        st.set_git(
+            &sha1,
+            "fp-rc79-r2-1",
+            Some(" crates/a/src/lib.rs | 160 ++++++\n 1 file changed, 160 insertions(+)"),
+        );
+
+        let _t1: SubmitWorkspaceTurnResponse = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/turns",
+                ws.workspace_id
+            ))
+            .json(&SubmitWorkspaceTurnRequest {
+                prompt: "initial change".into(),
+                target_node_id: Some(node_id.into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (_, m1) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+        // Part 1 (P2-4): Stage 0 guard auto-fix receives 200 OK { deduplicated: true } ->
+        // MUST revert m1 cleanly back to SessionIdle with cleared guard_auto_fix (not hang Running).
+        *st.input_deduplicated_once.lock().unwrap() = true;
+        let fail_guard = GuardRunEvidence {
+            rule_id: "rust-rc79-r2".into(),
+            rule_name: "Rust RC79 R2".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 10,
+            output_tail_redacted: "failed".into(),
+            matched_files: vec!["crates/a/src/lib.rs".into()],
+            source_profile_slug: prof.slug.clone(),
+            repo_id: None,
+            executed_at: "2026-12-18T00:00:00Z".into(),
+        };
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 1,
+                "guard_runs": [fail_guard.clone()]
+            })),
+            vec![fail_guard],
+        )
+        .await;
+
+        let mut reverted_after_dedup = false;
+        for _ in 0..80 {
+            let keys_seen = st.send_turn_idempotency_keys.lock().unwrap().len();
+            if keys_seen >= 1 {
+                let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+                if let Some(it) = det.items.iter().find(|i| i.item_id == m1.item_id)
+                    && it.status == TaskItemStatus::SessionIdle
+                    && it
+                        .acp_driver_config()
+                        .is_some_and(|c| c.guard_auto_fix.is_none())
+                    && det.workspace.status == WorkspaceStatus::Idle
+                {
+                    reverted_after_dedup = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            reverted_after_dedup,
+            "P2-4: Stage 0 guard auto-fix receiving deduplicated=true must revert back to SessionIdle instead of hanging Running"
+        );
+
+        // Part 2 (F-03 + P2-2): RESEARCH_QA turn with explicit turn_data_repo_advanced=false and empty
+        // turn_changed_files, but turn_changed_files_error=true -> MUST fail closed and trigger review.
+        let pass_guard = GuardRunEvidence {
+            rule_id: "rust-rc79-r2".into(),
+            rule_name: "Rust RC79 R2".into(),
+            enforcement: GuardEnforcementMode::Required,
+            status: GuardRunStatus::Passed,
+            exit_code: Some(0),
+            duration_ms: 10,
+            output_tail_redacted: "ok".into(),
+            matched_files: vec![],
+            source_profile_slug: prof.slug.clone(),
+            repo_id: None,
+            executed_at: "2026-12-18T00:01:00Z".into(),
+        };
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "turn_count": 2,
+                "turn_data_repo_advanced": false,
+                "turn_changed_files_error": true,
+                "guard_runs": [pass_guard.clone()],
+                "turn_harvest": {
+                    "scope": m1.item_id,
+                    "goal_alignment": "PASS",
+                    "change_kind": "RESEARCH_QA",
+                    "summary": "QA with omitted paths",
+                    "deliverables": {
+                        "workspace_docs": [],
+                        "data_repo_commit": null,
+                        "release_tag": null
+                    },
+                    "verification": ["ok"],
+                    "open_items": [],
+                    "review_verdict": "LGTM",
+                    "severity_counts": { "p0": 0, "p1": 0, "p2": 0 }
+                }
+            })),
+            vec![pass_guard],
+        )
+        .await;
+        let (_, rev1) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+
+        // Part 3 (P1-2): Auto-remediation falls back to /activate -> Agent reports AwaitingInput, then
+        // /activate returns 500 -> reactivate_fenced_workspace temporarily sets BLOCKED, and
+        // revert_console_remediate MUST heal workspace back out of BLOCKED while keeping cycle Remediating.
+        *st.input_error_once.lock().unwrap() = Some((
+            StatusCode::NOT_FOUND,
+            json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+        ));
+        *st.execute_error_once.lock().unwrap() = Some((
+            StatusCode::NOT_FOUND,
+            json!({ "code": "ERR_NOT_FOUND", "message": "workspace not hosted" }),
+        ));
+        *st.activate_status_transition_once.lock().unwrap() =
+            Some((TaskItemStatus::SessionIdle, WorkspaceStatus::Idle));
+        *st.activate_error_after_report_once.lock().unwrap() =
+            Some(StatusCode::INTERNAL_SERVER_ERROR);
+
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev1.item_id,
+            &rev1.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"NEEDS_FIX\",\"summary\":\"P1 defect\",\"findings\":[{\"id\":\"F-R2\",\"severity\":\"P1\",\"category\":\"BUG\",\"file\":\"crates/a/src/lib.rs\",\"line_start\":10,\"title\":\"Fix live heal\",\"evidence\":\"ev\",\"fix_hint\":\"fix\",\"needs_human_decision\":false}]}"
+            })),
+            vec![],
+        )
+        .await;
+
+        let mut healed_live_remediating = false;
+        for _ in 0..80 {
+            let det = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+            let cycs_resp: ListWorkspaceReviewCyclesResponse = client
+                .get(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/review-cycles",
+                    ws.workspace_id
+                ))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(c) = cycs_resp.review_cycles.first()
+                && c.status == WorkspaceReviewCycleStatus::Remediating
+                && det.workspace.status == WorkspaceStatus::Idle
+                && det.workspace.last_error.is_none()
+                && det
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == m1.item_id)
+                    .is_some_and(|i| i.status == TaskItemStatus::SessionIdle)
+            {
+                healed_live_remediating = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            healed_live_remediating,
+            "P1-2: workspace BLOCKED from failed /activate after SessionIdle transition must heal back to Idle with cleared last_error"
+        );
+
+        // Complete the remediation turn -> Reverifying -> Passed.
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &m1.item_id,
+            &m1.task_id,
+            CommitReason::IdleSuspend,
+            TaskItemStatus::SessionIdle,
+            &sha1,
+            Some(json!({ "driver": "ACP_AGENT", "turn_count": 3 })),
+            vec![],
+        )
+        .await;
+        wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Reverifying,
+        )
+        .await;
+        let (_, rev2) =
+            wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+        commit_item_state(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            &rev2.item_id,
+            &rev2.task_id,
+            CommitReason::TaskOutcome,
+            TaskItemStatus::Completed,
+            &sha1,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+            })),
+            vec![],
+        )
+        .await;
+        let passed = wait_for_cycle_status(
+            &client,
+            &ctrl_url,
+            &ws.workspace_id,
+            WorkspaceReviewCycleStatus::Passed,
+        )
+        .await;
+        assert!(passed.barrier_released);
+
+        tunnel_guard.shutdown().await;
+        let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+    })
+    .await;
 }

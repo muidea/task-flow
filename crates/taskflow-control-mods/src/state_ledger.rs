@@ -3851,7 +3851,7 @@ pub(crate) async fn resolve_activation_runnable_item(
     {
         lease.get_task_item(pid).await.ok().is_some_and(|it| {
             it.workspace_id == workspace_id
-                && matches!(it.status, TaskItemStatus::Ready | TaskItemStatus::Pending)
+                && it.status == TaskItemStatus::Ready
                 && it.is_multiturn_acp()
                 && it
                     .acp_driver_config()
@@ -3866,7 +3866,8 @@ pub(crate) async fn resolve_activation_runnable_item(
                 || cycle.current_remediate_item_id.as_deref() == Some(pid)
         })
     }) || preferred_is_guard_autofix;
-    if lease.is_review_eval_in_flight(workspace_id) && !preferred_allowed_during_review {
+    let review_eval_in_flight = lease.is_review_eval_in_flight(workspace_id);
+    if review_eval_in_flight && !preferred_allowed_during_review {
         return (None, None);
     }
     let candidate = if let Some(pref_id) = preferred_item_id
@@ -3885,6 +3886,9 @@ pub(crate) async fn resolve_activation_runnable_item(
     let Some((t, i)) = candidate else {
         return (None, None);
     };
+    if review_eval_in_flight && preferred_item_id != Some(i.item_id.as_str()) {
+        return (None, None);
+    }
     if let Some(ref cycle) = blocking_review {
         let allowed = cycle.current_review_item_id.as_deref() == Some(i.item_id.as_str())
             || cycle.current_remediate_item_id.as_deref() == Some(i.item_id.as_str());
@@ -5038,20 +5042,41 @@ async fn fallback_reactivate_guard_autofix_item(
 ) -> bool {
     let mut reactivate_ok = false;
     let prepared = if let Ok(lease) = repo_handle.acquire() {
-        if let Ok(node_view) = lease.get_node(node_id).await
-            && lease
-                .apply_task_item_action(item_id, TaskItemAction::Pause, None)
-                .await
-                .is_ok()
-            && lease
-                .apply_task_item_action(item_id, TaskItemAction::Resume, None)
-                .await
-                .is_ok()
-            && let Ok(fresh_ws) = lease.get_workspace(workspace_id).await
-        {
-            Some((fresh_ws, node_view.node.endpoint))
-        } else {
-            None
+        match lease.get_task_item(item_id).await {
+            Ok(it)
+                if matches!(
+                    it.status,
+                    TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                ) =>
+            {
+                tracing::info!(
+                    workspace_id = %workspace_id,
+                    item_id = %item_id,
+                    item_status = ?it.status,
+                    "skipping guard auto-fix Pause/Resume reactivation because item already advanced"
+                );
+                reactivate_ok = true;
+                None
+            }
+            Ok(it) if it.status != TaskItemStatus::Running => None,
+            Err(_) => None,
+            Ok(_) => {
+                if let Ok(node_view) = lease.get_node(node_id).await
+                    && lease
+                        .apply_task_item_action(item_id, TaskItemAction::Pause, None)
+                        .await
+                        .is_ok()
+                    && lease
+                        .apply_task_item_action(item_id, TaskItemAction::Resume, None)
+                        .await
+                        .is_ok()
+                    && let Ok(fresh_ws) = lease.get_workspace(workspace_id).await
+                {
+                    Some((fresh_ws, node_view.node.endpoint))
+                } else {
+                    None
+                }
+            }
         }
     } else {
         None
@@ -5124,6 +5149,9 @@ async fn fallback_reactivate_guard_autofix_item(
                     )
                 })
         {
+            let _ = rb_lease
+                .heal_blocked_workspace_after_live_reactivate(workspace_id, item_id)
+                .await;
             tracing::warn!(
                 workspace_id = %workspace_id,
                 item_id = %item_id,
@@ -5444,12 +5472,14 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
     // Release DB lease before awaiting agent HTTP/tunnel RPC so graceful storage shutdown is never stalled.
     drop(lease);
 
+    let attempt_nonce = uuid::Uuid::new_v4().simple().to_string();
     let cmd = WorkspaceInputCommand {
         expected_epoch: ws.current_epoch,
         idempotency_key: format!(
-            "guard-autofix-{workspace_id}-{}-{session_key}-rev{req_context_revision}-t{}-r{next_round}",
+            "guard-autofix-{workspace_id}-{}-{session_key}-rev{req_context_revision}-t{}-r{next_round}-{}",
             item.item_id,
-            reported_turn_count.unwrap_or(0)
+            reported_turn_count.unwrap_or(0),
+            &attempt_nonce[..12]
         ),
         payload: WorkspaceInputPayload::SendTurn {
             session_key: session_key.clone(),
@@ -5478,9 +5508,16 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
                     session_key = %session_key,
                     round = next_round,
                     context_revision = req_context_revision,
-                    "agent reported deduplicated for revision-scoped guard auto-fix SendTurn; keeping turn active"
+                    "agent unexpectedly reported deduplicated for attempt-scoped guard auto-fix SendTurn; reverting instead of hanging"
                 );
-                return true;
+                return revert_guard_autofix_or_keep_live(
+                    repo_handle,
+                    workspace_id,
+                    &item.item_id,
+                    &prep_snap,
+                    in_active_remediation,
+                )
+                .await;
             }
             if in_active_remediation && let Ok(upd_lease) = repo_handle.acquire() {
                 let _ = upd_lease

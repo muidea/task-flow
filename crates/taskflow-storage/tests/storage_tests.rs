@@ -21518,3 +21518,292 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
     assert_eq!(healed_ws.status, WorkspaceStatus::Idle);
     assert!(healed_ws.last_error.is_none());
 }
+
+#[tokio::test]
+async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_unless_failed_exists()
+ {
+    use taskflow_proto::{
+        AcpPermissionMode, CommitReason, HostInfo, MigrateWorkspaceRequest, MigrationMode,
+        ReportWorkspaceStatusRequest, TaskItemStatus, TaskPriority, WorkspaceStatus,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-heal-live".into()),
+        name: "Heal Live Node".into(),
+        endpoint: "tunnel://n-heal-live".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-HEAL-LIVE".into()),
+                name: "ws-heal-live".into(),
+                owner_group: "default".into(),
+                common_goal: "test P1-2 workspace heal".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-heal-live".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "qa".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-heal-live"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    let (task, item, _) = repo
+        .ensure_session_turn_item_with_context(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "turn 1",
+            None,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1) Item in SESSION_IDLE + workspace wrongly rolled back to BLOCKED -> heals to IDLE & clears last_error.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: ws_bound.context_revision + 1,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_bound.current_epoch),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-heal-live".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            structured_outcome: Some(json!({"turn_count": 1, "stop_reason": "end_turn"})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 4,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    repo.rollback_workspace_start_action(
+        &ws.workspace_id,
+        WorkspaceStatus::Blocked,
+        Some("n-heal-live"),
+        Some(ws_bound.current_epoch),
+        Some(&tok),
+        "reactivate timeout after SessionIdle",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Blocked
+    );
+    assert!(
+        repo.heal_blocked_workspace_after_live_reactivate(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    let healed_idle = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(healed_idle.status, WorkspaceStatus::Idle);
+    assert!(healed_idle.last_error.is_none());
+
+    // 2) Item in AWAITING_INPUT + workspace wrongly set to BLOCKED -> heals to AWAITING_INPUT & clears last_error.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::AwaitingInput),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::AwaitingInput),
+            item_progress_pct: Some(60),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 5,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.set_workspace_status(
+        &ws.workspace_id,
+        WorkspaceStatus::Blocked,
+        Some("reactivate timeout after AwaitingInput"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Blocked
+    );
+    assert!(
+        repo.heal_blocked_workspace_after_live_reactivate(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    let healed_awaiting = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(healed_awaiting.status, WorkspaceStatus::AwaitingInput);
+    assert!(healed_awaiting.last_error.is_none());
+
+    // 3) Return `item` to SESSION_IDLE; another FAILED item exists -> refuses to mask BLOCKED.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_bound.current_epoch,
+            context_revision: ws_bound.context_revision + 2,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws_bound.current_epoch),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-heal-live".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(60),
+            structured_outcome: Some(json!({"turn_count": 2, "stop_reason": "end_turn"})),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 6,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let fail_task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(99),
+                name: "Failed sibling".into(),
+                goal_description: "fail".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let fail_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &fail_task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Fail step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "false".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: false,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_bound.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(fail_task.task_id.clone()),
+            active_item_id: Some(fail_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: Some("real sibling failure".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 7,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !repo
+            .heal_blocked_workspace_after_live_reactivate(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    let still_blocked = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(still_blocked.status, WorkspaceStatus::Blocked);
+    assert_eq!(
+        still_blocked.last_error.as_deref(),
+        Some("real sibling failure")
+    );
+}

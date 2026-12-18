@@ -3687,15 +3687,21 @@ async fn spawn_item_into_runtime(
     };
     let mut pre_pty_data_head: Option<String> = None;
     let mut pre_pty_repo_heads: HashMap<String, String> = HashMap::new();
+    let pty_cached_heads =
+        cached_writable_repo_heads(guard.process_data_store.as_ref(), &guard.data_repos_state);
     if let (Some(ddir), Some(cfg)) = (
         guard.active_data_dir.as_ref(),
         guard.process_data_store.as_ref().filter(|c| c.enabled),
     ) {
         match cfg.layout_mode {
             taskflow_proto::DataStoreLayoutMode::SingleRoot => {
-                if cfg.sync_policy != DataRepoSyncPolicy::ReadOnlyPull && ddir.exists() {
-                    pre_pty_data_head =
-                        Some(git_lease.read_head_sha(ddir).await.unwrap_or_default());
+                if cfg.sync_policy != DataRepoSyncPolicy::ReadOnlyPull {
+                    let live = if ddir.exists() {
+                        git_lease.read_head_sha(ddir).await
+                    } else {
+                        None
+                    };
+                    pre_pty_data_head = live.or_else(|| guard.data_repo_head_sha.clone());
                 }
             }
             taskflow_proto::DataStoreLayoutMode::MultiSubdir => {
@@ -3703,16 +3709,24 @@ async fn spawn_item_into_runtime(
                     if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                         continue;
                     }
-                    if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
-                        ddir,
-                        &repo.effective_mount_path(),
-                        &format!("pre_pty.repos[{idx}]"),
-                    ) && sub_dir.exists()
-                    {
-                        pre_pty_repo_heads.insert(
-                            repo.repo_id.clone(),
-                            git_lease.read_head_sha(&sub_dir).await.unwrap_or_default(),
-                        );
+                    let live =
+                        if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
+                            ddir,
+                            &repo.effective_mount_path(),
+                            &format!("pre_pty.repos[{idx}]"),
+                        ) && sub_dir.exists()
+                        {
+                            git_lease.read_head_sha(&sub_dir).await
+                        } else {
+                            None
+                        };
+                    if let Some(sha) = live.or_else(|| {
+                        pty_cached_heads
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&repo.repo_id))
+                            .map(|(_, v)| v.clone())
+                    }) {
+                        pre_pty_repo_heads.insert(repo.repo_id.clone(), sha);
                     }
                 }
             }
@@ -4285,22 +4299,29 @@ async fn spawn_item_into_runtime(
                 DataArchiveCheckpointOutcome::default()
             };
             attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
-            let (pty_writable_repo_ids, _) =
-                collect_writable_repo_ids_for_turn_check(pds_pty_snap.as_ref());
-            let pre_pty_repo_heads_btree: BTreeMap<String, String> = pre_pty_repo_heads
-                .iter()
-                .filter(|(_, v)| !v.trim().is_empty())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let pty_data_repo_advanced = compute_data_repo_turn_advanced(
-                data_archive.auto_committed,
-                data_archive.anchor.as_ref(),
-                &data_archive.repo_anchors,
-                pre_pty_data_head.as_deref().filter(|s| !s.trim().is_empty()),
-                &pre_pty_repo_heads_btree,
-                pty_writable_repo_ids.as_ref(),
-            );
-            attach_turn_data_repo_advanced_flag(&mut outcome_val, pty_data_repo_advanced);
+            if effective_ok_exit {
+                let (pty_writable_repo_ids, _) =
+                    collect_writable_repo_ids_for_turn_check(pds_pty_snap.as_ref());
+                let pre_pty_repo_heads_btree: BTreeMap<String, String> = pre_pty_repo_heads
+                    .iter()
+                    .filter(|(_, v)| !v.trim().is_empty())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let pty_data_repo_advanced = compute_data_repo_turn_advanced(
+                    data_archive.auto_committed,
+                    data_archive.anchor.as_ref(),
+                    &data_archive.repo_anchors,
+                    pre_pty_data_head.as_deref().filter(|s| !s.trim().is_empty()),
+                    &pre_pty_repo_heads_btree,
+                    pty_writable_repo_ids.as_ref(),
+                );
+                attach_turn_data_repo_advanced_flag(
+                    &mut outcome_val,
+                    pty_data_repo_advanced,
+                    data_archive.has_pds,
+                    true,
+                );
+            }
             let anchor_for_ckpt = data_archive.anchor;
             let repo_anchors_for_ckpt = data_archive.repo_anchors;
             let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
@@ -13463,8 +13484,6 @@ async fn launch_acp_turn(
                         false,
                         Some(outcome_guard),
                         None,
-                        BTreeMap::new(),
-                        None,
                         false,
                         None,
                         Vec::new(),
@@ -13701,6 +13720,7 @@ async fn launch_acp_turn(
                 shared_facts_snap,
                 active_data_dir_snap,
                 cached_data_head_snap,
+                cached_data_repos_state_snap,
                 effective_turn_index,
                 gov_policy_snap,
             ) = {
@@ -13723,12 +13743,17 @@ async fn launch_acp_turn(
                     g.shared_facts_pending.clone(),
                     g.active_data_dir.clone(),
                     g.data_repo_head_sha.clone(),
+                    g.data_repos_state.clone(),
                     eff_idx,
                     g.effective_governance_policy.clone(),
                 )
             };
             let (writable_repo_ids_snap, single_root_readonly_snap) =
                 collect_writable_repo_ids_for_turn_check(pds_snap_for_hint.as_ref());
+            let cached_repo_heads_snap = cached_writable_repo_heads(
+                pds_snap_for_hint.as_ref(),
+                &cached_data_repos_state_snap,
+            );
             let is_multi_repo_anchor = pds_snap_for_hint
                 .as_ref()
                 .is_some_and(|p| p.enabled && p.is_multi_repo());
@@ -13750,12 +13775,22 @@ async fn launch_acp_turn(
                             if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                                 continue;
                             }
-                            if let Ok((_, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
-                                ddir,
-                                &repo.effective_mount_path(),
-                                &format!("pre_turn.repos[{idx}]"),
-                            ) && let Some(sha) = git_lease.read_head_sha(&sub_dir).await
-                            {
+                            let live_sha = if let Ok((_, sub_dir)) =
+                                GitWorkspaceService::resolve_safe_subrepo_dir(
+                                    ddir,
+                                    &repo.effective_mount_path(),
+                                    &format!("pre_turn.repos[{idx}]"),
+                                ) {
+                                git_lease.read_head_sha(&sub_dir).await
+                            } else {
+                                None
+                            };
+                            if let Some(sha) = live_sha.or_else(|| {
+                                cached_repo_heads_snap
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&repo.repo_id))
+                                    .map(|(_, v)| v.clone())
+                            }) {
                                 if repo.role == DataRepoRole::Primary || primary_head.is_none() {
                                     primary_head = Some(sha.clone());
                                 }
@@ -13770,6 +13805,8 @@ async fn launch_acp_turn(
                             .or(cached_data_head_snap);
                         (single, BTreeMap::new())
                     }
+                } else if is_multi_repo_anchor {
+                    (cached_data_head_snap, cached_repo_heads_snap.clone())
                 } else {
                     (cached_data_head_snap, BTreeMap::new())
                 };
@@ -13796,7 +13833,7 @@ async fn launch_acp_turn(
                 (
                     None,
                     cached_data_head_snap,
-                    BTreeMap::new(),
+                    cached_repo_heads_snap,
                     RoutingDirtyPaths::default(),
                 )
             };
@@ -15899,9 +15936,11 @@ async fn launch_acp_turn(
                 false,
                 fast_report_ok && item_status == TaskItemStatus::SessionIdle,
                 outcome_commit_guard,
-                pre_turn_data_head_sha_snap,
-                pre_turn_repo_heads_snap,
-                writable_repo_ids_snap,
+                Some(TurnDataBaseline {
+                    pre_turn_data_head_sha: pre_turn_data_head_sha_snap,
+                    pre_turn_repo_heads: pre_turn_repo_heads_snap,
+                    writable_repo_ids: writable_repo_ids_snap,
+                }),
                 recorded_t2_delivery,
                 idle_data_archive_guard,
                 acp_changed_files,
@@ -16004,19 +16043,65 @@ fn collect_writable_repo_ids_for_turn_check(
     }
 }
 
-fn attach_turn_data_repo_advanced_flag(outcome_val: &mut Option<Value>, advanced: bool) {
-    if !advanced {
+fn cached_writable_repo_heads(
+    pds: Option<&taskflow_proto::ProcessDataStoreConfig>,
+    states: &[taskflow_proto::DataRepoRuntimeState],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(pds) = pds else {
+        return out;
+    };
+    if !pds.enabled || !pds.is_multi_repo() {
+        return out;
+    }
+    for repo in pds.effective_repos() {
+        if repo.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+            continue;
+        }
+        if let Some(sha) = states
+            .iter()
+            .find(|s| s.repo_id.eq_ignore_ascii_case(&repo.repo_id))
+            .and_then(|s| s.head_sha.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(repo.repo_id, sha.to_string());
+        }
+    }
+    out
+}
+
+fn attach_turn_data_repo_advanced_flag(
+    outcome_val: &mut Option<Value>,
+    advanced: bool,
+    emit_false_when_object: bool,
+    create_if_none: bool,
+) {
+    if !advanced && !emit_false_when_object {
         return;
     }
-    let mut doc = match outcome_val.take() {
-        Some(Value::Object(map)) => Value::Object(map),
-        Some(other) => json!({ "result": other }),
-        None => json!({}),
-    };
-    if let Some(obj) = doc.as_object_mut() {
-        obj.insert("turn_data_repo_advanced".to_string(), json!(true));
+    if outcome_val.is_none() {
+        if advanced && create_if_none {
+            *outcome_val = Some(json!({ "turn_data_repo_advanced": true }));
+        }
+        return;
     }
+    let doc = match outcome_val.take() {
+        Some(Value::Object(mut map)) => {
+            map.insert("turn_data_repo_advanced".to_string(), json!(advanced));
+            Value::Object(map)
+        }
+        Some(other) if advanced => json!({ "result": other, "turn_data_repo_advanced": true }),
+        Some(other) => other,
+        None => unreachable!(),
+    };
     *outcome_val = Some(doc);
+}
+
+struct TurnDataBaseline {
+    pre_turn_data_head_sha: Option<String>,
+    pre_turn_repo_heads: BTreeMap<String, String>,
+    writable_repo_ids: Option<std::collections::HashSet<String>>,
 }
 
 fn compute_data_repo_turn_advanced(
@@ -16089,9 +16174,7 @@ async fn commit_acp_turn_outcome(
     emit_fast_status_report: bool,
     item_status_already_reported: bool,
     outcome_commit_guard: Option<OutcomeCommitGuard>,
-    pre_turn_data_head_sha: Option<String>,
-    pre_turn_repo_heads: BTreeMap<String, String>,
-    writable_repo_ids: Option<std::collections::HashSet<String>>,
+    turn_data_baseline: Option<TurnDataBaseline>,
     already_recorded_t2: bool,
     mut idle_data_archive_guard: Option<IdleDataArchiveGuard>,
     turn_changed_files: Vec<String>,
@@ -16171,14 +16254,16 @@ async fn commit_acp_turn_outcome(
             DataArchiveCheckpointOutcome::default()
         };
         attach_data_archive_metadata_to_outcome(&mut outcome_val, &data_archive);
-        backfill_harvest_deliverables_after_archive(
-            &mut outcome_val,
-            &data_archive,
-            pre_turn_data_head_sha.as_deref(),
-            &pre_turn_repo_heads,
-            writable_repo_ids.as_ref(),
-            skip_data_archive,
-        );
+        if let Some(ref baseline) = turn_data_baseline {
+            backfill_harvest_deliverables_after_archive(
+                &mut outcome_val,
+                &data_archive,
+                baseline.pre_turn_data_head_sha.as_deref(),
+                &baseline.pre_turn_repo_heads,
+                baseline.writable_repo_ids.as_ref(),
+                skip_data_archive,
+            );
+        }
         let anchor_for_ckpt = data_archive.anchor;
         let repo_anchors_for_ckpt = data_archive.repo_anchors;
         let data_archive_warn = data_archive.warning;
@@ -16196,15 +16281,26 @@ async fn commit_acp_turn_outcome(
                 _ => suffix,
             });
         }
-        let data_repo_advanced = compute_data_repo_turn_advanced(
-            data_auto_committed,
-            anchor_for_ckpt.as_ref(),
-            &repo_anchors_for_ckpt,
-            pre_turn_data_head_sha.as_deref(),
-            &pre_turn_repo_heads,
-            writable_repo_ids.as_ref(),
-        );
-        attach_turn_data_repo_advanced_flag(&mut outcome_val, data_repo_advanced);
+        let data_repo_advanced = if let Some(ref baseline) = turn_data_baseline {
+            compute_data_repo_turn_advanced(
+                data_auto_committed,
+                anchor_for_ckpt.as_ref(),
+                &repo_anchors_for_ckpt,
+                baseline.pre_turn_data_head_sha.as_deref(),
+                &baseline.pre_turn_repo_heads,
+                baseline.writable_repo_ids.as_ref(),
+            )
+        } else {
+            false
+        };
+        if turn_data_baseline.is_some() && !matches!(item_status, TaskItemStatus::Failed) {
+            attach_turn_data_repo_advanced_flag(
+                &mut outcome_val,
+                data_repo_advanced,
+                data_archive.has_pds,
+                false,
+            );
+        }
         let mut backfill_t2 = if !already_recorded_t2
             && item_status == TaskItemStatus::SessionIdle
             && data_repo_advanced
@@ -17210,8 +17306,6 @@ async fn handle_acp_complete_session_turn(
         false,
         Some(outcome_commit_guard),
         None,
-        BTreeMap::new(),
-        None,
         false,
         None,
         Vec::new(),
@@ -18043,8 +18137,6 @@ async fn handle_acp_close_session(
             true,
             false,
             close_outcome_guard,
-            None,
-            BTreeMap::new(),
             None,
             false,
             None,
@@ -22264,8 +22356,6 @@ while True:
             false,
             None,
             None,
-            BTreeMap::new(),
-            None,
             false,
             None,
             Vec::new(),
@@ -22321,8 +22411,6 @@ while True:
             false,
             None,
             None,
-            BTreeMap::new(),
-            None,
             false,
             None,
             Vec::new(),
@@ -22338,6 +22426,260 @@ while True:
                 "EpochFenced commit failure must not overwrite new owner with Blocked fallback, got {reps:?}"
             );
             assert!(reps[0].pre_checkpoint);
+        }
+
+        server_task.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn commit_acp_turn_outcome_without_baseline_does_not_fabricate_outcome_on_pds_workspace()
+    {
+        use super::commit_acp_turn_outcome;
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        use taskflow_proto::{CommitWorkspaceStateRequest, WorkspaceContextFile};
+
+        let captured_states: Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let app_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(
+                    |State(st): State<Arc<StdMutex<Vec<CommitWorkspaceStateRequest>>>>,
+                     Json(body): Json<CommitWorkspaceStateRequest>| async move {
+                        st.lock().unwrap().push(body);
+                        (StatusCode::OK, "{}")
+                    },
+                ),
+            )
+            .with_state(captured_states.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app_router).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let bare = tmp.path().join("bare.git");
+        let ws_dir = tmp.path().join("ws-dir");
+        let data_bare = tmp.path().join("data-bare.git");
+        let data_dir = tmp.path().join("data-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_bare).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let run_git_cmd = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git_cmd(&bare, &["init", "--bare"]);
+        run_git_cmd(&ws_dir, &["init"]);
+        run_git_cmd(&ws_dir, &["config", "user.name", "TaskFlow Test"]);
+        run_git_cmd(&ws_dir, &["config", "user.email", "test@localhost"]);
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-NO-BASE".into(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "test P1-1".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            process_data_anchors: Vec::new(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &init_ctx)
+            .await
+            .unwrap();
+        run_git_cmd(&ws_dir, &["add", "-A"]);
+        run_git_cmd(&ws_dir, &["commit", "-m", "init ws"]);
+        run_git_cmd(&ws_dir, &["branch", "-M", "ws/WS-NO-BASE/epoch-1"]);
+        run_git_cmd(
+            &ws_dir,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+
+        run_git_cmd(&data_bare, &["init", "--bare"]);
+        run_git_cmd(&data_dir, &["init"]);
+        run_git_cmd(&data_dir, &["config", "user.name", "TaskFlow Test"]);
+        run_git_cmd(&data_dir, &["config", "user.email", "test@localhost"]);
+        std::fs::write(data_dir.join("README.md"), "seed\n").unwrap();
+        run_git_cmd(&data_dir, &["add", "-A"]);
+        run_git_cmd(&data_dir, &["commit", "-m", "init data"]);
+        run_git_cmd(&data_dir, &["branch", "-M", "master"]);
+        run_git_cmd(
+            &data_dir,
+            &["remote", "add", "origin", &data_bare.to_string_lossy()],
+        );
+        run_git_cmd(&data_dir, &["push", "-u", "origin", "master"]);
+
+        let (task, item) = make_test_task_and_item(
+            "WS-NO-BASE",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "run".into(),
+                ..Default::default()
+            },
+        );
+        let sentinel_outcome = json!({
+            "driver": "ACP_AGENT",
+            "summary": "previous valid outcome must not be clobbered",
+            "turn_count": 2,
+        });
+        GitWorkspaceService::write_task_outcome_atomic(&ws_dir, &task.task_id, &sentinel_outcome)
+            .await
+            .unwrap();
+        run_git_cmd(&ws_dir, &["add", "-A"]);
+        run_git_cmd(&ws_dir, &["commit", "-m", "add sentinel outcome"]);
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-no-base".into(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let (rt, _) = make_test_runtime(
+            "WS-NO-BASE",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let seq1 = {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+            g.active_data_dir = Some(data_dir.clone());
+            g.process_data_store = Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: taskflow_proto::DataStoreLayoutMode::SingleRoot,
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+                git_repo_url: data_bare.to_string_lossy().to_string(),
+                ..Default::default()
+            });
+            g.next_item_runtime_seq(&item.item_id)
+        };
+
+        // 1) Failed turn without baseline (`outcome_val = None`) must NOT fabricate structured_outcome
+        // and must NOT overwrite existing `.taskflow/outcomes/<task_id>.json`.
+        commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-NO-BASE",
+            1,
+            "tok-unit-1",
+            seq1,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Blocked,
+            TaskItemStatus::Failed,
+            50,
+            None,
+            Some("launch error".into()),
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+
+        {
+            let states = captured_states.lock().unwrap();
+            assert_eq!(states.len(), 1);
+            assert!(
+                states[0].structured_outcome.is_none(),
+                "Failed turn with None outcome_val must keep structured_outcome=None, got {:?}",
+                states[0].structured_outcome
+            );
+        }
+        let disk_raw = std::fs::read_to_string(
+            ws_dir
+                .join(".taskflow/outcomes")
+                .join(format!("{}.json", task.task_id)),
+        )
+        .unwrap();
+        let disk_val: serde_json::Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_val, sentinel_outcome);
+
+        // 2) Synthetic completed_session without baseline must NOT stamp `turn_data_repo_advanced: true`.
+        let seq2 = rt.lock().await.next_item_runtime_seq(&item.item_id);
+        commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-NO-BASE",
+            1,
+            "tok-unit-1",
+            seq2,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::Completed,
+            100,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "status": "completed_session",
+                "item_id": item.item_id,
+                "session_key": "main"
+            })),
+            None,
+            true,
+            false,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+
+        {
+            let states = captured_states.lock().unwrap();
+            assert_eq!(states.len(), 2);
+            let ov = states[1].structured_outcome.as_ref().unwrap();
+            assert!(
+                ov.get("turn_data_repo_advanced").is_none(),
+                "synthetic completed_session without baseline must not inject turn_data_repo_advanced, got {ov:?}"
+            );
         }
 
         server_task.abort();
@@ -24768,8 +25110,64 @@ while True:
         );
 
         let mut ov = Some(json!({ "driver": "ACP_AGENT" }));
-        super::attach_turn_data_repo_advanced_flag(&mut ov, true);
+        super::attach_turn_data_repo_advanced_flag(&mut ov, true, false, false);
         assert_eq!(ov.unwrap()["turn_data_repo_advanced"], json!(true));
+
+        let mut ov_none: Option<serde_json::Value> = None;
+        super::attach_turn_data_repo_advanced_flag(&mut ov_none, true, true, false);
+        assert!(
+            ov_none.is_none(),
+            "create_if_none=false must never fabricate an object from None"
+        );
+        super::attach_turn_data_repo_advanced_flag(&mut ov_none, true, true, true);
+        assert_eq!(ov_none.unwrap()["turn_data_repo_advanced"], json!(true));
+
+        let mut ov_false = Some(json!({ "driver": "ACP_AGENT" }));
+        super::attach_turn_data_repo_advanced_flag(&mut ov_false, false, true, false);
+        assert_eq!(ov_false.unwrap()["turn_data_repo_advanced"], json!(false));
+
+        let pds_multi = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "api".into(),
+                    mount_path: "services/api".into(),
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+                    role: taskflow_proto::DataRepoRole::Primary,
+                    enabled: true,
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "proto-ro".into(),
+                    mount_path: "deps/proto".into(),
+                    sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+                    role: taskflow_proto::DataRepoRole::Dependency,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let cached = super::cached_writable_repo_heads(
+            Some(&pds_multi),
+            &[
+                taskflow_proto::DataRepoRuntimeState {
+                    repo_id: "api".into(),
+                    mount_path: "services/api".into(),
+                    head_sha: Some("aaaa1111".into()),
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoRuntimeState {
+                    repo_id: "proto-ro".into(),
+                    mount_path: "deps/proto".into(),
+                    head_sha: Some("bbbb2222".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached.get("api").map(String::as_str), Some("aaaa1111"));
     }
 
     #[tokio::test]

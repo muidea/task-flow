@@ -6401,6 +6401,63 @@ impl TaskFlowRepo {
             .await
     }
 
+    /// Clears a transient `BLOCKED` status and `last_error` written by reactivation rollback when
+    /// the target item concurrently reached live `AWAITING_INPUT` or `SESSION_IDLE` without any
+    /// remaining `FAILED` items in the workspace.
+    pub async fn heal_blocked_workspace_after_live_reactivate(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let ws = Self::get_workspace_tx(&mut tx, workspace_id).await?;
+        if ws.status != WorkspaceStatus::Blocked {
+            return Ok(false);
+        }
+        let item_st_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let item_live_or_idle = item_st_row
+            .as_ref()
+            .and_then(|(s,)| TaskItemStatus::parse(s))
+            .is_some_and(|st| {
+                matches!(
+                    st,
+                    TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+                )
+            });
+        if !item_live_or_idle {
+            return Ok(false);
+        }
+        let has_failed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_items WHERE workspace_id = ? AND status = 'FAILED')",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if has_failed != 0 {
+            return Ok(false);
+        }
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE workspaces SET last_error = NULL, updated_at = ? WHERE workspace_id = ? AND status = 'BLOCKED'",
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
+
     async fn revert_autofix_item_to_session_idle_inner(
         &self,
         workspace_id: &str,
