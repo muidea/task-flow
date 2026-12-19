@@ -1599,6 +1599,165 @@ pub struct ReviewCycleActionResponse {
     pub baseline_advanced: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffCompareMode {
+    #[default]
+    #[serde(alias = "WORKING_TREE")]
+    WorkingTree,
+    #[serde(alias = "UNPUSHED")]
+    Unpushed,
+    #[serde(alias = "LAST_COMMIT")]
+    LastCommit,
+}
+
+impl GitDiffCompareMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkingTree => "working_tree",
+            Self::Unpushed => "unpushed",
+            Self::LastCommit => "last_commit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GitDiffFileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+    Conflicted,
+    TypeChanged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiffFileSummary {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: GitDiffFileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub porcelain_code: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub unstaged: bool,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceGitDiffFilesQuery {
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mode: GitDiffCompareMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceGitDiffFilesResponse {
+    pub workspace_id: String,
+    pub scope: GitRepoScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+    pub mode: GitDiffCompareMode,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    pub target_label: String,
+    #[serde(default)]
+    pub has_remote_ref: bool,
+    #[serde(default)]
+    pub remote_ref: Option<String>,
+    #[serde(default)]
+    pub has_parent_commit: bool,
+    #[serde(default)]
+    pub total_files: u32,
+    #[serde(default)]
+    pub total_additions: u32,
+    #[serde(default)]
+    pub total_deletions: u32,
+    #[serde(default)]
+    pub truncated_files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub files: Vec<GitDiffFileSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceGitDiffFileQuery {
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub mode: GitDiffCompareMode,
+    #[serde(default)]
+    pub context_lines: Option<u32>,
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceGitDiffFileResponse {
+    pub workspace_id: String,
+    pub scope: GitRepoScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+    pub mode: GitDiffCompareMode,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: GitDiffFileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub porcelain_code: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub patch_bytes: usize,
+    #[serde(default)]
+    pub patch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspaceGitStatusQuery {
     #[serde(default)]
@@ -3239,5 +3398,116 @@ mod tests {
 
         let too_many = vec![valid_att; MAX_QUEUED_TURN_ATTACHMENTS + 1];
         assert!(validate_turn_attachments(&too_many).is_err());
+    }
+
+    #[test]
+    fn git_diff_dto_defaults_and_serde_roundtrip() {
+        let q_default: WorkspaceGitDiffFilesQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(q_default.scope, WorkspaceFileScope::Workspace);
+        assert_eq!(q_default.mode, GitDiffCompareMode::WorkingTree);
+        assert_eq!(q_default.mode.as_str(), "working_tree");
+        assert!(q_default.repo_id.is_none());
+
+        for (raw, expected, text) in [
+            (
+                "\"working_tree\"",
+                GitDiffCompareMode::WorkingTree,
+                "working_tree",
+            ),
+            (
+                "\"WORKING_TREE\"",
+                GitDiffCompareMode::WorkingTree,
+                "working_tree",
+            ),
+            ("\"unpushed\"", GitDiffCompareMode::Unpushed, "unpushed"),
+            ("\"UNPUSHED\"", GitDiffCompareMode::Unpushed, "unpushed"),
+            (
+                "\"last_commit\"",
+                GitDiffCompareMode::LastCommit,
+                "last_commit",
+            ),
+            (
+                "\"LAST_COMMIT\"",
+                GitDiffCompareMode::LastCommit,
+                "last_commit",
+            ),
+        ] {
+            let parsed: GitDiffCompareMode = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), text);
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                format!("\"{text}\"")
+            );
+        }
+
+        let files_resp = WorkspaceGitDiffFilesResponse {
+            workspace_id: "WS-1".into(),
+            scope: GitRepoScope::Data,
+            repo_id: Some("backend".into()),
+            mount_path: Some("backend".into()),
+            mode: GitDiffCompareMode::Unpushed,
+            branch: Some("master".into()),
+            head_sha: Some("abcdef1234567890".into()),
+            base_ref: Some("origin/master".into()),
+            base_sha: Some("1234567890abcdef".into()),
+            target_label: "工作树 (含未提交)".into(),
+            has_remote_ref: true,
+            remote_ref: Some("origin/master".into()),
+            has_parent_commit: true,
+            total_files: 1,
+            total_additions: 4,
+            total_deletions: 2,
+            truncated_files: false,
+            unavailable_reason: None,
+            files: vec![GitDiffFileSummary {
+                path: "src/new.rs".into(),
+                old_path: Some("src/old.rs".into()),
+                status: GitDiffFileStatus::Renamed,
+                porcelain_code: Some("R ".into()),
+                staged: true,
+                unstaged: false,
+                is_binary: false,
+                additions: 4,
+                deletions: 2,
+                repo_id: Some("backend".into()),
+            }],
+        };
+        let encoded = serde_json::to_value(&files_resp).unwrap();
+        assert_eq!(encoded["mode"], "unpushed");
+        assert_eq!(encoded["files"][0]["status"], "RENAMED");
+        assert!(encoded.get("unavailable_reason").is_none());
+        let decoded: WorkspaceGitDiffFilesResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.files.len(), 1);
+        assert_eq!(decoded.files[0].old_path.as_deref(), Some("src/old.rs"));
+
+        let file_resp = WorkspaceGitDiffFileResponse {
+            workspace_id: "WS-1".into(),
+            scope: GitRepoScope::Workspace,
+            repo_id: None,
+            mount_path: None,
+            mode: GitDiffCompareMode::WorkingTree,
+            path: "artifacts/a.md".into(),
+            old_path: None,
+            status: GitDiffFileStatus::Modified,
+            porcelain_code: Some(" M".into()),
+            base_ref: Some("HEAD".into()),
+            base_sha: Some("abc".into()),
+            head_sha: Some("abc".into()),
+            is_binary: false,
+            additions: 1,
+            deletions: 1,
+            truncated: false,
+            patch_bytes: 20,
+            patch: "@@ -1 +1 @@\n-old\n+new".into(),
+            notice: None,
+        };
+        let fj = serde_json::to_value(&file_resp).unwrap();
+        assert!(fj.get("repo_id").is_none());
+        assert!(fj.get("mount_path").is_none());
+        assert!(fj.get("notice").is_none());
+        let f_dec: WorkspaceGitDiffFileResponse = serde_json::from_value(fj).unwrap();
+        assert_eq!(f_dec.status, GitDiffFileStatus::Modified);
+        assert_eq!(f_dec.patch_bytes, 20);
     }
 }

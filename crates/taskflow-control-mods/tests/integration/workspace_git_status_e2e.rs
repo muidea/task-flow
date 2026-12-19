@@ -2305,3 +2305,304 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test]
+async fn e2e_workspace_and_data_git_diff_files_and_patch_with_security_guards() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let agent_ws_root = tmp.path().join("agent-diff/ws-root");
+    let agent_scratch = tmp.path().join("agent-diff/scratch");
+    let bare_data = tmp.path().join("data-diff.git");
+    let seed_data = tmp.path().join("seed-data-diff");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&agent_ws_root).unwrap();
+    std::fs::create_dir_all(&agent_scratch).unwrap();
+    std::fs::create_dir_all(&bare_data).unwrap();
+    std::fs::create_dir_all(&seed_data).unwrap();
+
+    run_git_sync(&bare_data, &["init", "--bare", "-b", "master"]);
+    run_git_sync(&seed_data, &["init", "-b", "master"]);
+    run_git_sync(&seed_data, &["config", "user.name", "Seed Bot"]);
+    run_git_sync(&seed_data, &["config", "user.email", "seed@localhost"]);
+    let data_url = format!("file://{}", bare_data.to_string_lossy());
+    run_git_sync(&seed_data, &["remote", "add", "origin", &data_url]);
+    std::fs::write(
+        seed_data.join("main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(seed_data.join("remove.txt"), "remove me\n").unwrap();
+    run_git_sync(&seed_data, &["add", "-A"]);
+    run_git_sync(&seed_data, &["commit", "-m", "init data repo"]);
+    run_git_sync(&seed_data, &["push", "-u", "origin", "master"]);
+
+    let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-diff-e2e")).await;
+    let (agent_handle, _agent_ep) = start_agent(
+        "node-diff-a",
+        &agent_ws_root,
+        &agent_scratch,
+        &control_url,
+        Some("cls-diff-e2e"),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_node_healthy(&client, &control_url, "node-diff-a").await;
+
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Git Diff E2E".into(),
+            owner_group: "default".into(),
+            common_goal: "Verify modified file diff API".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("diff-e2e".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: data_url,
+                base_ref: "master".into(),
+                ..Default::default()
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Seed workspace file & bind workspace on node-diff-a
+    client
+        .put(format!(
+            "{control_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .json(&PutWorkspaceFileContentRequest {
+            path: "artifacts/spec.md".into(),
+            content: "alpha\nbeta\n".into(),
+            base_sha256: None,
+            base_commit_sha: ws.head_commit_sha.clone(),
+            message: Some("seed spec".into()),
+            auto_dispatch: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mig_order: MigrationOrder = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-diff-a".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind for diff e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_migration_done(&client, &control_url, &mig_order.order_id).await;
+    assert_eq!(
+        done.phase,
+        MigrationPhase::Succeeded,
+        "workspace bind migration failed: {:?}",
+        done.error_detail
+    );
+
+    let gs: WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-status",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_local = Path::new(gs.workspace_repo.local_path.as_deref().unwrap());
+    let data_local = Path::new(gs.data_repo.local_path.as_deref().unwrap());
+
+    // Mutate workspace (modify + untracked + .taskflow runtime noise)
+    std::fs::write(ws_local.join("artifacts/spec.md"), "alpha\nbeta changed\n").unwrap();
+    std::fs::write(ws_local.join("artifacts/added.md"), "new file line\n").unwrap();
+    std::fs::create_dir_all(ws_local.join(".taskflow/sessions")).unwrap();
+    std::fs::write(ws_local.join(".taskflow/sessions/main.jsonl"), "hidden\n").unwrap();
+
+    let ws_files: taskflow_proto::WorkspaceGitDiffFilesResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/files",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "workspace"), ("mode", "working_tree")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ws_files.files.iter().any(|f| f.path == "artifacts/spec.md"));
+    assert!(
+        ws_files
+            .files
+            .iter()
+            .any(|f| f.path == "artifacts/added.md")
+    );
+    assert!(!ws_files.files.iter().any(|f| f.path.contains(".taskflow")));
+
+    let ws_patch: taskflow_proto::WorkspaceGitDiffFileResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/file",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "workspace"),
+            ("mode", "working_tree"),
+            ("path", "artifacts/spec.md"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ws_patch.patch.contains("-beta"));
+    assert!(ws_patch.patch.contains("+beta changed"));
+
+    // Mutate data repo (commit local edit for unpushed + last_commit + delete)
+    std::fs::write(
+        data_local.join("main.rs"),
+        "fn main() { println!(\"v2\"); }\n",
+    )
+    .unwrap();
+    std::fs::remove_file(data_local.join("remove.txt")).unwrap();
+    run_git_sync(data_local, &["add", "-A"]);
+    run_git_sync(data_local, &["commit", "-m", "v2 edit"]);
+
+    let data_unpushed: taskflow_proto::WorkspaceGitDiffFilesResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/files",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("mode", "unpushed")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(data_unpushed.files.len(), 2);
+    assert!(data_unpushed.files.iter().any(|f| f.path == "main.rs"));
+    assert!(data_unpushed.files.iter().any(|f| f.path == "remove.txt"));
+
+    let data_patch: taskflow_proto::WorkspaceGitDiffFileResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/file",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "data"),
+            ("mode", "last_commit"),
+            ("path", "main.rs"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        data_patch
+            .patch
+            .contains("-fn main() { println!(\"v1\"); }")
+    );
+    assert!(
+        data_patch
+            .patch
+            .contains("+fn main() { println!(\"v2\"); }")
+    );
+
+    // Security rejections: scope=tmp, blocked .taskflow/runtime, path traversal
+    let bad_tmp = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/files",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "tmp")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tmp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bad_runtime = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/file",
+            ws.workspace_id
+        ))
+        .query(&[
+            ("scope", "workspace"),
+            ("path", ".taskflow/runtime/resources.json"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_runtime.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bad_traversal = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/file",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("path", "../../etc/passwd")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_traversal.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let _ = agent_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

@@ -101,13 +101,15 @@ use taskflow_proto::{
     WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileEntry,
     WorkspaceFileMutationResponse, WorkspaceFileScope, WorkspaceFileSearchQuery,
     WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
-    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
-    WorkspaceGitStatusResponse, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
-    WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
-    WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
-    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    is_ephemeral_subsession_key, is_review_subsession_key, normalize_and_validate_dir_path,
+    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitDiffFileQuery,
+    WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesQuery, WorkspaceGitDiffFilesResponse,
+    WorkspaceGitStatusQuery, WorkspaceGitStatusResponse, WorkspaceGovernanceResponse,
+    WorkspaceHarvestAuditReport, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
+    WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_subsession_key,
+    is_review_subsession_key, normalize_and_validate_dir_path,
     normalize_and_validate_workspace_file_path, normalize_tunnel_control_base_url,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -727,6 +729,14 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/git-status",
             get(get_workspace_git_status),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/git-diff/files",
+            get(get_workspace_git_diff_files),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/git-diff/file",
+            get(get_workspace_git_diff_file),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/sync-delivery-state",
@@ -3705,6 +3715,271 @@ async fn get_workspace_git_status(
             ),
         })),
     }
+}
+
+fn parse_git_diff_scope(scope: WorkspaceFileScope) -> Result<GitRepoScope, AppHttpError> {
+    match scope {
+        WorkspaceFileScope::Workspace => Ok(GitRepoScope::Workspace),
+        WorkspaceFileScope::Data => Ok(GitRepoScope::Data),
+        WorkspaceFileScope::Tmp => Err(TaskFlowError::InvalidRequest(
+            "git diff is only supported for workspace and data scopes".into(),
+        )
+        .into()),
+    }
+}
+
+fn reject_blocked_git_diff_path(
+    scope: WorkspaceFileScope,
+    rel_path: &str,
+) -> Result<(), AppHttpError> {
+    let clean = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean == ".git" || clean.starts_with(".git/") {
+        return Err(TaskFlowError::InvalidRequest(
+            "access to '.git' path diff is forbidden".into(),
+        )
+        .into());
+    }
+    if scope == WorkspaceFileScope::Workspace {
+        if clean == ".taskflow/runtime_state.json"
+            || clean == ".taskflow/context.json"
+            || clean == ".taskflow/data_repos.json"
+            || clean == ".taskflow/runtime_epoch"
+            || clean == ".taskflow/sessions"
+            || clean.starts_with(".taskflow/sessions/")
+            || clean == ".taskflow/outcomes"
+            || clean.starts_with(".taskflow/outcomes/")
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "access to internal or runtime path diff is forbidden".into(),
+            )
+            .into());
+        }
+        for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
+            if clean == base
+                || clean.starts_with(&format!("{base}/"))
+                || clean == format!("{base}.staging")
+                || clean.starts_with(&format!("{base}.staging/"))
+                || clean == format!("{base}.old")
+                || clean.starts_with(&format!("{base}.old/"))
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret path diff is forbidden".into(),
+                )
+                .into());
+            }
+        }
+    }
+    reject_blocked_workspace_runtime_path(scope, rel_path)
+}
+
+fn build_workspace_git_diff_branch_meta(
+    ws: &Workspace,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let (ws_base_ref, ws_expected_branch) = match &ws.git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => {
+            let expected = if ws.current_epoch > 0 {
+                format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+            } else {
+                base_ref.clone()
+            };
+            (Some(base_ref.clone()), Some(expected))
+        }
+        GitRepoSource::External { base_ref, .. } => {
+            (Some(base_ref.clone()), Some(base_ref.clone()))
+        }
+    };
+    let data_expected_branch = ws
+        .process_data_store
+        .as_ref()
+        .and_then(|p| p.effective_branch())
+        .or_else(|| ws.data_repo_branch.clone())
+        .filter(|s| !s.trim().is_empty());
+    (ws_base_ref, ws_expected_branch, data_expected_branch)
+}
+
+fn redact_pds_credentials_for_diff(ws: &Workspace) -> Option<ProcessDataStoreConfig> {
+    ws.process_data_store.clone().map(|mut p| {
+        p.credential_ref = None;
+        for r in &mut p.repos {
+            r.credential_ref = None;
+        }
+        p
+    })
+}
+
+async fn get_workspace_git_diff_files(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceGitDiffFilesQuery>,
+) -> Result<Json<WorkspaceGitDiffFilesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo_scope = parse_git_diff_scope(q.scope)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if repo_scope == GitRepoScope::Data {
+        if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
+            return Err(TaskFlowError::Conflict(
+                "process_data_store is not enabled on workspace".into(),
+            )
+            .into());
+        }
+        let _ = resolve_validated_repo_query(&ws, q.repo_id.as_deref())?;
+    }
+    if !can_live || node.is_none() {
+        return Err(TaskFlowError::Conflict(
+            "工作区节点未在线或正在迁移中，暂无法实时比对修改差异".into(),
+        )
+        .into());
+    }
+    let n = node.expect("checked Some");
+    let (workspace_base_ref, workspace_expected_branch, data_expected_branch) =
+        build_workspace_git_diff_branch_meta(&ws);
+    let agent_req = taskflow_proto::AgentWorkspaceGitDiffFilesRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        scope: repo_scope,
+        repo_id: if repo_scope == GitRepoScope::Data {
+            q.repo_id.clone()
+        } else {
+            None
+        },
+        mode: q.mode,
+        process_data_store: if repo_scope == GitRepoScope::Data {
+            redact_pds_credentials_for_diff(&ws)
+        } else {
+            None
+        },
+        workspace_base_ref,
+        workspace_expected_branch,
+        data_expected_branch,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/git-diff/files", ws.workspace_id);
+    let resp = s
+        .transport
+        .post_json(
+            &n.node.node_id,
+            &url_path,
+            &agent_req,
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("节点差异比对请求失败: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(crate::messages::decode_agent_http_error(
+            status,
+            &body,
+            "节点差异比对失败".to_string(),
+        )
+        .into());
+    }
+    let parsed: WorkspaceGitDiffFilesResponse = resp
+        .json()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("解析节点差异列表响应失败: {e}")))?;
+    Ok(Json(parsed))
+}
+
+async fn get_workspace_git_diff_file(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceGitDiffFileQuery>,
+) -> Result<Json<WorkspaceGitDiffFileResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let repo_scope = parse_git_diff_scope(q.scope)?;
+    let clean_path = normalize_and_validate_workspace_file_path(&q.path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    reject_blocked_git_diff_path(q.scope, &clean_path)?;
+    let clean_old_path = match q
+        .old_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(op) => {
+            let norm = normalize_and_validate_workspace_file_path(op)
+                .map_err(TaskFlowError::InvalidRequest)?;
+            reject_blocked_git_diff_path(q.scope, &norm)?;
+            Some(norm)
+        }
+        None => None,
+    };
+
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if repo_scope == GitRepoScope::Data {
+        if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
+            return Err(TaskFlowError::Conflict(
+                "process_data_store is not enabled on workspace".into(),
+            )
+            .into());
+        }
+        let _ = resolve_validated_repo_query(&ws, q.repo_id.as_deref())?;
+    }
+    if !can_live || node.is_none() {
+        return Err(TaskFlowError::Conflict(
+            "工作区节点未在线或正在迁移中，暂无法实时比对修改差异".into(),
+        )
+        .into());
+    }
+    let n = node.expect("checked Some");
+    let (workspace_base_ref, workspace_expected_branch, data_expected_branch) =
+        build_workspace_git_diff_branch_meta(&ws);
+    let agent_req = taskflow_proto::AgentWorkspaceGitDiffFileRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        scope: repo_scope,
+        repo_id: if repo_scope == GitRepoScope::Data {
+            q.repo_id.clone()
+        } else {
+            None
+        },
+        mode: q.mode,
+        path: clean_path,
+        old_path: clean_old_path,
+        context_lines: q.context_lines,
+        max_bytes: q.max_bytes,
+        process_data_store: if repo_scope == GitRepoScope::Data {
+            redact_pds_credentials_for_diff(&ws)
+        } else {
+            None
+        },
+        workspace_base_ref,
+        workspace_expected_branch,
+        data_expected_branch,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/git-diff/file", ws.workspace_id);
+    let resp = s
+        .transport
+        .post_json(
+            &n.node.node_id,
+            &url_path,
+            &agent_req,
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("节点文件差异请求失败: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(crate::messages::decode_agent_http_error(
+            status,
+            &body,
+            "节点文件差异读取失败".to_string(),
+        )
+        .into());
+    }
+    let parsed: WorkspaceGitDiffFileResponse = resp
+        .json()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("解析节点文件差异响应失败: {e}")))?;
+    Ok(Json(parsed))
 }
 
 fn filter_data_repos_by_query_repo(

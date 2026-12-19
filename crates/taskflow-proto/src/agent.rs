@@ -598,3 +598,92 @@ impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
             .finish()
     }
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentWorkspaceGitDiffFilesRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    pub scope: crate::api::GitRepoScope,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mode: crate::api::GitDiffCompareMode,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub workspace_base_ref: Option<String>,
+    #[serde(default)]
+    pub workspace_expected_branch: Option<String>,
+    #[serde(default)]
+    pub data_expected_branch: Option<String>,
+}
+
+impl std::fmt::Debug for AgentWorkspaceGitDiffFilesRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentWorkspaceGitDiffFilesRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("work_dir", &self.work_dir)
+            .field("scope", &self.scope)
+            .field("repo_id", &self.repo_id)
+            .field("mode", &self.mode)
+            .field(
+                "process_data_store_enabled",
+                &self.process_data_store.as_ref().map(|p| p.enabled),
+            )
+            .field("workspace_base_ref", &self.workspace_base_ref)
+            .field("workspace_expected_branch", &self.workspace_expected_branch)
+            .field("data_expected_branch", &self.data_expected_branch)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentWorkspaceGitDiffFileRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    pub scope: crate::api::GitRepoScope,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub mode: crate::api::GitDiffCompareMode,
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub context_lines: Option<u32>,
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub workspace_base_ref: Option<String>,
+    #[serde(default)]
+    pub workspace_expected_branch: Option<String>,
+    #[serde(default)]
+    pub data_expected_branch: Option<String>,
+}
+
+impl std::fmt::Debug for AgentWorkspaceGitDiffFileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentWorkspaceGitDiffFileRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("work_dir", &self.work_dir)
+            .field("scope", &self.scope)
+            .field("repo_id", &self.repo_id)
+            .field("mode", &self.mode)
+            .field("path", &self.path)
+            .field("old_path", &self.old_path)
+            .field("context_lines", &self.context_lines)
+            .field("max_bytes", &self.max_bytes)
+            .field(
+                "process_data_store_enabled",
+                &self.process_data_store.as_ref().map(|p| p.enabled),
+            )
+            .field("workspace_base_ref", &self.workspace_base_ref)
+            .field("workspace_expected_branch", &self.workspace_expected_branch)
+            .field("data_expected_branch", &self.data_expected_branch)
+            .finish()
+    }
+}

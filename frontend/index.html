@@ -2016,6 +2016,7 @@
             <span>自动刷新</span>
           </label>
           <button type="button" id="qfp-refresh-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">刷新</button>
+          <button type="button" id="qfp-open-diff-btn" class="hidden px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold text-[11px]">差异比对</button>
           <button type="button" id="qfp-open-explorer-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold text-[11px]">在文件浏览器中打开</button>
           <button type="button" id="qfp-download-btn" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-semibold text-[11px]">下载原文件</button>
           <button type="button" id="qfp-fullscreen-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">全屏</button>
@@ -2023,6 +2024,68 @@
         </div>
       </div>
       <div id="qfp-body" class="flex-1 min-h-0 overflow-auto p-4 bg-white"></div>
+    </div>
+  </div>
+
+  <!-- Unified Git Modified-File Diff Comparison Modal (Workspace & Process Data) -->
+  <div id="ws-git-diff-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/60 p-3 sm:p-5 z-[56]">
+    <div id="gd-dialog" class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-6xl h-[88vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <span class="badge-mono text-[10px] font-bold px-1.5 py-0.5 rounded border bg-amber-50 text-amber-800 border-amber-200 shrink-0">DIFF</span>
+            <h3 id="gd-title" class="font-bold text-slate-900 text-sm truncate">修改内容差异比对</h3>
+          </div>
+          <div id="gd-sub" class="text-[11px] text-slate-500 mt-0.5 truncate badge-mono">--</div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div class="inline-flex p-0.5 rounded-lg bg-slate-200/70 border border-slate-200 gap-0.5" role="group" aria-label="比对目录">
+            <button type="button" data-gd-scope="workspace" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-[11px]">工作目录</button>
+            <button type="button" data-gd-scope="data" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-[11px]">数据目录</button>
+          </div>
+          <select id="gd-repo-select" aria-label="选择数据子仓" class="hidden px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-[11px] text-slate-700 max-w-[180px]"></select>
+          <div class="inline-flex p-0.5 rounded-lg bg-slate-200/70 border border-slate-200 gap-0.5" role="group" aria-label="比对基准">
+            <button type="button" data-gd-mode="working_tree" class="seg-pill px-2 py-1 rounded-md font-semibold text-[11px]">本地未提交</button>
+            <button type="button" data-gd-mode="unpushed" class="seg-pill px-2 py-1 rounded-md font-semibold text-[11px]">待推送 vs 远端</button>
+            <button type="button" data-gd-mode="last_commit" class="seg-pill px-2 py-1 rounded-md font-semibold text-[11px]">最近一次提交</button>
+          </div>
+          <button type="button" id="gd-refresh-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">刷新</button>
+          <button type="button" id="gd-fullscreen-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">全屏</button>
+          <button type="button" data-close-modal="ws-git-diff-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">关闭</button>
+        </div>
+      </div>
+      <div id="gd-summary-bar" class="px-4 py-1.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 shrink-0">--</div>
+      <div class="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
+        <aside id="gd-sidebar" class="w-full md:w-72 lg:w-80 border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/70 flex flex-col shrink-0 max-h-48 md:max-h-none min-h-0">
+          <div class="p-2 border-b border-slate-200 bg-white shrink-0">
+            <input id="gd-file-filter" type="search" placeholder="过滤变更文件路径..." class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-[11px] font-mono outline-none focus:border-indigo-400" />
+          </div>
+          <div id="gd-file-list" class="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5"></div>
+        </aside>
+        <section id="gd-viewer" class="flex-1 min-w-0 min-h-0 flex flex-col bg-white">
+          <div id="gd-file-toolbar" class="px-3 py-2 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div id="gd-file-meta" class="flex items-center gap-2 min-w-0 flex-1 text-[11px] text-slate-500">请选择左侧变更文件查看差异</div>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div class="inline-flex p-0.5 rounded-lg bg-slate-200/70 border border-slate-200 gap-0.5" role="group" aria-label="视图模式">
+                <button type="button" data-gd-view="split" class="seg-pill px-2 py-0.5 rounded font-semibold text-[11px]">左右对照</button>
+                <button type="button" data-gd-view="unified" class="seg-pill px-2 py-0.5 rounded font-semibold text-[11px]">统一视图</button>
+              </div>
+              <select id="gd-context-select" aria-label="上下文行数" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[11px]">
+                <option value="3">上下文 3 行</option>
+                <option value="8">上下文 8 行</option>
+                <option value="20">上下文 20 行</option>
+              </select>
+              <label class="inline-flex items-center gap-1 cursor-pointer select-none text-[11px] text-slate-600">
+                <input id="gd-wrap-chk" type="checkbox" class="rounded border-slate-300" />
+                <span>换行</span>
+              </label>
+              <button type="button" id="gd-copy-patch-btn" disabled class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium disabled:opacity-40">复制 Diff</button>
+              <button type="button" id="gd-open-explorer-btn" disabled class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold disabled:opacity-40">打开文件</button>
+            </div>
+          </div>
+          <div id="gd-diff-body" class="flex-1 min-h-0 overflow-auto bg-white"></div>
+        </section>
+      </div>
     </div>
   </div>
 

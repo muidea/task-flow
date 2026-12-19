@@ -655,6 +655,8 @@ function closeModal(id) {
     resetCreateWorkspaceGovernanceUI();
   } else if (id === 'ws-file-preview-modal') {
     closeQuickFilePreview();
+  } else if (id === 'ws-git-diff-modal') {
+    closeWorkspaceGitDiffModal();
   } else if (id === 'patch-workspace-modal') {
     state.patchWsId = null;
     state.patchWsSubmitting = false;
@@ -3824,7 +3826,8 @@ function syncFullscreenBodyLock() {
   const anyFs = Boolean(
     state.liveConsole?.fullscreen ||
       (typeof feState !== 'undefined' && feState.fullscreen) ||
-      (typeof qfpState !== 'undefined' && qfpState.fullscreen)
+      (typeof qfpState !== 'undefined' && qfpState.fullscreen) ||
+      (typeof gitDiffState !== 'undefined' && gitDiffState.fullscreen)
   );
   document.body.classList.toggle('overflow-hidden', anyFs);
 }
@@ -6242,23 +6245,33 @@ function renderGitRemoteBadge(repo) {
   }
 }
 
-function renderGitDirtySamplePanel(repo) {
+function renderGitDirtySamplePanel(repo, ctx = null) {
   if (!repo || !repo.dirty_count) return '';
   const sample = Array.isArray(repo.dirty_sample) ? repo.dirty_sample : [];
   const breakdown = `暂存 ${repo.staged_count || 0} · 未暂存 ${repo.unstaged_count || 0} · 未跟踪 ${repo.untracked_count || 0} · 冲突 ${repo.conflicted_count || 0}`;
+  const canDiff = Boolean(ctx?.wsId && repo.source === 'AGENT_LIVE');
+  const scopeKey = ctx?.scope === 'data' ? 'data' : 'workspace';
+  const repoIdAttr = scopeKey === 'data' && ctx?.repoId ? ` data-git-repo-id="${esc(ctx.repoId)}"` : '';
   const moreHint =
     repo.dirty_count > sample.length
-      ? `<div class="text-[10px] text-slate-500 mt-1">共 ${repo.dirty_count} 项未提交修改（展示前 ${sample.length} 项）</div>`
+      ? `<div class="text-[10px] text-slate-500 mt-1">共 ${repo.dirty_count} 项未提交修改（展示前 ${sample.length} 项${canDiff ? '，点击「打开差异比对」可查看全部' : ''}）</div>`
       : '';
   const rows = sample
-    .map(
-      entry =>
-        `<div class="flex items-center gap-2 py-0.5 font-mono text-[11px]"><span class="px-1 rounded bg-slate-200/80 text-slate-800 font-bold shrink-0">${esc(entry.code)}</span><span class="truncate text-slate-800" title="${esc(entry.path)}">${esc(entry.path)}</span></div>`
-    )
+    .map(entry => {
+      if (canDiff) {
+        const parsed = parseDirtySampleEntryPath(entry.path);
+        const oldAttr = parsed.oldPath ? ` data-git-old-path="${esc(parsed.oldPath)}"` : '';
+        return `<button type="button" data-git-open-diff-file="${esc(ctx.wsId)}" data-git-scope="${esc(scopeKey)}"${repoIdAttr} data-git-path="${esc(parsed.path)}"${oldAttr} class="w-full text-left flex items-center justify-between gap-2 py-0.5 px-1 rounded hover:bg-amber-50 font-mono text-[11px] group"><span class="flex items-center gap-2 min-w-0"><span class="px-1 rounded bg-slate-200/80 text-slate-800 font-bold shrink-0">${esc(entry.code)}</span><span class="truncate text-slate-800 group-hover:text-indigo-700" title="${esc(entry.path)}">${esc(entry.path)}</span></span><span class="shrink-0 text-[10px] font-sans font-semibold text-indigo-600 opacity-80 group-hover:opacity-100">对比</span></button>`;
+      }
+      return `<div class="flex items-center gap-2 py-0.5 font-mono text-[11px]"><span class="px-1 rounded bg-slate-200/80 text-slate-800 font-bold shrink-0">${esc(entry.code)}</span><span class="truncate text-slate-800" title="${esc(entry.path)}">${esc(entry.path)}</span></div>`;
+    })
     .join('');
   return `
     <div class="w-full mt-1.5 p-2 rounded-lg bg-white/90 border border-slate-200 text-[11px] text-slate-700">
-      <div class="text-[10px] text-slate-500 mb-1">${esc(breakdown)}</div>
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+        <span class="text-[10px] text-slate-500">${esc(breakdown)}</span>
+        ${canDiff ? `<button type="button" data-git-open-diff="${esc(ctx.wsId)}" data-git-scope="${esc(scopeKey)}"${repoIdAttr} class="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-semibold">打开差异比对</button>` : ''}
+      </div>
       ${rows || '<div class="text-slate-400">（来自离线缓存，暂无文件样本）</div>'}
       ${moreHint}
     </div>
@@ -6448,11 +6461,12 @@ function renderWsDetailGitStatusSection(w) {
                 ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-medium">${expanded ? '收起未提交' : `查看未提交 (${repo.dirty_count})`}</button>`
                 : ''
             }
+            ${repo?.source === 'AGENT_LIVE' && repo?.is_git_repo ? `<button type="button" data-git-open-diff="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${extra.repoId ? `data-git-repo-id="${esc(extra.repoId)}"` : ''} class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium">差异比对</button>` : ''}
             <button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${extra.repoId ? `data-git-repo-id="${esc(extra.repoId)}"` : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium">浏览目录</button>
           </div>
         </div>
         ${repo?.error ? `<div class="text-[10px] ${repo.sync_state === 'REMOTE_UNREACHABLE' ? 'text-rose-700' : 'text-slate-500'} break-all">${esc(repo.error)}</div>` : ''}
-        ${expanded ? renderGitDirtySamplePanel(repo) : ''}
+        ${expanded ? renderGitDirtySamplePanel(repo, { wsId, scope: scopeKey, repoId: extra.repoId || '' }) : ''}
       </div>
     `;
   };
@@ -6544,7 +6558,10 @@ function renderWorkspaceConsoleGitPopover(wsId) {
             <span class="font-semibold text-slate-800 truncate">${esc(title)}</span>
             <span class="font-mono text-[10px] text-slate-500">${esc(branch)}@${esc(sha)}</span>
           </div>
-          <button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 shrink-0">文件浏览</button>
+          <div class="flex items-center gap-1 shrink-0">
+            ${repo.source === 'AGENT_LIVE' ? `<button type="button" data-git-open-diff="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[10px] font-medium text-indigo-700 shrink-0">差异比对</button>` : ''}
+            <button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" ${repoId ? `data-git-repo-id="${esc(repoId)}"` : ''} class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 shrink-0">文件浏览</button>
+          </div>
         </div>
         <div class="flex flex-wrap gap-1">${badges.join('')}</div>
       </div>
@@ -27363,10 +27380,11 @@ function feRenderStatusBanners(w, treeResp) {
         (showDirtyBtn
           ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${wsRepo.dirty_count})`}</button>`
           : '') +
+        `<button type="button" data-git-open-diff="${esc(w.workspace_id)}" data-git-scope="workspace" ${!canRefreshRemote ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold disabled:opacity-40">差异比对</button>` +
         `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="workspace" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
         `<button type="button" id="fe-clean-tmp-btn" ${canLive ? '' : 'disabled'} title="清理节点本地 $TASKFLOW_TMP_DIR 临时文件" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 text-slate-700 font-semibold disabled:opacity-40">🧹 清理 tmp/</button>` +
         `</div>` +
-        (expanded ? renderGitDirtySamplePanel(wsRepo) : '');
+        (expanded ? renderGitDirtySamplePanel(wsRepo, { wsId: w.workspace_id, scope: 'workspace' }) : '');
     }
   }
 
@@ -27532,11 +27550,12 @@ function feRenderStatusBanners(w, treeResp) {
             (showDirtyBtn
               ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${st.dirty_count})`}</button>`
               : '') +
+            `<button type="button" data-git-open-diff="${esc(w.workspace_id)}" data-git-scope="data" data-git-repo-id="${esc(activeEntry.repo_id)}" ${!canLive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">差异比对</button>` +
             `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="data" data-git-repo-id="${esc(activeEntry.repo_id)}" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
             `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="拉取当前子仓远端最新提交" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 拉取刷新</button>` +
             `<button type="button" id="fe-data-push-btn" ${!canLive || isRo ? 'disabled' : ''} title="${isRo ? 'READ_ONLY_PULL 仅拉取只读，禁止推送' : '推送当前子仓变更到远端'}" class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">${isRo ? '只读禁止推送' : '立即推送远端'}</button>` +
             `</div>` +
-            (expanded ? renderGitDirtySamplePanel(st) : '') +
+            (expanded ? renderGitDirtySamplePanel(st, { wsId: w.workspace_id, scope: 'data', repoId: activeEntry.repo_id }) : '') +
             renderReceiptHtml() +
             renderDataSyncGuidanceBanner(w, st, null, [activeEntry]);
         } else {
@@ -27563,6 +27582,7 @@ function feRenderStatusBanners(w, treeResp) {
             `<span class="badge-mono">占用 ${esc(formatDiskMb(totalDiskMb))}</span>` +
             `</div>` +
             `<div class="flex items-center gap-1.5 shrink-0">` +
+            `<button type="button" data-git-open-diff="${esc(w.workspace_id)}" data-git-scope="data" ${!canLive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">差异比对</button>` +
             `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="data" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查全部远端'}</button>` +
             `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="逐仓拉取远端最新提交（含 READ_ONLY_PULL）" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 全部拉取刷新</button>` +
             `<button type="button" id="fe-data-push-btn" ${!canLive || allReadOnly ? 'disabled' : ''} title="${allReadOnly ? '所有子仓均为 READ_ONLY_PULL 只读参考仓，禁止推送' : '推送全部可写子仓（自动跳过只读参考仓）'}" class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">${allReadOnly ? '全部只读禁推' : '全部推送（跳过只读仓）'}</button>` +
@@ -27621,11 +27641,12 @@ function feRenderStatusBanners(w, treeResp) {
           (showDirtyBtn
             ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${fallbackDataRepo.dirty_count})`}</button>`
             : '') +
+          `<button type="button" data-git-open-diff="${esc(w.workspace_id)}" data-git-scope="data" ${!canLive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">差异比对</button>` +
           `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="data" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
           `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="拉取远端最新提交（仅工作树干净且可 fast-forward 时自动更新）" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 拉取刷新</button>` +
           `<button type="button" id="fe-data-push-btn" ${!canLive || singleIsRo ? 'disabled' : ''} title="${singleIsRo ? 'READ_ONLY_PULL 仅拉取只读，禁止推送' : '推送变更到远端'}" class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">${singleIsRo ? '只读禁止推送' : '立即推送远端'}</button>` +
           `</div>` +
-          (expanded ? renderGitDirtySamplePanel(fallbackDataRepo) : '') +
+          (expanded ? renderGitDirtySamplePanel(fallbackDataRepo, { wsId: w.workspace_id, scope: 'data' }) : '') +
           renderDataSyncGuidanceBanner(w, fallbackDataRepo, ds);
       }
     }
@@ -27652,6 +27673,10 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   const qfpModal = document.getElementById('ws-file-preview-modal');
   if (qfpState?.open || (qfpModal && !qfpModal.classList.contains('hidden'))) {
     closeModal('ws-file-preview-modal');
+  }
+  const gdModal = document.getElementById('ws-git-diff-modal');
+  if (gitDiffState?.open || (gdModal && !gdModal.classList.contains('hidden'))) {
+    closeModal('ws-git-diff-modal');
   }
   if (state.liveConsole?.open) {
     cancelPendingAcpSubmit({ restore: false, silent: false });
@@ -28536,6 +28561,25 @@ function renderWorkspaceFilesView() {
         if (entry.ignored) {
           tag += '<span class="px-1 rounded text-[9px] bg-slate-100 text-slate-500 border border-slate-200">忽略</span>';
         }
+        if (!entry.is_dir && !isTmpScope) {
+          const dirtyMeta = findDirtyFileMetaInGitStatus(
+            feState.wsId,
+            feState.scope,
+            entry.path,
+            feEffectiveRepoId(feState.scope)
+          );
+          if (dirtyMeta) {
+            const codeTrim = String(dirtyMeta.code || '').trim() || 'M';
+            const badgeShort = codeTrim === '??' ? '??' : codeTrim.includes('U') ? 'U' : codeTrim[0];
+            const dCls =
+              badgeShort === 'U'
+                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                : badgeShort === '??' || badgeShort === 'A'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200';
+            tag += `<span class="px-1 rounded text-[9px] font-mono font-bold border ${dCls}" title="未提交变更 (${esc(dirtyMeta.code)})">${esc(badgeShort)}</span>`;
+          }
+        }
         const caretGlyph = !entry.is_dir
           ? ''
           : childCache?.loading
@@ -28696,14 +28740,26 @@ function renderWorkspaceFilesView() {
     canEditWs && !feIsProtectedPath(feState.selectedPath) && fData && !fData.is_binary && !fData.truncated;
   const previewKind = fData ? feDetectKind(feState.selectedPath, fData) : feDetectKind(feState.selectedPath);
   const showQuickPrevBtn = Boolean(!feState.editing && fData && isRichPreviewableKind(previewKind));
+  const showFeDiffBtn = Boolean(isLive && !isTmpScope && !feState.editing);
+  const selectedDirtyMeta = showFeDiffBtn
+    ? findDirtyFileMetaInGitStatus(
+        feState.wsId,
+        feState.scope,
+        feState.selectedPath,
+        feEffectiveRepoId(feState.scope)
+      )
+    : null;
 
   const metaCard =
     '<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">' +
     '<div class="min-w-0">' +
-    `<div class="flex flex-wrap items-center gap-2">${feFileIcon({ isDir: false, path: feState.selectedPath })}<span class="badge-mono font-bold text-slate-900">${esc(feState.selectedPath)}</span>${feZoneBadge(fZone, feState.selectedPath)}</div>` +
+    `<div class="flex flex-wrap items-center gap-2">${feFileIcon({ isDir: false, path: feState.selectedPath })}<span class="badge-mono font-bold text-slate-900">${esc(feState.selectedPath)}</span>${feZoneBadge(fZone, feState.selectedPath)}${selectedDirtyMeta ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-mono font-semibold">未提交 ${esc(selectedDirtyMeta.code)}</span>` : ''}</div>` +
     `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · ${isDataScope || !editableFile ? '只读' : '可在线编辑'}</div>` +
     '</div>' +
     '<div class="flex flex-wrap gap-1.5">' +
+    (showFeDiffBtn
+      ? `<button type="button" id="fe-open-diff-btn" class="px-2.5 py-1 rounded-lg border font-semibold ${selectedDirtyMeta ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}">差异比对</button>`
+      : '') +
     (showQuickPrevBtn
       ? '<button type="button" id="fe-open-quick-preview-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">大窗预览</button>'
       : '') +
@@ -30456,6 +30512,18 @@ document.addEventListener('keydown', e => {
           return;
         }
         closeModal('ws-file-preview-modal');
+      },
+    },
+    {
+      id: 'ws-git-diff-modal',
+      fn: () => {
+        if (gitDiffState.fullscreen) {
+          gitDiffState.fullscreen = false;
+          syncFullscreenBodyLock();
+          renderWorkspaceGitDiffModal();
+          return;
+        }
+        closeModal('ws-git-diff-modal');
       },
     },
     { id: 'draft-dispatch-modal', fn: () => closeModal('draft-dispatch-modal') },
@@ -33066,6 +33134,14 @@ function renderQuickFilePreview() {
   }
 
   const fData = qfpState.contentData;
+  const qfpDiffBtn = document.getElementById('qfp-open-diff-btn');
+  if (qfpDiffBtn) {
+    const canDiff =
+      qfpState.scope !== 'tmp' &&
+      qfpEffectiveSource() !== 'git' &&
+      fData?.source !== 'CONTROL_GIT_SNAPSHOT';
+    qfpDiffBtn.classList.toggle('hidden', !canDiff);
+  }
   syncQuickFilePreviewSub();
 
   if (qfpState.loading && !fData) {
@@ -33508,6 +33584,7 @@ draftsMod = initDraftsModule({
 
 [
   'ws-file-preview-modal',
+  'ws-git-diff-modal',
   'md-preview-modal',
   'quick-capture-modal',
   'draft-merge-modal',
@@ -38267,5 +38344,889 @@ document.getElementById('gov-promote-form')?.addEventListener('submit', async e 
     toast(`沉淀写入失败: ${err.message}`, true);
   } finally {
     state.govPromoteState.submitting = false;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Unified Git Modified-File Diff Comparison (Workspace & Process Data)
+// ---------------------------------------------------------------------------
+
+const gitDiffState = {
+  open: false,
+  wsId: null,
+  scope: 'workspace',
+  repoId: '',
+  mode: 'working_tree',
+  viewMode: 'split',
+  contextLines: 3,
+  wrap: false,
+  fullscreen: false,
+  filter: '',
+  filesSeq: 0,
+  fileSeq: 0,
+  filesLoading: false,
+  filesError: null,
+  filesResp: null,
+  selectedPath: '',
+  selectedOldPath: '',
+  fileLoading: false,
+  fileError: null,
+  fileResp: null,
+};
+
+const GD_MODE_LABELS = {
+  working_tree: '本地未提交',
+  unpushed: '待推送 vs 远端',
+  last_commit: '最近一次提交',
+};
+
+const GD_STATUS_META = {
+  MODIFIED: { short: 'M', label: '修改', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  ADDED: { short: 'A', label: '新增', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  DELETED: { short: 'D', label: '删除', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  RENAMED: { short: 'R', label: '重命名', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  COPIED: { short: 'C', label: '复制', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  UNTRACKED: { short: '??', label: '未跟踪', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  CONFLICTED: { short: 'U', label: '冲突', cls: 'bg-rose-100 text-rose-800 border-rose-300' },
+  TYPE_CHANGED: { short: 'T', label: '类型变更', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+};
+
+function parseDirtySampleEntryPath(rawPath) {
+  const s = String(rawPath || '').trim();
+  const arrowIdx = s.indexOf(' -> ');
+  if (arrowIdx > 0) {
+    return {
+      oldPath: s.slice(0, arrowIdx).trim(),
+      path: s.slice(arrowIdx + 4).trim(),
+    };
+  }
+  return { oldPath: '', path: s };
+}
+
+function getWorkspaceObjForDiff(wsId) {
+  if (!wsId) return null;
+  return (
+    state.allWorkspaces.find(x => x.workspace_id === wsId) ||
+    state.workspaces.find(x => x.workspace_id === wsId) ||
+    (state.wsDetail?.workspace?.workspace_id === wsId ? state.wsDetail.workspace : null) ||
+    (state.liveConsole?.detail?.workspace?.workspace_id === wsId
+      ? state.liveConsole.detail.workspace
+      : null)
+  );
+}
+
+function getEnabledMultiDataReposForDiff(wsId) {
+  const w = getWorkspaceObjForDiff(wsId);
+  const gs = state.wsGitStatusById[wsId];
+  const isMulti =
+    gs?.layout_mode === 'MULTI_SUBDIR' || w?.process_data_store?.layout_mode === 'MULTI_SUBDIR';
+  if (!isMulti) return [];
+  const cfgRepos = Array.isArray(w?.process_data_store?.repos) ? w.process_data_store.repos : [];
+  if (cfgRepos.length) {
+    return cfgRepos
+      .filter(r => r && r.enabled !== false)
+      .map(r => ({
+        repo_id: r.repo_id,
+        mount_path: String(r.mount_path || r.repo_id || '').replace(/^\/+|\/+$/g, ''),
+        sync_policy: r.sync_policy || 'AUTO_COMMIT_PUSH',
+      }));
+  }
+  if (Array.isArray(gs?.data_repos)) {
+    return gs.data_repos
+      .filter(r => r && r.enabled !== false)
+      .map(r => ({
+        repo_id: r.repo_id,
+        mount_path: String(r.mount_path || r.repo_id || '').replace(/^\/+|\/+$/g, ''),
+        sync_policy: r.sync_policy || 'AUTO_COMMIT_PUSH',
+      }));
+  }
+  return [];
+}
+
+function resolveMultiRepoPathForDiff(wsObj, rawPath, selectedRepoId = '') {
+  const clean = String(rawPath || '').replace(/^\/+|\/+$/g, '');
+  const wsId = wsObj?.workspace_id || '';
+  const repos = wsId ? getEnabledMultiDataReposForDiff(wsId) : [];
+  if (!repos.length) {
+    return { repoId: selectedRepoId && selectedRepoId !== 'ALL' ? selectedRepoId : '', relPath: clean };
+  }
+  const cleanLower = clean.toLowerCase();
+  if (selectedRepoId && selectedRepoId !== 'ALL') {
+    const matched = repos.find(r => r.repo_id.toLowerCase() === String(selectedRepoId).toLowerCase());
+    if (matched) {
+      const prefix = `${matched.mount_path.toLowerCase()}/`;
+      const relPath = cleanLower.startsWith(prefix) ? clean.slice(matched.mount_path.length + 1) : clean;
+      return { repoId: matched.repo_id, relPath };
+    }
+    return { repoId: selectedRepoId, relPath: clean };
+  }
+  for (const r of repos) {
+    const prefix = `${r.mount_path.toLowerCase()}/`;
+    if (cleanLower.startsWith(prefix)) {
+      return { repoId: r.repo_id, relPath: clean.slice(r.mount_path.length + 1) };
+    }
+  }
+  const fallback = repos.find(r => r.sync_policy !== 'READ_ONLY_PULL') || repos[0];
+  return { repoId: fallback?.repo_id || '', relPath: clean };
+}
+
+function findDirtyFileMetaInGitStatus(wsId, scope, path, repoId = '') {
+  if (!wsId || !path || scope === 'tmp') return null;
+  const gs = state.wsGitStatusById[wsId];
+  if (!gs) return null;
+  const cleanTarget = String(path).replace(/^\/+|\/+$/g, '');
+  const matchSample = (sampleList, mountPrefix = '') => {
+    if (!Array.isArray(sampleList)) return null;
+    for (const entry of sampleList) {
+      const parsed = parseDirtySampleEntryPath(entry?.path);
+      if (parsed.path === cleanTarget) return entry;
+      if (mountPrefix && `${mountPrefix}/${parsed.path}` === cleanTarget) return entry;
+      if (mountPrefix && cleanTarget.startsWith(`${mountPrefix}/`) && parsed.path === cleanTarget.slice(mountPrefix.length + 1)) {
+        return entry;
+      }
+    }
+    return null;
+  };
+  if (scope === 'workspace') {
+    return matchSample(gs.workspace_repo?.dirty_sample);
+  }
+  if (gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos)) {
+    if (repoId && repoId !== 'ALL') {
+      const nr = gs.data_repos.find(r => r && r.repo_id === repoId);
+      const mp = String(nr?.mount_path || nr?.repo_id || '').replace(/^\/+|\/+$/g, '');
+      return matchSample(nr?.status?.dirty_sample, mp);
+    }
+    for (const nr of gs.data_repos) {
+      if (!nr || nr.enabled === false) continue;
+      const mp = String(nr.mount_path || nr.repo_id || '').replace(/^\/+|\/+$/g, '');
+      const hit = matchSample(nr.status?.dirty_sample, mp);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  return matchSample(gs.data_repo?.dirty_sample);
+}
+
+function parseUnifiedDiffPatch(patchText) {
+  const raw = String(patchText || '');
+  if (!raw) return { metaLines: [], hunks: [] };
+  const lines = raw.split(/\r?\n/);
+  const metaLines = [];
+  const hunks = [];
+  let curHunk = null;
+  let oldLn = 0;
+  let newLn = 0;
+  const hunkRe = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+  for (const line of lines) {
+    if (line.startsWith('@@ ')) {
+      const m = line.match(hunkRe);
+      oldLn = m ? Number(m[1]) : 1;
+      newLn = m ? Number(m[2]) : 1;
+      curHunk = { header: line, rows: [] };
+      hunks.push(curHunk);
+      continue;
+    }
+    if (!curHunk) {
+      if (line.length) metaLines.push(line);
+      continue;
+    }
+    if (line.startsWith('+')) {
+      curHunk.rows.push({ kind: 'add', oldLine: null, newLine: newLn++, text: line.slice(1) });
+    } else if (line.startsWith('-')) {
+      curHunk.rows.push({ kind: 'del', oldLine: oldLn++, newLine: null, text: line.slice(1) });
+    } else if (line.startsWith(' ')) {
+      curHunk.rows.push({ kind: 'ctx', oldLine: oldLn++, newLine: newLn++, text: line.slice(1) });
+    } else if (line.startsWith('\\')) {
+      curHunk.rows.push({ kind: 'note', oldLine: null, newLine: null, text: line });
+    } else if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ')) {
+      metaLines.push(line);
+    }
+  }
+  return { metaLines, hunks };
+}
+
+function computeIntralineDiffSegments(oldStr, newStr) {
+  const a = String(oldStr ?? '');
+  const b = String(newStr ?? '');
+  if (a === b || a.length > 500 || b.length > 500) return null;
+  const minLen = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < minLen && a.charCodeAt(prefix) === b.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+  if (!aMid && !bMid) return null;
+  if (prefix === 0 && suffix === 0 && Math.max(a.length, b.length) > 120) return null;
+  return {
+    oldParts: { pre: a.slice(0, prefix), mid: aMid, suf: a.slice(a.length - suffix) },
+    newParts: { pre: b.slice(0, prefix), mid: bMid, suf: b.slice(b.length - suffix) },
+  };
+}
+
+function formatDiffLineHtml(text, parts, cls) {
+  if (!parts || !parts.mid) return esc(text);
+  return `${esc(parts.pre)}<mark class="${cls}">${esc(parts.mid)}</mark>${esc(parts.suf)}`;
+}
+
+function buildSplitDiffRows(hunkRows) {
+  const out = [];
+  let i = 0;
+  while (i < hunkRows.length) {
+    const row = hunkRows[i];
+    if (row.kind === 'ctx' || row.kind === 'note') {
+      out.push({ kind: row.kind, left: row, right: row });
+      i++;
+      continue;
+    }
+    const dels = [];
+    while (i < hunkRows.length && hunkRows[i].kind === 'del') {
+      dels.push(hunkRows[i++]);
+    }
+    const adds = [];
+    while (i < hunkRows.length && hunkRows[i].kind === 'add') {
+      adds.push(hunkRows[i++]);
+    }
+    const maxLen = Math.max(dels.length, adds.length);
+    for (let k = 0; k < maxLen; k++) {
+      const left = dels[k] || null;
+      const right = adds[k] || null;
+      const intraline =
+        left && right ? computeIntralineDiffSegments(left.text, right.text) : null;
+      out.push({ kind: 'pair', left, right, intraline });
+    }
+    if (maxLen === 0) {
+      i++;
+    }
+  }
+  return out;
+}
+
+function renderUnifiedDiffHtml(parsed, { wrap = false } = {}) {
+  if (!parsed?.hunks?.length) return '';
+  const body = [];
+  for (const hunk of parsed.hunks) {
+    body.push(`<tr class="gd-row-hunk"><td colspan="4">${esc(hunk.header)}</td></tr>`);
+    let i = 0;
+    while (i < hunk.rows.length) {
+      const r = hunk.rows[i];
+      if (r.kind === 'del') {
+        const dels = [];
+        while (i < hunk.rows.length && hunk.rows[i].kind === 'del') dels.push(hunk.rows[i++]);
+        const adds = [];
+        while (i < hunk.rows.length && hunk.rows[i].kind === 'add') adds.push(hunk.rows[i++]);
+        const intralines = dels.map((d, k) =>
+          adds[k] ? computeIntralineDiffSegments(d.text, adds[k].text) : null
+        );
+        dels.forEach((d, k) => {
+          body.push(
+            `<tr class="gd-row-del"><td class="gd-ln">${d.oldLine ?? ''}</td><td class="gd-ln"></td><td class="gd-sign">-</td><td class="gd-code">${formatDiffLineHtml(d.text, intralines[k]?.oldParts, 'gd-inline-del')}</td></tr>`
+          );
+        });
+        adds.forEach((a, k) => {
+          body.push(
+            `<tr class="gd-row-add"><td class="gd-ln"></td><td class="gd-ln">${a.newLine ?? ''}</td><td class="gd-sign">+</td><td class="gd-code">${formatDiffLineHtml(a.text, intralines[k]?.newParts, 'gd-inline-add')}</td></tr>`
+          );
+        });
+        continue;
+      }
+      if (r.kind === 'add') {
+        body.push(
+          `<tr class="gd-row-add"><td class="gd-ln"></td><td class="gd-ln">${r.newLine ?? ''}</td><td class="gd-sign">+</td><td class="gd-code">${esc(r.text)}</td></tr>`
+        );
+      } else if (r.kind === 'note') {
+        body.push(`<tr class="gd-row-note"><td colspan="4">${esc(r.text)}</td></tr>`);
+      } else {
+        body.push(
+          `<tr><td class="gd-ln">${r.oldLine ?? ''}</td><td class="gd-ln">${r.newLine ?? ''}</td><td class="gd-sign"> </td><td class="gd-code">${esc(r.text)}</td></tr>`
+        );
+      }
+      i++;
+    }
+  }
+  return `<table class="gd-table${wrap ? ' gd-wrap' : ''}"><tbody>${body.join('')}</tbody></table>`;
+}
+
+function renderSplitDiffHtml(parsed, { wrap = false } = {}) {
+  if (!parsed?.hunks?.length) return '';
+  const body = [];
+  for (const hunk of parsed.hunks) {
+    body.push(`<tr class="gd-row-hunk"><td colspan="6">${esc(hunk.header)}</td></tr>`);
+    const pairs = buildSplitDiffRows(hunk.rows);
+    for (const item of pairs) {
+      if (item.kind === 'note') {
+        body.push(`<tr class="gd-row-note"><td colspan="6">${esc(item.left.text)}</td></tr>`);
+        continue;
+      }
+      if (item.kind === 'ctx') {
+        const l = item.left;
+        body.push(
+          `<tr>` +
+            `<td class="gd-ln">${l.oldLine ?? ''}</td><td class="gd-sign"> </td><td class="gd-code">${esc(l.text)}</td>` +
+            `<td class="gd-ln gd-split-divider">${l.newLine ?? ''}</td><td class="gd-sign"> </td><td class="gd-code">${esc(l.text)}</td>` +
+            `</tr>`
+        );
+        continue;
+      }
+      const l = item.left;
+      const r = item.right;
+      const leftCells = l
+        ? `<td class="gd-ln gd-cell-ln-del">${l.oldLine ?? ''}</td><td class="gd-sign gd-cell-del">-</td><td class="gd-code gd-cell-del">${formatDiffLineHtml(l.text, item.intraline?.oldParts, 'gd-inline-del')}</td>`
+        : `<td class="gd-ln gd-cell-empty"></td><td class="gd-sign gd-cell-empty"></td><td class="gd-code gd-cell-empty"></td>`;
+      const rightCells = r
+        ? `<td class="gd-ln gd-split-divider gd-cell-ln-add">${r.newLine ?? ''}</td><td class="gd-sign gd-cell-add">+</td><td class="gd-code gd-cell-add">${formatDiffLineHtml(r.text, item.intraline?.newParts, 'gd-inline-add')}</td>`
+        : `<td class="gd-ln gd-split-divider gd-cell-empty"></td><td class="gd-sign gd-cell-empty"></td><td class="gd-code gd-cell-empty"></td>`;
+      body.push(`<tr>${leftCells}${rightCells}</tr>`);
+    }
+  }
+  return (
+    `<table class="gd-split-table${wrap ? ' gd-wrap' : ''}">` +
+    `<colgroup><col style="width:44px"/><col style="width:18px"/><col style="width:calc(50% - 62px)"/><col style="width:44px"/><col style="width:18px"/><col style="width:calc(50% - 62px)"/></colgroup>` +
+    `<tbody>${body.join('')}</tbody></table>`
+  );
+}
+
+function getFilteredGitDiffFiles() {
+  const files = Array.isArray(gitDiffState.filesResp?.files) ? gitDiffState.filesResp.files : [];
+  const q = String(gitDiffState.filter || '').trim().toLowerCase();
+  if (!q) return files;
+  return files.filter(
+    f =>
+      String(f.path || '').toLowerCase().includes(q) ||
+      String(f.old_path || '').toLowerCase().includes(q)
+  );
+}
+
+function renderWorkspaceGitDiffModal() {
+  if (!gitDiffState.open) return;
+  const modalEl = document.getElementById('ws-git-diff-modal');
+  const dialogEl = document.getElementById('gd-dialog');
+  if (modalEl) modalEl.classList.toggle('gd-fullscreen-backdrop', Boolean(gitDiffState.fullscreen));
+  if (dialogEl) dialogEl.classList.toggle('gd-fullscreen', Boolean(gitDiffState.fullscreen));
+  syncFullscreenBodyLock();
+
+  const w = getWorkspaceObjForDiff(gitDiffState.wsId);
+  const titleEl = document.getElementById('gd-title');
+  if (titleEl) {
+    const scopeTxt = gitDiffState.scope === 'data' ? '数据目录' : '工作目录';
+    titleEl.textContent = `${scopeTxt}修改差异比对 · ${w?.name || gitDiffState.wsId || '--'}`;
+  }
+  const subEl = document.getElementById('gd-sub');
+  const fr = gitDiffState.filesResp;
+  if (subEl) {
+    if (fr) {
+      const br = fr.branch || '游离 HEAD';
+      const headShort = fr.head_sha ? String(fr.head_sha).slice(0, 8) : '--';
+      const baseTxt = fr.base_ref ? `${fr.base_ref}${fr.base_sha ? ` (${String(fr.base_sha).slice(0, 8)})` : ''}` : '--';
+      subEl.textContent = `${fr.repo_id ? `[${fr.repo_id}] ` : ''}${br} @ ${headShort} · 基准: ${baseTxt} → ${fr.target_label || '--'}`;
+    } else {
+      subEl.textContent = `${gitDiffState.wsId || '--'} · ${GD_MODE_LABELS[gitDiffState.mode] || gitDiffState.mode}`;
+    }
+  }
+
+  document.querySelectorAll('[data-gd-scope]').forEach(btn => {
+    const s = btn.getAttribute('data-gd-scope');
+    const active = s === gitDiffState.scope;
+    btn.classList.toggle('active', active);
+    if (s === 'data') {
+      const pdsEnabled = Boolean(
+        w?.process_data_store?.enabled ||
+          state.wsGitStatusById[gitDiffState.wsId]?.data_repo?.enabled ||
+          getEnabledMultiDataReposForDiff(gitDiffState.wsId).length > 0
+      );
+      btn.disabled = !pdsEnabled;
+      btn.classList.toggle('opacity-40', !pdsEnabled);
+    }
+  });
+  document.querySelectorAll('[data-gd-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-gd-mode') === gitDiffState.mode);
+  });
+  document.querySelectorAll('[data-gd-view]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-gd-view') === gitDiffState.viewMode);
+  });
+
+  const repoSel = document.getElementById('gd-repo-select');
+  if (repoSel) {
+    const multiRepos = gitDiffState.scope === 'data' ? getEnabledMultiDataReposForDiff(gitDiffState.wsId) : [];
+    repoSel.classList.toggle('hidden', multiRepos.length === 0);
+    if (multiRepos.length) {
+      const desired = gitDiffState.repoId || multiRepos[0].repo_id;
+      const optHtml = multiRepos
+        .map(r => `<option value="${esc(r.repo_id)}">${esc(r.repo_id)}${r.sync_policy === 'READ_ONLY_PULL' ? ' (只读)' : ''}</option>`)
+        .join('');
+      if (repoSel.innerHTML !== optHtml) repoSel.innerHTML = optHtml;
+      repoSel.value = multiRepos.some(r => r.repo_id === desired) ? desired : multiRepos[0].repo_id;
+    }
+  }
+
+  const fsBtn = document.getElementById('gd-fullscreen-btn');
+  if (fsBtn) fsBtn.textContent = gitDiffState.fullscreen ? '退出全屏' : '全屏';
+  const ctxSel = document.getElementById('gd-context-select');
+  if (ctxSel) ctxSel.value = String(gitDiffState.contextLines);
+  const wrapChk = document.getElementById('gd-wrap-chk');
+  if (wrapChk) wrapChk.checked = Boolean(gitDiffState.wrap);
+  const filterInp = document.getElementById('gd-file-filter');
+  if (filterInp && filterInp.value !== gitDiffState.filter) filterInp.value = gitDiffState.filter;
+
+  const summaryEl = document.getElementById('gd-summary-bar');
+  if (summaryEl) {
+    if (gitDiffState.filesLoading && !fr) {
+      summaryEl.innerHTML = '<span class="text-slate-500">正在读取变更文件列表...</span>';
+    } else if (gitDiffState.filesError) {
+      summaryEl.innerHTML = `<span class="text-rose-700 font-medium">${esc(gitDiffState.filesError)}</span>`;
+    } else if (fr?.unavailable_reason) {
+      summaryEl.innerHTML = `<span class="text-amber-800">${esc(fr.unavailable_reason)}</span>`;
+    } else if (fr) {
+      summaryEl.innerHTML =
+        `<div class="flex flex-wrap items-center gap-2">` +
+        `<span>共 <b class="badge-mono text-slate-900">${fr.total_files}</b> 个变更文件</span>` +
+        `<span class="badge-mono text-emerald-700 font-semibold">+${fr.total_additions}</span>` +
+        `<span class="badge-mono text-rose-700 font-semibold">-${fr.total_deletions}</span>` +
+        (fr.truncated_files ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">文件列表超过 300 项，仅显示前 300 项</span>' : '') +
+        `</div>` +
+        `<span class="text-[10px] text-slate-400">快捷键：j/k 或 ↑/↓ 切换文件 · Esc 关闭（内容已自动密钥脱敏）</span>`;
+    }
+  }
+
+  const listEl = document.getElementById('gd-file-list');
+  if (listEl) {
+    if (gitDiffState.filesLoading && !fr) {
+      listEl.innerHTML = '<div class="py-8 text-center text-slate-400">加载变更列表中...</div>';
+    } else if (gitDiffState.filesError) {
+      listEl.innerHTML = `<div class="p-3 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px]">${esc(gitDiffState.filesError)}</div>`;
+    } else if (fr?.unavailable_reason) {
+      listEl.innerHTML = `<div class="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">${esc(fr.unavailable_reason)}</div>`;
+    } else {
+      const visible = getFilteredGitDiffFiles();
+      if (!visible.length) {
+        listEl.innerHTML = `<div class="py-8 px-3 text-center text-slate-400">${gitDiffState.filter ? '无匹配过滤条件的文件' : '当前基准下无变更文件'}</div>`;
+      } else {
+        listEl.innerHTML = visible
+          .map(f => {
+            const meta = GD_STATUS_META[f.status] || GD_STATUS_META.MODIFIED;
+            const active =
+              f.path === gitDiffState.selectedPath &&
+              String(f.old_path || '') === String(gitDiffState.selectedOldPath || '');
+            const statsHtml = f.is_binary
+              ? '<span class="text-[10px] text-slate-400 badge-mono">BIN</span>'
+              : `<span class="text-[10px] badge-mono shrink-0"><span class="text-emerald-700">+${f.additions}</span> <span class="text-rose-700">-${f.deletions}</span></span>`;
+            const oldAttr = f.old_path ? ` data-gd-old-path="${esc(f.old_path)}"` : '';
+            const label = f.old_path ? `${f.old_path} → ${f.path}` : f.path;
+            return (
+              `<button type="button" data-gd-select-file="${esc(f.path)}"${oldAttr} class="gd-file-item${active ? ' active' : ''} w-full text-left px-2 py-1.5 rounded-lg border border-transparent hover:bg-slate-200/60 flex items-center justify-between gap-1.5 transition">` +
+              `<span class="flex items-center gap-1.5 min-w-0">` +
+              `<span class="px-1 rounded text-[9px] font-mono font-bold border shrink-0 ${meta.cls}" title="${esc(meta.label)}">${esc(meta.short)}</span>` +
+              `<span class="font-mono text-[11px] truncate" title="${esc(label)}">${esc(label)}</span>` +
+              `</span>` +
+              statsHtml +
+              `</button>`
+            );
+          })
+          .join('');
+      }
+    }
+  }
+
+  const metaEl = document.getElementById('gd-file-meta');
+  const copyBtn = document.getElementById('gd-copy-patch-btn');
+  const openBtn = document.getElementById('gd-open-explorer-btn');
+  const fResp = gitDiffState.fileResp;
+  if (copyBtn) copyBtn.disabled = !fResp || !fResp.patch;
+  if (openBtn) {
+    openBtn.disabled =
+      !gitDiffState.selectedPath || fResp?.status === 'DELETED';
+  }
+  if (metaEl) {
+    if (!gitDiffState.selectedPath) {
+      metaEl.innerHTML = '<span>请选择左侧变更文件查看差异</span>';
+    } else {
+      const stMeta = fResp ? GD_STATUS_META[fResp.status] || GD_STATUS_META.MODIFIED : null;
+      const label = gitDiffState.selectedOldPath
+        ? `${gitDiffState.selectedOldPath} → ${gitDiffState.selectedPath}`
+        : gitDiffState.selectedPath;
+      metaEl.innerHTML =
+        (stMeta ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border shrink-0 ${stMeta.cls}">${esc(stMeta.short)} · ${esc(stMeta.label)}</span>` : '') +
+        `<span class="font-mono font-bold text-slate-900 truncate" title="${esc(label)}">${esc(label)}</span>` +
+        (fResp && !fResp.is_binary
+          ? `<span class="badge-mono text-[10px] shrink-0"><span class="text-emerald-700">+${fResp.additions}</span> / <span class="text-rose-700">-${fResp.deletions}</span></span>`
+          : '') +
+        (fResp?.truncated ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] shrink-0">已截断</span>' : '');
+    }
+  }
+
+  const bodyEl = document.getElementById('gd-diff-body');
+  if (bodyEl) {
+    if (gitDiffState.fileLoading) {
+      bodyEl.innerHTML = '<div class="h-full flex items-center justify-center text-slate-400">正在加载文件差异...</div>';
+    } else if (gitDiffState.fileError) {
+      bodyEl.innerHTML = `<div class="p-6 m-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-800">${esc(gitDiffState.fileError)}</div>`;
+    } else if (!gitDiffState.selectedPath) {
+      bodyEl.innerHTML = `<div class="h-full flex items-center justify-center text-slate-400 p-6 text-center">${fr?.unavailable_reason ? esc(fr.unavailable_reason) : '当前基准下无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异'}</div>`;
+    } else if (fResp?.is_binary) {
+      bodyEl.innerHTML = `<div class="p-8 m-6 rounded-2xl border border-slate-200 bg-slate-50 text-center text-slate-600">${esc(fResp.notice || '二进制文件不支持文本逐行差异比对')}</div>`;
+    } else if (fResp && !fResp.patch) {
+      bodyEl.innerHTML = `<div class="p-8 m-6 rounded-2xl border border-slate-200 bg-slate-50 text-center text-slate-600">${esc(fResp.notice || '当前基准下该文件无文本差异')}</div>`;
+    } else if (fResp?.patch) {
+      const parsed = parseUnifiedDiffPatch(fResp.patch);
+      const noticeHtml = fResp.notice
+        ? `<div class="px-3 py-1.5 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px]">${esc(fResp.notice)}</div>`
+        : '';
+      const diffHtml =
+        gitDiffState.viewMode === 'split'
+          ? renderSplitDiffHtml(parsed, { wrap: gitDiffState.wrap })
+          : renderUnifiedDiffHtml(parsed, { wrap: gitDiffState.wrap });
+      bodyEl.innerHTML =
+        noticeHtml +
+        (diffHtml || `<pre class="p-3 font-mono text-[11px] whitespace-pre-wrap text-slate-700">${esc(fResp.patch)}</pre>`);
+    } else {
+      bodyEl.innerHTML = '<div class="h-full flex items-center justify-center text-slate-400">暂无差异数据</div>';
+    }
+  }
+}
+
+async function loadWorkspaceGitDiffFile(path, oldPath = '') {
+  if (!gitDiffState.open || !gitDiffState.wsId || !path) return;
+  const seq = ++gitDiffState.fileSeq;
+  const ctxWsId = gitDiffState.wsId;
+  const ctxScope = gitDiffState.scope;
+  const ctxRepoId = gitDiffState.repoId;
+  const ctxMode = gitDiffState.mode;
+  gitDiffState.selectedPath = path;
+  gitDiffState.selectedOldPath = oldPath || '';
+  gitDiffState.fileLoading = true;
+  gitDiffState.fileError = null;
+  gitDiffState.fileResp = null;
+  renderWorkspaceGitDiffModal();
+
+  try {
+    const resp = await api.getWorkspaceGitDiffFile(ctxWsId, {
+      scope: ctxScope,
+      repoId: ctxScope === 'data' ? ctxRepoId : '',
+      path,
+      oldPath,
+      mode: ctxMode,
+      contextLines: gitDiffState.contextLines,
+    });
+    if (
+      !gitDiffState.open ||
+      seq !== gitDiffState.fileSeq ||
+      gitDiffState.wsId !== ctxWsId ||
+      gitDiffState.scope !== ctxScope ||
+      gitDiffState.mode !== ctxMode
+    ) {
+      return;
+    }
+    gitDiffState.fileLoading = false;
+    gitDiffState.fileResp = resp;
+    if (resp?.old_path && !gitDiffState.selectedOldPath) {
+      gitDiffState.selectedOldPath = resp.old_path;
+    }
+    renderWorkspaceGitDiffModal();
+  } catch (err) {
+    if (!gitDiffState.open || seq !== gitDiffState.fileSeq) return;
+    gitDiffState.fileLoading = false;
+    gitDiffState.fileError = err.message || '读取文件差异失败';
+    gitDiffState.fileResp = null;
+    renderWorkspaceGitDiffModal();
+  }
+}
+
+async function loadWorkspaceGitDiffFiles({ preferredPath = '', preferredOldPath = '' } = {}) {
+  if (!gitDiffState.open || !gitDiffState.wsId) return;
+  const seq = ++gitDiffState.filesSeq;
+  gitDiffState.fileSeq++;
+  const ctxWsId = gitDiffState.wsId;
+  const ctxScope = gitDiffState.scope;
+  const ctxRepoId = gitDiffState.repoId;
+  const ctxMode = gitDiffState.mode;
+  gitDiffState.filesLoading = true;
+  gitDiffState.filesError = null;
+  gitDiffState.filesResp = null;
+  gitDiffState.fileLoading = false;
+  gitDiffState.fileError = null;
+  gitDiffState.fileResp = null;
+  if (preferredPath) {
+    gitDiffState.selectedPath = preferredPath;
+    gitDiffState.selectedOldPath = preferredOldPath || '';
+  } else {
+    gitDiffState.selectedPath = '';
+    gitDiffState.selectedOldPath = '';
+  }
+  renderWorkspaceGitDiffModal();
+
+  try {
+    const resp = await api.getWorkspaceGitDiffFiles(ctxWsId, {
+      scope: ctxScope,
+      repoId: ctxScope === 'data' ? ctxRepoId : '',
+      mode: ctxMode,
+    });
+    if (
+      !gitDiffState.open ||
+      seq !== gitDiffState.filesSeq ||
+      gitDiffState.wsId !== ctxWsId ||
+      gitDiffState.scope !== ctxScope ||
+      gitDiffState.mode !== ctxMode
+    ) {
+      return;
+    }
+    gitDiffState.filesLoading = false;
+    gitDiffState.filesResp = resp;
+    if (ctxScope === 'data' && resp?.repo_id && !gitDiffState.repoId) {
+      gitDiffState.repoId = resp.repo_id;
+    }
+    const files = Array.isArray(resp?.files) ? resp.files : [];
+    const pick = preferredPath
+      ? files.find(f => f.path === preferredPath) || { path: preferredPath, old_path: preferredOldPath || '' }
+      : files[0] || null;
+    if (pick && !resp?.unavailable_reason) {
+      await loadWorkspaceGitDiffFile(pick.path, pick.old_path || '');
+    } else if (preferredPath && resp?.unavailable_reason) {
+      gitDiffState.selectedPath = '';
+      gitDiffState.selectedOldPath = '';
+      renderWorkspaceGitDiffModal();
+    } else {
+      renderWorkspaceGitDiffModal();
+    }
+  } catch (err) {
+    if (!gitDiffState.open || seq !== gitDiffState.filesSeq) return;
+    gitDiffState.filesLoading = false;
+    gitDiffState.filesError = err.message || '加载变更文件列表失败';
+    gitDiffState.filesResp = null;
+    renderWorkspaceGitDiffModal();
+  }
+}
+
+function closeWorkspaceGitDiffModal() {
+  gitDiffState.open = false;
+  gitDiffState.fullscreen = false;
+  gitDiffState.filesSeq++;
+  gitDiffState.fileSeq++;
+  gitDiffState.filesLoading = false;
+  gitDiffState.fileLoading = false;
+  document.getElementById('ws-git-diff-modal')?.classList.remove('gd-fullscreen-backdrop');
+  document.getElementById('gd-dialog')?.classList.remove('gd-fullscreen');
+  syncFullscreenBodyLock();
+}
+
+async function openWorkspaceGitDiffModal(
+  wsId,
+  { scope = 'workspace', repoId = '', path = '', oldPath = '', mode = '' } = {}
+) {
+  if (!wsId) return;
+  document.getElementById('wc-git-popover')?.classList.add('hidden');
+  const normScope = scope === 'data' ? 'data' : 'workspace';
+  const w = getWorkspaceObjForDiff(wsId);
+  let targetRepoId = '';
+  let targetPath = String(path || '').replace(/^\/+|\/+$/g, '');
+  if (normScope === 'data') {
+    const resolved = resolveMultiRepoPathForDiff(w, targetPath, repoId);
+    targetRepoId = resolved.repoId;
+    if (targetPath) targetPath = resolved.relPath;
+  }
+  let chosenMode = mode;
+  if (!['working_tree', 'unpushed', 'last_commit'].includes(chosenMode)) {
+    const gs = state.wsGitStatusById[wsId];
+    const repoObj =
+      normScope === 'workspace'
+        ? gs?.workspace_repo
+        : gs?.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs?.data_repos)
+          ? gs.data_repos.find(r => r && r.repo_id === targetRepoId)?.status || gs.data_repo
+          : gs?.data_repo;
+    if (
+      repoObj &&
+      !repoObj.dirty_count &&
+      (repoObj.sync_state === 'AHEAD' || repoObj.sync_state === 'DIVERGED')
+    ) {
+      chosenMode = 'unpushed';
+    } else {
+      chosenMode = 'working_tree';
+    }
+  }
+
+  gitDiffState.open = true;
+  gitDiffState.wsId = wsId;
+  gitDiffState.scope = normScope;
+  gitDiffState.repoId = targetRepoId;
+  gitDiffState.mode = chosenMode;
+  gitDiffState.fullscreen = false;
+  gitDiffState.filter = '';
+  gitDiffState.filesError = null;
+  gitDiffState.fileError = null;
+  gitDiffState.filesResp = null;
+  gitDiffState.fileResp = null;
+  gitDiffState.selectedPath = targetPath;
+  gitDiffState.selectedOldPath = String(oldPath || '').replace(/^\/+|\/+$/g, '');
+  openModal('ws-git-diff-modal');
+  await loadWorkspaceGitDiffFiles({
+    preferredPath: targetPath,
+    preferredOldPath: gitDiffState.selectedOldPath,
+  });
+}
+
+document.addEventListener('click', e => {
+  const openDiffFileBtn = e.target.closest?.('[data-git-open-diff-file]');
+  if (openDiffFileBtn) {
+    const wsId = openDiffFileBtn.getAttribute('data-git-open-diff-file');
+    const scope = openDiffFileBtn.getAttribute('data-git-scope') || 'workspace';
+    const repoId = openDiffFileBtn.getAttribute('data-git-repo-id') || '';
+    const path = openDiffFileBtn.getAttribute('data-git-path') || '';
+    const oldPath = openDiffFileBtn.getAttribute('data-git-old-path') || '';
+    openWorkspaceGitDiffModal(wsId, { scope, repoId, path, oldPath });
+    return;
+  }
+  const openDiffBtn = e.target.closest?.('[data-git-open-diff]');
+  if (openDiffBtn) {
+    const wsId = openDiffBtn.getAttribute('data-git-open-diff');
+    const scope = openDiffBtn.getAttribute('data-git-scope') || 'workspace';
+    const repoId = openDiffBtn.getAttribute('data-git-repo-id') || '';
+    openWorkspaceGitDiffModal(wsId, { scope, repoId });
+    return;
+  }
+  if (e.target.closest?.('#fe-open-diff-btn')) {
+    if (feState.open && feState.wsId && feState.selectedPath && feState.scope !== 'tmp') {
+      openWorkspaceGitDiffModal(feState.wsId, {
+        scope: feState.scope,
+        repoId: feEffectiveRepoId(feState.scope),
+        path: feState.selectedPath,
+      });
+    }
+    return;
+  }
+  if (e.target.closest?.('#qfp-open-diff-btn')) {
+    if (qfpState.open && qfpState.wsId && qfpState.path && qfpState.scope !== 'tmp') {
+      openWorkspaceGitDiffModal(qfpState.wsId, {
+        scope: qfpState.scope,
+        repoId: qfpState.repoId || '',
+        path: qfpState.path,
+      });
+    }
+    return;
+  }
+  const gdScopeBtn = e.target.closest?.('[data-gd-scope]');
+  if (gdScopeBtn && gitDiffState.open) {
+    const nextScope = gdScopeBtn.getAttribute('data-gd-scope') === 'data' ? 'data' : 'workspace';
+    if (nextScope !== gitDiffState.scope) {
+      gitDiffState.scope = nextScope;
+      gitDiffState.repoId =
+        nextScope === 'data'
+          ? getEnabledMultiDataReposForDiff(gitDiffState.wsId)[0]?.repo_id || ''
+          : '';
+      gitDiffState.filter = '';
+      loadWorkspaceGitDiffFiles();
+    }
+    return;
+  }
+  const gdModeBtn = e.target.closest?.('[data-gd-mode]');
+  if (gdModeBtn && gitDiffState.open) {
+    const nextMode = gdModeBtn.getAttribute('data-gd-mode') || 'working_tree';
+    if (nextMode !== gitDiffState.mode) {
+      gitDiffState.mode = nextMode;
+      loadWorkspaceGitDiffFiles();
+    }
+    return;
+  }
+  const gdViewBtn = e.target.closest?.('[data-gd-view]');
+  if (gdViewBtn && gitDiffState.open) {
+    gitDiffState.viewMode = gdViewBtn.getAttribute('data-gd-view') === 'unified' ? 'unified' : 'split';
+    renderWorkspaceGitDiffModal();
+    return;
+  }
+  const gdFileBtn = e.target.closest?.('[data-gd-select-file]');
+  if (gdFileBtn && gitDiffState.open) {
+    const p = gdFileBtn.getAttribute('data-gd-select-file') || '';
+    const op = gdFileBtn.getAttribute('data-gd-old-path') || '';
+    loadWorkspaceGitDiffFile(p, op);
+    return;
+  }
+  if (e.target.closest?.('#gd-refresh-btn') && gitDiffState.open) {
+    loadWorkspaceGitDiffFiles({
+      preferredPath: gitDiffState.selectedPath,
+      preferredOldPath: gitDiffState.selectedOldPath,
+    });
+    return;
+  }
+  if (e.target.closest?.('#gd-fullscreen-btn') && gitDiffState.open) {
+    gitDiffState.fullscreen = !gitDiffState.fullscreen;
+    renderWorkspaceGitDiffModal();
+    return;
+  }
+  if (e.target.closest?.('#gd-copy-patch-btn') && gitDiffState.open && gitDiffState.fileResp?.patch) {
+    const patch = gitDiffState.fileResp.patch;
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(patch)
+        .then(() => toast('已复制当前文件 Diff'))
+        .catch(() => toast('复制失败，请手动选中复制', true));
+    } else {
+      toast('当前浏览器环境不支持剪贴板 API', true);
+    }
+    return;
+  }
+  if (e.target.closest?.('#gd-open-explorer-btn') && gitDiffState.open && gitDiffState.selectedPath) {
+    const wsId = gitDiffState.wsId;
+    const scope = gitDiffState.scope;
+    const repoId = gitDiffState.repoId;
+    const path = gitDiffState.selectedPath;
+    closeModal('ws-git-diff-modal');
+    if (state.liveConsole?.fullscreen) {
+      state.liveConsole.fullscreen = false;
+      syncWorkspaceConsoleHeaderMeta();
+    }
+    openWorkspaceFilesView(wsId, { scope, path, ...(repoId ? { repoId } : {}) });
+  }
+});
+
+document.getElementById('gd-repo-select')?.addEventListener('change', e => {
+  if (!gitDiffState.open) return;
+  gitDiffState.repoId = String(e.target.value || '');
+  gitDiffState.filter = '';
+  loadWorkspaceGitDiffFiles();
+});
+
+document.getElementById('gd-file-filter')?.addEventListener('input', e => {
+  if (!gitDiffState.open) return;
+  gitDiffState.filter = String(e.target.value || '');
+  renderWorkspaceGitDiffModal();
+});
+
+document.getElementById('gd-context-select')?.addEventListener('change', e => {
+  if (!gitDiffState.open) return;
+  const val = Number(e.target.value || 3);
+  gitDiffState.contextLines = Number.isFinite(val) ? val : 3;
+  if (gitDiffState.selectedPath) {
+    loadWorkspaceGitDiffFile(gitDiffState.selectedPath, gitDiffState.selectedOldPath);
+  }
+});
+
+document.getElementById('gd-wrap-chk')?.addEventListener('change', e => {
+  if (!gitDiffState.open) return;
+  gitDiffState.wrap = Boolean(e.target.checked);
+  renderWorkspaceGitDiffModal();
+});
+
+document.addEventListener('keydown', e => {
+  if (!gitDiffState.open) return;
+  const tag = String(e.target?.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {
+    const visible = getFilteredGitDiffFiles();
+    if (!visible.length) return;
+    e.preventDefault();
+    const curIdx = visible.findIndex(f => f.path === gitDiffState.selectedPath);
+    const delta = e.key === 'j' || e.key === 'ArrowDown' ? 1 : -1;
+    const nextIdx =
+      curIdx < 0 ? 0 : (curIdx + delta + visible.length) % visible.length;
+    const next = visible[nextIdx];
+    loadWorkspaceGitDiffFile(next.path, next.old_path || '');
   }
 });

@@ -435,6 +435,37 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/git-status${suffix}`);
   }
 
+  getWorkspaceGitDiffFiles(wsId, { scope = 'workspace', repoId = '', mode = 'working_tree' } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('scope', scope || 'workspace');
+    if (repoId && repoId !== 'ALL') qs.set('repo_id', String(repoId));
+    if (mode) qs.set('mode', mode);
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/git-diff/files?${qs.toString()}`);
+  }
+
+  getWorkspaceGitDiffFile(
+    wsId,
+    {
+      scope = 'workspace',
+      repoId = '',
+      path,
+      oldPath = '',
+      mode = 'working_tree',
+      contextLines = 3,
+      maxBytes = 262144,
+    } = {}
+  ) {
+    const qs = new URLSearchParams();
+    qs.set('scope', scope || 'workspace');
+    if (repoId && repoId !== 'ALL') qs.set('repo_id', String(repoId));
+    qs.set('path', String(path || ''));
+    if (oldPath) qs.set('old_path', String(oldPath));
+    if (mode) qs.set('mode', mode);
+    if (contextLines != null) qs.set('context_lines', String(contextLines));
+    if (maxBytes != null) qs.set('max_bytes', String(maxBytes));
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/git-diff/file?${qs.toString()}`);
+  }
+
   searchWorkspaceFiles(
     wsId,
     {

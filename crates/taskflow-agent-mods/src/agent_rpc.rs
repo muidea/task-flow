@@ -45,7 +45,8 @@ use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
     AgentUpgradeRequest, AgentUpgradeResponse, AgentUpgradeStageRequest, AgentUpgradeStageResponse,
     AgentUpgradeStageStatus, AgentUploadChatAttachmentsRequest, AgentWorkspaceActionRequest,
-    AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest, ApiErrorBody,
+    AgentWorkspaceActionResponse, AgentWorkspaceGitDiffFileRequest,
+    AgentWorkspaceGitDiffFilesRequest, AgentWorkspaceGitStatusRequest, ApiErrorBody,
     CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoRole, DataRepoStatusSummary,
     DataRepoSyncPolicy, DataStoreLayoutMode, ExecuteWorkspaceItemRequest,
     ExecuteWorkspaceItemResponse, GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope,
@@ -60,9 +61,10 @@ use taskflow_proto::{
     UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
     WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
     WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
-    WorkspaceTmpStatsResponse, normalize_and_validate_dir_path, normalize_and_validate_work_dir,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitDiffFileResponse,
+    WorkspaceGitDiffFilesResponse, WorkspaceGitStatusResponse, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus, WorkspaceTmpStatsResponse,
+    normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     normalize_and_validate_workspace_file_path, normalize_version_str,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
@@ -660,6 +662,14 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
         .route(
             "/agent/v1/workspaces/{ws_id}/git-status",
             post(post_workspace_git_status),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/git-diff/files",
+            post(post_workspace_git_diff_files),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/git-diff/file",
+            post(post_workspace_git_diff_file),
         )
         .route("/agent/v1/triage/run", post(post_triage_run))
         .route("/agent/v1/preflight/tools", post(post_preflight_tools))
@@ -2562,6 +2572,40 @@ async fn post_workspace_git_status(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let resp = git.inspect_workspace_git_status(&req).await?;
+    Ok(Json(resp))
+}
+
+async fn post_workspace_git_diff_files(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<AgentWorkspaceGitDiffFilesRequest>,
+) -> Result<Json<WorkspaceGitDiffFilesResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id;
+    let git = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let resp = git.list_workspace_git_diff_files(&req).await?;
+    Ok(Json(resp))
+}
+
+async fn post_workspace_git_diff_file(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<AgentWorkspaceGitDiffFileRequest>,
+) -> Result<Json<WorkspaceGitDiffFileResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id;
+    let git = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let resp = git.get_workspace_git_diff_file(&req).await?;
     Ok(Json(resp))
 }
 

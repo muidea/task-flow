@@ -1,0 +1,614 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+function unescapeHtml(s) {
+  return String(s || '')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function createDiffHarness(apiOverrides = {}) {
+  const domById = new Map();
+  const docListeners = new Map();
+  const calls = {
+    getWorkspaceGitDiffFiles: [],
+    getWorkspaceGitDiffFile: [],
+  };
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '')
+          .split(/\s+/)
+          .filter(c => c && !rm.has(c))
+          .join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) {
+          this.add(c);
+          return true;
+        }
+        this.remove(c);
+        return false;
+      },
+    };
+  }
+
+  function createEl(tag, id = '') {
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      className: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      textContent: '',
+      _innerHTML: '',
+      attrs: {},
+      dataset: {},
+      style: {},
+      children: [],
+      listeners: new Map(),
+      classList: null,
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+        if (k === 'class') this.className = String(v);
+        if (k === 'id') this.id = String(v);
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          this.dataset[camel] = String(v);
+        }
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+      },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        const event = { target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of this.listeners.get(type) || []) fn(event);
+      },
+      closest(sel) {
+        if (matches(this, sel)) return this;
+        return null;
+      },
+      querySelectorAll(sel) {
+        return this.children.filter(c => matches(c, sel));
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      focus() {},
+      contains() {
+        return false;
+      },
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(val) {
+        this._innerHTML = String(val || '');
+        this.children = [];
+        const tagRe = /<(input|button|select|textarea|span|div|tr|td)\b([^>]*)>/gi;
+        let m;
+        while ((m = tagRe.exec(this._innerHTML)) !== null) {
+          const ch = createEl(m[1]);
+          const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+          let am;
+          while ((am = attrRe.exec(m[2] || '')) !== null) {
+            ch.setAttribute(am[1], unescapeHtml(am[2]));
+            if (am[1] === 'value') ch.value = unescapeHtml(am[2]);
+          }
+          if (ch.id) domById.set(ch.id, ch);
+          this.children.push(ch);
+        }
+      },
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  function matches(el, sel) {
+    const s = String(sel || '').trim();
+    if (!s) return false;
+    if (s.startsWith('#')) return el.id === s.slice(1);
+    const attrM = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/.exec(s);
+    if (attrM) {
+      const val = el.getAttribute(attrM[1]);
+      return attrM[2] === undefined ? val !== null : val === attrM[2];
+    }
+    return false;
+  }
+
+  for (const id of [
+    'toast-box',
+    'wc-git-popover',
+    'ws-file-preview-modal',
+    'qfp-open-diff-btn',
+    'ws-git-diff-modal',
+    'gd-dialog',
+    'gd-title',
+    'gd-sub',
+    'gd-repo-select',
+    'gd-refresh-btn',
+    'gd-fullscreen-btn',
+    'gd-summary-bar',
+    'gd-file-filter',
+    'gd-file-list',
+    'gd-file-toolbar',
+    'gd-file-meta',
+    'gd-context-select',
+    'gd-wrap-chk',
+    'gd-copy-patch-btn',
+    'gd-open-explorer-btn',
+    'gd-diff-body',
+  ]) {
+    const el = createEl(id.endsWith('select') ? 'select' : id.endsWith('btn') ? 'button' : 'div', id);
+    if (id.endsWith('modal') || id === 'wc-git-popover' || id === 'qfp-open-diff-btn' || id === 'gd-repo-select') {
+      el.classList.add('hidden');
+    }
+    domById.set(id, el);
+  }
+
+  const scopeBtns = ['workspace', 'data'].map(v => {
+    const b = createEl('button');
+    b.setAttribute('data-gd-scope', v);
+    return b;
+  });
+  const modeBtns = ['working_tree', 'unpushed', 'last_commit'].map(v => {
+    const b = createEl('button');
+    b.setAttribute('data-gd-mode', v);
+    return b;
+  });
+  const viewBtns = ['split', 'unified'].map(v => {
+    const b = createEl('button');
+    b.setAttribute('data-gd-view', v);
+    return b;
+  });
+
+  const bodyEl = createEl('body');
+  const documentMock = {
+    body: bodyEl,
+    activeElement: null,
+    getElementById: id => domById.get(id) || null,
+    querySelectorAll(sel) {
+      if (sel === '[data-gd-scope]') return scopeBtns;
+      if (sel === '[data-gd-mode]') return modeBtns;
+      if (sel === '[data-gd-view]') return viewBtns;
+      return [];
+    },
+    querySelector: () => null,
+    createElement: tag => createEl(tag),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+  };
+
+  function dispatchDocEvent(type, ev = {}) {
+    const event = {
+      target: ev.target || bodyEl,
+      preventDefault() {},
+      stopPropagation() {},
+      ...ev,
+    };
+    for (const fn of docListeners.get(type) || []) fn(event);
+  }
+
+  class MockApiClient {
+    constructor() {
+      this.baseUrl = '/api/v1';
+    }
+    async _request() {
+      return {};
+    }
+    async getWorkspaceGitDiffFiles(wsId, opts = {}) {
+      calls.getWorkspaceGitDiffFiles.push({ wsId, opts });
+      if (apiOverrides.getWorkspaceGitDiffFiles) {
+        return apiOverrides.getWorkspaceGitDiffFiles(wsId, opts);
+      }
+      return {
+        workspace_id: wsId,
+        scope: (opts.scope || 'workspace').toUpperCase(),
+        mode: opts.mode || 'working_tree',
+        branch: 'master',
+        head_sha: '112233445566',
+        base_ref: 'HEAD',
+        base_sha: '112233445566',
+        target_label: '工作树 (含未提交)',
+        total_files: 1,
+        total_additions: 1,
+        total_deletions: 1,
+        truncated_files: false,
+        files: [
+          {
+            path: 'src/lib.rs',
+            status: 'MODIFIED',
+            additions: 1,
+            deletions: 1,
+            is_binary: false,
+          },
+        ],
+      };
+    }
+    async getWorkspaceGitDiffFile(wsId, opts = {}) {
+      calls.getWorkspaceGitDiffFile.push({ wsId, opts });
+      if (apiOverrides.getWorkspaceGitDiffFile) {
+        return apiOverrides.getWorkspaceGitDiffFile(wsId, opts);
+      }
+      return {
+        workspace_id: wsId,
+        scope: (opts.scope || 'workspace').toUpperCase(),
+        mode: opts.mode || 'working_tree',
+        path: opts.path,
+        status: 'MODIFIED',
+        additions: 1,
+        deletions: 1,
+        is_binary: false,
+        truncated: false,
+        patch_bytes: 60,
+        patch: [
+          'diff --git a/src/lib.rs b/src/lib.rs',
+          '--- a/src/lib.rs',
+          '+++ b/src/lib.rs',
+          '@@ -1,2 +1,2 @@',
+          ' fn a() {}',
+          '-let x = "<script>alert(1)</script>";',
+          '+let x = "<script>safe(2)</script>";',
+        ].join('\n'),
+      };
+    }
+  }
+
+  const sandbox = {
+    window: {
+      location: { hash: '', origin: 'http://127.0.0.1:19080' },
+      addEventListener() {},
+      removeEventListener() {},
+      navigator: {},
+    },
+    document: documentMock,
+    navigator: {},
+    location: { hash: '', origin: 'http://127.0.0.1:19080' },
+    localStorage: {
+      _m: new Map(),
+      getItem(k) {
+        return this._m.get(k) ?? null;
+      },
+      setItem(k, v) {
+        this._m.set(k, String(v));
+      },
+      removeItem(k) {
+        this._m.delete(k);
+      },
+    },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    history: { replaceState() {}, pushState() {} },
+    URL,
+    URLSearchParams,
+    AbortController,
+    EventSource: class {
+      addEventListener() {}
+      close() {}
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '' }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    requestAnimationFrame: cb => cb(),
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    TaskFlowApiClient: MockApiClient,
+    initDraftsModule: () => ({}),
+  };
+  sandbox.window.document = documentMock;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+
+  const apiStripped = apiCodeRaw
+    .replace(/export\s+class\s+TaskFlowApiClient/, 'class __RealTaskFlowApiClient')
+    .replace(/export\s*\{[\s\S]*?\};?/g, '')
+    .replace(/\bTaskFlowApiClient\./g, '__RealTaskFlowApiClient.');
+  vm.runInContext(apiStripped + '\n;globalThis.__RealApiClient = __RealTaskFlowApiClient;', sandbox);
+
+  const stripped = appCodeRaw
+    .replace(/^import\s+.*?;?\s*$/gm, '')
+    .replace(/\binitDraftsView\s*\(/g, '(() => {})(')
+    .replace(/bootstrap\(\);/, '');
+  vm.runInContext(
+    stripped +
+      '\n;globalThis.__gd = { state, gitDiffState, parseDirtySampleEntryPath, parseUnifiedDiffPatch, computeIntralineDiffSegments, buildSplitDiffRows, renderUnifiedDiffHtml, renderSplitDiffHtml, findDirtyFileMetaInGitStatus, resolveMultiRepoPathForDiff, renderGitDirtySamplePanel, renderWorkspaceConsoleGitPopover, openWorkspaceGitDiffModal, closeWorkspaceGitDiffModal, loadWorkspaceGitDiffFiles, loadWorkspaceGitDiffFile, renderWorkspaceGitDiffModal, openModal, closeModal };',
+    sandbox
+  );
+
+  return {
+    hooks: sandbox.__gd,
+    RealApiClient: sandbox.__RealApiClient,
+    domById,
+    scopeBtns,
+    modeBtns,
+    viewBtns,
+    calls,
+    dispatchDocEvent,
+  };
+}
+
+test('git diff HTML shell contains modal, toolbar controls, and zero inline event handlers', () => {
+  assert.ok(indexHtmlRaw.includes('id="ws-git-diff-modal"'));
+  assert.ok(indexHtmlRaw.includes('id="qfp-open-diff-btn"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-scope="workspace"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-scope="data"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-mode="working_tree"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-mode="unpushed"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-mode="last_commit"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-view="split"'));
+  assert.ok(indexHtmlRaw.includes('data-gd-view="unified"'));
+  assert.equal(/id="ws-git-diff-modal"[\s\S]*?\bon[a-z]+\s*=/.test(indexHtmlRaw), false);
+});
+
+test('TaskFlowApiClient serializes git-diff/files and git-diff/file queries accurately', async () => {
+  const { RealApiClient } = createDiffHarness();
+  const seen = [];
+  const client = new RealApiClient('http://127.0.0.1:19080/api/v1');
+  client._request = async url => {
+    seen.push(url);
+    return {};
+  };
+  await client.getWorkspaceGitDiffFiles('WS 1', {
+    scope: 'data',
+    repoId: 'backend',
+    mode: 'unpushed',
+  });
+  await client.getWorkspaceGitDiffFile('WS 1', {
+    scope: 'data',
+    repoId: 'backend',
+    path: 'src/new.rs',
+    oldPath: 'src/old.rs',
+    mode: 'last_commit',
+    contextLines: 8,
+    maxBytes: 65536,
+  });
+  assert.equal(
+    seen[0],
+    '/workspaces/WS%201/git-diff/files?scope=data&repo_id=backend&mode=unpushed'
+  );
+  assert.equal(
+    seen[1],
+    '/workspaces/WS%201/git-diff/file?scope=data&repo_id=backend&path=src%2Fnew.rs&old_path=src%2Fold.rs&mode=last_commit&context_lines=8&max_bytes=65536'
+  );
+});
+
+test('pure diff parser, intraline highlighting, rename parsing, and XSS escaping work cleanly', () => {
+  const { hooks } = createDiffHarness();
+  assert.deepEqual({ ...hooks.parseDirtySampleEntryPath('old.rs -> new.rs') }, {
+    oldPath: 'old.rs',
+    path: 'new.rs',
+  });
+  assert.deepEqual({ ...hooks.parseDirtySampleEntryPath('artifacts/a.md') }, {
+    oldPath: '',
+    path: 'artifacts/a.md',
+  });
+
+  const patch = [
+    'diff --git a/a.rs b/a.rs',
+    '@@ -1,2 +1,2 @@',
+    ' keep',
+    '-let s = "<img src=x onerror=alert(1)>";',
+    '+let s = "<img src=x onerror=safe(2)>";',
+  ].join('\n');
+  const parsed = hooks.parseUnifiedDiffPatch(patch);
+  assert.equal(parsed.hunks.length, 1);
+
+  const uniHtml = hooks.renderUnifiedDiffHtml(parsed, { wrap: true });
+  assert.ok(uniHtml.includes('gd-wrap'));
+  assert.ok(uniHtml.includes('gd-inline-del'));
+  assert.ok(uniHtml.includes('gd-inline-add'));
+  assert.ok(!uniHtml.includes('<img src=x'));
+  assert.ok(uniHtml.includes('&lt;img src=x'));
+
+  const splitHtml = hooks.renderSplitDiffHtml(parsed, { wrap: false });
+  assert.ok(splitHtml.includes('gd-split-table'));
+  assert.ok(splitHtml.includes('gd-split-divider'));
+  assert.ok(!splitHtml.includes('<img src=x'));
+  assert.ok(splitHtml.includes('&lt;img src=x'));
+
+  // Long lines > 500 chars skip intraline highlighting cleanly (O(N) guard)
+  assert.equal(hooks.computeIntralineDiffSegments('a'.repeat(501), 'b'.repeat(501)), null);
+});
+
+test('modal lifecycle, smart mode default, multi-repo prefix resolution, Escape z-order, stale guard, and entry points', async () => {
+  let pendingResolve = null;
+  const h = createDiffHarness({
+    getWorkspaceGitDiffFiles: (wsId, opts) => {
+      if (opts.mode === 'last_commit') {
+        return new Promise(resolve => {
+          pendingResolve = resolve;
+        });
+      }
+      return Promise.resolve({
+        workspace_id: wsId,
+        scope: opts.scope.toUpperCase(),
+        repo_id: opts.repoId || undefined,
+        mode: opts.mode,
+        branch: 'master',
+        head_sha: 'abcdef01',
+        base_ref: opts.mode === 'unpushed' ? 'origin/master' : 'HEAD',
+        base_sha: '00112233',
+        target_label: '工作树 (含未提交)',
+        total_files: 1,
+        total_additions: 1,
+        total_deletions: 1,
+        files: [
+          { path: 'src/lib.rs', status: 'MODIFIED', additions: 1, deletions: 1, is_binary: false },
+        ],
+      });
+    },
+  });
+  const { hooks, domById, dispatchDocEvent } = h;
+  const wsId = 'WS-GD-1';
+  hooks.state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Diff WS',
+      process_data_store: {
+        enabled: true,
+        layout_mode: 'MULTI_SUBDIR',
+        repos: [
+          { repo_id: 'api', mount_path: 'services/api', sync_policy: 'AUTO_COMMIT_PUSH' },
+          { repo_id: 'docs', mount_path: 'ref/docs', sync_policy: 'READ_ONLY_PULL' },
+        ],
+      },
+    },
+  ];
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    workspace_repo: {
+      scope: 'WORKSPACE',
+      enabled: true,
+      is_git_repo: true,
+      source: 'AGENT_LIVE',
+      dirty_count: 1,
+      dirty_sample: [{ code: ' M', path: 'artifacts/a.md' }],
+      sync_state: 'IN_SYNC',
+    },
+    data_repos: [
+      {
+        repo_id: 'api',
+        mount_path: 'services/api',
+        enabled: true,
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        status: {
+          scope: 'DATA',
+          enabled: true,
+          is_git_repo: true,
+          source: 'AGENT_LIVE',
+          dirty_count: 0,
+          sync_state: 'AHEAD',
+          ahead_count: 2,
+          dirty_sample: [],
+        },
+      },
+    ],
+  };
+
+  // Clickable dirty sample panel & console popover include diff buttons
+  const dirtyHtml = hooks.renderGitDirtySamplePanel(hooks.state.wsGitStatusById[wsId].workspace_repo, {
+    wsId,
+    scope: 'workspace',
+  });
+  assert.ok(dirtyHtml.includes('data-git-open-diff-file="WS-GD-1"'));
+  assert.ok(dirtyHtml.includes('data-git-open-diff="WS-GD-1"'));
+
+  hooks.renderWorkspaceConsoleGitPopover(wsId);
+  assert.ok(domById.get('wc-git-popover').innerHTML.includes('data-git-open-diff="WS-GD-1"'));
+
+  // Multi-repo path prefix resolution & dirty lookup
+  assert.deepEqual(
+    { ...hooks.resolveMultiRepoPathForDiff(hooks.state.workspaces[0], 'services/api/src/main.rs', 'ALL') },
+    { repoId: 'api', relPath: 'src/main.rs' }
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'workspace', 'artifacts/a.md')?.code,
+    ' M'
+  );
+
+  // Smart default mode selects 'unpushed' when clean and AHEAD
+  await hooks.openWorkspaceGitDiffModal(wsId, { scope: 'data', repoId: 'api' });
+  assert.equal(hooks.gitDiffState.mode, 'unpushed');
+  assert.equal(domById.get('ws-git-diff-modal').classList.contains('hidden'), false);
+  assert.ok(domById.get('gd-diff-body').innerHTML.includes('<mark class="gd-inline-del">alert(1</mark>'));
+  assert.ok(domById.get('gd-diff-body').innerHTML.includes('<mark class="gd-inline-add">safe(2</mark>'));
+  assert.ok(!domById.get('gd-diff-body').innerHTML.includes('<script>'));
+
+  // Fullscreen toggle + Escape exits fullscreen first, then closes modal
+  hooks.gitDiffState.fullscreen = true;
+  hooks.renderWorkspaceGitDiffModal();
+  assert.equal(domById.get('ws-git-diff-modal').classList.contains('gd-fullscreen-backdrop'), true);
+  dispatchDocEvent('keydown', { key: 'Escape' });
+  assert.equal(hooks.gitDiffState.fullscreen, false);
+  assert.equal(domById.get('ws-git-diff-modal').classList.contains('hidden'), false);
+
+  // Stale response after switching mode/closing must be ignored
+  const stalePromise = hooks.loadWorkspaceGitDiffFiles();
+  hooks.gitDiffState.mode = 'last_commit';
+  const reqPromise = hooks.loadWorkspaceGitDiffFiles();
+  assert.ok(typeof pendingResolve === 'function');
+  hooks.closeModal('ws-git-diff-modal');
+  assert.equal(hooks.gitDiffState.open, false);
+  pendingResolve({
+    workspace_id: wsId,
+    scope: 'DATA',
+    mode: 'last_commit',
+    total_files: 99,
+    files: [{ path: 'stale.rs', status: 'MODIFIED' }],
+  });
+  await Promise.all([stalePromise, reqPromise]);
+  assert.equal(hooks.gitDiffState.filesResp, null);
+});
+
+test('git diff renders binary, empty, and error states cleanly', async () => {
+  const h = createDiffHarness({
+    getWorkspaceGitDiffFile: async () => ({
+      workspace_id: 'WS-BIN',
+      scope: 'DATA',
+      mode: 'working_tree',
+      path: 'logo.png',
+      status: 'MODIFIED',
+      is_binary: true,
+      patch: '',
+      notice: '二进制文件不支持文本逐行差异比对',
+    }),
+  });
+  await h.hooks.openWorkspaceGitDiffModal('WS-BIN', { scope: 'workspace', path: 'logo.png' });
+  assert.ok(h.domById.get('gd-diff-body').innerHTML.includes('二进制文件不支持文本逐行差异比对'));
+  assert.equal(h.domById.get('gd-copy-patch-btn').disabled, true);
+});

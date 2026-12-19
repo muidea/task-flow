@@ -25,17 +25,19 @@ use std::{
 };
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActiveExecutionContext, AgentUploadChatAttachmentsRequest,
+    AgentWorkspaceGitDiffFileRequest, AgentWorkspaceGitDiffFilesRequest,
     AgentWorkspaceGitStatusRequest, CleanWorkspaceTmpResponse, CommitReason, ConflictFileDetail,
     DataRepoAnchor, DataRepoConfig, DataRepoOpResult, DataRepoRole, DataRepoRuntimeState,
-    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, GitDirtyFileEntry,
-    GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode, NamedRepoGitStatus,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
-    PushDataRepoRequest, PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
-    RepoGitStatus, SealedDataRepoRef, SessionUpdateRecord, SyncDataRepoConfigRequest,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
-    TurnAttachmentRef, UploadChatAttachmentsResponse, WorkspaceContextFile,
-    WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
+    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, GitDiffCompareMode,
+    GitDiffFileStatus, GitDiffFileSummary, GitDirtyFileEntry, GitRemoteSyncState, GitRepoScope,
+    GitStatusSource, MigrationMode, NamedRepoGitStatus, PrefetchWorkspaceRequest,
+    PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig, PushDataRepoRequest,
+    PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse, RepoGitStatus,
+    SealedDataRepoRef, SessionUpdateRecord, SyncDataRepoConfigRequest, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TurnAttachmentRef,
+    UploadChatAttachmentsResponse, WorkspaceContextFile, WorkspaceFileContentResponse,
+    WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileZone, WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesResponse,
     WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse,
     build_content_disposition_attachment, classify_workspace_file_zone,
     compact_session_update_payload, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
@@ -51,6 +53,348 @@ use tokio::{
 };
 
 const MULTI_REPO_CHECKOUT_CONCURRENCY: usize = 4;
+const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_GIT_DIFF_FILES: usize = 300;
+const DEFAULT_GIT_DIFF_CONTEXT_LINES: u32 = 3;
+const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 256 * 1024;
+const MAX_GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct RepoDiffMeta {
+    branch: Option<String>,
+    head_sha: Option<String>,
+    parent_sha: Option<String>,
+    remote_ref: Option<String>,
+    remote_sha: Option<String>,
+}
+
+struct PorcelainDiffEntry {
+    code: String,
+    staged: bool,
+    unstaged: bool,
+    conflicted: bool,
+    untracked: bool,
+}
+
+pub(crate) fn is_git_diff_hidden_path(scope: GitRepoScope, rel_path: &str) -> bool {
+    let norm = rel_path.trim().replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    let norm = norm.trim_end_matches('/');
+    if norm.is_empty() || norm == ".git" || norm.starts_with(".git/") {
+        return true;
+    }
+    if scope == GitRepoScope::Workspace {
+        if is_internal_taskflow_runtime_path(norm) {
+            return true;
+        }
+        for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
+            if norm == base
+                || norm.starts_with(&format!("{base}/"))
+                || norm == format!("{base}.staging")
+                || norm.starts_with(&format!("{base}.staging/"))
+                || norm == format!("{base}.old")
+                || norm.starts_with(&format!("{base}.old/"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_repo_mount_prefix(clean_path: &str, mount_path: Option<&str>) -> String {
+    if let Some(mp) = mount_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let mp_clean = mp.trim_matches('/');
+        let prefix_lower = format!("{}/", mp_clean.to_ascii_lowercase());
+        if clean_path.to_ascii_lowercase().starts_with(&prefix_lower) {
+            return clean_path[mp_clean.len() + 1..].to_string();
+        }
+    }
+    clean_path.to_string()
+}
+
+fn parse_porcelain_diff_entries(
+    raw_porcelain: &str,
+    scope: GitRepoScope,
+) -> BTreeMap<String, PorcelainDiffEntry> {
+    let mut map = BTreeMap::new();
+    let mut iter = raw_porcelain.split('\0');
+    while let Some(rec) = iter.next() {
+        if rec.len() < 4
+            || !rec.is_char_boundary(2)
+            || !rec.is_char_boundary(3)
+            || rec.as_bytes()[2] != b' '
+        {
+            continue;
+        }
+        let status_xy = &rec[..2];
+        let raw_path = &rec[3..];
+        let orig_path = if status_xy.starts_with('R') || status_xy.starts_with('C') {
+            iter.next()
+                .map(|p| p.trim_end_matches('/').replace('\\', "/"))
+                .filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+        let normalized = raw_path.trim_end_matches('/').replace('\\', "/");
+        if normalized.is_empty()
+            || is_git_diff_hidden_path(scope, &normalized)
+            || orig_path
+                .as_deref()
+                .is_some_and(|op| is_git_diff_hidden_path(scope, op))
+        {
+            continue;
+        }
+        let bytes = status_xy.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let conflicted = x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
+        let untracked = x == '?' && y == '?';
+        let staged = !conflicted && !untracked && x != ' ' && x != '?';
+        let unstaged = !conflicted && !untracked && y != ' ' && y != '?';
+        map.entry(normalized).or_insert_with(|| PorcelainDiffEntry {
+            code: status_xy.to_string(),
+            staged,
+            unstaged,
+            conflicted,
+            untracked,
+        });
+    }
+    map
+}
+
+fn parse_git_numstat_z(raw: &str) -> Vec<(Option<String>, String, u32, u32, bool)> {
+    let mut out = Vec::new();
+    let mut iter = raw.split('\0');
+    while let Some(rec) = iter.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(3, '\t');
+        let Some(add_s) = parts.next() else {
+            continue;
+        };
+        let Some(del_s) = parts.next() else {
+            continue;
+        };
+        let Some(path_part) = parts.next() else {
+            continue;
+        };
+        let is_binary = add_s == "-" || del_s == "-";
+        let adds = if is_binary {
+            0
+        } else {
+            add_s.parse::<u32>().unwrap_or(0)
+        };
+        let dels = if is_binary {
+            0
+        } else {
+            del_s.parse::<u32>().unwrap_or(0)
+        };
+        if path_part.is_empty() {
+            let Some(old_p) = iter.next() else {
+                break;
+            };
+            let Some(new_p) = iter.next() else {
+                break;
+            };
+            let old_norm = old_p.trim_end_matches('/').replace('\\', "/");
+            let new_norm = new_p.trim_end_matches('/').replace('\\', "/");
+            if !new_norm.is_empty() {
+                out.push((
+                    (!old_norm.is_empty()).then_some(old_norm),
+                    new_norm,
+                    adds,
+                    dels,
+                    is_binary,
+                ));
+            }
+        } else {
+            let norm = path_part.trim_end_matches('/').replace('\\', "/");
+            if !norm.is_empty() {
+                out.push((None, norm, adds, dels, is_binary));
+            }
+        }
+    }
+    out
+}
+
+fn parse_git_name_status_z(raw: &str) -> Vec<(GitDiffFileStatus, Option<String>, String)> {
+    let mut out = Vec::new();
+    let mut iter = raw.split('\0');
+    while let Some(st_tok) = iter.next() {
+        if st_tok.is_empty() {
+            continue;
+        }
+        let code = st_tok.chars().next().unwrap_or('M');
+        if code == 'R' || code == 'C' {
+            let Some(old_p) = iter.next() else {
+                break;
+            };
+            let Some(new_p) = iter.next() else {
+                break;
+            };
+            let old_norm = old_p.trim_end_matches('/').replace('\\', "/");
+            let new_norm = new_p.trim_end_matches('/').replace('\\', "/");
+            if !new_norm.is_empty() {
+                let status = if code == 'R' {
+                    GitDiffFileStatus::Renamed
+                } else {
+                    GitDiffFileStatus::Copied
+                };
+                out.push((status, (!old_norm.is_empty()).then_some(old_norm), new_norm));
+            }
+        } else {
+            let Some(p) = iter.next() else {
+                break;
+            };
+            let norm = p.trim_end_matches('/').replace('\\', "/");
+            if norm.is_empty() {
+                continue;
+            }
+            let status = match code {
+                'A' => GitDiffFileStatus::Added,
+                'D' => GitDiffFileStatus::Deleted,
+                'T' => GitDiffFileStatus::TypeChanged,
+                'U' => GitDiffFileStatus::Conflicted,
+                _ => GitDiffFileStatus::Modified,
+            };
+            out.push((status, None, norm));
+        }
+    }
+    out
+}
+
+fn sniff_untracked_file_diff_stats(path: &Path) -> (bool, u32) {
+    const MAX_STAT_BYTES: u64 = 512 * 1024;
+    let Ok(mut file) = fs::File::open(path) else {
+        return (false, 0);
+    };
+    let Ok(meta) = file.metadata() else {
+        return (false, 0);
+    };
+    if !meta.is_file() {
+        return (false, 0);
+    }
+    let rel_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut sniff = Vec::with_capacity((meta.len() as usize).min(8192));
+    if file.by_ref().take(8192).read_to_end(&mut sniff).is_err() {
+        return (false, 0);
+    }
+    if detect_is_binary(&rel_name, &sniff) {
+        return (true, 0);
+    }
+    let mut lines = 0u32;
+    let mut last_byte: Option<u8> = None;
+    let mut counted = 0u64;
+    for &b in &sniff {
+        if b == b'\n' {
+            lines = lines.saturating_add(1);
+        }
+        last_byte = Some(b);
+        counted += 1;
+    }
+    let mut buf = [0u8; 16 * 1024];
+    while counted < MAX_STAT_BYTES {
+        let to_read = ((MAX_STAT_BYTES - counted) as usize).min(buf.len());
+        match file.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        lines = lines.saturating_add(1);
+                    }
+                    last_byte = Some(b);
+                }
+                counted += n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+    if let Some(b) = last_byte
+        && b != b'\n'
+    {
+        lines = lines.saturating_add(1);
+    }
+    (false, lines)
+}
+
+fn build_untracked_file_unified_diff(
+    safe_path: &Path,
+    display_path: &str,
+    max_bytes: usize,
+) -> TaskFlowResult<(bool, String, u32, bool)> {
+    let mut file = fs::File::open(safe_path)
+        .map_err(|e| TaskFlowError::Internal(format!("open '{display_path}' failed: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| TaskFlowError::Internal(format!("metadata '{display_path}' failed: {e}")))?;
+    let mut sniff = Vec::with_capacity((meta.len() as usize).min(8192));
+    file.by_ref()
+        .take(8192)
+        .read_to_end(&mut sniff)
+        .map_err(|e| TaskFlowError::Internal(format!("sniff '{display_path}' failed: {e}")))?;
+    if detect_is_binary(display_path, &sniff) {
+        return Ok((true, String::new(), 0, false));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| TaskFlowError::Internal(format!("seek '{display_path}' failed: {e}")))?;
+    let read_cap = max_bytes.saturating_add(1) as u64;
+    let mut raw_buf = Vec::with_capacity((meta.len().min(read_cap)) as usize);
+    file.by_ref()
+        .take(read_cap)
+        .read_to_end(&mut raw_buf)
+        .map_err(|e| TaskFlowError::Internal(format!("read '{display_path}' failed: {e}")))?;
+    let truncated = raw_buf.len() > max_bytes;
+    if truncated {
+        raw_buf.truncate(max_bytes);
+    }
+    let content = decode_bounded_utf8_preview(&raw_buf, false, truncated);
+    let mut lines: Vec<&str> = content.split('\n').collect();
+    if content.is_empty() {
+        lines.clear();
+    } else if content.ends_with('\n') {
+        lines.pop();
+    }
+    let count = lines.len() as u32;
+    let mut patch = String::new();
+    patch.push_str(&format!("diff --git a/{display_path} b/{display_path}\n"));
+    patch.push_str("new file mode 100644\n");
+    patch.push_str("--- /dev/null\n");
+    patch.push_str(&format!("+++ b/{display_path}\n"));
+    if count > 0 {
+        patch.push_str(&format!("@@ -0,0 +1,{count} @@\n"));
+        for line in lines {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    Ok((false, patch.trim_end().to_string(), count, truncated))
+}
+
+fn count_unified_diff_adds_dels(patch: &str) -> (u32, u32) {
+    let mut adds = 0u32;
+    let mut dels = 0u32;
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if in_hunk {
+            if line.starts_with('+') {
+                adds = adds.saturating_add(1);
+            } else if line.starts_with('-') {
+                dels = dels.saturating_add(1);
+            }
+        }
+    }
+    (adds, dels)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitWorkspaceConfig {
@@ -7093,6 +7437,1075 @@ impl GitWorkspaceService {
             layout_mode,
             data_repos,
         })
+    }
+
+    pub async fn list_workspace_git_diff_files(
+        &self,
+        req: &AgentWorkspaceGitDiffFilesRequest,
+    ) -> TaskFlowResult<WorkspaceGitDiffFilesResponse> {
+        let safe_ws_id = validate_workspace_id_segment(&req.workspace_id)?;
+        let (target_opt, repo_id_out, mount_path_out, expected_branch, fallback_base_ref) = self
+            .resolve_git_diff_target(
+                &safe_ws_id,
+                req.work_dir.as_deref(),
+                req.scope,
+                req.repo_id.as_deref(),
+                req.process_data_store.as_ref(),
+                req.workspace_expected_branch.as_deref(),
+                req.workspace_base_ref.as_deref(),
+                req.data_expected_branch.as_deref(),
+            )?;
+
+        let empty_resp =
+            |reason: String,
+             branch: Option<String>,
+             head_sha: Option<String>,
+             remote_ref: Option<String>,
+             has_parent: bool| WorkspaceGitDiffFilesResponse {
+                workspace_id: safe_ws_id.clone(),
+                scope: req.scope,
+                repo_id: repo_id_out.clone(),
+                mount_path: mount_path_out.clone(),
+                mode: req.mode,
+                branch,
+                head_sha,
+                base_ref: None,
+                base_sha: None,
+                target_label: match req.mode {
+                    GitDiffCompareMode::WorkingTree | GitDiffCompareMode::Unpushed => {
+                        "工作树 (含未提交)".to_string()
+                    }
+                    GitDiffCompareMode::LastCommit => "HEAD (最近提交)".to_string(),
+                },
+                has_remote_ref: remote_ref.is_some(),
+                remote_ref,
+                has_parent_commit: has_parent,
+                total_files: 0,
+                total_additions: 0,
+                total_deletions: 0,
+                truncated_files: false,
+                unavailable_reason: Some(reason),
+                files: Vec::new(),
+            };
+
+        let dir = match target_opt {
+            Ok(d) => d,
+            Err(msg) => return Ok(empty_resp(msg, None, None, None, false)),
+        };
+
+        if !self.is_strict_git_repo_root(&dir).await {
+            return Ok(empty_resp(
+                "当前目录不是独立 Git 仓库，暂不支持差异比对".to_string(),
+                None,
+                None,
+                None,
+                false,
+            ));
+        }
+
+        let meta = self
+            .inspect_repo_diff_meta(
+                &dir,
+                expected_branch.as_deref(),
+                fallback_base_ref.as_deref(),
+            )
+            .await;
+
+        let (base_spec, base_ref_label, base_sha_out, target_label, include_worktree) = match req
+            .mode
+        {
+            GitDiffCompareMode::WorkingTree => {
+                if let Some(ref h) = meta.head_sha {
+                    (
+                        "HEAD".to_string(),
+                        Some("HEAD".to_string()),
+                        Some(h.clone()),
+                        "工作树 (含未提交)",
+                        true,
+                    )
+                } else {
+                    (
+                        GIT_EMPTY_TREE_SHA.to_string(),
+                        Some("(empty tree)".to_string()),
+                        Some(GIT_EMPTY_TREE_SHA.to_string()),
+                        "工作树 (含未提交)",
+                        true,
+                    )
+                }
+            }
+            GitDiffCompareMode::Unpushed => {
+                let Some(ref rref) = meta.remote_ref else {
+                    let has_parent_commit = meta.head_sha.is_some();
+                    return Ok(empty_resp(
+                        "当前分支尚未关联远端追踪分支，暂无法按远端基线比对；可切换为「本地未提交」或「最近一次提交」".to_string(),
+                        meta.branch,
+                        meta.head_sha,
+                        None,
+                        has_parent_commit,
+                    ));
+                };
+                (
+                    format!("refs/remotes/{rref}"),
+                    Some(rref.clone()),
+                    meta.remote_sha.clone(),
+                    "工作树 (含未提交)",
+                    true,
+                )
+            }
+            GitDiffCompareMode::LastCommit => {
+                if meta.head_sha.is_none() {
+                    return Ok(empty_resp(
+                        "当前仓库尚无历史提交记录".to_string(),
+                        meta.branch,
+                        None,
+                        meta.remote_ref,
+                        false,
+                    ));
+                }
+                let parent = meta
+                    .parent_sha
+                    .clone()
+                    .unwrap_or_else(|| GIT_EMPTY_TREE_SHA.to_string());
+                let label = if meta.parent_sha.is_some() {
+                    "HEAD^".to_string()
+                } else {
+                    "(empty tree)".to_string()
+                };
+                (
+                    parent.clone(),
+                    Some(label),
+                    Some(parent),
+                    "HEAD (最近提交)",
+                    false,
+                )
+            }
+        };
+
+        let mut porcelain_map: BTreeMap<String, PorcelainDiffEntry> = BTreeMap::new();
+        if include_worktree
+            && let Ok(raw_status) = self
+                .run_git_raw_with_timeout(
+                    &dir,
+                    &[],
+                    &[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain=v1",
+                        "-uall",
+                        "-z",
+                    ],
+                    GIT_DIFF_TIMEOUT,
+                )
+                .await
+        {
+            porcelain_map = parse_porcelain_diff_entries(&raw_status, req.scope);
+        }
+
+        let numstat_args: Vec<&str> = if include_worktree {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--numstat",
+                "-z",
+                "--find-renames",
+                base_spec.as_str(),
+                "--",
+                ".",
+            ]
+        } else {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--numstat",
+                "-z",
+                "--find-renames",
+                base_spec.as_str(),
+                "HEAD",
+                "--",
+                ".",
+            ]
+        };
+        let name_status_args: Vec<&str> = if include_worktree {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                base_spec.as_str(),
+                "--",
+                ".",
+            ]
+        } else {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                base_spec.as_str(),
+                "HEAD",
+                "--",
+                ".",
+            ]
+        };
+
+        let numstat_raw = self
+            .run_git_raw_with_timeout(&dir, &[], &numstat_args, GIT_DIFF_TIMEOUT)
+            .await
+            .unwrap_or_default();
+        let name_status_raw = self
+            .run_git_raw_with_timeout(&dir, &[], &name_status_args, GIT_DIFF_TIMEOUT)
+            .await
+            .unwrap_or_default();
+
+        let mut merged: BTreeMap<String, GitDiffFileSummary> = BTreeMap::new();
+        for (status, old_path, path) in parse_git_name_status_z(&name_status_raw) {
+            if is_git_diff_hidden_path(req.scope, &path)
+                || old_path
+                    .as_deref()
+                    .is_some_and(|op| is_git_diff_hidden_path(req.scope, op))
+            {
+                continue;
+            }
+            let p_entry = porcelain_map.get(&path);
+            merged.insert(
+                path.clone(),
+                GitDiffFileSummary {
+                    path,
+                    old_path,
+                    status: if p_entry.is_some_and(|p| p.conflicted) {
+                        GitDiffFileStatus::Conflicted
+                    } else {
+                        status
+                    },
+                    porcelain_code: p_entry.map(|p| p.code.clone()),
+                    staged: p_entry.is_some_and(|p| p.staged),
+                    unstaged: p_entry.is_some_and(|p| p.unstaged),
+                    is_binary: false,
+                    additions: 0,
+                    deletions: 0,
+                    repo_id: repo_id_out.clone(),
+                },
+            );
+        }
+
+        for (old_path, path, adds, dels, is_binary) in parse_git_numstat_z(&numstat_raw) {
+            if is_git_diff_hidden_path(req.scope, &path)
+                || old_path
+                    .as_deref()
+                    .is_some_and(|op| is_git_diff_hidden_path(req.scope, op))
+            {
+                continue;
+            }
+            let entry = merged.entry(path.clone()).or_insert_with(|| {
+                let p_entry = porcelain_map.get(&path);
+                GitDiffFileSummary {
+                    path: path.clone(),
+                    old_path: old_path.clone(),
+                    status: if p_entry.is_some_and(|p| p.conflicted) {
+                        GitDiffFileStatus::Conflicted
+                    } else if old_path.is_some() {
+                        GitDiffFileStatus::Renamed
+                    } else {
+                        GitDiffFileStatus::Modified
+                    },
+                    porcelain_code: p_entry.map(|p| p.code.clone()),
+                    staged: p_entry.is_some_and(|p| p.staged),
+                    unstaged: p_entry.is_some_and(|p| p.unstaged),
+                    is_binary: false,
+                    additions: 0,
+                    deletions: 0,
+                    repo_id: repo_id_out.clone(),
+                }
+            });
+            if entry.old_path.is_none() && old_path.is_some() {
+                entry.old_path = old_path;
+            }
+            entry.is_binary = is_binary;
+            entry.additions = adds;
+            entry.deletions = dels;
+        }
+
+        if include_worktree {
+            let mut untracked_stat_budget = 100usize;
+            for (path, p_entry) in &porcelain_map {
+                if !p_entry.untracked {
+                    continue;
+                }
+                if is_git_diff_hidden_path(req.scope, path) {
+                    continue;
+                }
+                let mut is_binary = false;
+                let mut additions = 0u32;
+                if untracked_stat_budget > 0 {
+                    let Ok((_clean, safe_path)) = self.resolve_safe_file_path(&dir, path) else {
+                        continue;
+                    };
+                    if self.is_diff_blocked_secret_path(
+                        req.scope,
+                        &safe_ws_id,
+                        req.work_dir.as_deref(),
+                        &safe_path,
+                    ) {
+                        continue;
+                    }
+                    untracked_stat_budget -= 1;
+                    let (bin, lines) = sniff_untracked_file_diff_stats(&safe_path);
+                    is_binary = bin;
+                    additions = lines;
+                } else if let Ok((_clean, safe_path)) = self.resolve_safe_file_path(&dir, path) {
+                    if self.is_diff_blocked_secret_path(
+                        req.scope,
+                        &safe_ws_id,
+                        req.work_dir.as_deref(),
+                        &safe_path,
+                    ) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                merged
+                    .entry(path.clone())
+                    .or_insert_with(|| GitDiffFileSummary {
+                        path: path.clone(),
+                        old_path: None,
+                        status: GitDiffFileStatus::Untracked,
+                        porcelain_code: Some(p_entry.code.clone()),
+                        staged: false,
+                        unstaged: true,
+                        is_binary,
+                        additions,
+                        deletions: 0,
+                        repo_id: repo_id_out.clone(),
+                    });
+            }
+        }
+
+        let mut all_files: Vec<GitDiffFileSummary> = merged.into_values().collect();
+        all_files.sort_by(|a, b| a.path.cmp(&b.path));
+        let total_files = all_files.len() as u32;
+        let total_additions = all_files
+            .iter()
+            .fold(0u32, |acc, f| acc.saturating_add(f.additions));
+        let total_deletions = all_files
+            .iter()
+            .fold(0u32, |acc, f| acc.saturating_add(f.deletions));
+        let truncated_files = all_files.len() > MAX_GIT_DIFF_FILES;
+        if truncated_files {
+            all_files.truncate(MAX_GIT_DIFF_FILES);
+        }
+
+        let has_parent_commit = meta.head_sha.is_some();
+        Ok(WorkspaceGitDiffFilesResponse {
+            workspace_id: safe_ws_id,
+            scope: req.scope,
+            repo_id: repo_id_out,
+            mount_path: mount_path_out,
+            mode: req.mode,
+            branch: meta.branch,
+            head_sha: meta.head_sha,
+            base_ref: base_ref_label,
+            base_sha: base_sha_out,
+            target_label: target_label.to_string(),
+            has_remote_ref: meta.remote_ref.is_some(),
+            remote_ref: meta.remote_ref,
+            has_parent_commit,
+            total_files,
+            total_additions,
+            total_deletions,
+            truncated_files,
+            unavailable_reason: None,
+            files: all_files,
+        })
+    }
+
+    pub async fn get_workspace_git_diff_file(
+        &self,
+        req: &AgentWorkspaceGitDiffFileRequest,
+    ) -> TaskFlowResult<WorkspaceGitDiffFileResponse> {
+        let safe_ws_id = validate_workspace_id_segment(&req.workspace_id)?;
+        let (target_opt, repo_id_out, mount_path_out, expected_branch, fallback_base_ref) = self
+            .resolve_git_diff_target(
+                &safe_ws_id,
+                req.work_dir.as_deref(),
+                req.scope,
+                req.repo_id.as_deref(),
+                req.process_data_store.as_ref(),
+                req.workspace_expected_branch.as_deref(),
+                req.workspace_base_ref.as_deref(),
+                req.data_expected_branch.as_deref(),
+            )?;
+
+        let dir = match target_opt {
+            Ok(d) => d,
+            Err(msg) => return Err(TaskFlowError::Conflict(msg)),
+        };
+
+        let raw_clean_path = normalize_and_validate_workspace_file_path(&req.path)
+            .map_err(TaskFlowError::InvalidRequest)?;
+        let clean_path = strip_repo_mount_prefix(&raw_clean_path, mount_path_out.as_deref());
+        let clean_old_path = match req
+            .old_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(op) => {
+                let norm = normalize_and_validate_workspace_file_path(op)
+                    .map_err(TaskFlowError::InvalidRequest)?;
+                let stripped = strip_repo_mount_prefix(&norm, mount_path_out.as_deref());
+                (stripped != clean_path).then_some(stripped)
+            }
+            None => None,
+        };
+
+        if is_git_diff_hidden_path(req.scope, &clean_path)
+            || clean_old_path
+                .as_deref()
+                .is_some_and(|op| is_git_diff_hidden_path(req.scope, op))
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "access to internal or runtime path diff is forbidden".to_string(),
+            ));
+        }
+
+        if req.scope == GitRepoScope::Workspace {
+            let candidate = dir.join(&clean_path);
+            if self.is_diff_blocked_secret_path(
+                req.scope,
+                &safe_ws_id,
+                req.work_dir.as_deref(),
+                &candidate,
+            ) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".to_string(),
+                ));
+            }
+            if let Some(ref op) = clean_old_path {
+                let old_candidate = dir.join(op);
+                if self.is_diff_blocked_secret_path(
+                    req.scope,
+                    &safe_ws_id,
+                    req.work_dir.as_deref(),
+                    &old_candidate,
+                ) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "access to runtime SSH private key or secret file is forbidden".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if !self.is_strict_git_repo_root(&dir).await {
+            return Err(TaskFlowError::Conflict(
+                "当前目录不是独立 Git 仓库，暂不支持差异比对".to_string(),
+            ));
+        }
+
+        let context_lines = req
+            .context_lines
+            .unwrap_or(DEFAULT_GIT_DIFF_CONTEXT_LINES)
+            .clamp(0, 20);
+        let max_bytes = req
+            .max_bytes
+            .map(|v| (v as usize).clamp(4096, MAX_GIT_DIFF_MAX_BYTES))
+            .unwrap_or(DEFAULT_GIT_DIFF_MAX_BYTES);
+
+        let meta = self
+            .inspect_repo_diff_meta(
+                &dir,
+                expected_branch.as_deref(),
+                fallback_base_ref.as_deref(),
+            )
+            .await;
+
+        let (base_spec, base_ref_label, base_sha_out, include_worktree) = match req.mode {
+            GitDiffCompareMode::WorkingTree => {
+                if let Some(ref h) = meta.head_sha {
+                    (
+                        "HEAD".to_string(),
+                        Some("HEAD".to_string()),
+                        Some(h.clone()),
+                        true,
+                    )
+                } else {
+                    (
+                        GIT_EMPTY_TREE_SHA.to_string(),
+                        Some("(empty tree)".to_string()),
+                        Some(GIT_EMPTY_TREE_SHA.to_string()),
+                        true,
+                    )
+                }
+            }
+            GitDiffCompareMode::Unpushed => {
+                let Some(ref rref) = meta.remote_ref else {
+                    return Err(TaskFlowError::Conflict(
+                        "当前分支尚未关联远端追踪分支，暂无法按远端基线比对".to_string(),
+                    ));
+                };
+                (
+                    format!("refs/remotes/{rref}"),
+                    Some(rref.clone()),
+                    meta.remote_sha.clone(),
+                    true,
+                )
+            }
+            GitDiffCompareMode::LastCommit => {
+                if meta.head_sha.is_none() {
+                    return Err(TaskFlowError::Conflict(
+                        "当前仓库尚无历史提交记录".to_string(),
+                    ));
+                }
+                let parent = meta
+                    .parent_sha
+                    .clone()
+                    .unwrap_or_else(|| GIT_EMPTY_TREE_SHA.to_string());
+                let label = if meta.parent_sha.is_some() {
+                    "HEAD^".to_string()
+                } else {
+                    "(empty tree)".to_string()
+                };
+                (parent.clone(), Some(label), Some(parent), false)
+            }
+        };
+
+        let p_entry = if include_worktree {
+            self.run_git_raw_with_timeout(
+                &dir,
+                &[],
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v1",
+                    "-uall",
+                    "-z",
+                    "--",
+                    clean_path.as_str(),
+                ],
+                GIT_DIFF_TIMEOUT,
+            )
+            .await
+            .ok()
+            .and_then(|raw| parse_porcelain_diff_entries(&raw, req.scope).remove(&clean_path))
+        } else {
+            None
+        };
+
+        let eff_redactor = self.workspace_redactor(&safe_ws_id);
+        let trunc_suffix = format!("\n... [diff output truncated at {} KiB]", max_bytes / 1024);
+
+        // Handle untracked file by reading safely and synthesizing unified diff.
+        if p_entry.as_ref().is_some_and(|p| p.untracked) {
+            let (_c, safe_path) = self.resolve_safe_file_path(&dir, &clean_path)?;
+            if self.is_diff_blocked_secret_path(
+                req.scope,
+                &safe_ws_id,
+                req.work_dir.as_deref(),
+                &safe_path,
+            ) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".to_string(),
+                ));
+            }
+            let (is_bin, synth_patch, adds, truncated) =
+                build_untracked_file_unified_diff(&safe_path, &clean_path, max_bytes)?;
+            if is_bin {
+                return Ok(WorkspaceGitDiffFileResponse {
+                    workspace_id: safe_ws_id,
+                    scope: req.scope,
+                    repo_id: repo_id_out,
+                    mount_path: mount_path_out,
+                    mode: req.mode,
+                    path: clean_path,
+                    old_path: None,
+                    status: GitDiffFileStatus::Untracked,
+                    porcelain_code: p_entry.map(|p| p.code),
+                    base_ref: base_ref_label,
+                    base_sha: base_sha_out,
+                    head_sha: meta.head_sha,
+                    is_binary: true,
+                    additions: 0,
+                    deletions: 0,
+                    truncated: false,
+                    patch_bytes: 0,
+                    patch: String::new(),
+                    notice: Some("新增二进制文件不支持文本逐行差异比对".to_string()),
+                });
+            }
+            let redacted = Self::redact_embedded_url_credentials_multiline(
+                &eff_redactor.redact_str(&synth_patch),
+            );
+            let final_truncated = truncated || redacted.len() > max_bytes;
+            let final_patch = if redacted.len() > max_bytes {
+                Self::truncate_utf8_bytes_with_suffix(&redacted, max_bytes, &trunc_suffix)
+            } else {
+                redacted
+            };
+            let notice = final_truncated
+                .then(|| format!("差异内容超过 {} KiB 上限，已截断显示", max_bytes / 1024));
+            return Ok(WorkspaceGitDiffFileResponse {
+                workspace_id: safe_ws_id,
+                scope: req.scope,
+                repo_id: repo_id_out,
+                mount_path: mount_path_out,
+                mode: req.mode,
+                path: clean_path,
+                old_path: None,
+                status: GitDiffFileStatus::Untracked,
+                porcelain_code: p_entry.map(|p| p.code),
+                base_ref: base_ref_label,
+                base_sha: base_sha_out,
+                head_sha: meta.head_sha,
+                is_binary: false,
+                additions: adds,
+                deletions: 0,
+                truncated: final_truncated,
+                patch_bytes: final_patch.len(),
+                patch: final_patch,
+                notice,
+            });
+        }
+
+        let unified_flag = format!("--unified={context_lines}");
+        let mut pathspecs: Vec<&str> = Vec::with_capacity(2);
+        if let Some(ref op) = clean_old_path {
+            pathspecs.push(op.as_str());
+        }
+        pathspecs.push(clean_path.as_str());
+
+        let mut ns_args: Vec<&str> = vec![
+            "--no-optional-locks",
+            "diff",
+            "--numstat",
+            "-z",
+            "--find-renames",
+            base_spec.as_str(),
+        ];
+        let mut st_args: Vec<&str> = vec![
+            "--no-optional-locks",
+            "diff",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            base_spec.as_str(),
+        ];
+        let mut diff_args: Vec<&str> = vec![
+            "--no-optional-locks",
+            "diff",
+            unified_flag.as_str(),
+            "--no-color",
+            "--find-renames",
+            base_spec.as_str(),
+        ];
+        if !include_worktree {
+            ns_args.push("HEAD");
+            st_args.push("HEAD");
+            diff_args.push("HEAD");
+        }
+        ns_args.push("--");
+        st_args.push("--");
+        diff_args.push("--");
+        ns_args.extend_from_slice(&pathspecs);
+        st_args.extend_from_slice(&pathspecs);
+        diff_args.extend_from_slice(&pathspecs);
+
+        let ns_raw = self
+            .run_git_raw_with_timeout(&dir, &[], &ns_args, GIT_DIFF_TIMEOUT)
+            .await
+            .unwrap_or_default();
+        let st_raw = self
+            .run_git_raw_with_timeout(&dir, &[], &st_args, GIT_DIFF_TIMEOUT)
+            .await
+            .unwrap_or_default();
+        let diff_raw = self
+            .run_git_raw_with_timeout(&dir, &[], &diff_args, GIT_DIFF_TIMEOUT)
+            .await?;
+
+        let parsed_ns = parse_git_numstat_z(&ns_raw);
+        let parsed_st = parse_git_name_status_z(&st_raw);
+        let matched_ns = parsed_ns
+            .iter()
+            .find(|(_, p, _, _, _)| p == &clean_path)
+            .or_else(|| parsed_ns.first());
+        let matched_st = parsed_st
+            .iter()
+            .find(|(_, _, p)| p == &clean_path)
+            .or_else(|| parsed_st.first());
+
+        let is_binary = matched_ns.is_some_and(|(_, _, _, _, b)| *b)
+            || diff_raw.lines().any(|l| {
+                (l.starts_with("Binary files ") && l.ends_with(" differ"))
+                    || l == "GIT binary patch"
+            });
+
+        let resolved_old_path = matched_st
+            .and_then(|(_, op, _)| op.clone())
+            .or_else(|| matched_ns.and_then(|(op, _, _, _, _)| op.clone()))
+            .or(clean_old_path);
+        let status = if p_entry.as_ref().is_some_and(|p| p.conflicted) {
+            GitDiffFileStatus::Conflicted
+        } else if let Some((st, _, _)) = matched_st {
+            *st
+        } else if resolved_old_path.is_some() {
+            GitDiffFileStatus::Renamed
+        } else {
+            GitDiffFileStatus::Modified
+        };
+
+        if is_binary {
+            return Ok(WorkspaceGitDiffFileResponse {
+                workspace_id: safe_ws_id,
+                scope: req.scope,
+                repo_id: repo_id_out,
+                mount_path: mount_path_out,
+                mode: req.mode,
+                path: clean_path,
+                old_path: resolved_old_path,
+                status,
+                porcelain_code: p_entry.map(|p| p.code),
+                base_ref: base_ref_label,
+                base_sha: base_sha_out,
+                head_sha: meta.head_sha,
+                is_binary: true,
+                additions: 0,
+                deletions: 0,
+                truncated: false,
+                patch_bytes: 0,
+                patch: String::new(),
+                notice: Some("二进制文件不支持文本逐行差异比对".to_string()),
+            });
+        }
+
+        let (patch_adds, patch_dels) = count_unified_diff_adds_dels(&diff_raw);
+        let additions = matched_ns.map(|(_, _, a, _, _)| *a).unwrap_or(patch_adds);
+        let deletions = matched_ns.map(|(_, _, _, d, _)| *d).unwrap_or(patch_dels);
+
+        let trimmed = diff_raw.trim_end();
+        let redacted =
+            Self::redact_embedded_url_credentials_multiline(&eff_redactor.redact_str(trimmed));
+        let truncated = redacted.len() > max_bytes;
+        let final_patch = if truncated {
+            Self::truncate_utf8_bytes_with_suffix(&redacted, max_bytes, &trunc_suffix)
+        } else {
+            redacted
+        };
+
+        let notice = if truncated {
+            Some(format!(
+                "差异内容超过 {} KiB 上限，已截断显示",
+                max_bytes / 1024
+            ))
+        } else if final_patch.is_empty() {
+            if req.mode == GitDiffCompareMode::WorkingTree
+                && p_entry.as_ref().is_some_and(|p| p.staged || p.unstaged)
+            {
+                Some("当前工作树与基准版本内容一致（仅暂存区状态存在差异）".to_string())
+            } else {
+                Some("当前基准下该文件无文本差异".to_string())
+            }
+        } else {
+            None
+        };
+
+        Ok(WorkspaceGitDiffFileResponse {
+            workspace_id: safe_ws_id,
+            scope: req.scope,
+            repo_id: repo_id_out,
+            mount_path: mount_path_out,
+            mode: req.mode,
+            path: clean_path,
+            old_path: resolved_old_path,
+            status,
+            porcelain_code: p_entry.map(|p| p.code),
+            base_ref: base_ref_label,
+            base_sha: base_sha_out,
+            head_sha: meta.head_sha,
+            is_binary: false,
+            additions,
+            deletions,
+            truncated,
+            patch_bytes: final_patch.len(),
+            patch: final_patch,
+            notice,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn resolve_git_diff_target(
+        &self,
+        safe_ws_id: &str,
+        work_dir: Option<&str>,
+        scope: GitRepoScope,
+        repo_id: Option<&str>,
+        process_data_store: Option<&ProcessDataStoreConfig>,
+        ws_expected_branch: Option<&str>,
+        ws_base_ref: Option<&str>,
+        data_expected_branch: Option<&str>,
+    ) -> TaskFlowResult<(
+        Result<PathBuf, String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        match scope {
+            GitRepoScope::Workspace => {
+                let res = self
+                    .resolve_existing_workspace_dir(safe_ws_id, work_dir)
+                    .map_err(|_| "工作目录尚未在节点初始化".to_string());
+                Ok((
+                    res,
+                    None,
+                    None,
+                    ws_expected_branch.map(ToString::to_string),
+                    ws_base_ref.map(ToString::to_string),
+                ))
+            }
+            GitRepoScope::Data => {
+                let Some(pds) = process_data_store.filter(|p| p.enabled) else {
+                    return Err(TaskFlowError::Conflict(
+                        "process_data_store is not enabled on workspace".to_string(),
+                    ));
+                };
+                if !pds.is_multi_repo() {
+                    let res = self
+                        .resolve_existing_data_dir(safe_ws_id, work_dir)
+                        .map_err(|_| "中间数据目录尚未在节点检出".to_string());
+                    let exp_br = Some(Self::effective_data_branch(pds, data_expected_branch));
+                    return Ok((res, None, None, exp_br, Some(pds.base_ref.clone())));
+                }
+                let enabled_repos = pds.effective_repos();
+                let target_filter = repo_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+                let chosen = if let Some(tid) = target_filter {
+                    enabled_repos
+                        .into_iter()
+                        .find(|r| r.repo_id.eq_ignore_ascii_case(tid))
+                        .ok_or_else(|| {
+                            TaskFlowError::NotFound(format!(
+                                "repo_id '{tid}' not found in workspace '{safe_ws_id}'"
+                            ))
+                        })?
+                } else {
+                    enabled_repos
+                        .iter()
+                        .find(|r| r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+                        .cloned()
+                        .or_else(|| enabled_repos.into_iter().next())
+                        .ok_or_else(|| {
+                            TaskFlowError::Conflict(
+                                "no enabled data repositories configured on workspace".to_string(),
+                            )
+                        })?
+                };
+                let data_root = match self.resolve_existing_data_dir(safe_ws_id, work_dir) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        return Ok((
+                            Err("中间数据目录尚未在节点检出".to_string()),
+                            Some(chosen.repo_id.clone()),
+                            Some(chosen.effective_mount_path()),
+                            chosen.configured_branch().map(ToString::to_string),
+                            Some(chosen.base_ref.clone()),
+                        ));
+                    }
+                };
+                let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
+                    &data_root,
+                    &chosen.effective_mount_path(),
+                    "process_data_store.repos",
+                )?;
+                let res = if sub_dir.is_dir() {
+                    Ok(sub_dir)
+                } else {
+                    Err("数据子仓尚未在节点检出".to_string())
+                };
+                Ok((
+                    res,
+                    Some(chosen.repo_id.clone()),
+                    Some(clean_mount),
+                    chosen.configured_branch().map(ToString::to_string),
+                    Some(chosen.base_ref.clone()),
+                ))
+            }
+        }
+    }
+
+    async fn is_strict_git_repo_root(&self, dir: &Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let Ok(toplevel) = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["rev-parse", "--show-toplevel"],
+                GIT_DIFF_TIMEOUT,
+            )
+            .await
+        else {
+            return false;
+        };
+        let tl = toplevel.trim();
+        if tl.is_empty() {
+            return false;
+        }
+        let canon_dir = fs::canonicalize(dir)
+            .map(|p| normalize_path_for_prefix_cmp(&p))
+            .unwrap_or_else(|_| normalize_path_for_prefix_cmp(dir));
+        let canon_top = fs::canonicalize(Path::new(tl))
+            .map(|p| normalize_path_for_prefix_cmp(&p))
+            .unwrap_or_else(|_| normalize_path_for_prefix_cmp(Path::new(tl)));
+        canon_dir == canon_top
+    }
+
+    async fn inspect_repo_diff_meta(
+        &self,
+        dir: &Path,
+        expected_branch: Option<&str>,
+        fallback_base_ref: Option<&str>,
+    ) -> RepoDiffMeta {
+        let head_sha = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+                GIT_DIFF_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let parent_sha = if head_sha.is_some() {
+            self.run_git_with_timeout(
+                dir,
+                &[],
+                &["--no-optional-locks", "rev-parse", "--verify", "HEAD^"],
+                GIT_DIFF_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let symbolic_branch = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["--no-optional-locks", "symbolic-ref", "--short", "HEAD"],
+                GIT_DIFF_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let remotes: Vec<String> = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["--no-optional-locks", "remote"],
+                GIT_DIFF_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|out| {
+                out.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut remote_ref: Option<String> = None;
+        let mut remote_sha: Option<String> = None;
+        if !remotes.is_empty() {
+            let upstream = if symbolic_branch.is_some() {
+                self.run_git_with_timeout(
+                    dir,
+                    &[],
+                    &[
+                        "--no-optional-locks",
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "--symbolic-full-name",
+                        "@{u}",
+                    ],
+                    GIT_DIFF_TIMEOUT,
+                )
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+
+            let mut candidate_ref = upstream;
+            if candidate_ref.is_none() {
+                let chosen_remote = if remotes.iter().any(|r| r == "origin") {
+                    "origin"
+                } else {
+                    remotes[0].as_str()
+                };
+                if let Some(target_branch) = symbolic_branch
+                    .as_deref()
+                    .or_else(|| expected_branch.map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| fallback_base_ref.map(str::trim).filter(|s| !s.is_empty()))
+                {
+                    candidate_ref = Some(format!("{chosen_remote}/{target_branch}"));
+                }
+            }
+
+            if let Some(cand) = candidate_ref {
+                let full_ref = format!("refs/remotes/{cand}^{{commit}}");
+                if let Ok(sha) = self
+                    .run_git_with_timeout(
+                        dir,
+                        &[],
+                        &["--no-optional-locks", "rev-parse", "--verify", &full_ref],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                    && !sha.trim().is_empty()
+                {
+                    remote_ref = Some(cand);
+                    remote_sha = Some(sha.trim().to_string());
+                }
+            }
+        }
+
+        RepoDiffMeta {
+            branch: symbolic_branch,
+            head_sha,
+            parent_sha,
+            remote_ref,
+            remote_sha,
+        }
+    }
+
+    fn is_diff_blocked_secret_path(
+        &self,
+        scope: GitRepoScope,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        safe_path: &Path,
+    ) -> bool {
+        if scope != GitRepoScope::Workspace {
+            return false;
+        }
+        let ws_dir = self.workspace_dir(workspace_id, work_dir);
+        let tmp_dir = self.workspace_tmp_dir(workspace_id);
+        crate::runtime_resources::is_blocked_runtime_secret_path(&ws_dir, Some(&tmp_dir), safe_path)
+            || crate::runtime_resources::is_blocked_control_runtime_file(&ws_dir, safe_path)
     }
 
     pub async fn read_head_sha_for_guard(&self, dir: &Path) -> Option<String> {
@@ -16265,5 +17678,326 @@ source = "git+https://example.com/repo.git#111"
             .expect("expected truncated preview");
         assert!(trunc.len() <= 20_600, "got {} bytes", trunc.len());
         assert!(trunc.contains("diff patch truncated at 20 KiB"));
+    }
+
+    #[test]
+    fn parse_git_numstat_and_name_status_z_handles_renames_and_binary() {
+        let numstat = concat!(
+            "4\t2\tsrc/main.rs\0-\t-\tassets/logo.png\0",
+            "3\t1\t\0src/old.rs\0src/new.rs\0"
+        );
+        let parsed_ns = parse_git_numstat_z(numstat);
+        assert_eq!(parsed_ns.len(), 3);
+        assert_eq!(parsed_ns[0], (None, "src/main.rs".into(), 4, 2, false));
+        assert_eq!(parsed_ns[1], (None, "assets/logo.png".into(), 0, 0, true));
+        assert_eq!(
+            parsed_ns[2],
+            (Some("src/old.rs".into()), "src/new.rs".into(), 3, 1, false)
+        );
+
+        let name_status = "M\0src/main.rs\0R100\0src/old.rs\0src/new.rs\0A\0new.txt\0D\0gone.txt\0";
+        let parsed_st = parse_git_name_status_z(name_status);
+        assert_eq!(parsed_st.len(), 4);
+        assert_eq!(
+            parsed_st[0],
+            (GitDiffFileStatus::Modified, None, "src/main.rs".into())
+        );
+        assert_eq!(
+            parsed_st[1],
+            (
+                GitDiffFileStatus::Renamed,
+                Some("src/old.rs".into()),
+                "src/new.rs".into()
+            )
+        );
+        assert_eq!(
+            parsed_st[2],
+            (GitDiffFileStatus::Added, None, "new.txt".into())
+        );
+        assert_eq!(
+            parsed_st[3],
+            (GitDiffFileStatus::Deleted, None, "gone.txt".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn git_diff_workspace_and_data_covers_modes_untracked_renames_binary_redaction_and_security()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let ws_root = root.path().join("ws-root");
+        let scratch_root = root.path().join("scratch");
+        let data_bare = root.path().join("data.git");
+        let ws_id = "WS-DIFF-UNIT";
+        let ws_dir = ws_root.join("workspaces").join(ws_id);
+        let data_dir = ws_root.join(".workdata").join(ws_id);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::create_dir_all(&data_bare).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} in {cwd:?} failed: {:?}",
+                out
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Workspace repo with root commit + runtime noise + secret redaction check
+        run_git(&ws_dir, &["init", "-b", "master"]);
+        run_git(&ws_dir, &["config", "user.name", "Diff Tester"]);
+        run_git(&ws_dir, &["config", "user.email", "diff@example.com"]);
+        std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+        std::fs::write(ws_dir.join("artifacts/doc.md"), "line 1\nline 2\n").unwrap();
+        run_git(&ws_dir, &["add", "."]);
+        run_git(&ws_dir, &["commit", "-m", "root commit"]);
+
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/sessions/main.jsonl"),
+            "secret-session-noise\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow/runtime")).unwrap();
+        std::fs::write(ws_dir.join(".taskflow/runtime/id_rsa"), "PRIVATE KEY\n").unwrap();
+        std::fs::write(
+            ws_dir.join("artifacts/doc.md"),
+            "line 1\nline 2 updated https://alice:tok_super_secret@example.com/r.git\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join("artifacts/new_note.md"),
+            "hello new\nworld new\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join("artifacts/new_bin.png"),
+            [0x89u8, b'P', b'N', b'G', 0, 1, 2],
+        )
+        .unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+
+        // WorkingTree list filters .taskflow/* noise and includes modified/untracked/binary
+        let ws_list = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                process_data_store: None,
+                workspace_base_ref: Some("master".into()),
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(ws_list.unavailable_reason.is_none());
+        let paths: Vec<&str> = ws_list.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"artifacts/doc.md"));
+        assert!(paths.contains(&"artifacts/new_note.md"));
+        assert!(paths.contains(&"artifacts/new_bin.png"));
+        assert!(!paths.iter().any(|p| p.contains(".taskflow")));
+
+        // Modified file diff redacts embedded URL credentials
+        let doc_diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                path: "artifacts/doc.md".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: Some("master".into()),
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(!doc_diff.is_binary);
+        assert!(doc_diff.patch.contains("+line 2 updated"));
+        assert!(!doc_diff.patch.contains("tok_super_secret"));
+
+        // Untracked text synthesizes unified diff; untracked binary returns is_binary=true
+        let new_diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                path: "artifacts/new_note.md".into(),
+                old_path: None,
+                context_lines: None,
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: Some("master".into()),
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(new_diff.status, GitDiffFileStatus::Untracked);
+        assert_eq!(new_diff.additions, 2);
+        assert!(new_diff.patch.contains("@@ -0,0 +1,2 @@"));
+
+        let bin_diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                path: "artifacts/new_bin.png".into(),
+                old_path: None,
+                context_lines: None,
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: Some("master".into()),
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(bin_diff.is_binary);
+        assert!(bin_diff.patch.is_empty());
+
+        // Blocked runtime/secret paths rejected
+        for blocked in [
+            ".taskflow/runtime/id_rsa",
+            ".taskflow/sessions/main.jsonl",
+            ".git/config",
+        ] {
+            let err = svc
+                .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                    workspace_id: ws_id.into(),
+                    work_dir: Some(ws_id.into()),
+                    scope: GitRepoScope::Workspace,
+                    repo_id: None,
+                    mode: GitDiffCompareMode::WorkingTree,
+                    path: blocked.into(),
+                    old_path: None,
+                    context_lines: None,
+                    max_bytes: None,
+                    process_data_store: None,
+                    workspace_base_ref: Some("master".into()),
+                    workspace_expected_branch: Some("master".into()),
+                    data_expected_branch: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TaskFlowError::InvalidRequest(_)),
+                "expected InvalidRequest for {blocked}, got {err:?}"
+            );
+        }
+
+        // LastCommit on root commit diffs cleanly against empty tree
+        let root_last = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::LastCommit,
+                process_data_store: None,
+                workspace_base_ref: Some("master".into()),
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(root_last.base_ref.as_deref(), Some("(empty tree)"));
+        assert!(root_last.files.iter().any(|f| f.path == "artifacts/doc.md"));
+
+        // Data repo with remote tracking ref: rename + unpushed commit + LastCommit
+        run_git(&data_bare, &["init", "--bare", "-b", "master"]);
+        run_git(&data_dir, &["init", "-b", "master"]);
+        run_git(&data_dir, &["config", "user.name", "Diff Tester"]);
+        run_git(&data_dir, &["config", "user.email", "diff@example.com"]);
+        let remote_url = format!("file://{}", data_bare.to_string_lossy());
+        run_git(&data_dir, &["remote", "add", "origin", &remote_url]);
+        std::fs::write(
+            data_dir.join("old.rs"),
+            "pub fn a() -> i32 { 1 }\npub fn b() {}\npub fn c() {}\npub fn d() {}\n",
+        )
+        .unwrap();
+        run_git(&data_dir, &["add", "."]);
+        run_git(&data_dir, &["commit", "-m", "init data"]);
+        run_git(&data_dir, &["push", "-u", "origin", "master"]);
+
+        run_git(&data_dir, &["mv", "old.rs", "new.rs"]);
+        std::fs::write(
+            data_dir.join("new.rs"),
+            "pub fn a() -> i32 { 2 }\npub fn b() {}\npub fn c() {}\npub fn d() {}\n",
+        )
+        .unwrap();
+        run_git(&data_dir, &["add", "-A"]);
+        run_git(&data_dir, &["commit", "-m", "rename old to new"]);
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: remote_url,
+            base_ref: "master".into(),
+            ..Default::default()
+        };
+        let unpushed = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                process_data_store: Some(pds.clone()),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert!(unpushed.has_remote_ref);
+        assert_eq!(unpushed.files.len(), 1);
+        assert_eq!(unpushed.files[0].status, GitDiffFileStatus::Renamed);
+        assert_eq!(unpushed.files[0].old_path.as_deref(), Some("old.rs"));
+        assert_eq!(unpushed.files[0].path, "new.rs");
+
+        let ren_patch = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: None,
+                mode: GitDiffCompareMode::LastCommit,
+                path: "new.rs".into(),
+                old_path: Some("old.rs".into()),
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: Some(pds),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ren_patch.status, GitDiffFileStatus::Renamed);
+        assert_eq!(ren_patch.old_path.as_deref(), Some("old.rs"));
+        assert!(ren_patch.patch.contains("rename from old.rs"));
+        assert!(ren_patch.patch.contains("-pub fn a() -> i32 { 1 }"));
+        assert!(ren_patch.patch.contains("+pub fn a() -> i32 { 2 }"));
     }
 }

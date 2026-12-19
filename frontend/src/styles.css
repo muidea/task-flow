@@ -1531,6 +1531,161 @@ button.ws-switcher-opt:focus-visible {
   color: #1e1b4b;
 }
 
+/* Unified Git Modified-File Diff Viewer */
+.gd-fullscreen-backdrop {
+  padding: 0 !important;
+}
+
+.gd-fullscreen {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100vh !important;
+  max-height: 100vh !important;
+  border-radius: 0 !important;
+  border: none !important;
+}
+
+.gd-table,
+.gd-split-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  tab-size: 4;
+}
+
+.gd-split-table {
+  table-layout: fixed;
+}
+
+.gd-ln {
+  width: 44px;
+  min-width: 44px;
+  padding: 0 8px 0 4px;
+  text-align: right;
+  vertical-align: top;
+  color: #94a3b8;
+  background-color: #f8fafc;
+  border-right: 1px solid #e2e8f0;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.gd-sign {
+  width: 18px;
+  min-width: 18px;
+  padding: 0 2px;
+  text-align: center;
+  vertical-align: top;
+  user-select: none;
+  color: #64748b;
+}
+
+.gd-code {
+  padding: 0 10px 0 6px;
+  vertical-align: top;
+  white-space: pre;
+  color: #0f172a;
+}
+
+.gd-wrap .gd-code {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.gd-row-hunk td {
+  background-color: #eff6ff;
+  color: #1d4ed8;
+  border-top: 1px solid #dbeafe;
+  border-bottom: 1px solid #dbeafe;
+  padding: 3px 10px;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+
+.gd-row-add .gd-ln {
+  background-color: #dcfce7;
+  color: #166534;
+  border-right-color: #bbf7d0;
+}
+
+.gd-row-add .gd-sign,
+.gd-row-add .gd-code,
+.gd-cell-add {
+  background-color: #ecfdf5;
+}
+
+.gd-row-add .gd-sign,
+.gd-cell-add.gd-sign {
+  color: #15803d;
+  font-weight: 700;
+}
+
+.gd-row-del .gd-ln {
+  background-color: #fee2e2;
+  color: #991b1b;
+  border-right-color: #fecaca;
+}
+
+.gd-row-del .gd-sign,
+.gd-row-del .gd-code,
+.gd-cell-del {
+  background-color: #fef2f2;
+}
+
+.gd-row-del .gd-sign,
+.gd-cell-del.gd-sign {
+  color: #b91c1c;
+  font-weight: 700;
+}
+
+.gd-cell-ln-add {
+  background-color: #dcfce7;
+  color: #166534;
+  border-right-color: #bbf7d0;
+}
+
+.gd-cell-ln-del {
+  background-color: #fee2e2;
+  color: #991b1b;
+  border-right-color: #fecaca;
+}
+
+.gd-cell-empty,
+.gd-row-empty td {
+  background-color: #f8fafc;
+}
+
+.gd-split-divider {
+  border-left: 1px solid #cbd5e1;
+}
+
+.gd-row-note td {
+  background-color: #f8fafc;
+  color: #64748b;
+  padding: 2px 10px;
+  font-style: italic;
+}
+
+.gd-inline-add {
+  background-color: #a7f3d0;
+  border-radius: 2px;
+}
+
+.gd-inline-del {
+  background-color: #fecaca;
+  border-radius: 2px;
+}
+
+.gd-file-item.active {
+  background-color: #e0e7ff;
+  border-color: #a5b4fc;
+  color: #1e1b4b;
+}
+
+
 
 
 
