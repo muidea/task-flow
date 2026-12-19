@@ -3832,6 +3832,13 @@ test('Option A UI: multiline cmd preview, unified tool chip, REMEDIATING collaps
     hooks.formatAcpCommandPreview('DATA="/tmp/d"; WS="/tmp/w"; cd "$DATA" && RUST_MIN_STACK=1048576 cargo test --locked'),
     'RUST_MIN_STACK=1048576 cargo test --locked'
   );
+  // RCY-B0807BF795F4 F-03: linear-time behavior on quoted Windows paths with 50+ backslashes before command
+  const winBackslashCmd = `PATH="${'C:\\Users\\dev\\'.repeat(25)}bin" cargo test --locked`;
+  const redosStart = Date.now();
+  const winPreview = hooks.formatAcpCommandPreview(winBackslashCmd);
+  const redosElapsed = Date.now() - redosStart;
+  assert.ok(redosElapsed < 200, `formatAcpCommandPreview took ${redosElapsed}ms (possible ReDoS)`);
+  assert.equal(winPreview, winBackslashCmd);
 
   // 2. formatAcpToolChip deduplicates file paths keeping tail filename and redacts home directories
   const wsCtx = {
