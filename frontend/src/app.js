@@ -17793,6 +17793,9 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
     }
     if (wasAborted) {
       if (isOwner) lc._sendingTurn = false;
+      const isAppended =
+        resp?.dispatched_action === 'APPENDED_ACTIVE' ||
+        resp?.dispatched_action === 'APPENDED_REVIEW_NOTE';
       if (resp?.queued_turn?.queue_id && typeof api.deleteWorkspaceQueuedTurn === 'function') {
         api
           .deleteWorkspaceQueuedTurn(wsId, resp.queued_turn.queue_id)
@@ -17803,7 +17806,25 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
           })
           .catch(() => {});
       }
-      if (state.liveConsole === lc && lc.wsId === wsId) {
+      if (isAppended) {
+        if (Array.isArray(resp?.queued_turns)) {
+          syncConsoleQueuedTurnsFromServer(wsId, resp.queued_turns);
+        }
+        if (
+          resp?.dispatched_action === 'APPENDED_REVIEW_NOTE' &&
+          resp?.review_cycle &&
+          state.liveConsole === lc &&
+          lc.wsId === wsId &&
+          lc.detail
+        ) {
+          applyIncomingReviewCycleToDetail(lc.detail, resp.review_cycle);
+          if (lc.open) {
+            renderConsoleReviewBarrierBar();
+            renderConsoleOutput();
+          }
+          scheduleConsoleDetailRefresh(wsId, 250);
+        }
+      } else if (state.liveConsole === lc && lc.wsId === wsId) {
         const recallSlot = getTurnRecallInfo(lc, submitSessionKey, nextLocalTurn);
         if (resp?.item_id && recallSlot && bucket.turns[nextLocalTurn] && !bucket.turns[nextLocalTurn].itemId) {
           bucket.turns[nextLocalTurn].itemId = resp.item_id;

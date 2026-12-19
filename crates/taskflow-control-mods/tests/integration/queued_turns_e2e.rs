@@ -234,6 +234,15 @@ async fn spawn_mock_acp_agent_tunnel(
     ctrl_url: &str,
     node_id: &str,
 ) -> (MockAgentRecorder, MockTunnelGuard) {
+    spawn_mock_acp_agent_tunnel_with_tags(client, ctrl_url, node_id, &["Process", "acp:agy"]).await
+}
+
+async fn spawn_mock_acp_agent_tunnel_with_tags(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    node_id: &str,
+    capability_tags: &[&str],
+) -> (MockAgentRecorder, MockTunnelGuard) {
     let rec = MockAgentRecorder::default();
     let rt_node_id = node_id.to_string();
 
@@ -480,7 +489,7 @@ async fn spawn_mock_acp_agent_tunnel(
             "name": "Mock ACP Tunnel",
             "endpoint": format!("tunnel://{node_id}"),
             "zone": "AZ-1",
-            "capability_tags": ["Process", "acp:agy"],
+            "capability_tags": capability_tags,
             "max_slots": 4,
             "disk_total_mb": 50000,
             "disk_used_mb": 1000
@@ -2655,6 +2664,216 @@ async fn queued_turns_e2e_direct_append_if_active_routes_active_turn_and_falls_b
         .await
         .unwrap();
     assert_eq!(list_final.queued_turns.len(), 3);
+
+    // 7. RCY-04DE441DD85C F-01: fallback QUEUED with idempotency_key deduplicates on retry
+    //    even when the retried request would otherwise succeed via append_if_active=true.
+    let fb_first: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "[SIM_NO_APPEND] first attempt".into(),
+            session_key: Some("main".into()),
+            idempotency_key: Some("idem-fallback-queue-retry-1".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fb_first.dispatched_action, "QUEUED");
+    let first_queue_id = fb_first
+        .queued_turn
+        .as_ref()
+        .expect("expected queued_turn on fallback")
+        .queue_id
+        .clone();
+    let append_count_before_retry = rec.append_prompts().len();
+    assert_eq!(append_count_before_retry, 1);
+
+    let fb_retry: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "retry-would-append-if-not-deduped".into(),
+            session_key: Some("main".into()),
+            idempotency_key: Some("idem-fallback-queue-retry-1".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fb_retry.dispatched_action, "QUEUED");
+    assert_eq!(
+        fb_retry.queued_turn.as_ref().map(|q| q.queue_id.as_str()),
+        Some(first_queue_id.as_str())
+    );
+    assert_eq!(
+        fb_retry.queued_turns.as_ref().map(Vec::len),
+        Some(4),
+        "expected queue length unchanged after idempotent retry"
+    );
+    assert_eq!(
+        rec.append_prompts().len(),
+        append_count_before_retry,
+        "idempotent retry of queued fallback turn must not trigger duplicate AppendTurn"
+    );
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test]
+async fn queued_turns_e2e_direct_append_if_active_omitted_agent_profile_inherits_non_agy_session() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel_with_tags(
+        &client,
+        &ctrl_url,
+        "node-q-non-agy",
+        &["Process", "acp:agy", "acp:claude"],
+    )
+    .await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Non-Agy Omitted Profile Append E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify omitted agent_profile inherits active non-agy session".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Turn 1 starts on non-agy profile ("claude")
+    let t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "claude-turn-1".into(),
+            agent_profile: Some("claude".into()),
+            target_node_id: Some("node-q-non-agy".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(t1.dispatched_action, "QUEUED");
+    wait_for_prompt_count(&rec, 1).await;
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+
+    // Turn 2 omits agent_profile with append_if_active=true -> must inherit active "claude" session
+    let app_omit: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "append-omit-profile".into(),
+            session_key: Some("main".into()),
+            agent_profile: None,
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_omit.dispatched_action, "APPENDED_ACTIVE");
+    assert_eq!(app_omit.item_id, t1.item_id);
+    assert_eq!(rec.append_prompts(), vec!["main:append-omit-profile"]);
+
+    // Turn 3 passes explicit mismatched agent_profile ("agy") -> must fall back to QUEUED
+    let app_mismatch: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "append-mismatch-profile".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("agy".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_mismatch.dispatched_action, "QUEUED");
+    assert!(
+        app_mismatch
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("智能体与当前运行会话不一致"),
+        "expected agent mismatch fallback reason, got: {:?}",
+        app_mismatch.fallback_reason
+    );
+    assert_eq!(rec.append_prompts().len(), 1);
 
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

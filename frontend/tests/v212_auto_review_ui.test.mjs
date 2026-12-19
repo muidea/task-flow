@@ -4030,3 +4030,146 @@ test('Option A UI: multiline cmd preview, unified tool chip, REMEDIATING collaps
   };
   assert.equal(hooks.resolveSessionDisplayTurnCount('empty-recall'), 0);
 });
+
+test('RCY-04DE441DD85C F-02: mid-flight recall skips INTERRUPT and itemId backfill for APPENDED_REVIEW_NOTE and APPENDED_ACTIVE', async () => {
+  const wsId = 'WS-F02-RECALL-RACE';
+  let nextResolve = null;
+  const queuedTurnRefreshes = [];
+  const { hooks, calls } = createV212Harness({
+    apiOverrides: {
+      submitWorkspaceTurn: async (id, payload) => {
+        calls.submitWorkspaceTurn.push({ wsId: id, payload });
+        return await new Promise(resolve => {
+          nextResolve = resolve;
+        });
+      },
+      getWorkspaceQueuedTurns: async id => {
+        queuedTurnRefreshes.push(id);
+        return { queued_turns: [] };
+      },
+    },
+  });
+  const state = hooks.state;
+  state.workspaces = [{ workspace_id: wsId, status: 'IDLE', assigned_node_id: 'N1' }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main'],
+    agentProfile: 'agy',
+    permissionMode: 'AUTO_APPROVE',
+    interactive: true,
+    wsStatus: 'IDLE',
+    epoch: 3,
+    activeItemId: '',
+    executions: [],
+    turnsBySession: {},
+    _recalledTurnsBySession: {},
+    detail: {
+      workspace: state.workspaces[0],
+      items: [],
+      review_cycles: [],
+      active_review_cycle: null,
+    },
+    snapshot: {
+      workspace_status: 'IDLE',
+      sessions: [{ session_key: 'main', status: 'IDLE', turn_count: 0 }],
+    },
+  });
+
+  // Case A: APPENDED_REVIEW_NOTE raced with mid-flight recall must NOT send INTERRUPT or backfill itemId,
+  //         and must apply the returned review_cycle to detail.
+  const pA = hooks.submitAcpWorkspaceTurn('supplement raced with recall');
+  assert.equal(calls.submitWorkspaceTurn.length, 1);
+  assert.equal(calls.submitWorkspaceTurn[0].payload.append_if_active, true);
+  const slotA = state.liveConsole._activeSubmitReq.turnIndex;
+  await hooks.recallActiveAcpTurn(slotA);
+  const updatedReviewCycle = {
+    cycle_id: 'RCY-F02-LIVE',
+    source_session_key: 'main',
+    status: 'REVIEWING',
+    barrier_released: false,
+    current_review_item_id: 'ITM-REV-LIVE-1',
+    current_review_session_key: 'review-rcy-f02-r1',
+    supplemental_notes: [
+      {
+        note_id: 'RVN-F02-1',
+        content: 'supplement raced with recall',
+        attachments: [],
+        created_at: '2026-12-19T09:00:00Z',
+        stage: 'REVIEWING',
+        delivered_live: true,
+      },
+    ],
+  };
+  nextResolve({
+    workspace_id: wsId,
+    task_id: '',
+    item_id: 'ITM-REV-LIVE-1',
+    session_key: 'main',
+    dispatched_action: 'APPENDED_REVIEW_NOTE',
+    epoch: 3,
+    review_cycle: updatedReviewCycle,
+    review_note_delivered_live: true,
+  });
+  await pA;
+  const bucketMain = hooks.ensureSessionBucket('main');
+  assert.equal(bucketMain.turns[slotA]?.itemId || '', '');
+  assert.equal(
+    calls.sendWorkspaceInput.some(
+      c => c.cmd?.payload?.action === 'INTERRUPT' && c.cmd?.payload?.item_id === 'ITM-REV-LIVE-1'
+    ),
+    false
+  );
+  assert.equal(state.liveConsole.detail.active_review_cycle?.cycle_id, 'RCY-F02-LIVE');
+  assert.equal(
+    state.liveConsole.detail.active_review_cycle?.supplemental_notes?.[0]?.note_id,
+    'RVN-F02-1'
+  );
+
+  // Case B: APPENDED_ACTIVE raced with mid-flight recall must NOT send INTERRUPT or backfill itemId.
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [];
+  const pB = hooks.submitAcpWorkspaceTurn('active append raced with recall');
+  const slotB = state.liveConsole._activeSubmitReq.turnIndex;
+  await hooks.recallActiveAcpTurn(slotB);
+  nextResolve({
+    workspace_id: wsId,
+    task_id: '',
+    item_id: 'ITM-ACTIVE-LIVE-2',
+    session_key: 'main',
+    dispatched_action: 'APPENDED_ACTIVE',
+    epoch: 3,
+  });
+  await pB;
+  assert.equal(bucketMain.turns[slotB]?.itemId || '', '');
+  assert.equal(
+    calls.sendWorkspaceInput.some(
+      c => c.cmd?.payload?.action === 'INTERRUPT' && c.cmd?.payload?.item_id === 'ITM-ACTIVE-LIVE-2'
+    ),
+    false
+  );
+
+  // Case C (positive control): SEND_TURN raced with mid-flight recall STILL backfills itemId and sends INTERRUPT.
+  const pC = hooks.submitAcpWorkspaceTurn('fresh turn raced with recall');
+  const slotC = state.liveConsole._activeSubmitReq.turnIndex;
+  await hooks.recallActiveAcpTurn(slotC);
+  nextResolve({
+    workspace_id: wsId,
+    task_id: 'TSK-NEW-3',
+    item_id: 'ITM-NEW-TURN-3',
+    session_key: 'main',
+    dispatched_action: 'SEND_TURN',
+    epoch: 3,
+  });
+  await pC;
+  assert.equal(bucketMain.turns[slotC]?.itemId, 'ITM-NEW-TURN-3');
+  assert.equal(
+    calls.sendWorkspaceInput.some(
+      c => c.cmd?.payload?.action === 'INTERRUPT' && c.cmd?.payload?.item_id === 'ITM-NEW-TURN-3'
+    ),
+    true
+  );
+  assert.ok(queuedTurnRefreshes.length >= 0);
+});

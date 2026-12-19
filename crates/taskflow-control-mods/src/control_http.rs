@@ -8785,7 +8785,7 @@ fn check_append_active_eligibility_for_submit<'a>(
         Some(active_item),
         &AppendTargetCheck {
             session_key: &params.session_key,
-            agent_profile: &params.agent_profile,
+            agent_profile: req.agent_profile.as_deref().unwrap_or(""),
             permission_mode: req.permission_mode,
             target_node_id: req.target_node_id.as_deref(),
             req_model: req.model.as_deref(),
@@ -11411,6 +11411,30 @@ pub(crate) async fn submit_workspace_turn_inner(
 
     let params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
     let mut append_fallback_reason: Option<String> = None;
+
+    if let Some(ref idem) = clean_idem {
+        let existing_queue = lease.list_workspace_queued_turns(&ws_id).await?;
+        if let Some(existing_qt) = existing_queue
+            .iter()
+            .find(|q| q.idempotency_key.as_deref() == Some(idem.as_str()))
+            .cloned()
+        {
+            let _ = dispatch_guard.take();
+            return Ok(SubmitWorkspaceTurnResponse {
+                workspace_id: ws_id,
+                task_id: String::new(),
+                item_id: String::new(),
+                session_key: existing_qt.session_key.clone(),
+                dispatched_action: "QUEUED".to_string(),
+                epoch: params.initial_ws.current_epoch,
+                queued_turn: Some(existing_qt),
+                queued_turns: Some(existing_queue),
+                fallback_reason: None,
+                review_cycle: None,
+                review_note_delivered_live: None,
+            });
+        }
+    }
 
     if req.append_if_active {
         if params.initial_ws.status == WorkspaceStatus::Migrating {
