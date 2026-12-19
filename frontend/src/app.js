@@ -9232,7 +9232,7 @@ function formatAcpCommandPreview(rawCmd) {
   const lines = raw.split('\n');
   let startLine = 0;
   const pureEnvLineRe =
-    /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&]+)(?:\s*(?:;|&&)\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&]+))*\s*(?:;|&&)?\s*$/;
+    /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'\s;&][^\s;&]*)(?:\s*(?:;|&&)\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'\s;&][^\s;&]*))*\s*(?:;|&&)?$/;
   while (startLine < lines.length) {
     const ln = lines[startLine].trim();
     if (!ln || ln.startsWith('#')) {

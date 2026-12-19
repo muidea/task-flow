@@ -3749,12 +3749,18 @@ members = [
         let log_file = ws.join("spans.log");
         let log_path_str = log_file.to_string_lossy().replace('\\', "/");
 
+        #[cfg(windows)]
+        let py = "python";
+        #[cfg(not(windows))]
+        let py = "python3";
         let serial_cmd = format!(
-            "python3 -c \"import time; s=time.monotonic_ns(); time.sleep(0.15); e=time.monotonic_ns(); open('{log_path_str}','a').write(f'serial {{s}} {{e}}\\n')\""
+            "{py} -c \"import time; f=open('{log_path_str}','a'); f.write('serial_start'+chr(10)); f.flush(); time.sleep(0.15); f.write('serial_end'+chr(10)); f.close()\""
         );
         let node_cmd = format!(
-            "node -e \"const fs=require('fs');const s=process.hrtime.bigint();setTimeout(()=>{{const e=process.hrtime.bigint();fs.appendFileSync('{log_path_str}','node '+s+' '+e+'\\\\n');}},150);\""
+            "node -e \"const fs=require('fs');const nl=String.fromCharCode(10);fs.appendFileSync('{log_path_str}','node_start'+nl);setTimeout(()=>{{fs.appendFileSync('{log_path_str}','node_end'+nl);}},150);\""
         );
+        assert_eq!(classify_guard_lane_kind(&node_cmd), GuardLaneKind::Node);
+        assert_eq!(classify_guard_lane_kind(&serial_cmd), GuardLaneKind::Serial);
         let policy = mk_policy(vec![
             mk_rule(
                 "r1-serial-first",
@@ -3797,15 +3803,11 @@ members = [
 
         let content = std::fs::read_to_string(&log_file).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 2, "expected 2 span lines, got {content:?}");
-        // Phase 1 (node) MUST complete before Phase 2 (serial) begins.
-        assert!(
-            lines[0].starts_with("node "),
-            "expected node parallel lane to finish before serial lane, got {lines:?}"
-        );
-        assert!(
-            lines[1].starts_with("serial "),
-            "expected serial lane to run after parallel lane, got {lines:?}"
+        // Phase 1 (node) MUST start and complete strictly before Phase 2 (serial) begins.
+        assert_eq!(
+            lines,
+            vec!["node_start", "node_end", "serial_start", "serial_end"],
+            "expected strictly non-overlapping node->serial execution order, got {content:?}"
         );
     }
 

@@ -3839,6 +3839,17 @@ test('Option A UI: multiline cmd preview, unified tool chip, REMEDIATING collaps
   const redosElapsed = Date.now() - redosStart;
   assert.ok(redosElapsed < 200, `formatAcpCommandPreview took ${redosElapsed}ms (possible ReDoS)`);
   assert.equal(winPreview, winBackslashCmd);
+  // RCY-B0807BF795F4 (2/2) F-01: linear-time behavior on 35+ chained quoted assignments & unclosed quotes
+  for (const [label, sample] of [
+    ['double-quoted chain', Array.from({ length: 35 }, (_, i) => `K${i}="v${i}"`).join('; ') + ' cargo test --locked'],
+    ['single-quoted chain', Array.from({ length: 35 }, (_, i) => `K${i}='v${i}'`).join('; ') + ' cargo test --locked'],
+    ['unclosed quote chain', 'A=";'.repeat(40) + ' x'],
+  ]) {
+    const t0 = Date.now();
+    hooks.formatAcpCommandPreview(sample);
+    const dt = Date.now() - t0;
+    assert.ok(dt < 200, `formatAcpCommandPreview (${label}) took ${dt}ms (possible ReDoS)`);
+  }
 
   // 2. formatAcpToolChip deduplicates file paths keeping tail filename and redacts home directories
   const wsCtx = {
