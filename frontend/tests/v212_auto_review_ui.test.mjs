@@ -563,7 +563,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -2110,6 +2110,13 @@ test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async 
   assert.ok(spoofedCard.includes('wc-recall-turn'));
 
   // P1-15: empty { events: [] } allows force retry & later hydrates events
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'RCY-P1-15',
+    source_session_key: 'main',
+    status: 'REVIEWING',
+    barrier_released: false,
+    current_review_session_key: 'review-rcy-reg-r1',
+  };
   await hooks.ensureReviewSessionHydrated(wsId, 'review-rcy-reg-r1');
   assert.equal(emptyPollCount, 1);
   assert.equal(state.liveConsole._hydratedReviewSessions.has('review-rcy-reg-r1'), false);
@@ -2128,6 +2135,7 @@ test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async 
   assert.equal(emptyPollCount, 2);
   assert.equal(state.liveConsole._hydratedReviewSessions.has('review-rcy-reg-r1'), true);
   assert.ok(state.liveConsole.turnsBySession['review-rcy-reg-r1'].turns[1].assistantText.includes('延迟抵达的评审日志'));
+  state.liveConsole.detail.active_review_cycle = null;
 
   // P2-03: abnormal review-* TURN_COMPLETED & SESSION_CLOSED close running execs without touching main turnStreaming; prune removes dead execs
   state.liveConsole.detail.items.push(
@@ -2714,4 +2722,258 @@ test('v2.12 DRF-20261219-CD36E2: console hides inline review host and barrier ba
   assert.ok(vp.innerHTML.includes('暂无历史记录'));
   assert.equal(vp.querySelector('[data-review-cycles-host="1"]'), null);
   assert.equal(bar.classList.contains('hidden'), true);
+});
+
+test('v2.12 RCY-1CA059FB8005: F-01 async review-* resurrection guard, F-02 sub-second FAILED supersession & long tool chip layout', async () => {
+  const historyCalls = [];
+  let resolvePendingHist = null;
+  const { hooks, domById } = createV212Harness({
+    apiOverrides: {
+      getWorkspaceSessionHistory: (wsId, sk) => {
+        historyCalls.push({ wsId, sk });
+        if (sk === 'review-rcy-inflight-r1') {
+          return new Promise(resolve => {
+            resolvePendingHist = resolve;
+          });
+        }
+        return Promise.resolve({ meta: { turn_count: 1 }, events: [] });
+      },
+    },
+  });
+  const { state } = hooks;
+  const wsId = 'WS-RCY-1CA';
+  const baseMs = Date.parse('2026-12-19T03:00:00.000Z');
+  const iso = offsetMs => new Date(baseMs + offsetMs).toISOString();
+  state.workspaces = [{ workspace_id: wsId, work_dir: 'ws', status: 'IDLE', assigned_node_id: 'N1' }];
+
+  // F-01a: stale lc.snapshot.sessions contains finished review-old-r1; applyFetchedConsoleState
+  // updates snapshot and prunes BEFORE calling hydrateActiveReviewSessionsForConsole.
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'IDLE',
+    _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
+    _openReviewCycles: {},
+    _openReviewDetails: {},
+    _reviewNotesByCycle: {},
+    detail: {
+      workspace: state.workspaces[0],
+      items: [],
+      active_review_cycle: null,
+      review_cycles: [],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [
+        { session_key: 'main', status: 'IDLE' },
+        { session_key: 'review-old-r1', status: 'RUNNING', active_item_id: 'ITM-OLD-REV' },
+      ],
+    },
+  });
+  state.liveConsole.turnsBySession['review-old-r1'] = {
+    turnOrder: [1],
+    turns: { 1: { turnIndex: 1, assistantText: 'stale review text' } },
+  };
+  hooks.applyFetchedConsoleState(
+    wsId,
+    {
+      workspace: state.workspaces[0],
+      items: [
+        {
+          item_id: 'ITM-OLD-REV',
+          exec_type: 'ACP_REVIEW',
+          driver_mode: 'ACP_AGENT',
+          status: 'COMPLETED',
+          driver_config: { session_key: 'review-old-r1' },
+        },
+      ],
+      active_review_cycle: null,
+      review_cycles: [
+        {
+          cycle_id: 'RCY-OLD-PASS',
+          source_session_key: 'main',
+          status: 'PASSED',
+          barrier_released: true,
+          current_review_session_key: 'review-old-r1',
+          created_at: iso(-20_000),
+          finished_at: iso(-10_000),
+          findings: [],
+        },
+      ],
+    },
+    {
+      workspace_status: 'IDLE',
+      sessions: [{ session_key: 'main', status: 'IDLE' }],
+    }
+  );
+  assert.equal(historyCalls.length, 0, 'finished review-old-r1 must not be hydrated from stale snapshot');
+  assert.equal(state.liveConsole.turnsBySession['review-old-r1'], undefined);
+
+  // F-01b: ensureReviewSessionHydrated re-checks isReviewSessionStillReferenced after await
+  // and drops late events when the cycle finished while the HTTP request was in flight.
+  const inflightSk = 'review-rcy-inflight-r1';
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'RCY-INFLIGHT',
+    source_session_key: 'main',
+    status: 'REVIEWING',
+    barrier_released: false,
+    current_review_session_key: inflightSk,
+    created_at: iso(-5_000),
+    findings: [],
+  };
+  state.liveConsole.detail.review_cycles = [state.liveConsole.detail.active_review_cycle];
+  state.liveConsole.snapshot = {
+    workspace_status: 'ACTIVE',
+    sessions: [{ session_key: inflightSk, status: 'RUNNING' }],
+  };
+  assert.equal(hooks.isReviewSessionStillReferenced(state.liveConsole, inflightSk), true);
+  const hydratePromise = hooks.ensureReviewSessionHydrated(wsId, inflightSk);
+  assert.equal(historyCalls.length, 1);
+
+  hooks.applyFetchedConsoleState(
+    wsId,
+    {
+      workspace: state.workspaces[0],
+      items: [],
+      active_review_cycle: null,
+      review_cycles: [
+        {
+          cycle_id: 'RCY-INFLIGHT',
+          source_session_key: 'main',
+          status: 'PASSED',
+          barrier_released: true,
+          current_review_session_key: inflightSk,
+          created_at: iso(-5_000),
+          finished_at: iso(0),
+          findings: [],
+        },
+      ],
+    },
+    {
+      workspace_status: 'IDLE',
+      sessions: [{ session_key: 'main', status: 'IDLE' }],
+    }
+  );
+  assert.equal(hooks.isReviewSessionStillReferenced(state.liveConsole, inflightSk), false);
+  resolvePendingHist({
+    meta: { turn_count: 1 },
+    events: [
+      {
+        seq: 1,
+        workspace_id: wsId,
+        session_key: inflightSk,
+        turn_index: 1,
+        kind: 'AGENT_MESSAGE_CHUNK',
+        payload: { text: 'late zombie review output' },
+        timestamp: iso(100),
+      },
+    ],
+  });
+  assert.equal(await hydratePromise, null);
+  assert.equal(state.liveConsole.turnsBySession[inflightSk], undefined);
+  assert.equal(state.liveConsole._hydratedReviewSessions.has(inflightSk), false);
+
+  // F-02: hasNewerTurnAfterReviewCycle catches sub-second queued start, clock-skewed lastEventAt,
+  // and appendedPrompts while keeping old trigger turn false.
+  const failedCycle = {
+    cycle_id: 'RCY-FAIL-F02',
+    source_session_key: 'main',
+    status: 'FAILED',
+    barrier_released: true,
+    escalation_reason: 'dirty worktree',
+    created_at: iso(-10_000),
+    finished_at: iso(0),
+    findings: [],
+  };
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [failedCycle];
+  const vp = domById.get('wc-primary-viewport');
+  const bar = domById.get('wc-review-barrier-bar');
+
+  // Case 1: old trigger turn (started & ended before created_at) -> false (diagnostic still shown).
+  state.liveConsole.turnsBySession.main = {
+    turnOrder: [1],
+    turns: {
+      1: {
+        turnIndex: 1,
+        timestamp: iso(-20_000),
+        startedAt: iso(-20_000),
+        lastEventAt: iso(-12_000),
+        appendedPrompts: [],
+        completed: true,
+      },
+    },
+  };
+  assert.equal(hooks.hasNewerTurnAfterReviewCycle(state.liveConsole, failedCycle), false);
+  hooks.renderConsoleOutput();
+  const revHost = vp.querySelector('[data-review-cycles-host="1"]');
+  assert.equal(revHost.classList.contains('hidden'), false);
+  assert.equal(bar.classList.contains('hidden'), false);
+
+  // Case 2: queued turn starts 200ms after finished_at -> true (both hidden).
+  state.liveConsole.turnsBySession.main.turnOrder.push(2);
+  state.liveConsole.turnsBySession.main.turns[2] = {
+    turnIndex: 2,
+    timestamp: iso(200),
+    startedAt: iso(200),
+    lastEventAt: iso(200),
+    appendedPrompts: [],
+    completed: false,
+  };
+  assert.equal(hooks.hasNewerTurnAfterReviewCycle(state.liveConsole, failedCycle), true);
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), true);
+  assert.equal(bar.classList.contains('hidden'), true);
+
+  // Case 3: clock-skewed USER_PROMPT (finished_at - 200ms) with lastEventAt = finished_at + 1200ms -> true.
+  state.liveConsole.turnsBySession.main.turns[2] = {
+    turnIndex: 2,
+    timestamp: iso(-200),
+    startedAt: iso(-200),
+    lastEventAt: iso(1_200),
+    appendedPrompts: [],
+    completed: false,
+  };
+  assert.equal(hooks.hasNewerTurnAfterReviewCycle(state.liveConsole, failedCycle), true);
+
+  // Case 4: appendedPrompts timestamp 300ms after finished_at -> true.
+  state.liveConsole.turnsBySession.main.turns[2] = {
+    turnIndex: 2,
+    timestamp: iso(-500),
+    startedAt: iso(-500),
+    lastEventAt: iso(400),
+    appendedPrompts: [{ text: 'follow-up', timestamp: iso(300) }],
+    completed: false,
+  };
+  assert.equal(hooks.hasNewerTurnAfterReviewCycle(state.liveConsole, failedCycle), true);
+
+  // Long command chip layout: truncation & non-wrapping status badge prevent vertical wrap of "已完成".
+  const chipSk = 'review-rcy-chip-r1';
+  state.liveConsole.turnsBySession[chipSk] = {
+    turnOrder: [1],
+    turns: { 1: { turnIndex: 1, assistantText: 'inspecting' } },
+  };
+  state.liveConsole.executions.push({
+    exec_id: 'EX-LONG-RG',
+    session_key: chipSk,
+    kind: 'command',
+    name: 'rg -n "active_review_cycle|review_cycles|source_session_key|getVisibleInlineReviewCycles|getConsoleActiveOrUnresolvedReviewCycles|pickLatestReviewCycle|isReviewCycleBlocking|data-review-cycles-host|data-review-card-slot|renderConsoleReviewBarrierBar|hydrateActiveReviewSessionsForConsole|hasNewerTurnAfterReviewCycle" /home/rangh/.taskflow/agent/workspaces/desktop-algmm1r-wsl-3628d8/.workdata/WS-20261208-30A0A3/frontend/src/app.js',
+    target: 'rg -n "active_review_cycle|review_cycles|source_session_key|getVisibleInlineReviewCycles|getConsoleActiveOrUnresolvedReviewCycles|pickLatestReviewCycle|isReviewCycleBlocking|data-review-cycles-host|data-review-card-slot|renderConsoleReviewBarrierBar|hydrateActiveReviewSessionsForConsole|hasNewerTurnAfterReviewCycle" /home/rangh/.taskflow/agent/workspaces/desktop-algmm1r-wsl-3628d8/.workdata/WS-20261208-30A0A3/frontend/src/app.js',
+    status: 'completed',
+    turn: 1,
+  });
+  const chipHtml = hooks.renderInlineReviewStreamHtml(
+    state.liveConsole,
+    { cycle_id: 'RCY-CHIP' },
+    chipSk,
+    'RCY-CHIP'
+  );
+  assert.ok(chipHtml.includes('max-w-full min-w-0'));
+  assert.ok(chipHtml.includes('truncate max-w-[320px]'));
+  assert.ok(chipHtml.includes('shrink-0 whitespace-nowrap">已完成</span>'));
 });

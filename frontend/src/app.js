@@ -11792,16 +11792,6 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     if (Array.isArray(detail.queued_turns)) {
       syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns);
     }
-    renderConsoleReviewBarrierBar();
-    hydrateActiveReviewSessionsForConsole(wsId, lc);
-    if (
-      getConsoleActiveOrUnresolvedReviewCycles(detail, lc, { matchSession: false }).length > 0 ||
-      Boolean(
-        document.getElementById('wc-primary-viewport')?.querySelector?.('[data-review-card-slot]')
-      )
-    ) {
-      scheduleConsoleRender();
-    }
   }
   if (snap) {
     lc.snapshot = snap;
@@ -11824,6 +11814,16 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     }
   }
   pruneDestroyedEphemeralSubSessions(lc);
+  renderConsoleReviewBarrierBar();
+  hydrateActiveReviewSessionsForConsole(wsId, lc);
+  if (
+    getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).length > 0 ||
+    Boolean(
+      document.getElementById('wc-primary-viewport')?.querySelector?.('[data-review-card-slot]')
+    )
+  ) {
+    scheduleConsoleRender();
+  }
 
   const detailActiveItemId =
     (Array.isArray(detail?.items) &&
@@ -15416,12 +15416,36 @@ function renderConsoleReviewEvidenceDetailsHtml(lc, cycle, { openByDefault = fal
     </details>`;
 }
 
+function isReviewSessionStillReferenced(lc, sk) {
+  if (!lc || !sk || !isReviewSubsessionKey(sk)) return false;
+  if (
+    getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).some(
+      c => c?.current_review_session_key === sk
+    )
+  ) {
+    return true;
+  }
+  const items = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
+  if (
+    items.some(
+      it =>
+        ['PENDING', 'READY', 'RUNNING', 'AWAITING_INPUT'].includes(it?.status) &&
+        it?.driver_config?.session_key === sk
+    )
+  ) {
+    return true;
+  }
+  const liveSessions = Array.isArray(lc.snapshot?.sessions) ? lc.snapshot.sessions : [];
+  return liveSessions.some(s => s?.session_key === sk);
+}
+
 const REVIEW_HYDRATE_EMPTY_COOLDOWN_MS = 2000;
 async function ensureReviewSessionHydrated(wsId, reviewSk, opts = {}) {
   const lc = state.liveConsole;
   const sk = String(reviewSk || '').trim();
   const force = Boolean(opts?.force);
   if (!lc || !lc.open || lc.wsId !== wsId || !sk || !isReviewSubsessionKey(sk)) return null;
+  if (!isReviewSessionStillReferenced(lc, sk)) return null;
   if (typeof api.getWorkspaceSessionHistory !== 'function') return null;
   lc._hydratedReviewSessions = lc._hydratedReviewSessions || new Set();
   lc._hydratingReviewSessions = lc._hydratingReviewSessions || new Set();
@@ -15433,16 +15457,34 @@ async function ensureReviewSessionHydrated(wsId, reviewSk, opts = {}) {
   lc._hydratingReviewSessions.add(sk);
   let hist = null;
   try {
-    hist = await loadSessionHistoryIntoConsole(wsId, sk);
+    hist = await api.getWorkspaceSessionHistory(wsId, sk);
+  } catch (_) {
+    hist = null;
   } finally {
     if (state.liveConsole === lc && lc.wsId === wsId) {
       lc._hydratingReviewSessions.delete(sk);
     }
   }
-  if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return null;
+  if (
+    state.liveConsole !== lc ||
+    !lc.open ||
+    lc.wsId !== wsId ||
+    !isReviewSessionStillReferenced(lc, sk)
+  ) {
+    return null;
+  }
   if (!hist) {
     lc._reviewHydrateRetryAt[sk] = Date.now() + REVIEW_HYDRATE_EMPTY_COOLDOWN_MS;
     return null;
+  }
+  if (hist?.meta?.turn_count != null) {
+    const bucket = ensureSessionBucket(sk);
+    bucket.metaTurnCount = Number(hist.meta.turn_count) || 0;
+  }
+  if (Array.isArray(hist.events)) {
+    hist.events.forEach(ev =>
+      ingestSessionUpdate(ev, { fromHistory: true, expectedWsId: wsId, expectedLc: lc })
+    );
   }
   const evLen = Array.isArray(hist.events) ? hist.events.length : 0;
   if (evLen > 0) {
@@ -15462,9 +15504,10 @@ function getReviewCycleSourceSessionKey(cycle) {
 }
 
 function hasNewerTurnAfterReviewCycle(lc, cycle) {
-  const cyTs =
+  const cyFinishTs =
     parseTimestampMs(cycle?.finished_at || cycle?.updated_at || cycle?.created_at) || 0;
-  if (!cyTs) return false;
+  const cyCreatedTs = parseTimestampMs(cycle?.created_at) || cyFinishTs;
+  if (!cyFinishTs) return false;
   const sk = getReviewCycleSourceSessionKey(cycle);
   const bucket = lc?.turnsBySession?.[sk];
   const order = Array.isArray(bucket?.turnOrder) ? bucket.turnOrder : [];
@@ -15472,9 +15515,19 @@ function hasNewerTurnAfterReviewCycle(lc, cycle) {
     const turn = bucket.turns?.[order[i]];
     if (!turn || turn.reviewAutoFix || turn.guardAutoFix) continue;
     if (isTurnHiddenAsEmptyRecall(turn, lc, sk)) continue;
-    const tTs = parseTimestampMs(turn.timestamp) || 0;
-    if (tTs > cyTs + 1000) return true;
-    if (tTs > 0) return false;
+    const tStart = parseTimestampMs(turn.timestamp || turn.startedAt) || 0;
+    const tLast = parseTimestampMs(turn.lastEventAt) || 0;
+    let tApp = 0;
+    if (Array.isArray(turn.appendedPrompts)) {
+      for (const a of turn.appendedPrompts) {
+        const ts = parseTimestampMs(a?.timestamp) || 0;
+        if (ts > tApp) tApp = ts;
+      }
+    }
+    if (tStart > cyFinishTs || tApp > cyFinishTs || tLast > cyFinishTs + 1000) return true;
+    if (tStart > 0 && tStart <= cyCreatedTs && tLast <= cyFinishTs && tApp <= cyFinishTs) {
+      return false;
+    }
   }
   return false;
 }
@@ -15653,15 +15706,21 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
              const isGuardRunner =
                String(ex.name || '').includes('Guard Runner') ||
                String(ex.name || '').includes('客观门禁校验');
+             const chipLabel = isGuardRunner
+               ? '🛡 Guard Runner'
+               : ex.kind === 'command'
+                 ? formatAcpCommandPreview(ex.name || '') || ex.name
+                 : ex.name;
+             const showPreview = Boolean(preview && preview !== ex.name && preview !== chipLabel);
              const badge =
                ex.status === 'running'
-                 ? '<span class="text-emerald-700 font-semibold">● 进行中</span>'
+                 ? '<span class="text-emerald-700 font-semibold shrink-0 whitespace-nowrap">● 进行中</span>'
                  : ex.status === 'failed'
-                   ? '<span class="text-rose-700 font-semibold">失败</span>'
-                   : '<span class="text-slate-600">已完成</span>';
-             return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded border ${isGuardRunner ? 'border-indigo-200 bg-indigo-50 text-indigo-900' : 'border-slate-200 bg-white/90 text-slate-700'} text-[10.5px]" title="${esc(ex.target || ex.name || '')}">
-               <span class="badge-mono font-semibold">${esc(isGuardRunner ? '🛡 Guard Runner' : ex.name)}</span>
-               ${preview && preview !== ex.name ? `<code class="badge-mono text-slate-500 max-w-[180px] truncate">${esc(preview)}</code>` : ''}
+                   ? '<span class="text-rose-700 font-semibold shrink-0 whitespace-nowrap">失败</span>'
+                   : '<span class="text-slate-600 shrink-0 whitespace-nowrap">已完成</span>';
+             return `<span class="inline-flex items-center gap-1 max-w-full min-w-0 px-2 py-0.5 rounded border ${isGuardRunner ? 'border-indigo-200 bg-indigo-50 text-indigo-900' : 'border-slate-200 bg-white/90 text-slate-700'} text-[10.5px]" title="${esc(ex.target || ex.name || '')}">
+               <span class="badge-mono font-semibold truncate ${showPreview ? 'max-w-[160px]' : 'max-w-[320px]'}">${esc(chipLabel)}</span>
+               ${showPreview ? `<code class="badge-mono text-slate-500 max-w-[180px] truncate">${esc(preview)}</code>` : ''}
                ${badge}
              </span>`;
            })
