@@ -24219,3 +24219,240 @@ async fn review_cycle_supplemental_notes_persist_mark_delivered_cap_and_reject_t
         .unwrap_err();
     assert!(matches!(term_err, TaskFlowError::Conflict(_)));
 }
+
+#[tokio::test]
+async fn review_cycle_non_blocking_note_notice_does_not_shadow_active_blocking_cycle() {
+    use taskflow_proto::{
+        ReviewSupplementalNote, ReviewTriggerTier, ReviewVerdict, WorkspaceReviewCycle,
+        WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    };
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-rev-shadow".into()),
+                name: "Review Notice Shadow Test".into(),
+                owner_group: "default".into(),
+                common_goal:
+                    "Ensure stale non-blocking cycles do not emit notices over active cycle".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "T".into(),
+                goal_description: "g".into(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Main".into(),
+                exec_type: "ACP_TURN".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: None,
+                exec_command: "run".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mk_cycle =
+        |cid: &str, status: WorkspaceReviewCycleStatus, released: bool| WorkspaceReviewCycle {
+            cycle_id: cid.into(),
+            workspace_id: ws.workspace_id.clone(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: task.task_id.clone(),
+            source_item_id: item.item_id.clone(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec!["sensitive".into()],
+            review_base_commits: std::collections::BTreeMap::new(),
+            review_target_commits: std::collections::BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: Some(format!("review-{cid}")),
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 1,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            barrier_released: released,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2026-12-19T05:00:00Z".into(),
+            updated_at: "2026-12-19T05:00:00Z".into(),
+            finished_at: None,
+        };
+    let mk_note = |id: &str, stage: &str| ReviewSupplementalNote {
+        note_id: id.into(),
+        content: format!("note-{id}"),
+        attachments: vec![],
+        created_at: "2026-12-19T05:00:01Z".into(),
+        stage: stage.into(),
+        delivered_live: false,
+        delivered_session_key: None,
+    };
+
+    // C1: barrier-released AWAITING_HUMAN cycle (non-blocking) with one note.
+    repo.create_review_cycle_if_clear(&mk_cycle(
+        "RCY-C1",
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+        false,
+    ))
+    .await
+    .unwrap();
+    repo.release_review_cycle_barrier(&ws.workspace_id, "RCY-C1")
+        .await
+        .unwrap();
+    repo.append_review_cycle_supplemental_note(
+        &ws.workspace_id,
+        "RCY-C1",
+        mk_note("RVN-C1-1", "AWAITING_HUMAN"),
+    )
+    .await
+    .unwrap();
+
+    // C1_TERM: terminal PASSED cycle with one undelivered note.
+    repo.create_review_cycle_if_clear(&mk_cycle(
+        "RCY-C1-TERM",
+        WorkspaceReviewCycleStatus::Reviewing,
+        false,
+    ))
+    .await
+    .unwrap();
+    repo.append_review_cycle_supplemental_note(
+        &ws.workspace_id,
+        "RCY-C1-TERM",
+        mk_note("RVN-TERM-1", "REVIEWING"),
+    )
+    .await
+    .unwrap();
+    repo.complete_review_cycle_passed_and_advance_commits_with_summary(
+        &ws.workspace_id,
+        "RCY-C1-TERM",
+        ReviewVerdict::Lgtm,
+        0,
+        0,
+        0,
+        vec![],
+        Some("passed"),
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    // C2: active blocking REVIEWING cycle.
+    repo.create_review_cycle_if_clear(&mk_cycle(
+        "RCY-C2",
+        WorkspaceReviewCycleStatus::Reviewing,
+        false,
+    ))
+    .await
+    .unwrap();
+
+    let mut rx = repo.subscribe_review_cycle_changes();
+    // Appending note to barrier-released C1 while C2 is blocking must persist but NOT emit notice.
+    let updated_c1 = repo
+        .append_review_cycle_supplemental_note(
+            &ws.workspace_id,
+            "RCY-C1",
+            mk_note("RVN-C1-2", "AWAITING_HUMAN"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_c1.supplemental_notes.len(), 2);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Marking delivered on terminal C1_TERM while C2 is blocking must persist but NOT emit notice.
+    let updated_term = repo
+        .mark_review_cycle_supplemental_note_delivered(
+            &ws.workspace_id,
+            "RCY-C1-TERM",
+            "RVN-TERM-1",
+            "review-RCY-C1-TERM",
+        )
+        .await
+        .unwrap();
+    assert!(updated_term.supplemental_notes[0].delivered_live);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Once C2 becomes terminal, appending a note on barrier-released C1 emits its notice normally.
+    repo.complete_review_cycle_passed_and_advance_commits_with_summary(
+        &ws.workspace_id,
+        "RCY-C2",
+        ReviewVerdict::Lgtm,
+        0,
+        0,
+        0,
+        vec![],
+        Some("c2 passed"),
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let _c2_notice = rx.try_recv().expect("C2 terminal notice expected");
+
+    repo.append_review_cycle_supplemental_note(
+        &ws.workspace_id,
+        "RCY-C1",
+        mk_note("RVN-C1-3", "AWAITING_HUMAN"),
+    )
+    .await
+    .unwrap();
+    let c1_notice = rx
+        .try_recv()
+        .expect("C1 notice must emit when no other blocking cycle exists");
+    assert_eq!(c1_notice.cycle.cycle_id, "RCY-C1");
+    assert_eq!(c1_notice.cycle.supplemental_notes.len(), 3);
+}

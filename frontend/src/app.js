@@ -8781,14 +8781,7 @@ async function promoteOrUrgentQueueEntry(btn) {
           lc.open &&
           lc.detail
         ) {
-          lc.detail.active_review_cycle = isReviewCycleBlocking(res.review_cycle)
-            ? res.review_cycle
-            : null;
-          const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
-          lc.detail.review_cycles = [
-            res.review_cycle,
-            ...prevCycles.filter(c => c && c.cycle_id !== res.review_cycle.cycle_id),
-          ].slice(0, 20);
+          applyIncomingReviewCycleToDetail(lc.detail, res.review_cycle);
           renderConsoleReviewBarrierBar();
           renderConsoleOutput();
           scheduleConsoleDetailRefresh(wsId, 250);
@@ -13278,14 +13271,8 @@ function renderWorkspaceConsoleControls() {
     }
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
-    const activeRevCycle = getConsoleActiveReviewCycleForSupplement(lc);
-    const canShowAppendRevBtn = Boolean(
-      lc.open &&
-        st.code === 'review_barrier' &&
-        activeRevCycle &&
-        activeRevCycle.cycle_id &&
-        !isTerminalReviewStatus(activeRevCycle.status)
-    );
+    const isReviewSupplementActive = isConsoleReviewSupplementContextActive(lc, st);
+    const canShowAppendRevBtn = isReviewSupplementActive;
     const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
     if (appendRevBtn) {
       appendRevBtn.classList.toggle('hidden', !canShowAppendRevBtn);
@@ -13319,7 +13306,7 @@ function renderWorkspaceConsoleControls() {
       inpEl.disabled = isMigrating;
       inpEl.placeholder = isMigrating
         ? '工作区正在迁移中，请稍候...'
-        : st.code === 'review_barrier'
+        : isReviewSupplementActive
           ? `${st.label}，Enter 加入提交队列，点「追加评审补充」或在队列中点「立即提交」可追加评审补充信息（↑/↓ 复用历史输入）...`
           : st.code === 'busy_other_session'
             ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
@@ -14097,7 +14084,7 @@ function renderConsolePromptQueueBar() {
     lc.selectedQueueIdx = visible[0].origIdx;
   }
   const acpSt = deriveAcpExecutionStatus();
-  const isReviewBarrier = acpSt?.code === 'review_barrier';
+  const isReviewBarrier = isConsoleReviewSupplementContextActive(lc, acpSt);
   const promoteTitleAttr = isReviewBarrier
     ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
     : '';
@@ -14509,7 +14496,7 @@ function renderConsoleOutput() {
             : isFailed
               ? `⚠ 派发失败 (#${visIdx + 1})`
               : `${norm.urgent ? '⚡ 优先队列' : '已进入提交队列'} (#${visIdx + 1})`;
-          const isReviewBarrierBubble = acpSt?.code === 'review_barrier';
+          const isReviewBarrierBubble = isConsoleReviewSupplementContextActive(lc, acpSt);
           const bubblePromoteTitleAttr = isReviewBarrierBubble
             ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
             : '';
@@ -15816,12 +15803,27 @@ function isTerminalReviewStatus(status) {
 
 function getConsoleActiveReviewCycleForSupplement(lc) {
   const direct = lc?.detail?.active_review_cycle || null;
-  if (direct?.cycle_id && !isTerminalReviewStatus(direct.status)) return direct;
+  if (
+    direct?.cycle_id &&
+    isReviewCycleBlocking(direct) &&
+    !isTerminalReviewStatus(direct.status)
+  ) {
+    return direct;
+  }
   const list = getConsoleActiveOrUnresolvedReviewCycles(lc?.detail, lc, { matchSession: false });
   return (
     list.find(c => c?.cycle_id && isReviewCycleBlocking(c) && !isTerminalReviewStatus(c.status)) ||
     null
   );
+}
+
+function isConsoleReviewSupplementContextActive(lc, acpSt = null) {
+  if (!lc?.open || lc.channel !== 'acp') return false;
+  const code = String(acpSt?.code || '');
+  if (['migrating', 'busy_other_item', 'blocked', 'paused'].includes(code)) return false;
+  const wsSt = String(getConsoleWorkspace()?.status || lc.wsStatus || '').toUpperCase();
+  if (['MIGRATING', 'PAUSED', 'BLOCKED'].includes(wsSt)) return false;
+  return Boolean(getConsoleActiveReviewCycleForSupplement(lc));
 }
 
 function renderReviewSupplementalNotesHtml(cycle) {
@@ -16490,17 +16492,7 @@ async function connectConsoleSse(isRetry = false) {
         }
         if (Object.prototype.hasOwnProperty.call(data, 'active_review_cycle')) {
           if (lc.detail) {
-            const incomingCycle = data.active_review_cycle || null;
-            lc.detail.active_review_cycle = isReviewCycleBlocking(incomingCycle)
-              ? incomingCycle
-              : null;
-            if (incomingCycle && incomingCycle.cycle_id) {
-              const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
-              lc.detail.review_cycles = [
-                incomingCycle,
-                ...prevCycles.filter(c => c && c.cycle_id !== incomingCycle.cycle_id),
-              ].slice(0, 20);
-            }
+            applyIncomingReviewCycleToDetail(lc.detail, data.active_review_cycle || null);
           }
           renderConsoleReviewBarrierBar();
           renderConsoleQueuedItemsBar();
@@ -22939,12 +22931,7 @@ document.addEventListener('click', async e => {
           }
         }
         if (res?.cycle && lc.detail) {
-          lc.detail.active_review_cycle = isReviewCycleBlocking(res.cycle) ? res.cycle : null;
-          const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
-          lc.detail.review_cycles = [
-            res.cycle,
-            ...prevCycles.filter(c => c && c.cycle_id !== res.cycle.cycle_id),
-          ].slice(0, 20);
+          applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
         }
         const refreshTasks = [];
         if (
@@ -36818,6 +36805,27 @@ function isReviewCycleBlocking(cycle) {
   ].includes(st);
 }
 
+function applyIncomingReviewCycleToDetail(detail, incomingCycle) {
+  if (!detail || typeof detail !== 'object') return;
+  if (!incomingCycle) {
+    detail.active_review_cycle = null;
+    return;
+  }
+  const curActive = detail.active_review_cycle || null;
+  if (isReviewCycleBlocking(incomingCycle)) {
+    detail.active_review_cycle = incomingCycle;
+  } else if (!curActive || !curActive.cycle_id || curActive.cycle_id === incomingCycle.cycle_id) {
+    detail.active_review_cycle = null;
+  }
+  if (incomingCycle.cycle_id) {
+    const prevCycles = Array.isArray(detail.review_cycles) ? detail.review_cycles : [];
+    detail.review_cycles = [
+      incomingCycle,
+      ...prevCycles.filter(c => c && c.cycle_id !== incomingCycle.cycle_id),
+    ].slice(0, 20);
+  }
+}
+
 async function submitReviewCycleSupplementalNote(wsId, cycleId, content, attachments = [], opts = {}) {
   const lc = state.liveConsole;
   if (!lc || !wsId || !cycleId || lc.wsId !== wsId) return false;
@@ -36848,12 +36856,7 @@ async function submitReviewCycleSupplementalNote(wsId, cycleId, content, attachm
       }
     }
     if (res?.cycle && lc.detail) {
-      lc.detail.active_review_cycle = isReviewCycleBlocking(res.cycle) ? res.cycle : null;
-      const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
-      lc.detail.review_cycles = [
-        res.cycle,
-        ...prevCycles.filter(c => c && c.cycle_id !== res.cycle.cycle_id),
-      ].slice(0, 20);
+      applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
     }
     if (lc.open) {
       renderConsoleReviewBarrierBar();

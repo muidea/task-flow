@@ -3461,3 +3461,326 @@ test('v2.12 DRF-20261219-CDD427: supplemental review notes inline, composer, que
   hooks.closeLiveConsole();
   assert.equal(appendBtn.classList.contains('hidden'), true);
 });
+
+test('v2.12 RCY-5F71EF313CAE F-02: REMEDIATING with running main session keeps composer append & queue hint active', async () => {
+  const wsId = 'WS-REV-REM-F02';
+  const noteCalls = [];
+  const baseWs = {
+    workspace_id: wsId,
+    name: 'Remediating UI WS',
+    status: 'ACTIVE',
+    assigned_node_id: 'N1',
+    version: 1,
+    priority: 'NORMAL',
+    common_goal: 'goal',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    process_data_store: { enabled: false },
+    auto_review_override: { auto_review_mode: 'ON_RISKY' },
+  };
+  const remCycle = {
+    cycle_id: 'RCY-REM-1',
+    workspace_id: wsId,
+    status: 'REMEDIATING',
+    barrier_released: false,
+    trigger_tier: 'TIER2',
+    trigger_reasons: ['sensitive'],
+    source_session_key: 'main',
+    current_review_session_key: null,
+    current_remediate_item_id: 'ITM-MAIN-1',
+    findings: [],
+    supplemental_notes: [],
+    created_at: new Date().toISOString(),
+  };
+  const { hooks, domById, dispatchDocEvent } = createV212Harness({
+    apiOverrides: {
+      getWorkspaces: async () => [baseWs],
+      getWorkspaceDetail: async () => hooks.state.liveConsole.detail,
+      getWorkspaceRuntime: async () => hooks.state.liveConsole.snapshot,
+      appendWorkspaceReviewCycleNote: async (id, cid, payload) => {
+        noteCalls.push({ id, cid, payload });
+        const nextCycle = {
+          ...remCycle,
+          supplemental_notes: [
+            {
+              note_id: 'RVN-REM-1',
+              content: payload.content,
+              attachments: [],
+              created_at: '2026-12-19T05:30:00Z',
+              stage: 'REMEDIATING',
+              delivered_live: true,
+            },
+          ],
+        };
+        return {
+          workspace_id: id,
+          cycle: nextCycle,
+          note: nextCycle.supplemental_notes[0],
+          delivered_live: true,
+          delivery_detail: 'ok',
+        };
+      },
+    },
+  });
+  const { state } = hooks;
+  const mainItem = {
+    item_id: 'ITM-MAIN-1',
+    driver_mode: 'ACP_AGENT',
+    exec_type: 'ACP_TURN',
+    status: 'RUNNING',
+    driver_config: { session_key: 'main' },
+  };
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    activeItemId: 'ITM-MAIN-1',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    turnStreaming: true,
+    pendingAttachments: [],
+    queuedPrompts: [
+      { queue_id: 'QTN-REM-1', prompt: 'hint for fix', session_key: 'main', status: 'QUEUED' },
+    ],
+    detail: {
+      workspace: baseWs,
+      items: [mainItem],
+      active_review_cycle: remCycle,
+      review_cycles: [remCycle],
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [{ session_key: 'main', status: 'RUNNING', active_item_id: 'ITM-MAIN-1' }],
+    },
+  });
+
+  // Verify deriveAcpExecutionStatus is NOT review_barrier (it is a normal running main status).
+  const acpSt = hooks.deriveAcpExecutionStatus();
+  assert.notEqual(acpSt.code, 'review_barrier');
+  assert.equal(acpSt.isBusy, true);
+
+  hooks.renderWorkspaceConsoleControls();
+  hooks.renderConsoleOutput();
+  const appendBtn = domById.get('wc-composer-append-review-btn');
+  const inp = domById.get('wc-composer-input');
+  const qBar = domById.get('wc-prompt-queue-bar');
+  const qHost = domById
+    .get('wc-primary-viewport')
+    .querySelector(':scope > [data-queued-prompts-host="1"]');
+  assert.ok(qHost, 'queued prompts host must exist in viewport');
+  assert.equal(appendBtn.classList.contains('hidden'), false, 'append button must be visible during REMEDIATING');
+  assert.equal(appendBtn.disabled, false);
+  assert.ok(inp.placeholder.includes('追加评审补充'), `unexpected placeholder: ${inp.placeholder}`);
+  assert.ok(
+    qBar.innerHTML.includes('将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障'),
+    'queue bar promote button must carry review supplement title'
+  );
+  assert.ok(qBar.innerHTML.includes('>立即提交</button>'));
+  assert.ok(
+    qHost.innerHTML.includes('将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障'),
+    'queue bubble promote button must carry review supplement title'
+  );
+  assert.ok(qHost.innerHTML.includes('>立即提交</button>'));
+
+  inp.value = 'also cover empty list';
+  const composerAppendBtn = {
+    tagName: 'BUTTON',
+    dataset: { action: 'wc-composer-append-review-note' },
+    disabled: false,
+    getAttribute(k) {
+      return k === 'data-action' ? 'wc-composer-append-review-note' : null;
+    },
+    closest(sel) {
+      return sel === '[data-action]' ? this : null;
+    },
+    contains() {
+      return false;
+    },
+  };
+  await dispatchDocEvent({
+    type: 'click',
+    target: composerAppendBtn,
+  });
+  assert.equal(noteCalls.length, 1);
+  assert.equal(noteCalls[0].cid, 'RCY-REM-1');
+  assert.equal(noteCalls[0].payload.content, 'also cover empty list');
+
+  // Excluded workspace statuses hide the button even when active_review_cycle is still present.
+  for (const wsStatus of ['MIGRATING', 'PAUSED', 'BLOCKED']) {
+    state.liveConsole.wsStatus = wsStatus;
+    state.liveConsole.detail.workspace = { ...baseWs, status: wsStatus };
+    hooks.renderWorkspaceConsoleControls();
+    assert.equal(appendBtn.classList.contains('hidden'), true, `${wsStatus} must hide append button`);
+  }
+  state.liveConsole.wsStatus = 'ACTIVE';
+  state.liveConsole.detail.workspace = { ...baseWs, status: 'ACTIVE' };
+  state.liveConsole.detail.items = [
+    { item_id: 'ITM-PTY-1', driver_mode: 'PTY_CMD', status: 'RUNNING', exec_type: 'SHELL' },
+  ];
+  state.liveConsole.snapshot = { workspace_status: 'ACTIVE', sessions: [] };
+  hooks.renderWorkspaceConsoleControls();
+  assert.equal(appendBtn.classList.contains('hidden'), true, 'busy_other_item must hide append button');
+});
+
+test('v2.12 RCY-5F71EF313CAE F-03: non-blocking cycle update does not clear different active blocking cycle or drain queue', async () => {
+  const wsId = 'WS-REV-SHADOW-F03';
+  const submitTurnCalls = [];
+  const baseWs = {
+    workspace_id: wsId,
+    name: 'Shadow Guard WS',
+    status: 'IDLE',
+    assigned_node_id: 'N1',
+    version: 1,
+    priority: 'NORMAL',
+    common_goal: 'goal',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    process_data_store: { enabled: false },
+    auto_review_override: { auto_review_mode: 'ON_RISKY' },
+  };
+  const c1Released = {
+    cycle_id: 'RCY-C1',
+    workspace_id: wsId,
+    status: 'AWAITING_HUMAN',
+    barrier_released: true,
+    trigger_tier: 'TIER2',
+    trigger_reasons: ['sensitive'],
+    source_session_key: 'main',
+    findings: [],
+    supplemental_notes: [],
+    created_at: '2026-12-19T05:00:00Z',
+  };
+  const c2Blocking = {
+    cycle_id: 'RCY-C2',
+    workspace_id: wsId,
+    status: 'PENDING_REVIEW',
+    barrier_released: false,
+    trigger_tier: 'TIER2',
+    trigger_reasons: ['sensitive'],
+    source_session_key: 'main',
+    findings: [],
+    supplemental_notes: [],
+    created_at: '2026-12-19T05:05:00Z',
+  };
+  const { hooks, eventSources, dispatchDocEvent } = createV212Harness({
+    apiOverrides: {
+      getWorkspaces: async () => [baseWs],
+      getWorkspaceDetail: async () => hooks.state.liveConsole.detail,
+      getWorkspaceRuntime: async () => hooks.state.liveConsole.snapshot,
+      submitWorkspaceTurn: async (id, payload) => {
+        submitTurnCalls.push({ id, payload });
+        return { dispatched_action: 'QUEUED' };
+      },
+      appendWorkspaceReviewCycleNote: async (id, cid, payload) => {
+        const updatedC1 = {
+          ...c1Released,
+          supplemental_notes: [
+            {
+              note_id: 'RVN-C1-LIVE',
+              content: payload.content,
+              attachments: [],
+              created_at: '2026-12-19T05:06:00Z',
+              stage: 'AWAITING_HUMAN',
+              delivered_live: false,
+            },
+          ],
+        };
+        return {
+          workspace_id: id,
+          cycle: updatedC1,
+          note: updatedC1.supplemental_notes[0],
+          delivered_live: false,
+          delivery_detail: 'saved',
+        };
+      },
+    },
+  });
+  const { state } = hooks;
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'IDLE',
+    epoch: 2,
+    pendingAttachments: [],
+    queuedPrompts: [
+      { queue_id: 'QTN-BLOCKED-1', prompt: 'must stay blocked', session_key: 'main', status: 'QUEUED' },
+    ],
+    _reviewNotesByCycle: {},
+    _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
+    detail: {
+      workspace: baseWs,
+      items: [],
+      active_review_cycle: c2Blocking,
+      review_cycles: [c2Blocking, c1Released],
+    },
+    snapshot: { workspace_status: 'IDLE', sessions: [{ session_key: 'main', status: 'IDLE' }] },
+  });
+
+  await hooks.connectConsoleSse();
+  const es = eventSources.at(-1);
+  assert.ok(es);
+
+  // 1. SSE state_changed carrying released C1 must NOT clear C2 or drain queue.
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 2,
+    workspace_status: 'IDLE',
+    active_review_cycle: { ...c1Released, supplemental_notes: [{ note_id: 'RVN-SSE-1', content: 'old', attachments: [], created_at: '2026-12-19T05:05:30Z', stage: 'AWAITING_HUMAN', delivered_live: false }] },
+    timestamp: new Date().toISOString(),
+  });
+  assert.equal(state.liveConsole.detail.active_review_cycle?.cycle_id, 'RCY-C2');
+  assert.equal(
+    state.liveConsole.detail.review_cycles.find(c => c.cycle_id === 'RCY-C1')?.supplemental_notes?.length,
+    1
+  );
+  assert.equal(submitTurnCalls.length, 0, 'queue must NOT drain while C2 is still blocking');
+
+  // 2. Appending note on C1 returns non-blocking C1 -> must keep C2 active and update C1 notes.
+  state.liveConsole._reviewNotesByCycle['RCY-C1'] = 'note on released c1';
+  const c1AppendBtn = {
+    tagName: 'BUTTON',
+    dataset: { action: 'wc-append-review-note', cycleId: 'RCY-C1' },
+    disabled: false,
+    getAttribute(k) {
+      return k === 'data-action'
+        ? 'wc-append-review-note'
+        : k === 'data-cycle-id'
+          ? 'RCY-C1'
+          : null;
+    },
+    closest(sel) {
+      return sel === '[data-action]' ? this : null;
+    },
+    contains() {
+      return false;
+    },
+  };
+  await dispatchDocEvent({
+    type: 'click',
+    target: c1AppendBtn,
+  });
+  assert.equal(state.liveConsole.detail.active_review_cycle?.cycle_id, 'RCY-C2');
+  assert.equal(
+    state.liveConsole.detail.review_cycles.find(c => c.cycle_id === 'RCY-C1')?.supplemental_notes?.[0]?.note_id,
+    'RVN-C1-LIVE'
+  );
+  assert.equal(submitTurnCalls.length, 0);
+
+  // 3. Same cycle_id C2 turning terminal PASSED clears active_review_cycle normally.
+  es.emit('state_changed', {
+    event: 'STATE_CHANGED',
+    workspace_id: wsId,
+    epoch: 2,
+    workspace_status: 'IDLE',
+    active_review_cycle: { ...c2Blocking, status: 'PASSED', barrier_released: true },
+    timestamp: new Date().toISOString(),
+  });
+  assert.equal(state.liveConsole.detail.active_review_cycle, null);
+});

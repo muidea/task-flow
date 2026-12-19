@@ -52,6 +52,7 @@ pub struct ProxyInputMsg {
     pub cmd: WorkspaceInputCommand,
     pub skip_eval_gate_wait: bool,
     pub allow_review_supplement: bool,
+    pub expected_review_cycle_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +246,7 @@ impl ConcurrentHandler for HostingProxyHandler {
                         msg.cmd.clone(),
                         msg.skip_eval_gate_wait,
                         msg.allow_review_supplement,
+                        msg.expected_review_cycle_id.as_deref(),
                     )
                     .await;
                 reply_result(res)
@@ -560,7 +562,7 @@ impl HostingProxyService {
         workspace_id: &str,
         cmd: WorkspaceInputCommand,
     ) -> TaskFlowResult<WorkspaceInputAck> {
-        self.submit_input_with_options(repo, workspace_id, cmd, false, false)
+        self.submit_input_with_options(repo, workspace_id, cmd, false, false, None)
             .await
     }
 
@@ -571,6 +573,7 @@ impl HostingProxyService {
         cmd: WorkspaceInputCommand,
         skip_eval_gate_wait: bool,
         allow_review_supplement: bool,
+        expected_review_cycle_id: Option<&str>,
     ) -> TaskFlowResult<WorkspaceInputAck> {
         let ws = repo.get_workspace(workspace_id).await?;
         if cmd.expected_epoch != ws.current_epoch {
@@ -603,14 +606,14 @@ impl HostingProxyService {
             )));
         }
 
-        let is_authorized_review_supplement = allow_review_supplement
-            && matches!(
-                cmd.payload,
-                WorkspaceInputPayload::AppendTurn {
-                    allow_review_context: true,
-                    ..
-                }
-            );
+        let is_authorized_review_supplement = validate_authorized_review_supplement(
+            repo,
+            &ws,
+            &cmd,
+            allow_review_supplement,
+            expected_review_cycle_id,
+        )
+        .await?;
 
         let target_review_sk = match &cmd.payload {
             WorkspaceInputPayload::SendTurn { session_key, .. }
@@ -878,6 +881,83 @@ pub(crate) fn classify_agent_input_conflict(text: &str) -> TaskFlowError {
     TaskFlowError::EpochFenced(text.to_string())
 }
 
+async fn validate_authorized_review_supplement(
+    repo: &TaskFlowRepo,
+    ws: &taskflow_proto::Workspace,
+    cmd: &WorkspaceInputCommand,
+    allow_review_supplement: bool,
+    expected_review_cycle_id: Option<&str>,
+) -> TaskFlowResult<bool> {
+    if !allow_review_supplement
+        && matches!(
+            cmd.payload,
+            WorkspaceInputPayload::AppendTurn {
+                allow_review_context: true,
+                ..
+            } | WorkspaceInputPayload::AppendTurn {
+                review_cycle_id: Some(_),
+                ..
+            }
+        )
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "use /review-cycles/:cycle_id/notes to append supplemental review context".into(),
+        ));
+    }
+
+    if !allow_review_supplement {
+        return Ok(false);
+    }
+
+    let exp_cid = expected_review_cycle_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TaskFlowError::InvalidRequest(
+                "authorized review supplement requires expected_review_cycle_id".into(),
+            )
+        })?;
+    let (session_key, item_id) = match &cmd.payload {
+        WorkspaceInputPayload::AppendTurn {
+            session_key,
+            item_id,
+            allow_review_context: true,
+            review_cycle_id,
+            ..
+        } if review_cycle_id.as_deref() == Some(exp_cid) => {
+            (session_key.as_str(), item_id.as_deref())
+        }
+        _ => {
+            return Err(TaskFlowError::InvalidRequest(
+                "authorized review supplement payload must match expected_review_cycle_id".into(),
+            ));
+        }
+    };
+    let cycle = repo.get_review_cycle(&ws.workspace_id, exp_cid).await?;
+    let Some((live_sk, live_item_id, _)) =
+        crate::review_orchestrator::resolve_live_review_supplement_target(ws, &cycle)
+    else {
+        return Err(TaskFlowError::Conflict(format!(
+            "review cycle '{exp_cid}' is no longer in live review/remediation stage ({})",
+            cycle.status.as_str()
+        )));
+    };
+    if taskflow_proto::sanitize_session_key(session_key) != live_sk
+        || item_id != Some(live_item_id.as_str())
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "review supplement target does not match live cycle '{exp_cid}' target ({live_sk}/{live_item_id})"
+        )));
+    }
+    if ws.active_item_id.as_deref() != Some(live_item_id.as_str()) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace active item '{}' does not match live review cycle '{exp_cid}' item '{live_item_id}'",
+            ws.active_item_id.as_deref().unwrap_or("<none>")
+        )));
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,5 +1061,287 @@ mod tests {
         assert!(!text.contains("\nid:"));
         assert!(text.contains("\"active_review_cycle\""));
         assert!(text.contains("\"RCY-SSE-1\""));
+    }
+
+    #[tokio::test]
+    async fn submit_input_with_options_rejects_stale_or_mismatched_review_supplement_before_forwarding()
+     {
+        use taskflow_proto::{
+            CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
+            ExecutionDriverMode, GitRepoSource, InteractionTimeoutPolicy, ReviewTriggerTier,
+            ReviewVerdict, TaskPriority, WorkspaceRetentionPolicy, WorkspaceReviewCycle,
+            WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+        };
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("ws-hp-rev".into()),
+                    name: "HP Rev Test".into(),
+                    owner_group: "default".into(),
+                    common_goal: "Verify hosting_proxy pre-forward checks".into(),
+                    retention_policy: WorkspaceRetentionPolicy::default(),
+                    git_source: GitRepoSource::default(),
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 1024,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let task = repo
+            .create_work_task(
+                &ws.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "T".into(),
+                    goal_description: "g".into(),
+                    priority: TaskPriority::P2,
+                    task_params: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let rev_item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "Rev".into(),
+                    exec_type: "ACP_REVIEW".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: None,
+                    exec_command: "review".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: std::collections::BTreeMap::new(),
+                    resumable: false,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let other_item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(2),
+                    depends_on: vec![],
+                    name: "Main".into(),
+                    exec_type: "ACP_TURN".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: None,
+                    exec_command: "main".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: std::collections::BTreeMap::new(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let mut ws = ws;
+        ws.status = WorkspaceStatus::Active;
+        ws.active_item_id = Some(other_item.item_id.clone());
+
+        repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+            cycle_id: "RCY-HP-1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: task.task_id.clone(),
+            source_item_id: other_item.item_id.clone(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Reviewing,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec!["sensitive".into()],
+            review_base_commits: std::collections::BTreeMap::new(),
+            review_target_commits: std::collections::BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: Some(rev_item.item_id.clone()),
+            current_review_session_key: Some("review-hp-r1".into()),
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 1,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            barrier_released: false,
+            expected_epoch: ws.current_epoch,
+            context_revision: 1,
+            created_at: "2026-12-19T05:00:00Z".into(),
+            updated_at: "2026-12-19T05:00:00Z".into(),
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+
+        let mk_cmd =
+            |sk: &str, iid: Option<String>, allow: bool, cid: Option<&str>| WorkspaceInputCommand {
+                expected_epoch: ws.current_epoch,
+                idempotency_key: format!("hp-{sk}-{allow}-{cid:?}"),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: sk.into(),
+                    item_id: iid,
+                    prompt: "late note".into(),
+                    attachments: vec![],
+                    turn_id: Some("RVN-1".into()),
+                    allow_review_context: allow,
+                    review_cycle_id: cid.map(str::to_string),
+                },
+            };
+
+        // 1. Unauthorized spoof rejected with InvalidRequest.
+        let err_unauth = validate_authorized_review_supplement(
+            &repo,
+            &ws,
+            &mk_cmd(
+                "review-hp-r1",
+                Some(rev_item.item_id.clone()),
+                false,
+                Some("RCY-HP-1"),
+            ),
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_unauth, TaskFlowError::InvalidRequest(_)));
+
+        // 2. Authorized flag without expected_review_cycle_id rejected.
+        let err_missing_cid = validate_authorized_review_supplement(
+            &repo,
+            &ws,
+            &mk_cmd(
+                "review-hp-r1",
+                Some(rev_item.item_id.clone()),
+                true,
+                Some("RCY-HP-1"),
+            ),
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_missing_cid, TaskFlowError::InvalidRequest(_)));
+
+        // 3. Target mismatch against live cycle rejected with Conflict.
+        let err_mismatch = validate_authorized_review_supplement(
+            &repo,
+            &ws,
+            &mk_cmd(
+                "main",
+                Some(other_item.item_id.clone()),
+                true,
+                Some("RCY-HP-1"),
+            ),
+            true,
+            Some("RCY-HP-1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_mismatch, TaskFlowError::Conflict(ref m) if m.contains("does not match live cycle")),
+            "got {err_mismatch:?}"
+        );
+
+        // 4. Workspace active_item_id moved away from review item -> rejected with Conflict before forwarding.
+        let err_active_moved = validate_authorized_review_supplement(
+            &repo,
+            &ws,
+            &mk_cmd(
+                "review-hp-r1",
+                Some(rev_item.item_id.clone()),
+                true,
+                Some("RCY-HP-1"),
+            ),
+            true,
+            Some("RCY-HP-1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_active_moved, TaskFlowError::Conflict(ref m) if m.contains("workspace active item")),
+            "got {err_active_moved:?}"
+        );
+
+        // 5. Matching active_item_id while REVIEWING passes pre-forward validation.
+        ws.active_item_id = Some(rev_item.item_id.clone());
+        let ok = validate_authorized_review_supplement(
+            &repo,
+            &ws,
+            &mk_cmd(
+                "review-hp-r1",
+                Some(rev_item.item_id.clone()),
+                true,
+                Some("RCY-HP-1"),
+            ),
+            true,
+            Some("RCY-HP-1"),
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+
+        // 6. Once cycle is terminal (PASSED), rejected with Conflict before forwarding.
+        repo.complete_review_cycle_passed_and_advance_commits_with_summary(
+            &ws.workspace_id,
+            "RCY-HP-1",
+            ReviewVerdict::Lgtm,
+            0,
+            0,
+            0,
+            vec![],
+            Some("done"),
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let err_terminal = validate_authorized_review_supplement(
+            &repo,
+            &ws,
+            &mk_cmd(
+                "review-hp-r1",
+                Some(rev_item.item_id.clone()),
+                true,
+                Some("RCY-HP-1"),
+            ),
+            true,
+            Some("RCY-HP-1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_terminal, TaskFlowError::Conflict(ref m) if m.contains("no longer in live review/remediation stage")),
+            "got {err_terminal:?}"
+        );
     }
 }

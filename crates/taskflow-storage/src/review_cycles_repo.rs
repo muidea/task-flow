@@ -219,6 +219,26 @@ impl TaskFlowRepo {
         workspace_id: &str,
         cycle: WorkspaceReviewCycle,
     ) -> TaskFlowResult<Option<ReviewCycleChangeNotice>> {
+        if !cycle.status.is_blocking_queue(cycle.barrier_released) {
+            let other_blocking: Option<(String,)> = sqlx::query_as(
+                "SELECT cycle_id FROM workspace_review_cycles
+                 WHERE workspace_id = ?
+                   AND cycle_id != ?
+                   AND (
+                     status IN ('PENDING_REVIEW', 'REVIEWING', 'PENDING_REMEDIATE', 'REMEDIATING', 'REVERIFYING')
+                     OR (status = 'AWAITING_HUMAN' AND barrier_released = 0)
+                   )
+                 LIMIT 1",
+            )
+            .bind(workspace_id)
+            .bind(&cycle.cycle_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if other_blocking.is_some() {
+                return Ok(None);
+            }
+        }
         let ws_row: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT current_epoch, status, active_task_id, active_item_id FROM workspaces WHERE workspace_id = ?",
         )

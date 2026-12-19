@@ -446,6 +446,7 @@ async fn spawn_mock_agent_tunnel(
                 item_id,
                 prompt,
                 allow_review_context,
+                review_cycle_id,
                 ..
             } => {
                 if st.reject_append_turn.load(Ordering::SeqCst) {
@@ -462,6 +463,7 @@ async fn spawn_mock_agent_tunnel(
                     "item_id": item_id,
                     "prompt": prompt,
                     "allow_review_context": allow_review_context,
+                    "review_cycle_id": review_cycle_id,
                 }));
             }
             WorkspaceInputPayload::CloseSession {
@@ -2405,6 +2407,7 @@ async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner() {
                 attachments: vec![],
                 turn_id: None,
                 allow_review_context: false,
+                review_cycle_id: None,
             },
         })
         .send()
@@ -7494,6 +7497,7 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0]["session_key"], rev_sk);
         assert_eq!(apps[0]["allow_review_context"], true);
+        assert_eq!(apps[0]["review_cycle_id"], cyc.cycle_id);
         assert!(
             apps[0]["prompt"]
                 .as_str()
@@ -7502,7 +7506,7 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         );
     }
 
-    // 3. External POST /input with allow_review_context=true MUST be rejected with 400 BAD_REQUEST.
+    // 3. External POST /input with allow_review_context=true or review_cycle_id MUST be rejected with 400 BAD_REQUEST.
     let detail_cur = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
     let spoof_res = client
         .post(format!(
@@ -7519,12 +7523,35 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
                 attachments: vec![],
                 turn_id: None,
                 allow_review_context: true,
+                review_cycle_id: None,
             },
         })
         .send()
         .await
         .unwrap();
     assert_eq!(spoof_res.status(), StatusCode::BAD_REQUEST);
+    let spoof_cid_res = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: detail_cur.workspace.current_epoch,
+            idempotency_key: "spoof-rev-cid-1".into(),
+            payload: WorkspaceInputPayload::AppendTurn {
+                session_key: rev_sk.clone(),
+                item_id: Some(rev_item.item_id.clone()),
+                prompt: "spoofed cid".into(),
+                attachments: vec![],
+                turn_id: None,
+                allow_review_context: false,
+                review_cycle_id: Some(cyc.cycle_id.clone()),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_cid_res.status(), StatusCode::BAD_REQUEST);
 
     // 4. Queued APPEND_ACTIVE during REVIEWING -> PROMOTED_AND_APPENDED_REVIEW_NOTE (live delivery),
     //    while passive queued turn SECRET_QUEUED_PROMPT_NEVER_LEAK stays untouched.
@@ -7671,6 +7698,7 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         let last = apps.last().unwrap();
         assert_eq!(last["session_key"], "main");
         assert_eq!(last["allow_review_context"], true);
+        assert_eq!(last["review_cycle_id"], cyc.cycle_id);
     }
 
     // Complete remediation -> REVERIFYING prompt includes all supplemental notes!

@@ -2444,6 +2444,8 @@ pub enum WorkspaceInputPayload {
         turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         allow_review_context: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_cycle_id: Option<String>,
     },
     CompleteSessionTurn {
         session_key: String,
@@ -2873,6 +2875,7 @@ mod tests {
             }],
             turn_id: Some("QTN-1".to_string()),
             allow_review_context: false,
+            review_cycle_id: None,
         };
         let json = serde_json::to_value(&full).unwrap();
         assert_eq!(json["action"], "APPEND_TURN");
@@ -2891,6 +2894,7 @@ mod tests {
                 attachments,
                 turn_id,
                 allow_review_context,
+                review_cycle_id,
             } => {
                 assert_eq!(session_key, "main");
                 assert_eq!(item_id.as_deref(), Some("ITM-123"));
@@ -2898,6 +2902,7 @@ mod tests {
                 assert_eq!(attachments.len(), 1);
                 assert_eq!(turn_id.as_deref(), Some("QTN-1"));
                 assert!(!allow_review_context);
+                assert!(review_cycle_id.is_none());
             }
             other => panic!("expected AppendTurn, got {other:?}"),
         }
@@ -2909,16 +2914,19 @@ mod tests {
             attachments: Vec::new(),
             turn_id: Some("RVN-1".to_string()),
             allow_review_context: true,
+            review_cycle_id: Some("RCY-123".to_string()),
         };
         let rev_json = serde_json::to_value(&review_ctx).unwrap();
         assert_eq!(rev_json["allow_review_context"], true);
+        assert_eq!(rev_json["review_cycle_id"], "RCY-123");
         let rev_rt: WorkspaceInputPayload = serde_json::from_value(rev_json).unwrap();
         assert!(matches!(
             rev_rt,
             WorkspaceInputPayload::AppendTurn {
                 allow_review_context: true,
+                ref review_cycle_id,
                 ..
-            }
+            } if review_cycle_id.as_deref() == Some("RCY-123")
         ));
 
         let minimal: WorkspaceInputPayload = serde_json::from_str(
@@ -2933,6 +2941,7 @@ mod tests {
                 attachments,
                 turn_id,
                 allow_review_context,
+                review_cycle_id,
             } => {
                 assert_eq!(session_key, "main");
                 assert!(item_id.is_none());
@@ -2940,6 +2949,7 @@ mod tests {
                 assert!(attachments.is_empty());
                 assert!(turn_id.is_none());
                 assert!(!allow_review_context);
+                assert!(review_cycle_id.is_none());
             }
             other => panic!("expected AppendTurn, got {other:?}"),
         }

@@ -1419,6 +1419,7 @@ pub async fn deliver_review_supplemental_note_live(
             attachments: note.attachments.clone(),
             turn_id: Some(note.note_id.clone()),
             allow_review_context: true,
+            review_cycle_id: Some(cycle_id.to_string()),
         },
     };
     let rpc_res = match external.request::<_, Value>(
@@ -1429,6 +1430,7 @@ pub async fn deliver_review_supplemental_note_live(
             cmd,
             skip_eval_gate_wait: true,
             allow_review_supplement: true,
+            expected_review_cycle_id: Some(cycle_id.to_string()),
         },
         modorch::MessageOptions::default(),
     ) {

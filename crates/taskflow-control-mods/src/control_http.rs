@@ -8244,10 +8244,15 @@ async fn post_workspace_input(
         ref prompt,
         ref attachments,
         allow_review_context,
+        ref review_cycle_id,
         ..
     } = cmd.payload
     {
-        if allow_review_context {
+        if allow_review_context
+            || review_cycle_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
             return Err(TaskFlowError::InvalidRequest(
                 "use /review-cycles/:cycle_id/notes to append supplemental review context".into(),
             )
@@ -8333,6 +8338,7 @@ async fn post_workspace_input(
                 cmd,
                 skip_eval_gate_wait: false,
                 allow_review_supplement: false,
+                expected_review_cycle_id: None,
             },
             MessageOptions::default(),
         )
@@ -9104,6 +9110,7 @@ async fn promote_workspace_queued_turn(
                         attachments: claimed.attachments.clone(),
                         turn_id: Some(claimed.queue_id.clone()),
                         allow_review_context: false,
+                        review_cycle_id: None,
                     },
                 };
                 let rpc_res = match s.external.request::<_, Value>(
@@ -9114,6 +9121,7 @@ async fn promote_workspace_queued_turn(
                         cmd,
                         skip_eval_gate_wait: false,
                         allow_review_supplement: false,
+                        expected_review_cycle_id: None,
                     },
                     MessageOptions::default(),
                 ) {
@@ -9231,6 +9239,7 @@ async fn promote_workspace_queued_turn(
                 cmd,
                 skip_eval_gate_wait: false,
                 allow_review_supplement: false,
+                expected_review_cycle_id: None,
             },
             MessageOptions::default(),
         ) && let Ok(reply) = h.wait(Duration::from_secs(10)).await
@@ -10971,6 +10980,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     cmd,
                     skip_eval_gate_wait: true,
                     allow_review_supplement: false,
+                    expected_review_cycle_id: None,
                 },
                 MessageOptions::default(),
             ) {

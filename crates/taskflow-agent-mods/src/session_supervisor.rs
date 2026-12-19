@@ -502,9 +502,25 @@ struct ActiveAcpTurn {
     guard_auto_fix: bool,
     review_auto_fix: bool,
     is_review_session: bool,
+    review_cycle_id: Option<String>,
     stop_tx: Option<tokio::sync::mpsc::UnboundedSender<StopReason>>,
     append_tx: Option<tokio::sync::mpsc::UnboundedSender<PendingAppendTurn>>,
     finished_rx: Option<oneshot::Receiver<()>>,
+}
+
+fn extract_review_cycle_id_from_session_key(session_key: &str) -> Option<String> {
+    if !is_review_subsession_key(session_key) {
+        return None;
+    }
+    let trimmed = session_key.trim();
+    let rest = trimmed.get(7..).filter(|s| !s.is_empty())?;
+    if let Some((prefix, round)) = rest.rsplit_once("-r")
+        && !round.is_empty()
+        && round.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (!prefix.is_empty()).then(|| prefix.to_string());
+    }
+    Some(rest.to_string())
 }
 
 struct PendingAcpPermission {
@@ -5659,6 +5675,7 @@ async fn quiesce_workspace_inner_impl(
                 guard_auto_fix: turn.guard_auto_fix,
                 review_auto_fix: turn.review_auto_fix,
                 is_review_session: turn.is_review_session,
+                review_cycle_id: turn.review_cycle_id,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -6424,6 +6441,7 @@ async fn stop_active_item_keep_hosted(
                 guard_auto_fix: turn.guard_auto_fix,
                 review_auto_fix: turn.review_auto_fix,
                 is_review_session: turn.is_review_session,
+                review_cycle_id: turn.review_cycle_id,
                 stop_tx: None,
                 append_tx: None,
                 finished_rx: None,
@@ -6872,6 +6890,7 @@ async fn handle_workspace_input(
             attachments,
             turn_id,
             allow_review_context,
+            review_cycle_id,
         } => {
             handle_acp_append_turn(
                 &rt,
@@ -6883,6 +6902,7 @@ async fn handle_workspace_input(
                 attachments,
                 turn_id.as_deref(),
                 *allow_review_context,
+                review_cycle_id.as_deref(),
             )
             .await
         }
@@ -13648,6 +13668,18 @@ async fn launch_acp_turn(
             g.session_summaries.insert(session_key.clone(), summary);
         }
         let init_item_cfg = resolve_acp_item_config(&item);
+        let init_is_review_session = is_review_subsession_key(&session_key);
+        let init_review_cycle_id = init_item_cfg
+            .review_auto_fix
+            .as_ref()
+            .map(|m| m.cycle_id.clone())
+            .or_else(|| {
+                if init_is_review_session {
+                    extract_review_cycle_id_from_session_key(&session_key)
+                } else {
+                    None
+                }
+            });
         g.active_acp_turn = Some(ActiveAcpTurn {
             session_key: session_key.clone(),
             acp_session_id: None,
@@ -13656,7 +13688,8 @@ async fn launch_acp_turn(
             turn_id: init_item_cfg.turn_id,
             guard_auto_fix: init_item_cfg.guard_auto_fix.is_some(),
             review_auto_fix: init_item_cfg.review_auto_fix.is_some(),
-            is_review_session: is_review_subsession_key(&session_key),
+            is_review_session: init_is_review_session,
+            review_cycle_id: init_review_cycle_id,
             stop_tx: Some(stop_tx),
             append_tx: None,
             finished_rx: Some(finished_rx),
@@ -17667,7 +17700,13 @@ async fn handle_acp_append_turn(
     attachments: &[TurnAttachmentRef],
     turn_id: Option<&str>,
     allow_review_context: bool,
+    review_cycle_id: Option<&str>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
+    if !allow_review_context && review_cycle_id.is_some_and(|s| !s.trim().is_empty()) {
+        return Err(TaskFlowError::InvalidRequest(
+            "review_cycle_id requires allow_review_context=true".into(),
+        ));
+    }
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
             "AppendTurn requires a non-empty prompt or at least one attachment".into(),
@@ -17733,6 +17772,33 @@ async fn handle_acp_append_turn(
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated review remediation turn".into(),
             ));
+        }
+        if allow_review_context && !active_turn.is_review_session && !active_turn.review_auto_fix {
+            return Err(TaskFlowError::Conflict(
+                "active ACP turn is not an active review or review-remediation turn".into(),
+            ));
+        }
+        if allow_review_context
+            && let Some(expected_cid) = review_cycle_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let matched = match active_turn.review_cycle_id.as_deref() {
+                Some(actual) if active_turn.is_review_session && !active_turn.review_auto_fix => {
+                    let exp_prefix: String = expected_cid
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(16)
+                        .collect();
+                    actual == expected_cid || (!exp_prefix.is_empty() && actual == exp_prefix)
+                }
+                Some(actual) => actual == expected_cid,
+                None => false,
+            };
+            if !matched {
+                return Err(TaskFlowError::Conflict(format!(
+                    "active ACP turn review cycle '{}' does not match expected review cycle '{expected_cid}'",
+                    active_turn.review_cycle_id.as_deref().unwrap_or("<none>")
+                )));
+            }
         }
         if active_turn
             .client
@@ -27916,6 +27982,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: Some("QTN-TEST-1".into()),
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -28251,6 +28318,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -28279,6 +28347,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -28310,6 +28379,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -28531,6 +28601,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -28749,6 +28820,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -28960,6 +29032,7 @@ for raw in sys.stdin:
                         attachments: Vec::new(),
                         turn_id: None,
                         allow_review_context: false,
+                        review_cycle_id: None,
                     },
                 },
             )
@@ -29090,6 +29163,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -29125,6 +29199,7 @@ for raw in sys.stdin:
                     }],
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -29145,6 +29220,7 @@ for raw in sys.stdin:
                 guard_auto_fix: false,
                 review_auto_fix: false,
                 is_review_session: false,
+                review_cycle_id: None,
                 stop_tx: None,
                 append_tx: Some(tx),
                 finished_rx: None,
@@ -29170,6 +29246,7 @@ for raw in sys.stdin:
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -30705,6 +30782,7 @@ for raw in sys.stdin:
                 guard_auto_fix: true,
                 review_auto_fix: false,
                 is_review_session: false,
+                review_cycle_id: None,
                 stop_tx: None,
                 append_tx: Some(tx),
                 finished_rx: None,
@@ -30731,6 +30809,7 @@ for raw in sys.stdin:
                 attachments: Vec::new(),
                 turn_id: None,
                 allow_review_context: false,
+                review_cycle_id: None,
             },
         };
         let err = super::handle_workspace_input(
@@ -31161,6 +31240,7 @@ time.sleep(8)
                 guard_auto_fix: false,
                 review_auto_fix: true,
                 is_review_session: false,
+                review_cycle_id: Some("RCY-TEST-1".to_string()),
                 stop_tx: None,
                 append_tx: Some(tx1),
                 finished_rx: None,
@@ -31186,6 +31266,7 @@ time.sleep(8)
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -31209,6 +31290,7 @@ time.sleep(8)
                 guard_auto_fix: false,
                 review_auto_fix: false,
                 is_review_session: true,
+                review_cycle_id: super::extract_review_cycle_id_from_session_key("review-cyc1-r0"),
                 stop_tx: None,
                 append_tx: Some(tx2),
                 finished_rx: None,
@@ -31234,6 +31316,7 @@ time.sleep(8)
                     attachments: Vec::new(),
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -31244,9 +31327,60 @@ time.sleep(8)
             "got {err_rev:?}"
         );
 
-        // 2b. With allow_review_context=true, both review_auto_fix (MultiTurn) and review-* (SingleTurn)
-        //     pass the review-context guard (stopping at the next capability check when no session is registered).
+        // 2b. With allow_review_context=true:
+        //     - Normal main MultiTurn turn MUST reject late review supplement (F-01 positive guard);
+        //     - Mismatched review_cycle_id MUST reject both review_auto_fix and review-* turns;
+        //     - Matching review_cycle_id passes the review-context guard.
         {
+            let (tx_normal, _rx_normal) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "main".to_string(),
+                    acp_session_id: Some("sid-main".to_string()),
+                    client: None,
+                    session_mode: SessionMode::MultiTurn,
+                    turn_id: None,
+                    guard_auto_fix: false,
+                    review_auto_fix: false,
+                    is_review_session: false,
+                    review_cycle_id: None,
+                    stop_tx: None,
+                    append_tx: Some(tx_normal),
+                    finished_rx: None,
+                });
+            }
+            let err_normal_ctx = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-normal-ctx-deny".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "late review note".into(),
+                        attachments: Vec::new(),
+                        turn_id: Some("RVN-LATE".into()),
+                        allow_review_context: true,
+                        review_cycle_id: Some("RCY-1".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_normal_ctx, TaskFlowError::Conflict(ref m) if m.contains("not an active review or review-remediation turn")),
+                "allow_review_context=true must reject ordinary main turn, got {err_normal_ctx:?}"
+            );
+
             let (tx_ok_raf, _rx_ok_raf) = tokio::sync::mpsc::unbounded_channel();
             {
                 let mut g = rt.lock().await;
@@ -31259,11 +31393,42 @@ time.sleep(8)
                     guard_auto_fix: false,
                     review_auto_fix: true,
                     is_review_session: false,
+                    review_cycle_id: Some("RCY-NEW".to_string()),
                     stop_tx: None,
                     append_tx: Some(tx_ok_raf),
                     finished_rx: None,
                 });
             }
+            let err_raf_mismatch = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-raf-ctx-mismatch".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "stale cycle note".into(),
+                        attachments: Vec::new(),
+                        turn_id: Some("RVN-SUP-OLD".into()),
+                        allow_review_context: true,
+                        review_cycle_id: Some("RCY-OLD".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_raf_mismatch, TaskFlowError::Conflict(ref m) if m.contains("does not match expected review cycle 'RCY-OLD'")),
+                "mismatched review_cycle_id must be rejected on remediation turn, got {err_raf_mismatch:?}"
+            );
             let err_raf_allowed = super::handle_workspace_input(
                 &workspaces,
                 None,
@@ -31284,6 +31449,7 @@ time.sleep(8)
                         attachments: Vec::new(),
                         turn_id: Some("RVN-SUP-RAF".into()),
                         allow_review_context: true,
+                        review_cycle_id: Some("RCY-NEW".into()),
                     },
                 },
             )
@@ -31306,11 +31472,44 @@ time.sleep(8)
                     guard_auto_fix: false,
                     review_auto_fix: false,
                     is_review_session: true,
+                    review_cycle_id: super::extract_review_cycle_id_from_session_key(
+                        "review-cyc1-r0",
+                    ),
                     stop_tx: None,
                     append_tx: Some(tx_ok_rev),
                     finished_rx: None,
                 });
             }
+            let err_rev_mismatch = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-rev-ctx-mismatch".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "review-cyc1-r0".into(),
+                        item_id: None,
+                        prompt: "wrong cycle review context".into(),
+                        attachments: Vec::new(),
+                        turn_id: Some("RVN-SUP-BAD".into()),
+                        allow_review_context: true,
+                        review_cycle_id: Some("cyc-other".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_rev_mismatch, TaskFlowError::Conflict(ref m) if m.contains("does not match expected review cycle 'cyc-other'")),
+                "mismatched review_cycle_id must be rejected on review-* turn, got {err_rev_mismatch:?}"
+            );
             let err_rev_allowed = super::handle_workspace_input(
                 &workspaces,
                 None,
@@ -31331,6 +31530,7 @@ time.sleep(8)
                         attachments: Vec::new(),
                         turn_id: Some("RVN-SUP-1".into()),
                         allow_review_context: true,
+                        review_cycle_id: Some("cyc1".into()),
                     },
                 },
             )
@@ -32633,6 +32833,7 @@ time.sleep(8)
                 guard_auto_fix: false,
                 review_auto_fix: false,
                 is_review_session: false,
+                review_cycle_id: None,
                 stop_tx: Some(stop_tx),
                 append_tx: None,
                 finished_rx: None,
@@ -32862,6 +33063,7 @@ time.sleep(8)
                     attachments: vec![],
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
             "!!!",
@@ -32870,6 +33072,7 @@ time.sleep(8)
             &[],
             None,
             false,
+            None,
         )
         .await
         .expect_err("all-invalid session_key on AppendTurn must return InvalidRequest");
@@ -32916,6 +33119,7 @@ time.sleep(8)
                 guard_auto_fix: false,
                 review_auto_fix: false,
                 is_review_session: false,
+                review_cycle_id: None,
                 stop_tx: Some(stop_tx),
                 append_tx: None,
                 finished_rx: None,
@@ -33392,6 +33596,7 @@ for raw in sys.stdin:
                     attachments: vec![],
                     turn_id: None,
                     allow_review_context: false,
+                    review_cycle_id: None,
                 },
             },
         )
@@ -33400,6 +33605,37 @@ for raw in sys.stdin:
         assert!(
             matches!(err, TaskFlowError::Conflict(ref m) if m.contains("read-only review subsession")),
             "got {err:?}"
+        );
+
+        let err_wrong_cid = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-REV-APP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "rev-app-wrong-cid".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "review-cyc1-r1".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "SHOULD_REJECT_CID".into(),
+                    attachments: vec![],
+                    turn_id: Some("RVN-MOCK-BAD".into()),
+                    allow_review_context: true,
+                    review_cycle_id: Some("wrong-cyc".into()),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_wrong_cid, TaskFlowError::Conflict(ref m) if m.contains("does not match expected review cycle")),
+            "got {err_wrong_cid:?}"
         );
 
         let ack = super::handle_workspace_input(
@@ -33422,6 +33658,7 @@ for raw in sys.stdin:
                     attachments: vec![],
                     turn_id: Some("RVN-MOCK-1".into()),
                     allow_review_context: true,
+                    review_cycle_id: Some("cyc1".into()),
                 },
             },
         )
