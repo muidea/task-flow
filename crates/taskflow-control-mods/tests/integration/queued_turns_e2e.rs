@@ -2409,3 +2409,253 @@ async fn queued_turns_e2e_mid_turn_append_hardening_guards_and_recovery() {
     guard1.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn queued_turns_e2e_direct_append_if_active_routes_active_turn_and_falls_back_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-q-direct").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Direct Append If Active E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "verify direct append_if_active routing and fallback".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Start main Turn 1
+    let t1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "main-turn-1".into(),
+            target_node_id: Some("node-q-direct".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(t1.dispatched_action, "QUEUED");
+    wait_for_prompt_count(&rec, 1).await;
+    wait_for_item_running(&client, &ctrl_url, &ws.workspace_id).await;
+
+    // 1. Direct append_if_active=true routes into running same-session ACP turn
+    let app1: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "direct-append-1".into(),
+            session_key: Some("main".into()),
+            idempotency_key: Some("idem-direct-app-1".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app1.dispatched_action, "APPENDED_ACTIVE");
+    assert_eq!(app1.item_id, t1.item_id);
+    assert_eq!(rec.append_prompts(), vec!["main:direct-append-1"]);
+    assert_eq!(rec.interrupt_count(), 0);
+
+    // 2. Idempotency replay returns cached APPENDED_ACTIVE without duplicate agent call
+    let app1_dup: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "direct-append-1".into(),
+            session_key: Some("main".into()),
+            idempotency_key: Some("idem-direct-app-1".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app1_dup.dispatched_action, "APPENDED_ACTIVE");
+    assert_eq!(rec.append_prompts().len(), 1);
+
+    // 3. Explicit append_if_active=false still enqueues without appending
+    let queued_explicit: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "stay-in-queue".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: false,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued_explicit.dispatched_action, "QUEUED");
+    assert!(queued_explicit.fallback_reason.is_none());
+    assert_eq!(rec.append_prompts().len(), 1);
+
+    // 4. Cross-session append_if_active=true falls back to QUEUED with queue wording
+    let cross_fb: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "other-session-prompt".into(),
+            session_key: Some("sub-other".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cross_fb.dispatched_action, "QUEUED");
+    assert!(
+        cross_fb
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("已加入提交队列"),
+        "expected queue fallback wording, got: {:?}",
+        cross_fb.fallback_reason
+    );
+
+    // 5. Definitive pre-execution rejection falls back to QUEUED with queue wording
+    let rej_fb: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "[SIM_NO_APPEND] fallback me".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rej_fb.dispatched_action, "QUEUED");
+    assert!(
+        rej_fb
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("已加入提交队列"),
+        "expected definitive rejection queue wording, got: {:?}",
+        rej_fb.fallback_reason
+    );
+    let q_after_rej = rej_fb.queued_turns.unwrap_or_default();
+    assert_eq!(q_after_rej.len(), 3);
+
+    // 6. Ambiguous 500 error during append MUST NOT fall back to QUEUED (prevents duplicate execution)
+    let ambig_res = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "[SIM_APPEND_500] ambiguous error".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        ambig_res.status().is_server_error(),
+        "expected 5xx error on ambiguous append, got {}",
+        ambig_res.status()
+    );
+    let list_final: ListWorkspaceQueuedTurnsResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_final.queued_turns.len(), 3);
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

@@ -2587,6 +2587,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 attachments: Vec::new(),
                 queue_if_busy,
                 urgent: false,
+                append_if_active: false,
             })
             .send()
             .await

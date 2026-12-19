@@ -472,13 +472,16 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   const jumpIdx = indexHtmlRaw.indexOf('id="wc-jump-bottom-btn"');
   assert.ok(vpIdx > 0 && jumpIdx > vpIdx && jumpIdx - vpIdx < 240);
 
-  // T0 Invariant: single submit button inside #wc-composer-form
+  // T0 Invariant: single submit button inside #wc-composer-form; no standalone review append button
   const formStart = indexHtmlRaw.indexOf('id="wc-composer-form"');
   const formEnd = indexHtmlRaw.indexOf('</form>', formStart);
   const formSlice = indexHtmlRaw.slice(formStart, formEnd);
   const submitMatches = formSlice.match(/type="submit"/g) || [];
   assert.equal(submitMatches.length, 1);
   assert.ok(formSlice.includes('id="wc-stop-turn-btn"'));
+  assert.ok(formSlice.includes('id="wc-composer-enqueue-btn"'));
+  assert.equal(formSlice.includes('id="wc-composer-append-review-btn"'), false);
+  assert.equal(indexHtmlRaw.includes('追加评审补充'), false);
 });
 
 test('switchTab hides global header in workspace-console and restores it when switching away', () => {
@@ -737,17 +740,33 @@ test('Console hides bottom duplicate bar during normal run/idle, moves Stop to c
     },
   };
 
-  // 1. Normal active turn (<180s silence, healthy SSE): bottom yellow bar stays HIDDEN; Stop button visible next to submit
+  // 1. Normal active turn (<180s silence, healthy SSE): bottom yellow bar stays HIDDEN; Stop & Enqueue buttons visible next to submit ("发送")
   app.state.liveConsole = structuredClone(baseConsole);
   app.renderWorkspaceConsoleControls();
   assert.equal(domById.get('wc-channel-pill').textContent, 'ACP');
   assert.equal(domById.get('wc-acp-status-bar').classList.contains('hidden'), true);
   assert.equal(domById.get('wc-stop-turn-btn').classList.contains('hidden'), false);
-  assert.equal(domById.get('wc-composer-submit').textContent, '加入队列');
+  assert.equal(domById.get('wc-composer-submit').textContent, '发送');
+  assert.equal(domById.get('wc-composer-enqueue-btn').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-composer-enqueue-btn').textContent, '加入队列');
   assert.equal(domById.get('wc-acp-status-pill').classList.contains('hidden'), false);
   assert.equal(domById.get('wc-acp-status-pill').innerHTML.includes('已运行'), false);
 
-  // 2. Idle main session: bar, pill, and Stop all hidden; complete-session stays in More menu only
+  // 1b. Non-appendable busy turn (guardAutoFix): primary submit falls back to "加入队列" and hides secondary enqueue button
+  app.state.liveConsole.turnsBySession.main.turns[1].guardAutoFix = { round: 1, maxRounds: 2, failedRuleIds: ['r1'] };
+  app.renderWorkspaceConsoleControls();
+  assert.equal(domById.get('wc-composer-submit').textContent, '加入队列');
+  assert.equal(domById.get('wc-composer-enqueue-btn').classList.contains('hidden'), true);
+  delete app.state.liveConsole.turnsBySession.main.turns[1].guardAutoFix;
+
+  // 1c. Cross-session busy (busy_other_session): primary submit falls back to "加入队列" and hides secondary enqueue button
+  app.state.liveConsole.sessionKey = 'sub-other';
+  app.renderWorkspaceConsoleControls();
+  assert.equal(domById.get('wc-composer-submit').textContent, '加入队列');
+  assert.equal(domById.get('wc-composer-enqueue-btn').classList.contains('hidden'), true);
+  app.state.liveConsole.sessionKey = 'main';
+
+  // 2. Idle main session: bar, pill, Stop, and Enqueue all hidden; complete-session stays in More menu only
   app.state.liveConsole.turnsBySession.main.turns[1].completed = true;
   app.state.liveConsole.detail.items[0].status = 'SESSION_IDLE';
   app.state.liveConsole.snapshot.sessions[0].status = 'IDLE';
@@ -755,6 +774,7 @@ test('Console hides bottom duplicate bar during normal run/idle, moves Stop to c
   assert.equal(domById.get('wc-acp-status-bar').classList.contains('hidden'), true);
   assert.equal(domById.get('wc-acp-status-pill').classList.contains('hidden'), true);
   assert.equal(domById.get('wc-stop-turn-btn').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-enqueue-btn').classList.contains('hidden'), true);
   assert.equal(domById.get('wc-composer-submit').textContent, '发送');
   assert.equal(domById.get('wc-complete-session-btn').classList.contains('hidden'), true);
   assert.equal(domById.get('wc-more-complete-session').classList.contains('hidden'), false);

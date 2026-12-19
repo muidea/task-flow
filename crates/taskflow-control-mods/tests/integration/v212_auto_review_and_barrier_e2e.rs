@@ -7794,3 +7794,354 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_v212_direct_append_if_active_routes_review_remediation_and_awaiting_human() {
+    Box::pin(e2e_v212_direct_append_if_active_routes_review_remediation_and_awaiting_human_inner())
+        .await;
+}
+
+async fn e2e_v212_direct_append_if_active_routes_review_remediation_and_awaiting_human_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-direct").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Direct Append Review Routing",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "3".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-direct-1",
+        Some(" crates/core/src/router.rs | 150 ++++++++++\n 1 file changed, 150 insertions(+)"),
+    );
+
+    // Start main turn 1 and commit IdleSuspend to enter REVIEWING.
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement router".into(),
+            target_node_id: Some("node-v212-direct".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main_item) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    let rev_sk = cyc.current_review_session_key.clone().unwrap();
+
+    // 1. REVIEWING + append_if_active=true -> APPENDED_REVIEW_NOTE (live injection into review-*).
+    let rev_app: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Check edge case for empty headers".into(),
+            session_key: Some("main".into()),
+            idempotency_key: Some("idem-rev-direct-1".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_app.dispatched_action, "APPENDED_REVIEW_NOTE");
+    assert_eq!(rev_app.review_note_delivered_live, Some(true));
+    assert_eq!(
+        rev_app.review_cycle.as_ref().unwrap().cycle_id,
+        cyc.cycle_id
+    );
+    assert_eq!(
+        rev_app
+            .review_cycle
+            .as_ref()
+            .unwrap()
+            .supplemental_notes
+            .len(),
+        1
+    );
+    {
+        let apps = st.append_turns.lock().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["session_key"], rev_sk);
+        assert_eq!(apps[0]["allow_review_context"], true);
+    }
+
+    // 2. Idempotency replay returns cached APPENDED_REVIEW_NOTE without adding duplicate note.
+    let rev_app_dup: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Check edge case for empty headers".into(),
+            session_key: Some("main".into()),
+            idempotency_key: Some("idem-rev-direct-1".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_app_dup.dispatched_action, "APPENDED_REVIEW_NOTE");
+    assert_eq!(st.append_turns.lock().unwrap().len(), 1);
+
+    // 3. Explicit append_if_active=false during REVIEWING stays QUEUED.
+    let rev_queued: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Release after review finishes".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: false,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_queued.dispatched_action, "QUEUED");
+    assert_eq!(st.append_turns.lock().unwrap().len(), 1);
+
+    // 4. Transition REVIEWING -> REMEDIATING -> append_if_active=true injects live to main;
+    //    cross-session falls back to QUEUED with queue wording.
+    let needs_fix_report = json!({
+        "verdict": "NEEDS_FIX",
+        "summary": "Found P1 router bug",
+        "findings": [{
+            "id": "F-01",
+            "severity": "P1",
+            "category": "CORRECTNESS",
+            "file": "crates/core/src/router.rs",
+            "line_start": 10,
+            "title": "Fix header check",
+            "evidence": "panics on empty",
+            "fix_hint": "guard empty",
+            "needs_human_decision": false
+        }]
+    });
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_item.item_id,
+        &rev_item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_report_raw": serde_json::to_string(&needs_fix_report).unwrap() })),
+        vec![],
+    )
+    .await;
+    let rem_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    assert_eq!(rem_cyc.cycle_id, cyc.cycle_id);
+
+    let rem_app: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Keep router public signature unchanged".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rem_app.dispatched_action, "APPENDED_REVIEW_NOTE");
+    assert_eq!(rem_app.review_note_delivered_live, Some(true));
+    assert_eq!(
+        st.append_turns.lock().unwrap().last().unwrap()["session_key"],
+        "main"
+    );
+
+    let rem_cross: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Cross session during remediating".into(),
+            session_key: Some("sub-other".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rem_cross.dispatched_action, "QUEUED");
+    assert!(
+        rem_cross
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("已加入提交队列")
+    );
+
+    // 5. Complete remediation -> REVERIFYING -> return empty-findings NEEDS_FIX -> blocking AWAITING_HUMAN.
+    let sha2 = "4".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-direct-2",
+        Some(" crates/core/src/router.rs | 12 ++++----\n 1 file changed, 6 insertions(+), 6 deletions(-)"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 2 })),
+        vec![],
+    )
+    .await;
+    let _rev2_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let (_, rev2_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    let empty_needs_fix = "```taskflow-review\n{\"verdict\":\"NEEDS_FIX\",\"summary\":\"needs human\",\"findings\":[]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev2_item.item_id,
+        &rev2_item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({ "review_response_text": empty_needs_fix })),
+        vec![],
+    )
+    .await;
+    let ah_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(!ah_cyc.barrier_released);
+
+    // 6. Blocking AWAITING_HUMAN + append_if_active=true -> APPENDED_REVIEW_NOTE persisted with delivered_live=false.
+    let ah_app: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Human supplemental context before remediation".into(),
+            session_key: Some("main".into()),
+            queue_if_busy: true,
+            append_if_active: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ah_app.dispatched_action, "APPENDED_REVIEW_NOTE");
+    assert_eq!(ah_app.review_note_delivered_live, Some(false));
+    assert!(
+        ah_app
+            .review_cycle
+            .as_ref()
+            .unwrap()
+            .supplemental_notes
+            .iter()
+            .any(|n| n
+                .content
+                .contains("Human supplemental context before remediation"))
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

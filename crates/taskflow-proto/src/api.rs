@@ -1125,6 +1125,12 @@ pub struct SubmitWorkspaceTurnRequest {
     /// When true and queued, places the item at the urgent front of the workspace queue.
     #[serde(default)]
     pub urgent: bool,
+    /// When true and the workspace currently has an append-eligible active execution stage
+    /// (a running same-session MultiTurn ACP turn or a same-session blocking review cycle),
+    /// automatically append to that active stage instead of queuing. Falls back to queuing
+    /// when `queue_if_busy` is true and the active stage cannot accept append.
+    #[serde(default)]
+    pub append_if_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1145,6 +1151,12 @@ pub struct SubmitWorkspaceTurnResponse {
     pub queued_turn: Option<WorkspaceQueuedTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_turns: Option<Vec<WorkspaceQueuedTurn>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_cycle: Option<WorkspaceReviewCycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note_delivered_live: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3059,7 +3071,14 @@ mod tests {
             PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly
         );
 
-        // P2-4: skip_serializing_if omits None queued fields
+        // P2-4: skip_serializing_if omits None queued/append optional fields
+        let req_default: SubmitWorkspaceTurnRequest =
+            serde_json::from_str(r#"{"prompt":"hi"}"#).unwrap();
+        assert!(!req_default.append_if_active);
+        let req_append: SubmitWorkspaceTurnRequest =
+            serde_json::from_str(r#"{"prompt":"hi","append_if_active":true}"#).unwrap();
+        assert!(req_append.append_if_active);
+
         let submit_resp = SubmitWorkspaceTurnResponse {
             workspace_id: "WS-1".into(),
             task_id: "TSK-1".into(),
@@ -3069,10 +3088,92 @@ mod tests {
             epoch: 1,
             queued_turn: None,
             queued_turns: None,
+            fallback_reason: None,
+            review_cycle: None,
+            review_note_delivered_live: None,
         };
         let submit_json = serde_json::to_value(&submit_resp).unwrap();
         assert!(submit_json.get("queued_turn").is_none());
         assert!(submit_json.get("queued_turns").is_none());
+        assert!(submit_json.get("fallback_reason").is_none());
+        assert!(submit_json.get("review_cycle").is_none());
+        assert!(submit_json.get("review_note_delivered_live").is_none());
+
+        let appended_active = SubmitWorkspaceTurnResponse {
+            dispatched_action: "APPENDED_ACTIVE".into(),
+            ..submit_resp.clone()
+        };
+        let appended_active_rt: SubmitWorkspaceTurnResponse =
+            serde_json::from_value(serde_json::to_value(&appended_active).unwrap()).unwrap();
+        assert_eq!(appended_active_rt.dispatched_action, "APPENDED_ACTIVE");
+
+        let appended_review = SubmitWorkspaceTurnResponse {
+            dispatched_action: "APPENDED_REVIEW_NOTE".into(),
+            review_cycle: Some(WorkspaceReviewCycle {
+                cycle_id: "RCY-1".into(),
+                workspace_id: "WS-1".into(),
+                source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+                source_task_id: "TSK-1".into(),
+                source_item_id: "ITM-1".into(),
+                source_session_key: "main".into(),
+                source_draft_id: None,
+                status: WorkspaceReviewCycleStatus::Reviewing,
+                trigger_tier: ReviewTriggerTier::Tier1,
+                trigger_reasons: Vec::new(),
+                review_base_commits: std::collections::BTreeMap::new(),
+                review_target_commits: std::collections::BTreeMap::new(),
+                dirty_fingerprint_before: None,
+                current_review_item_id: None,
+                current_review_session_key: None,
+                current_remediate_item_id: None,
+                remediate_round: 0,
+                max_remediate_rounds: 1,
+                total_auto_rounds_used: 0,
+                max_total_auto_rounds: 3,
+                last_verdict: None,
+                last_p0_count: 0,
+                last_p1_count: 0,
+                last_p2_count: 0,
+                findings: Vec::new(),
+                escalation_reason: None,
+                last_summary: None,
+                supplemental_notes: Vec::new(),
+                barrier_released: false,
+                expected_epoch: 1,
+                context_revision: 0,
+                created_at: "2026-12-19T00:00:00Z".into(),
+                updated_at: "2026-12-19T00:00:00Z".into(),
+                finished_at: None,
+            }),
+            review_note_delivered_live: Some(true),
+            ..submit_resp.clone()
+        };
+        let appended_review_val = serde_json::to_value(&appended_review).unwrap();
+        assert_eq!(appended_review_val["review_cycle"]["cycle_id"], "RCY-1");
+        assert_eq!(appended_review_val["review_note_delivered_live"], true);
+        let appended_review_rt: SubmitWorkspaceTurnResponse =
+            serde_json::from_value(appended_review_val).unwrap();
+        assert_eq!(
+            appended_review_rt
+                .review_cycle
+                .as_ref()
+                .map(|c| c.cycle_id.as_str()),
+            Some("RCY-1")
+        );
+        assert_eq!(appended_review_rt.review_note_delivered_live, Some(true));
+
+        let queued_fallback = SubmitWorkspaceTurnResponse {
+            dispatched_action: "QUEUED".into(),
+            fallback_reason: Some("当前正在执行自动化门禁修复轮".into()),
+            ..submit_resp
+        };
+        let queued_fallback_rt: SubmitWorkspaceTurnResponse =
+            serde_json::from_value(serde_json::to_value(&queued_fallback).unwrap()).unwrap();
+        assert_eq!(queued_fallback_rt.dispatched_action, "QUEUED");
+        assert_eq!(
+            queued_fallback_rt.fallback_reason.as_deref(),
+            Some("当前正在执行自动化门禁修复轮")
+        );
 
         let promote_resp = PromoteWorkspaceQueuedTurnResponse {
             workspace_id: "WS-1".into(),

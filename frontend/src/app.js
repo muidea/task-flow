@@ -7989,6 +7989,7 @@ function postWireQueueEntryOnChain(wsId, wireEntry) {
           attachments: wireEntry.attachments,
           queue_if_busy: true,
           urgent: Boolean(wireEntry.urgent),
+          append_if_active: false,
         });
         state._pendingWireQueueByWs[wsId] = (state._pendingWireQueueByWs[wsId] || []).filter(
           w => w.idempotencyKey !== wireEntry.idempotencyKey
@@ -8462,7 +8463,10 @@ async function dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts = [
   if (String(text || '').trim()) {
     recordConsoleInputHistory(wsId, text);
   }
-  const submitPromise = submitAcpWorkspaceTurn(text, { attachments: uploadedRefs });
+  const submitPromise = submitAcpWorkspaceTurn(text, {
+    attachments: uploadedRefs,
+    forceQueue: Boolean(opts.forceQueue),
+  });
   if (typeof opts.onUploadSettled === 'function') opts.onUploadSettled({ ok: true });
   await submitPromise;
   return { ok: true };
@@ -13428,10 +13432,10 @@ function renderWorkspaceConsoleControls() {
     if (attachBtn) {
       attachBtn.classList.add('hidden');
     }
-    const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
-    if (appendRevBtn) {
-      appendRevBtn.classList.add('hidden');
-      appendRevBtn.disabled = true;
+    const enqueueBtn = document.getElementById('wc-composer-enqueue-btn');
+    if (enqueueBtn) {
+      enqueueBtn.classList.add('hidden');
+      enqueueBtn.disabled = true;
     }
     if (submitBtn) {
       submitBtn.disabled = !ptyReady;
@@ -13445,17 +13449,15 @@ function renderWorkspaceConsoleControls() {
     }
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
-    const isReviewSupplementActive = isConsoleReviewSupplementContextActive(lc, st);
-    const canShowAppendRevBtn = isReviewSupplementActive;
-    const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
-    if (appendRevBtn) {
-      appendRevBtn.classList.toggle('hidden', !canShowAppendRevBtn);
-      appendRevBtn.disabled =
+    const stageMeta = getConsoleActiveAppendStageMeta(lc, st);
+    const enqueueBtn = document.getElementById('wc-composer-enqueue-btn');
+    if (enqueueBtn) {
+      enqueueBtn.classList.toggle('hidden', !stageMeta.showEnqueueBtn);
+      enqueueBtn.disabled =
         isMigrating ||
-        !lc.interactive ||
         Boolean(lc._uploadingAttachments) ||
-        Boolean(lc._appendingReviewNote);
-      appendRevBtn.textContent = lc._appendingReviewNote ? '追加中...' : '追加评审补充';
+        Boolean(lc._appendingActiveStage);
+      enqueueBtn.textContent = '加入队列';
     }
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
@@ -13478,23 +13480,18 @@ function renderWorkspaceConsoleControls() {
     }
     if (inpEl) {
       inpEl.disabled = isMigrating;
-      inpEl.placeholder = isMigrating
-        ? '工作区正在迁移中，请稍候...'
-        : isReviewSupplementActive
-          ? `${st.label}，Enter 加入提交队列，点「追加评审补充」或在队列中点「立即提交」可追加评审补充信息（↑/↓ 复用历史输入）...`
-          : st.code === 'busy_other_session'
-            ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
-            : st.isBusy
-              ? `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`
-              : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`;
+      inpEl.placeholder = stageMeta.placeholder;
     }
     if (submitBtn) {
-      submitBtn.disabled = isMigrating || Boolean(lc._uploadingAttachments);
+      submitBtn.disabled =
+        isMigrating ||
+        Boolean(lc._uploadingAttachments) ||
+        Boolean(lc._appendingActiveStage);
       submitBtn.textContent = lc._uploadingAttachments
         ? '上传附件中...'
-        : st.isBusy
-          ? '加入队列'
-          : '发送';
+        : lc._appendingActiveStage
+          ? '追加中...'
+          : stageMeta.submitLabel;
     }
     syncComposerStopButton(st);
   }
@@ -13918,14 +13915,20 @@ function renderAcpTurnCard(turn) {
   const activeBadge = !turn.completed
     ? `<span class="px-1.5 py-0.5 rounded-full ${activeStatus.tone === 'amber' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'} font-semibold inline-flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-current acp-pulse-dot"></span>${esc(activeStatus.shortLabel)}</span>`
     : '';
+  const activeRunningExecs = execRefs.filter(e => e.status === 'running');
+  const isGuardOnlyRunning =
+    execRunningCount > 0 &&
+    activeRunningExecs.every(e => formatAcpToolChip(e, wsCtx).isGuardRunner);
   const activeFooterHtml = !turn.completed
     ? `<div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] ${activeStatus.isLongSilence ? 'text-amber-700' : 'text-emerald-700'}">
          <div class="inline-flex items-center gap-2 min-w-0">
            <span class="acp-typing-dots"><i></i><i></i><i></i></span>
            <span class="font-medium">${esc(
-             execRunningCount > 0
-               ? `正在执行 ${execRunningCount} 项工具/命令（已完成 ${execDoneCount} 项）...`
-               : activeStatus.detail
+             isGuardOnlyRunning
+               ? `正在执行客观门禁校验（已完成 ${execDoneCount} 项工具/命令）...`
+               : execRunningCount > 0
+                 ? `正在执行 ${execRunningCount} 项工具/命令（已完成 ${execDoneCount} 项）...`
+                 : activeStatus.detail
            )}</span>
          </div>
          <div class="badge-mono text-[10px] opacity-85 shrink-0 flex items-center gap-2">
@@ -14325,7 +14328,7 @@ function renderConsolePromptQueueBar() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2 font-semibold text-indigo-950">
         <span>⏳ 提交队列 (${visible.length})</span>
-        <span class="text-[10px] font-normal text-indigo-700">${isReviewBarrier ? '评审完成后将按序自动提交，也可选中任意项立即提交为评审补充信息' : '当前轮完成后将按序自动提交，也可选中任意项立即提交'}</span>
+        <span class="text-[10px] font-normal text-indigo-700">${isReviewBarrier ? '评审完成后将按序自动提交，也可点「立即提交」自动追加为当前评审/收口补充信息' : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段'}</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
         <button type="button" data-action="wc-send-selected-queue-now"${promoteTitleAttr} ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
@@ -15994,6 +15997,153 @@ function isConsoleReviewSupplementContextActive(lc, acpSt = null) {
   return Boolean(getConsoleActiveReviewCycleForSupplement(lc));
 }
 
+function isActiveConsoleTurnGuardAutoFix(lc) {
+  const skey = String(lc?.sessionKey || 'main').trim() || 'main';
+  const items = Array.isArray(lc?.detail?.items) ? lc.detail.items : [];
+  const runningItem = items.find(
+    it =>
+      it?.status === 'RUNNING' &&
+      it?.driver_mode === 'ACP_AGENT' &&
+      (it?.driver_config?.session_key || 'main') === skey
+  );
+  if (runningItem?.driver_config?.guard_auto_fix) return true;
+  const bucket = lc?.turnsBySession?.[skey];
+  const lastIdx = bucket?.turnOrder?.at(-1);
+  const lastTurn = lastIdx != null ? bucket?.turns?.[lastIdx] : null;
+  return Boolean(lastTurn && !lastTurn.completed && lastTurn.guardAutoFix);
+}
+
+function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
+  const st = acpSt || deriveAcpExecutionStatus();
+  const wsSt = String(getConsoleWorkspace()?.status || lc?.wsStatus || '').toUpperCase();
+  const isMigrating = wsSt === 'MIGRATING' || st?.code === 'migrating';
+  if (isMigrating) {
+    return {
+      canDirectAppend: false,
+      kind: 'none',
+      showEnqueueBtn: false,
+      submitLabel: '发送',
+      placeholder: '工作区正在迁移中，请稍候...',
+    };
+  }
+  const curSk = String(lc?.sessionKey || 'main').trim() || 'main';
+  if (['PAUSED', 'BLOCKED'].includes(wsSt) || ['paused', 'blocked'].includes(String(st?.code || ''))) {
+    return {
+      canDirectAppend: false,
+      kind: 'none',
+      showEnqueueBtn: false,
+      submitLabel: st?.isBusy ? '加入队列' : '发送',
+      placeholder:
+        wsSt === 'PAUSED'
+          ? '工作区已暂停，Enter 发送新指令可自动唤醒恢复（↑/↓ 复用历史输入）...'
+          : '工作区当前受阻，请检查错误详情后重试（↑/↓ 复用历史输入）...',
+    };
+  }
+  const isReviewSupp = isConsoleReviewSupplementContextActive(lc, st);
+  const activeReviewCycle = isReviewSupp ? getConsoleActiveReviewCycleForSupplement(lc) : null;
+  const reviewSk = String(activeReviewCycle?.source_session_key || 'main').trim() || 'main';
+  if (isReviewSupp && reviewSk === curSk) {
+    return {
+      canDirectAppend: true,
+      kind: 'review',
+      showEnqueueBtn: true,
+      submitLabel: '发送',
+      placeholder: `${st.label}，Enter 自动追加到当前评审/收口阶段（不阻塞）；排下一轮请点「加入队列」或 Ctrl+Enter...`,
+    };
+  }
+  if (!st.isBusy) {
+    return {
+      canDirectAppend: false,
+      kind: 'none',
+      showEnqueueBtn: false,
+      submitLabel: '发送',
+      placeholder: `输入指令与 ${lc?.agentProfile || 'agy'} 对话（会话 ${curSk} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`,
+    };
+  }
+  if (isReviewSupp && reviewSk !== curSk) {
+    return {
+      canDirectAppend: false,
+      kind: 'none',
+      showEnqueueBtn: false,
+      submitLabel: '加入队列',
+      placeholder: `当前自动评审归属会话 ${reviewSk}，Enter 加入提交队列（↑/↓ 复用历史输入）...`,
+    };
+  }
+  if (
+    !['migrating', 'busy_other_session', 'busy_other_item', 'awaiting_approval', 'review_barrier', 'blocked', 'paused'].includes(
+      st.code
+    ) &&
+    !isActiveConsoleTurnGuardAutoFix(lc)
+  ) {
+    return {
+      canDirectAppend: true,
+      kind: 'active_turn',
+      showEnqueueBtn: true,
+      submitLabel: '发送',
+      placeholder: `${st.label}，Enter 自动追加到当前执行轮；排下一轮请点「加入队列」或 Ctrl+Enter...`,
+    };
+  }
+  return {
+    canDirectAppend: false,
+    kind: 'none',
+    showEnqueueBtn: false,
+    submitLabel: '加入队列',
+    placeholder:
+      st.code === 'busy_other_session'
+        ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
+        : `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`,
+  };
+}
+
+async function enqueueComposerInput() {
+  const lc = state.liveConsole;
+  if (!lc?.open || lc.channel !== 'acp' || !lc.wsId) return;
+  if (
+    lc.wsStatus === 'MIGRATING' ||
+    lc._uploadingAttachments ||
+    lc._appendingActiveStage ||
+    lc._pendingFlushUploadPromise
+  ) {
+    return;
+  }
+  const inp = document.getElementById('wc-composer-input');
+  const txt = inp?.value ?? '';
+  const pendingAtts = Array.isArray(lc.pendingAttachments) ? [...lc.pendingAttachments] : [];
+  if (!txt.trim() && pendingAtts.length === 0) return;
+  const submitWsId = lc.wsId;
+  const submitSessionKey = lc.sessionKey;
+  if (inp) {
+    inp.value = '';
+    inp.style.height = 'auto';
+  }
+  lc.pendingAttachments = [];
+  lc.inputHistoryIdx = -1;
+  lc.inputHistoryDraft = '';
+  renderConsoleComposerAttachments();
+  if (lc._pendingSubmit) {
+    const uploadWait = flushPendingAcpSubmit();
+    const flushRes = uploadWait ? await uploadWait : { ok: true };
+    const cur = state.liveConsole;
+    if (
+      cur !== lc ||
+      !cur.open ||
+      cur.channel !== 'acp' ||
+      cur.wsId !== submitWsId ||
+      cur.sessionKey !== submitSessionKey
+    ) {
+      revokeAttachmentPreviewUrls(pendingAtts);
+      return;
+    }
+    if (flushRes && flushRes.ok === false) {
+      restorePromptIntoComposer(txt, pendingAtts, { append: true });
+      return;
+    }
+  }
+  await dispatchPreparedAcpSubmit(submitWsId, submitSessionKey, txt, pendingAtts, {
+    forceQueue: true,
+  });
+}
+
 function renderReviewSupplementalNotesHtml(cycle) {
   const notes = Array.isArray(cycle?.supplemental_notes) ? cycle.supplemental_notes : [];
   if (!notes.length) return '';
@@ -16150,24 +16300,14 @@ function renderInlineReviewCycleCard(cycle, lc) {
     statusUpper === 'AWAITING_HUMAN'
       ? `<div class="pt-2 border-t border-rose-200/70 space-y-2">
            <div class="flex flex-wrap items-center gap-2">
-             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入附加修复说明或评审补充信息（Enter 追加补充）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
-             <button type="button" data-action="wc-append-review-note" data-cycle-id="${esc(cid)}" ${inFlight || !lc.interactive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '＋ 追加补充'}</button>
+             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="可选：附加修复说明（点击一键按评审收口时附带）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
              <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cid)}" ${inFlight || !canRemediate ? 'disabled' : ''}${!canRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              ${!cycle.barrier_released ? `<button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>` : ''}
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
            </div>
          </div>`
-      : ['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING', 'PENDING_REMEDIATE', 'REMEDIATING'].includes(
-            statusUpper
-          )
-        ? `<div class="pt-1.5 border-t border-slate-200/70 space-y-2">
-             <div class="flex flex-wrap items-center gap-2">
-               <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入评审补充信息（实时追加给当前评审/收口，不阻塞）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
-               <button type="button" data-action="wc-append-review-note" data-cycle-id="${esc(cid)}" ${inFlight || !lc.interactive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '＋ 追加评审补充'}</button>
-             </div>
-           </div>`
-        : '';
+      : '';
 
   return `
     <div id="wc-inline-review-card-${esc(cid)}" data-review-card="${esc(cid)}" class="wc-review-card ${toneCls} p-3 space-y-2 text-[11px]">
@@ -17222,11 +17362,11 @@ function closeLiveConsole() {
   state.liveConsole._hydratedReviewSessions = new Set();
   state.liveConsole._hydratingReviewSessions = new Set();
   state.liveConsole._reviewHydrateRetryAt = {};
-  state.liveConsole._appendingReviewNote = false;
-  const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
-  if (appendRevBtn) {
-    appendRevBtn.classList.add('hidden');
-    appendRevBtn.disabled = true;
+  state.liveConsole._appendingActiveStage = false;
+  const enqueueBtn = document.getElementById('wc-composer-enqueue-btn');
+  if (enqueueBtn) {
+    enqueueBtn.classList.add('hidden');
+    enqueueBtn.disabled = true;
   }
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
@@ -17364,8 +17504,107 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   const bucket = ensureSessionBucket(submitSessionKey);
   const selectedModel = String(bucket.pendingModel || '').trim() || undefined;
   const selectedThoughtLevel = String(bucket.pendingThoughtLevel || '').trim() || undefined;
+  const forceQueue = Boolean(opts.forceQueue);
   const preStatus = deriveAcpExecutionStatus();
   if (preStatus.isBusy) {
+    const stageMeta = getConsoleActiveAppendStageMeta(lc, preStatus);
+    if (!forceQueue && !opts.fromQueue && !lc._sendingTurn && stageMeta.canDirectAppend) {
+      lc._appendingActiveStage = true;
+      renderWorkspaceConsoleControls();
+      try {
+        const resp = await api.submitWorkspaceTurn(wsId, {
+          prompt: txt,
+          session_key: submitSessionKey,
+          agent_profile: lc.agentProfile,
+          permission_mode: lc.permissionMode,
+          model: selectedModel,
+          thought_level: selectedThoughtLevel,
+          idempotency_key: makeKey('turn'),
+          attachments,
+          queue_if_busy: true,
+          urgent: Boolean(opts.urgent),
+          append_if_active: true,
+        });
+        if (Array.isArray(resp?.queued_turns)) {
+          syncConsoleQueuedTurnsFromServer(wsId, resp.queued_turns);
+        }
+        if (resp?.dispatched_action === 'APPENDED_REVIEW_NOTE') {
+          if (
+            resp?.review_cycle &&
+            state.liveConsole === lc &&
+            lc.wsId === wsId &&
+            lc.open &&
+            lc.detail
+          ) {
+            applyIncomingReviewCycleToDetail(lc.detail, resp.review_cycle);
+            renderConsoleReviewBarrierBar();
+            renderConsoleOutput();
+            scheduleConsoleDetailRefresh(wsId, 250);
+          }
+          toastForConsoleWorkspace(
+            wsId,
+            lc,
+            resp?.review_note_delivered_live
+              ? '已自动追加为评审补充信息并实时注入当前评审/收口轮'
+              : '已记录为评审补充信息，将在后续评审/收口阶段自动纳入'
+          );
+        } else if (resp?.dispatched_action === 'APPENDED_ACTIVE') {
+          toastForConsoleWorkspace(wsId, lc, '已自动追加到当前执行轮');
+        } else if (resp?.dispatched_action === 'QUEUED') {
+          if (!Array.isArray(resp?.queued_turns) && resp?.queued_turn) {
+            const cur = Array.isArray(state._serverQueuedTurnsByWs?.[wsId])
+              ? [...state._serverQueuedTurnsByWs[wsId]]
+              : [];
+            const normQt = normalizeQueuedPromptItem(resp.queued_turn);
+            const idx = cur.findIndex(x => x.queueId && x.queueId === normQt.queueId);
+            if (idx >= 0) cur[idx] = normQt;
+            else if (normQt.urgent) cur.unshift(normQt);
+            else cur.push(normQt);
+            syncConsoleQueuedTurnsFromServer(wsId, cur);
+          }
+          toastForConsoleWorkspace(
+            wsId,
+            lc,
+            resp?.fallback_reason || '当前阶段暂不可直接追加，已加入提交队列'
+          );
+        } else if (resp?.dispatched_action === 'SEND_TURN' || resp?.dispatched_action === 'DISPATCH_ITEM') {
+          if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
+            lc.wsStatus = 'ACTIVE';
+            lc.driverMode = 'ACP_AGENT';
+            if (resp.epoch) lc.epoch = resp.epoch;
+            if (resp.item_id) lc.activeItemId = resp.item_id;
+            void refreshConsoleRuntimeSnapshotAsync(wsId, {
+              reloadHistory: false,
+              reconnectSse: true,
+            });
+            scheduleConsoleDetailRefresh(wsId, 250);
+          }
+        }
+        return resp;
+      } catch (err) {
+        const msg = String(err?.message || err || '');
+        const isAmbiguous = /timeout|timed out|超时|链路中断|ECONNRESET|Failed to fetch/i.test(msg);
+        if (
+          !isAmbiguous &&
+          state.liveConsole === lc &&
+          lc.open &&
+          lc.channel === 'acp' &&
+          lc.wsId === wsId &&
+          lc.sessionKey === submitSessionKey
+        ) {
+          restorePromptIntoComposer(txt, uploadedRefsToPendingAtts(attachments));
+        }
+        toastForConsoleWorkspace(wsId, lc, `发送失败: ${msg}`, true);
+        return null;
+      } finally {
+        if (state.liveConsole === lc) {
+          lc._appendingActiveStage = false;
+          if (lc.open && lc.wsId === wsId) {
+            renderWorkspaceConsoleControls();
+          }
+        }
+      }
+    }
     if (!state._pendingWireQueueByWs) state._pendingWireQueueByWs = {};
     if (!state._pendingWireQueueByWs[wsId]) state._pendingWireQueueByWs[wsId] = [];
     const idem = makeKey('qturn');
@@ -17543,6 +17782,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         attachments,
         queue_if_busy: true,
         urgent: Boolean(opts.urgent),
+        append_if_active: !opts.fromQueue && !forceQueue,
       },
       { signal: abortCtrl?.signal }
     );
@@ -17576,6 +17816,54 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
             payload: { action: 'INTERRUPT', item_id: resp.item_id },
           }).catch(() => {});
         }
+      }
+      void flushPendingWireQueueForWorkspace(wsId);
+      return;
+    }
+    if (
+      resp?.dispatched_action === 'APPENDED_ACTIVE' ||
+      resp?.dispatched_action === 'APPENDED_REVIEW_NOTE'
+    ) {
+      if (isOwner) {
+        lc._sendingTurn = false;
+        lc._turnSubmittedAt = null;
+        if (!bucket.turns[nextLocalTurn]?.itemId) {
+          delete bucket.turns[nextLocalTurn];
+          bucket.turnOrder = bucket.turnOrder.filter(n => n !== nextLocalTurn);
+        }
+        lc.turnStreaming = true;
+      }
+      if (Array.isArray(resp?.queued_turns)) {
+        syncConsoleQueuedTurnsFromServer(wsId, resp.queued_turns);
+      }
+      if (resp.dispatched_action === 'APPENDED_REVIEW_NOTE') {
+        if (
+          resp?.review_cycle &&
+          state.liveConsole === lc &&
+          lc.wsId === wsId &&
+          lc.open &&
+          lc.detail
+        ) {
+          applyIncomingReviewCycleToDetail(lc.detail, resp.review_cycle);
+        }
+        if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
+          renderConsoleReviewBarrierBar();
+          renderConsoleOutput();
+          scheduleConsoleDetailRefresh(wsId, 250);
+        }
+        toastForConsoleWorkspace(
+          wsId,
+          lc,
+          resp?.review_note_delivered_live
+            ? '已自动追加为评审补充信息并实时注入当前评审/收口轮'
+            : '已记录为评审补充信息，将在后续评审/收口阶段自动纳入'
+        );
+      } else {
+        if (state.liveConsole === lc && lc.wsId === wsId && lc.open) {
+          renderWorkspaceConsoleControls();
+          renderConsoleOutput();
+        }
+        toastForConsoleWorkspace(wsId, lc, '已自动追加到当前执行轮');
       }
       void flushPendingWireQueueForWorkspace(wsId);
       return;
@@ -21843,6 +22131,16 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         }
       }
     }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+      if (state.liveConsole.channel === 'acp') {
+        const stageMeta = getConsoleActiveAppendStageMeta(state.liveConsole);
+        if (stageMeta.showEnqueueBtn) {
+          e.preventDefault();
+          void enqueueComposerInput();
+          return;
+        }
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       form?.requestSubmit();
@@ -21898,7 +22196,13 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
   });
   form?.addEventListener('submit', async e => {
     e.preventDefault();
-    if (state.liveConsole._uploadingAttachments || state.liveConsole._pendingFlushUploadPromise) return;
+    if (
+      state.liveConsole._uploadingAttachments ||
+      state.liveConsole._appendingActiveStage ||
+      state.liveConsole._pendingFlushUploadPromise
+    ) {
+      return;
+    }
     const submitLc = state.liveConsole;
     const submitWsId = state.liveConsole.wsId;
     if (!submitWsId) return;
@@ -23032,11 +23336,8 @@ document.addEventListener('click', async e => {
           onConfirm: doSkip,
         });
       }
-    } else if (action === 'wc-append-review-note') {
-      const cycleId = String(btn.dataset.cycleId || '').trim();
-      await appendReviewCycleNoteFromInlineInput(cycleId);
-    } else if (action === 'wc-composer-append-review-note') {
-      await appendReviewCycleNoteFromComposer();
+    } else if (action === 'wc-composer-enqueue') {
+      await enqueueComposerInput();
     } else if (action === 'wc-jump-review-card') {
       const cycleId = String(btn.dataset.cycleId || '').trim();
       const lc = state.liveConsole;
@@ -30106,19 +30407,6 @@ document.getElementById('fe-tree-search')?.addEventListener('input', e => {
 });
 
 document.addEventListener('keydown', e => {
-  if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && !e.shiftKey) {
-    const revNoteInp = e.target?.closest?.('input[data-review-note-for]');
-    if (revNoteInp) {
-      const cid = String(
-        revNoteInp.getAttribute?.('data-review-note-for') || revNoteInp.dataset?.reviewNoteFor || ''
-      ).trim();
-      if (cid) {
-        e.preventDefault();
-        void appendReviewCycleNoteFromInlineInput(cid);
-        return;
-      }
-    }
-  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && feState.open && feState.editing) {
     e.preventDefault();
     feSaveEditedFile({ autoDispatch: true });
@@ -37006,178 +37294,6 @@ function applyIncomingReviewCycleToDetail(detail, incomingCycle) {
       ...prevCycles.filter(c => c && c.cycle_id !== incomingCycle.cycle_id),
     ].slice(0, 20);
   }
-}
-
-async function submitReviewCycleSupplementalNote(wsId, cycleId, content, attachments = [], opts = {}) {
-  const lc = state.liveConsole;
-  if (!lc || !wsId || !cycleId || lc.wsId !== wsId) return false;
-  const cleanContent = String(content || '').trim();
-  const cleanAtts = Array.isArray(attachments) ? attachments : [];
-  if (!cleanContent && cleanAtts.length === 0) {
-    toast('请输入评审补充信息或添加附件后再追加', true);
-    return false;
-  }
-  const globalInFlight = getReviewCycleActionInFlightSet();
-  const flightKey = `${wsId}:${cycleId}`;
-  if (globalInFlight.has(flightKey) || lc._appendingReviewNote) return false;
-  globalInFlight.add(flightKey);
-  lc._appendingReviewNote = true;
-  renderWorkspaceConsoleControls();
-  renderConsoleReviewBarrierBar();
-  renderConsoleOutput();
-  try {
-    const res = await api.appendWorkspaceReviewCycleNote(wsId, cycleId, {
-      content: cleanContent,
-      attachments: cleanAtts,
-    });
-    if (state.liveConsole !== lc || lc.wsId !== wsId) return false;
-    if (opts.clearInlineInput) {
-      if (lc._reviewNotesByCycle) delete lc._reviewNotesByCycle[cycleId];
-      for (const el of document.querySelectorAll('[data-review-note-for]') || []) {
-        if (el.getAttribute('data-review-note-for') === cycleId) el.value = '';
-      }
-    }
-    if (res?.cycle && lc.detail) {
-      applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
-    }
-    if (lc.open) {
-      renderConsoleReviewBarrierBar();
-      renderConsoleOutput();
-      scheduleConsoleDetailRefresh(wsId, 250);
-    }
-    toastForConsoleWorkspace(
-      wsId,
-      lc,
-      res?.delivered_live
-        ? '已记录评审补充信息并实时注入当前评审/收口轮'
-        : res?.delivery_detail || '已记录评审补充信息，将在后续评审/收口阶段自动纳入'
-    );
-    return true;
-  } catch (err) {
-    if (state.liveConsole === lc && lc.wsId === wsId) {
-      toastForConsoleWorkspace(wsId, lc, `追加评审补充信息失败: ${err?.message || err}`, true);
-    }
-    return false;
-  } finally {
-    globalInFlight.delete(flightKey);
-    if (state.liveConsole === lc) {
-      lc._appendingReviewNote = false;
-      if (lc.open && lc.wsId === wsId) {
-        renderWorkspaceConsoleControls();
-        renderConsoleReviewBarrierBar();
-        renderConsoleOutput();
-      }
-    }
-  }
-}
-
-async function appendReviewCycleNoteFromInlineInput(cycleId) {
-  const lc = state.liveConsole;
-  const wsId = lc?.wsId;
-  if (!cycleId || !lc || !wsId) return false;
-  const noteEl =
-    Array.from(document.querySelectorAll('[data-review-note-for]') || []).find(
-      el => el.getAttribute('data-review-note-for') === cycleId
-    ) || null;
-  const raw = String(noteEl?.value || lc._reviewNotesByCycle?.[cycleId] || '').trim();
-  if (!raw) {
-    toast('请输入评审补充信息后再追加', true);
-    return false;
-  }
-  return submitReviewCycleSupplementalNote(wsId, cycleId, raw, [], { clearInlineInput: true });
-}
-
-async function appendReviewCycleNoteFromComposer() {
-  const lc = state.liveConsole;
-  const wsId = lc?.wsId;
-  if (!lc?.open || lc.channel !== 'acp' || !wsId) return false;
-  if (lc._uploadingAttachments || lc._appendingReviewNote) return false;
-  const activeCycle = getConsoleActiveReviewCycleForSupplement(lc);
-  if (!activeCycle?.cycle_id || isTerminalReviewStatus(activeCycle.status)) {
-    toast('当前没有可追加补充信息的活跃自动评审周期', true);
-    return false;
-  }
-  const inp = document.getElementById('wc-composer-input');
-  const txt = String(inp?.value ?? '');
-  const pendingAtts = Array.isArray(lc.pendingAttachments) ? [...lc.pendingAttachments] : [];
-  if (!txt.trim() && pendingAtts.length === 0) {
-    toast('请输入评审补充信息或添加附件后再追加', true);
-    return false;
-  }
-  const sessionKey = lc.sessionKey;
-  let uploadedRefs = pendingAtts.filter(a => a.uploadedRef && !a.file).map(a => a.uploadedRef);
-  const toUpload = pendingAtts.filter(a => a.file);
-  if (inp) {
-    inp.value = '';
-    inp.style.height = 'auto';
-  }
-  lc.pendingAttachments = [];
-  lc.inputHistoryIdx = -1;
-  lc.inputHistoryDraft = '';
-  renderConsoleComposerAttachments();
-  if (toUpload.length > 0) {
-    lc._uploadingAttachments = true;
-    renderWorkspaceConsoleControls();
-    try {
-      const fd = new FormData();
-      toUpload.forEach(a => fd.append('files', a.file, a.file.name || 'attachment'));
-      const up = await api.uploadWorkspaceChatAttachments(wsId, fd);
-      const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
-      uploadedRefs = [...uploadedRefs, ...freshRefs];
-    } catch (err) {
-      const cur = state.liveConsole;
-      if (
-        cur === lc &&
-        cur.open &&
-        cur.channel === 'acp' &&
-        cur.wsId === wsId &&
-        cur.sessionKey === sessionKey
-      ) {
-        restorePromptIntoComposer(txt, pendingAtts);
-      } else {
-        revokeAttachmentPreviewUrls(pendingAtts);
-      }
-      showAttachmentUploadErrorToast(err);
-      return false;
-    } finally {
-      if (state.liveConsole === lc) {
-        lc._uploadingAttachments = false;
-        if (lc.open && lc.wsId === wsId) {
-          renderWorkspaceConsoleControls();
-        }
-      }
-    }
-    const curAfter = state.liveConsole;
-    if (
-      curAfter !== lc ||
-      !curAfter.open ||
-      curAfter.channel !== 'acp' ||
-      curAfter.wsId !== wsId ||
-      curAfter.sessionKey !== sessionKey
-    ) {
-      revokeAttachmentPreviewUrls(pendingAtts);
-      return false;
-    }
-  }
-  revokeAttachmentPreviewUrls(pendingAtts);
-  const ok = await submitReviewCycleSupplementalNote(
-    wsId,
-    String(activeCycle.cycle_id),
-    txt,
-    uploadedRefs
-  );
-  if (ok) {
-    if (txt.trim()) recordConsoleInputHistory(wsId, txt);
-  } else if (
-    state.liveConsole === lc &&
-    lc.open &&
-    lc.channel === 'acp' &&
-    lc.wsId === wsId &&
-    lc.sessionKey === sessionKey
-  ) {
-    restorePromptIntoComposer(txt, uploadedRefsToPendingAtts(uploadedRefs));
-  }
-  return ok;
 }
 
 function normalizeAutoReviewOverridePayload(ov) {

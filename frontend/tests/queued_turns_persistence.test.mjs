@@ -620,7 +620,7 @@ test('P1-11 & P1-14: drain guard skips _pendingWire & other session, wire urgent
   await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
 
   // 1. Start slow wire enqueue while busy
-  const postPromise = h.qt.submitAcpWorkspaceTurn('在途撤回消息');
+  const postPromise = h.qt.submitAcpWorkspaceTurn('在途撤回消息', { forceQueue: true });
   await new Promise(r => setImmediate(r));
   assert.equal(h.qt.state._pendingWireQueueByWs['WS-A'].length, 1);
   assert.equal(h.qt.state.liveConsole.queuedPrompts[0]._pendingWire, true);
@@ -1241,4 +1241,88 @@ test('Mid-turn append hardening: single-flight lock, ws-switch toast isolation, 
     (h.qt.state._serverQueuedTurnsByWs['WS-A'] || []).some(q => q.queueId === 'QTN-SUB-NEW'),
     'sub-session detail refresh must sync queued_turns'
   );
+});
+
+test('Direct composer submit while busy sends append_if_active=true (APPENDED_ACTIVE + QUEUED fallback) while forceQueue sends false', async () => {
+  let nextMode = 'append';
+  const submitted = [];
+  const h = createQueuedTurnsHarness({
+    onSubmitTurn: async (wsId, payload) => {
+      submitted.push({ wsId, payload });
+      if (payload.append_if_active && nextMode === 'append') {
+        return {
+          workspace_id: wsId,
+          task_id: 'TSK-1',
+          item_id: 'ITM-A1',
+          session_key: payload.session_key || 'main',
+          dispatched_action: 'APPENDED_ACTIVE',
+          epoch: 1,
+          queued_turns: [],
+        };
+      }
+      if (payload.append_if_active && nextMode === 'fallback') {
+        const qt = {
+          queue_id: 'QTN-FB-1',
+          workspace_id: wsId,
+          session_key: payload.session_key || 'main',
+          agent_profile: 'agy',
+          permission_mode: 'AUTO_IN_WORKSPACE',
+          prompt: payload.prompt,
+          attachments: [],
+          urgent: false,
+          status: 'QUEUED',
+        };
+        return {
+          workspace_id: wsId,
+          task_id: '',
+          item_id: '',
+          session_key: qt.session_key,
+          dispatched_action: 'QUEUED',
+          epoch: 1,
+          queued_turn: qt,
+          queued_turns: [qt],
+          fallback_reason: '当前会话正在等待审批或交互输入，已加入提交队列待确认后执行',
+        };
+      }
+      const qt = {
+        queue_id: 'QTN-FQ-1',
+        workspace_id: wsId,
+        session_key: payload.session_key || 'main',
+        agent_profile: 'agy',
+        permission_mode: 'AUTO_IN_WORKSPACE',
+        prompt: payload.prompt,
+        attachments: [],
+        urgent: false,
+        status: 'QUEUED',
+      };
+      return {
+        workspace_id: wsId,
+        task_id: '',
+        item_id: '',
+        session_key: qt.session_key,
+        dispatched_action: 'QUEUED',
+        epoch: 1,
+        queued_turn: qt,
+        queued_turns: [qt],
+      };
+    },
+  });
+  await h.qt.openLiveConsole('WS-A', { sessionKey: 'main', channel: 'acp' });
+
+  // 1. Normal busy submit -> append_if_active=true -> APPENDED_ACTIVE
+  await h.qt.submitAcpWorkspaceTurn('直接追加到运行轮');
+  assert.equal(submitted.at(-1).payload.append_if_active, true);
+  assert.equal(submitted.at(-1).payload.queue_if_busy, true);
+  assert.ok(h.toasts.some(t => !t.isError && t.msg === '已自动追加到当前执行轮'));
+
+  // 2. Fallback QUEUED surfaces fallback_reason toast
+  nextMode = 'fallback';
+  await h.qt.submitAcpWorkspaceTurn('降级入队消息');
+  assert.equal(submitted.at(-1).payload.append_if_active, true);
+  assert.ok(h.toasts.some(t => !t.isError && t.msg.includes('等待审批或交互输入')));
+
+  // 3. forceQueue=true sends append_if_active=false
+  await h.qt.submitAcpWorkspaceTurn('显式排下一轮', { forceQueue: true });
+  assert.equal(submitted.at(-1).payload.append_if_active, false);
+  assert.equal(submitted.at(-1).payload.queue_if_busy, true);
 });

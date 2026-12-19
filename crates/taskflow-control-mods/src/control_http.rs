@@ -8522,73 +8522,119 @@ fn norm_opt_str(val: &Option<String>) -> Option<&str> {
     val.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn check_append_active_eligibility<'a>(
+struct AppendTargetCheck<'a> {
+    session_key: &'a str,
+    agent_profile: &'a str,
+    permission_mode: Option<AcpPermissionMode>,
+    target_node_id: Option<&'a str>,
+    req_model: Option<&'a str>,
+    req_thought_level: Option<&'a str>,
+    enforce_ws_default_match: bool,
+    is_promote: bool,
+}
+
+fn append_dest_phrase(is_promote: bool, detail: &str) -> String {
+    if is_promote {
+        format!("已置顶待{detail}优先执行")
+    } else {
+        format!("已加入提交队列待{detail}执行")
+    }
+}
+
+fn check_append_active_eligibility_inner<'a>(
     ws: &taskflow_proto::Workspace,
     active_item: Option<&'a TaskItem>,
-    promoted: &taskflow_proto::WorkspaceQueuedTurn,
+    target: &AppendTargetCheck<'_>,
     blocking_review: Option<&taskflow_proto::WorkspaceReviewCycle>,
 ) -> Result<&'a TaskItem, String> {
+    let is_promote = target.is_promote;
     match ws.status {
         WorkspaceStatus::Active => {}
         WorkspaceStatus::AwaitingInput => {
-            return Err(
-                "当前工作区正在等待交互或审批输入，暂无法轮中追加，已置顶待确认后优先执行"
-                    .to_string(),
-            );
+            return Err(format!(
+                "当前工作区正在等待交互或审批输入，暂无法轮中追加，{}",
+                append_dest_phrase(is_promote, "确认后")
+            ));
         }
         WorkspaceStatus::Paused => {
-            return Err("工作区处于暂停状态，已置顶待恢复后优先执行".to_string());
+            return Err(format!(
+                "工作区处于暂停状态，{}",
+                append_dest_phrase(is_promote, "恢复后")
+            ));
         }
         WorkspaceStatus::Migrating => {
-            return Err("工作区正在迁移中，已置顶待迁移完成后优先执行".to_string());
+            return Err(format!(
+                "工作区正在迁移中，{}",
+                append_dest_phrase(is_promote, "迁移完成后")
+            ));
         }
         WorkspaceStatus::Blocked => {
-            return Err("工作区当前受阻，已置顶待重试恢复后优先执行".to_string());
+            return Err(format!(
+                "工作区当前受阻，{}",
+                append_dest_phrase(is_promote, "重试恢复后")
+            ));
         }
         _ => {
-            return Err("工作区当前不处于执行中，已置顶待本轮结束后优先执行".to_string());
+            return Err(format!(
+                "工作区当前不处于执行中，{}",
+                append_dest_phrase(is_promote, "本轮结束后")
+            ));
         }
     }
     if ws.pending_interaction.is_some() {
-        return Err(
-            "当前工作区存在待处理的交互或审批请求，暂无法轮中追加，已置顶待确认后优先执行"
-                .to_string(),
-        );
+        return Err(format!(
+            "当前工作区存在待处理的交互或审批请求，暂无法轮中追加，{}",
+            append_dest_phrase(is_promote, "确认后")
+        ));
     }
     let Some(active_item) = active_item else {
-        return Err("当前工作区暂无可追加的活跃执行任务，已置顶待优先执行".to_string());
+        return Err(format!(
+            "当前工作区暂无可追加的活跃执行任务，{}",
+            if is_promote {
+                "已置顶待优先执行".to_string()
+            } else {
+                "已加入提交队列待执行".to_string()
+            }
+        ));
     };
     if active_item.status != taskflow_proto::TaskItemStatus::Running {
-        return Err(
-            "当前活跃任务并非运行中状态，暂无法轮中追加，已置顶待本轮结束后优先执行".to_string(),
-        );
+        return Err(format!(
+            "当前活跃任务并非运行中状态，暂无法轮中追加，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
     }
     if ws.assigned_node_id.is_none() {
-        return Err("工作区尚未绑定执行节点，已置顶待节点就绪后优先执行".to_string());
+        return Err(format!(
+            "工作区尚未绑定执行节点，{}",
+            append_dest_phrase(is_promote, "节点就绪后")
+        ));
     }
-    if let Some(target_nid) = promoted.target_node_id.as_deref()
+    if let Some(target_nid) = target.target_node_id
         && ws.assigned_node_id.as_deref() != Some(target_nid)
     {
-        return Err(
-            "目标执行节点与当前托管节点不一致，无法追加到当前节点会话，已置顶待节点匹配或人工调整后处理"
-                .to_string(),
-        );
+        return Err(if is_promote {
+            "目标执行节点与当前托管节点不一致，无法追加到当前节点会话，已置顶待节点匹配或人工调整后处理".to_string()
+        } else {
+            "目标执行节点与当前托管节点不一致，无法追加到当前节点会话，已加入提交队列待节点匹配或人工调整后处理".to_string()
+        });
     }
     if active_item.driver_mode != ExecutionDriverMode::AcpAgent {
-        return Err(
-            "当前正在执行的任务非 ACP 会话，无法轮中追加，已置顶待当前任务完成后优先执行"
-                .to_string(),
-        );
+        return Err(format!(
+            "当前正在执行的任务非 ACP 会话，无法轮中追加，{}",
+            append_dest_phrase(is_promote, "当前任务完成后")
+        ));
     }
     let Some(active_cfg) = active_item.acp_driver_config() else {
-        return Err(
-            "当前 ACP 任务配置不完整，无法轮中追加，已置顶待本轮结束后优先执行".to_string(),
-        );
+        return Err(format!(
+            "当前 ACP 任务配置不完整，无法轮中追加，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
     };
     if let Some(cyc) = blocking_review {
         return Err(format!(
-            "当前工作区处于自动评审事务屏障保护期 ({})，暂不可轮中追加，已置顶待评审闭环或释放后优先执行",
-            cyc.status.as_str()
+            "当前工作区处于自动评审事务屏障保护期 ({})，暂不可轮中追加，{}",
+            cyc.status.as_str(),
+            append_dest_phrase(is_promote, "评审闭环或释放后")
         ));
     }
     if active_cfg
@@ -8596,86 +8642,159 @@ fn check_append_active_eligibility<'a>(
         .as_deref()
         .is_some_and(is_review_subsession_key)
     {
-        return Err(
-            "当前正在执行独立只读评审子会话，暂不可轮中追加，已置顶待评审完成后优先执行"
-                .to_string(),
-        );
-    }
-    if active_cfg.review_auto_fix.is_some() {
-        return Err(
-            "当前正在执行自动评审收口轮，暂不可轮中追加，已置顶待评审闭环后优先执行".to_string(),
-        );
-    }
-    if active_cfg.session_mode != SessionMode::MultiTurn {
-        return Err(
-            "当前处于单轮非对话任务执行中，不支持轮中追加，已置顶待本轮结束后优先执行".to_string(),
-        );
-    }
-    if active_cfg.turn_id.is_some() {
-        return Err(
-            "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
-                .to_string(),
-        );
-    }
-    if active_cfg.guard_auto_fix.is_some() {
-        return Err(
-            "当前正在执行自动化门禁修复轮，暂不可轮中追加，已置顶待本轮结束后优先执行".to_string(),
-        );
-    }
-    let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
-    let queued_sk = sanitize_session_key(&promoted.session_key);
-    if active_sk != queued_sk {
         return Err(format!(
-            "当前正在执行会话「{active_sk}」，暂不能直接追加到会话「{queued_sk}」，已置顶待本轮结束后优先执行"
+            "当前正在执行独立只读评审子会话，暂不可轮中追加，{}",
+            append_dest_phrase(is_promote, "评审完成后")
         ));
     }
-    if !promoted.agent_profile.trim().is_empty()
+    if active_cfg.review_auto_fix.is_some() {
+        return Err(format!(
+            "当前正在执行自动评审收口轮，暂不可轮中追加，{}",
+            append_dest_phrase(is_promote, "评审闭环后")
+        ));
+    }
+    if active_cfg.session_mode != SessionMode::MultiTurn {
+        return Err(format!(
+            "当前处于单轮非对话任务执行中，不支持轮中追加，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
+    }
+    if active_cfg.turn_id.is_some() {
+        return Err(format!(
+            "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
+    }
+    if active_cfg.guard_auto_fix.is_some() {
+        return Err(format!(
+            "当前正在执行自动化门禁修复轮，暂不可轮中追加，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
+    }
+    let active_sk = sanitize_session_key(active_cfg.session_key.as_deref().unwrap_or("main"));
+    let target_sk = sanitize_session_key(target.session_key);
+    if active_sk != target_sk {
+        return Err(format!(
+            "当前正在执行会话「{active_sk}」，暂不能直接追加到会话「{target_sk}」，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
+    }
+    if !target.agent_profile.trim().is_empty()
         && !active_cfg.agent_profile.trim().is_empty()
-        && !promoted
+        && !target
             .agent_profile
             .eq_ignore_ascii_case(active_cfg.agent_profile.trim())
     {
-        return Err(
-            "排队指令绑定的智能体与当前运行会话不一致，已置顶待本轮结束后优先执行".to_string(),
-        );
+        return Err(format!(
+            "指令绑定的智能体与当前运行会话不一致，{}",
+            append_dest_phrase(is_promote, "本轮结束后")
+        ));
     }
-    if promoted.permission_mode != active_cfg.permission_mode {
-        return Err(
+    if let Some(req_pm) = target.permission_mode
+        && req_pm != active_cfg.permission_mode
+    {
+        return Err(if is_promote {
             "排队指令的权限审批模式与当前运行会话不一致，为保障审批边界已置顶待本轮结束后优先执行"
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "指令的权限审批模式与当前运行会话不一致，为保障审批边界已加入提交队列待本轮结束后执行"
+                .to_string()
+        });
     }
     let ws_def_model = norm_opt_str(&ws.default_acp_model);
     let active_cfg_model = norm_opt_str(&active_cfg.model);
     let active_model = active_cfg_model.or(ws_def_model);
-    let promoted_model = norm_opt_str(&promoted.model);
-    let model_mismatch = match (promoted_model, active_cfg_model) {
-        (Some(pm), _) => active_model != Some(pm),
-        (None, Some(am)) => ws_def_model != Some(am),
-        (None, None) => false,
+    let target_model = target.req_model.map(str::trim).filter(|s| !s.is_empty());
+    let model_mismatch = if target.enforce_ws_default_match {
+        match (target_model, active_cfg_model) {
+            (Some(pm), _) => active_model != Some(pm),
+            (None, Some(am)) => ws_def_model != Some(am),
+            (None, None) => false,
+        }
+    } else {
+        target_model.is_some_and(|pm| active_model != Some(pm))
     };
     if model_mismatch {
-        return Err(
+        return Err(if is_promote {
             "排队指令指定的模型与当前运行会话不一致，无法轮中追加，已置顶待本轮结束后优先执行"
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "指令指定的模型与当前运行会话不一致，无法轮中追加，已加入提交队列待本轮结束后执行"
+                .to_string()
+        });
     }
     let ws_def_thought = norm_opt_str(&ws.default_acp_thought_level);
     let active_cfg_thought = norm_opt_str(&active_cfg.thought_level);
     let active_thought = active_cfg_thought.or(ws_def_thought);
-    let promoted_thought = norm_opt_str(&promoted.thought_level);
-    let thought_mismatch = match (promoted_thought, active_cfg_thought) {
-        (Some(pt), _) => active_thought != Some(pt),
-        (None, Some(at)) => ws_def_thought != Some(at),
-        (None, None) => false,
+    let target_thought = target
+        .req_thought_level
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let thought_mismatch = if target.enforce_ws_default_match {
+        match (target_thought, active_cfg_thought) {
+            (Some(pt), _) => active_thought != Some(pt),
+            (None, Some(at)) => ws_def_thought != Some(at),
+            (None, None) => false,
+        }
+    } else {
+        target_thought.is_some_and(|pt| active_thought != Some(pt))
     };
     if thought_mismatch {
-        return Err(
+        return Err(if is_promote {
             "排队指令指定的思考等级与当前运行会话不一致，无法轮中追加，已置顶待本轮结束后优先执行"
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "指令指定的思考等级与当前运行会话不一致，无法轮中追加，已加入提交队列待本轮结束后执行"
+                .to_string()
+        });
     }
     Ok(active_item)
+}
+
+fn check_append_active_eligibility<'a>(
+    ws: &taskflow_proto::Workspace,
+    active_item: Option<&'a TaskItem>,
+    promoted: &taskflow_proto::WorkspaceQueuedTurn,
+    blocking_review: Option<&taskflow_proto::WorkspaceReviewCycle>,
+) -> Result<&'a TaskItem, String> {
+    check_append_active_eligibility_inner(
+        ws,
+        active_item,
+        &AppendTargetCheck {
+            session_key: &promoted.session_key,
+            agent_profile: &promoted.agent_profile,
+            permission_mode: Some(promoted.permission_mode),
+            target_node_id: promoted.target_node_id.as_deref(),
+            req_model: promoted.model.as_deref(),
+            req_thought_level: promoted.thought_level.as_deref(),
+            enforce_ws_default_match: true,
+            is_promote: true,
+        },
+        blocking_review,
+    )
+}
+
+fn check_append_active_eligibility_for_submit<'a>(
+    ws: &taskflow_proto::Workspace,
+    active_item: &'a TaskItem,
+    params: &NormalizedWorkspaceTurnParams,
+    req: &SubmitWorkspaceTurnRequest,
+) -> Result<&'a TaskItem, String> {
+    check_append_active_eligibility_inner(
+        ws,
+        Some(active_item),
+        &AppendTargetCheck {
+            session_key: &params.session_key,
+            agent_profile: &params.agent_profile,
+            permission_mode: req.permission_mode,
+            target_node_id: req.target_node_id.as_deref(),
+            req_model: req.model.as_deref(),
+            req_thought_level: req.thought_level.as_deref(),
+            enforce_ws_default_match: false,
+            is_promote: false,
+        },
+        None,
+    )
 }
 
 fn is_definitive_append_pre_execution_rejection(err: &TaskFlowError) -> bool {
@@ -8697,50 +8816,56 @@ fn is_definitive_append_pre_execution_rejection(err: &TaskFlowError) -> bool {
     }
 }
 
-fn map_append_turn_error_reason(err_msg: &str) -> String {
+fn map_append_turn_error_reason(err_msg: &str, is_promote: bool) -> String {
     let lower = err_msg.to_ascii_lowercase();
-    if lower.contains("awaiting user interaction") || lower.contains("permission approval") {
-        "当前会话正在等待审批或交互输入，无法轮中追加，已置顶待确认后优先执行".to_string()
-    } else if lower.contains("automated subsession") {
-        "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
-            .to_string()
-    } else if lower.contains("guard auto-fix") {
-        "当前正在执行自动化门禁修复轮，暂不可轮中追加，已置顶待本轮结束后优先执行".to_string()
-    } else if lower.contains("paused") || lower.contains("quiescing") {
-        "工作区处于暂停或停机整理中，无法轮中追加，已置顶待恢复后优先执行".to_string()
-    } else if lower.contains("does not support mid-turn append")
-        || lower.contains("method not found")
-        || lower.contains("-32601")
-    {
-        "当前 ACP 智能体不支持轮中追加，已置顶待本轮结束后优先执行".to_string()
-    } else if lower.contains("initializing")
-        || lower.contains("finalizing")
-        || lower.contains("finalized")
-    {
-        "当前会话仍在启动或收尾中，暂无法追加，已置顶待就绪后优先执行".to_string()
-    } else if lower.contains("multiturn")
-        || lower.contains("does not match requested session")
-        || lower.contains("not the active acp item")
-    {
-        "当前会话形态或活跃会话不匹配，无法轮中追加，已置顶待本轮结束后优先执行".to_string()
-    } else if lower.contains("migrating") {
-        "工作区正在迁移中，已置顶待迁移完成后优先执行".to_string()
-    } else if lower.contains("upgrading") {
-        "托管节点正在升级中，已置顶待升级完成后优先执行".to_string()
-    } else if lower.contains("tunnel") && lower.contains("offline") {
-        "托管节点反向隧道离线，暂无法轮中追加，已置顶待重连后优先执行".to_string()
-    } else if lower.contains("stopping")
-        || lower.contains("cancelled")
-        || lower.contains("unhealthy")
-        || lower.contains("closed before")
-        || lower.contains("ended before")
-        || lower.contains("no active acp turn")
-    {
-        "当前轮正在结束，已置顶待下一轮优先执行".to_string()
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        "等待会话接收追加指令超时，已置顶待本轮结束后优先执行".to_string()
+    let msg =
+        if lower.contains("awaiting user interaction") || lower.contains("permission approval") {
+            "当前会话正在等待审批或交互输入，无法轮中追加，已置顶待确认后优先执行"
+        } else if lower.contains("automated subsession") {
+            "当前正在执行自动化子会话验收/回收轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
+        } else if lower.contains("guard auto-fix") {
+            "当前正在执行自动化门禁修复轮，暂不可轮中追加，已置顶待本轮结束后优先执行"
+        } else if lower.contains("paused") || lower.contains("quiescing") {
+            "工作区处于暂停或停机整理中，无法轮中追加，已置顶待恢复后优先执行"
+        } else if lower.contains("does not support mid-turn append")
+            || lower.contains("method not found")
+            || lower.contains("-32601")
+        {
+            "当前 ACP 智能体不支持轮中追加，已置顶待本轮结束后优先执行"
+        } else if lower.contains("initializing")
+            || lower.contains("finalizing")
+            || lower.contains("finalized")
+        {
+            "当前会话仍在启动或收尾中，暂无法追加，已置顶待就绪后优先执行"
+        } else if lower.contains("multiturn")
+            || lower.contains("does not match requested session")
+            || lower.contains("not the active acp item")
+        {
+            "当前会话形态或活跃会话不匹配，无法轮中追加，已置顶待本轮结束后优先执行"
+        } else if lower.contains("migrating") {
+            "工作区正在迁移中，已置顶待迁移完成后优先执行"
+        } else if lower.contains("upgrading") {
+            "托管节点正在升级中，已置顶待升级完成后优先执行"
+        } else if lower.contains("tunnel") && lower.contains("offline") {
+            "托管节点反向隧道离线，暂无法轮中追加，已置顶待重连后优先执行"
+        } else if lower.contains("stopping")
+            || lower.contains("cancelled")
+            || lower.contains("unhealthy")
+            || lower.contains("closed before")
+            || lower.contains("ended before")
+            || lower.contains("no active acp turn")
+        {
+            "当前轮正在结束，已置顶待下一轮优先执行"
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            "等待会话接收追加指令超时，已置顶待本轮结束后优先执行"
+        } else {
+            "当前无法轮中追加，已置顶待本轮结束后优先执行"
+        };
+    if is_promote {
+        msg.to_string()
     } else {
-        "当前无法轮中追加，已置顶待本轮结束后优先执行".to_string()
+        msg.replace("已置顶", "已加入提交队列")
+            .replace("优先执行", "执行")
     }
 }
 
@@ -9164,7 +9289,7 @@ async fn promote_workspace_queued_turn(
                         );
                         if is_definitive_append_pre_execution_rejection(&err) {
                             release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await?;
-                            let reason = map_append_turn_error_reason(&err_str);
+                            let reason = map_append_turn_error_reason(&err_str, true);
                             let post_ws = lease.get_workspace(&ws_id).await?;
                             let post_active = if post_ws.status != WorkspaceStatus::Paused {
                                 lease
@@ -11159,6 +11284,9 @@ async fn build_turn_submit_response(
         epoch,
         queued_turn: None,
         queued_turns,
+        fallback_reason: None,
+        review_cycle: None,
+        review_note_delivered_live: None,
     })
 }
 
@@ -11194,6 +11322,7 @@ async fn enqueue_turn_and_respond(
     attachments: Vec<TurnAttachmentRef>,
     idempotency_key: Option<String>,
     urgent: bool,
+    fallback_reason: Option<String>,
 ) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
     let (qt, _) = lease
         .enqueue_workspace_queued_turn(
@@ -11248,6 +11377,9 @@ async fn enqueue_turn_and_respond(
         epoch,
         queued_turn: Some(qt),
         queued_turns: Some(queued_turns),
+        fallback_reason,
+        review_cycle: None,
+        review_note_delivered_live: None,
     })
 }
 
@@ -11272,12 +11404,343 @@ pub(crate) async fn submit_workspace_turn_inner(
     {
         return Ok(cached);
     }
-    let (dg, _review_eval_in_flight) = lease
+    let (dg, eval_timed_out) = lease
         .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_millis(3000))
         .await;
     let mut dispatch_guard = Some(dg);
 
     let params = normalize_workspace_turn_params(&lease, &ws_id, &req).await?;
+    let mut append_fallback_reason: Option<String> = None;
+
+    if req.append_if_active {
+        if params.initial_ws.status == WorkspaceStatus::Migrating {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {ws_id} is currently migrating"
+            ))
+            .into());
+        }
+        let blocking_review = lease.get_blocking_review_cycle(&ws_id).await?;
+        let review_eval_in_flight = eval_timed_out || lease.is_review_eval_in_flight(&ws_id);
+        let active_item = if params.initial_ws.status != WorkspaceStatus::Paused {
+            lease
+                .list_workspace_items(&ws_id)
+                .await?
+                .into_iter()
+                .find(|it| it.is_blocking_serial_dispatch())
+        } else {
+            None
+        };
+
+        if let Some(ref rev_cyc) = blocking_review {
+            if let Some(ref target_nid) = req.target_node_id
+                && let Some(ref cur_nid) = params.initial_ws.assigned_node_id
+                && target_nid != cur_nid
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot append with cross-node target_node_id '{target_nid}' while workspace {ws_id} is hosted on '{cur_nid}'"
+                ))
+                .into());
+            }
+            let active_sk = sanitize_session_key(&rev_cyc.source_session_key);
+            let ineligible_reason = if matches!(
+                params.initial_ws.status,
+                WorkspaceStatus::Migrating | WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+            ) {
+                Some(format!(
+                    "当前工作区处于 {} 状态，暂无法追加评审补充信息，已加入提交队列待恢复后执行",
+                    params.initial_ws.status.as_str()
+                ))
+            } else if active_sk != params.session_key {
+                Some(format!(
+                    "当前自动评审归属会话「{active_sk}」，暂不能直接将「{}」的输入追加为评审补充信息，已加入提交队列待释放后执行",
+                    params.session_key
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = ineligible_reason {
+                if !req.queue_if_busy {
+                    return Err(TaskFlowError::Conflict(reason).into());
+                }
+                append_fallback_reason = Some(reason);
+            } else {
+                let secrets =
+                    crate::review_orchestrator::load_workspace_redaction_secrets(&lease, &ws_id)
+                        .await;
+                let note =
+                    match crate::review_orchestrator::prepare_redacted_review_supplemental_note(
+                        &params.prompt_trimmed,
+                        params.attachments.clone(),
+                        rev_cyc.status,
+                        &secrets,
+                    ) {
+                        Ok(n) => Some(n),
+                        Err(e) => {
+                            if !req.queue_if_busy {
+                                return Err(e.into());
+                            }
+                            append_fallback_reason =
+                                Some(format!("无法转为评审补充信息（{e}），已加入提交队列"));
+                            None
+                        }
+                    };
+                if let Some(note) = note {
+                    let updated_cycle = match lease
+                        .append_review_cycle_supplemental_note(
+                            &ws_id,
+                            &rev_cyc.cycle_id,
+                            note.clone(),
+                        )
+                        .await
+                    {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            if !req.queue_if_busy {
+                                return Err(e.into());
+                            }
+                            append_fallback_reason =
+                                Some(format!("记录评审补充信息失败（{e}），已加入提交队列"));
+                            None
+                        }
+                    };
+                    if let Some(updated_cycle) = updated_cycle {
+                        let live_target =
+                            crate::review_orchestrator::resolve_live_review_supplement_target(
+                                &params.initial_ws,
+                                &updated_cycle,
+                            );
+                        let expected_epoch = params.initial_ws.current_epoch;
+                        let cycle_id = rev_cyc.cycle_id.clone();
+                        let session_key = params.session_key.clone();
+                        let _ = dispatch_guard.take();
+                        drop(lease);
+                        let (final_cycle, delivered_live, _detail) =
+                            crate::review_orchestrator::deliver_review_supplemental_note_live(
+                                &s.external,
+                                &s.repo_handle,
+                                &ws_id,
+                                expected_epoch,
+                                &cycle_id,
+                                &note,
+                                live_target,
+                                updated_cycle,
+                            )
+                            .await;
+                        let after_lease = s
+                            .repo_handle
+                            .acquire()
+                            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                        let queued_turns =
+                            after_lease.list_workspace_queued_turns(&ws_id).await.ok();
+                        let item_id = final_cycle
+                            .current_review_item_id
+                            .clone()
+                            .or_else(|| final_cycle.current_remediate_item_id.clone())
+                            .unwrap_or_default();
+                        let resp = SubmitWorkspaceTurnResponse {
+                            workspace_id: ws_id.clone(),
+                            task_id: String::new(),
+                            item_id,
+                            session_key,
+                            dispatched_action: "APPENDED_REVIEW_NOTE".to_string(),
+                            epoch: expected_epoch,
+                            queued_turn: None,
+                            queued_turns,
+                            fallback_reason: None,
+                            review_cycle: Some(final_cycle),
+                            review_note_delivered_live: Some(delivered_live),
+                        };
+                        if let Some(ref idem) = clean_idem {
+                            after_lease.record_recent_dispatched_turn_idem(&ws_id, idem, &resp);
+                        }
+                        return Ok(resp);
+                    }
+                }
+            }
+        } else if review_eval_in_flight {
+            let reason =
+                "当前工作区正在执行独立评审门禁评估，已加入提交队列待评估完成后处理".to_string();
+            if !req.queue_if_busy {
+                return Err(TaskFlowError::Conflict(reason).into());
+            }
+            append_fallback_reason = Some(reason);
+        } else if let Some(ref active) = active_item {
+            if let Some(ref target_nid) = req.target_node_id
+                && let Some(ref cur_nid) = params.initial_ws.assigned_node_id
+                && target_nid != cur_nid
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot append with cross-node target_node_id '{target_nid}' while workspace {ws_id} is hosted on '{cur_nid}'"
+                ))
+                .into());
+            }
+            match check_append_active_eligibility_for_submit(
+                &params.initial_ws,
+                active,
+                &params,
+                &req,
+            ) {
+                Err(reason) => {
+                    if !req.queue_if_busy {
+                        return Err(TaskFlowError::Conflict(reason).into());
+                    }
+                    append_fallback_reason = Some(reason);
+                }
+                Ok(active) => {
+                    let active_task_id = active.task_id.clone();
+                    let active_item_id = active.item_id.clone();
+                    let expected_epoch = params.initial_ws.current_epoch;
+                    let idem_key = clean_idem
+                        .as_deref()
+                        .map(|k| format!("turn-append-{k}"))
+                        .unwrap_or_else(|| {
+                            format!("turn-append-{}", uuid::Uuid::new_v4().simple())
+                        });
+                    let cmd = WorkspaceInputCommand {
+                        expected_epoch,
+                        idempotency_key: idem_key,
+                        payload: WorkspaceInputPayload::AppendTurn {
+                            session_key: params.session_key.clone(),
+                            item_id: Some(active_item_id.clone()),
+                            prompt: params.prompt_trimmed.clone(),
+                            attachments: params.attachments.clone(),
+                            turn_id: clean_idem.clone(),
+                            allow_review_context: false,
+                            review_cycle_id: None,
+                        },
+                    };
+                    let _ = dispatch_guard.take();
+                    drop(lease);
+                    let rpc_res = match s.external.request::<_, Value>(
+                        HOSTING_PROXY_INPUT,
+                        Destination::Component(ComponentRef::module("hosting-proxy")),
+                        ProxyInputMsg {
+                            workspace_id: ws_id.clone(),
+                            cmd,
+                            skip_eval_gate_wait: false,
+                            allow_review_supplement: false,
+                            expected_review_cycle_id: None,
+                        },
+                        MessageOptions::default(),
+                    ) {
+                        Ok(h) => match h.wait(Duration::from_secs(22)).await {
+                            Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
+                            Err(e) => Err(map_hub_err(e)),
+                        },
+                        Err(e) => Err(map_hub_err(e)),
+                    };
+                    let reason = match rpc_res {
+                        Ok(ack) if ack.accepted => {
+                            let after_lease = s
+                                .repo_handle
+                                .acquire()
+                                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                            let queued_turns =
+                                after_lease.list_workspace_queued_turns(&ws_id).await.ok();
+                            let resp = SubmitWorkspaceTurnResponse {
+                                workspace_id: ws_id.clone(),
+                                task_id: active_task_id,
+                                item_id: active_item_id,
+                                session_key: params.session_key,
+                                dispatched_action: "APPENDED_ACTIVE".to_string(),
+                                epoch: ack.epoch,
+                                queued_turn: None,
+                                queued_turns,
+                                fallback_reason: None,
+                                review_cycle: None,
+                                review_note_delivered_live: None,
+                            };
+                            if let Some(ref idem) = clean_idem {
+                                after_lease.record_recent_dispatched_turn_idem(&ws_id, idem, &resp);
+                            }
+                            return Ok(resp);
+                        }
+                        Ok(_) => "当前无法轮中追加，已加入提交队列待本轮结束后执行".to_string(),
+                        Err(err) if is_definitive_append_pre_execution_rejection(&err) => {
+                            map_append_turn_error_reason(&err.to_string(), false)
+                        }
+                        Err(err) => {
+                            return Err(err.into());
+                        }
+                    };
+                    if !req.queue_if_busy {
+                        return Err(TaskFlowError::Conflict(reason).into());
+                    }
+                    let after_lease = s
+                        .repo_handle
+                        .acquire()
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                    let (fb_dg, fb_eval_timed_out) = after_lease
+                        .acquire_workspace_dispatch_lock_after_review_eval(
+                            &ws_id,
+                            Duration::from_millis(3000),
+                        )
+                        .await;
+                    let latest_ws = after_lease.get_workspace(&ws_id).await?;
+                    if latest_ws.status == WorkspaceStatus::Migrating {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "workspace {ws_id} is currently migrating"
+                        ))
+                        .into());
+                    }
+                    validate_acp_profile_for_queue_or_turn(
+                        &after_lease,
+                        req.target_node_id.as_deref(),
+                        latest_ws.assigned_node_id.as_deref(),
+                        &params.agent_profile,
+                    )
+                    .await?;
+                    if let Some(ref target_nid) = req.target_node_id
+                        && let Some(ref cur_nid) = latest_ws.assigned_node_id
+                        && target_nid != cur_nid
+                    {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot queue turn with cross-node target_node_id '{target_nid}' while workspace {ws_id} is hosted on '{cur_nid}'"
+                        ))
+                        .into());
+                    }
+                    let live_has_active = latest_ws.status != WorkspaceStatus::Paused
+                        && (fb_eval_timed_out
+                            || after_lease.is_review_eval_in_flight(&ws_id)
+                            || after_lease
+                                .get_blocking_review_cycle(&ws_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            || after_lease
+                                .list_workspace_items(&ws_id)
+                                .await
+                                .map(|items| {
+                                    items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+                                })
+                                .unwrap_or(true));
+                    drop(fb_dg);
+                    return enqueue_turn_and_respond(
+                        s,
+                        &after_lease,
+                        ws_id,
+                        latest_ws.status,
+                        latest_ws.current_epoch,
+                        live_has_active,
+                        params.session_key,
+                        params.agent_profile,
+                        params.permission_mode,
+                        params.prompt_trimmed,
+                        params.req_model,
+                        params.req_thought_level,
+                        req.target_node_id,
+                        params.attachments,
+                        req.idempotency_key,
+                        req.urgent,
+                        Some(reason),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     if req.queue_if_busy {
         if params.initial_ws.status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::Conflict(format!(
@@ -11334,6 +11797,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 params.attachments,
                 req.idempotency_key,
                 req.urgent,
+                append_fallback_reason,
             )
             .await;
         }
@@ -11429,6 +11893,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                     attachments,
                     req.idempotency_key,
                     req.urgent,
+                    None,
                 )
                 .await;
             }
@@ -11633,6 +12098,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 preflight.attachments,
                 req.idempotency_key,
                 req.urgent,
+                None,
             )
             .await
         }
