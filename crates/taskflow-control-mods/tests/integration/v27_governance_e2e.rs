@@ -15,16 +15,17 @@ use taskflow_control_mods::{
     StateLedgerFactory,
 };
 use taskflow_proto::{
-    CreateCredentialRequest, CreateDraftRequest, CreateGovernanceProfileRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialSecretPayload,
-    CredentialSummary, DispatchDraftRequest, DispatchDraftResponse, DraftDispatchMode, DraftDomain,
-    DraftEntry, DraftKind, DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings,
-    ExecutionDriverMode, GitRepoSource, GovernanceGuardRule, GovernanceProfile,
-    GovernanceProfileCategory, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
-    GovernanceProfileSpec, GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope,
-    GuardEnforcementMode, GuardRunStatus, HarvestAuditLevel, InteractionTimeoutPolicy,
-    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus,
-    NodeHealthStatus, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
+    AutoRemediateMode, AutoReviewMode, CreateCredentialRequest, CreateDraftRequest,
+    CreateGovernanceProfileRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+    CreateWorkspaceRequest, CredentialSecretPayload, CredentialSummary, DispatchDraftRequest,
+    DispatchDraftResponse, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftSource,
+    DraftStatus, DraftTriageMode, DraftTriageSettings, ExecutionDriverMode, GitRepoSource,
+    GovernanceGuardRule, GovernanceProfile, GovernanceProfileCategory,
+    GovernanceProfileDetailResponse, GovernanceProfileMutationResponse, GovernanceProfileSpec,
+    GovernanceReviewPolicy, GovernanceVersionMode, GuardCwdScope, GuardEnforcementMode,
+    GuardRunStatus, HarvestAuditLevel, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
+    PatchWorkspaceRequest, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
     PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
     PromoteGovernanceLessonSection, PromoteWorkspaceQueuedTurnDeliveryMode,
     PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse,
@@ -32,10 +33,10 @@ use taskflow_proto::{
     ResourceBindingTarget, RunWorkspaceGuardsApiRequest, RunWorkspaceGuardsResponse,
     SessionUpdateKind, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem,
     TaskItemStatus, TaskPriority, ToggleGovernanceProfileRequest, UpdateDraftTriageSettingsRequest,
-    UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceDetailResponse,
-    WorkspaceGovernanceBindingInput, WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport,
-    WorkspaceResourceBindingInput, WorkspaceRetentionPolicy, WorkspaceSessionHistoryResponse,
-    WorkspaceStatus,
+    UpdateGovernanceProfileRequest, WorkTask, WorkerNodeView, Workspace,
+    WorkspaceAutoReviewOverride, WorkspaceDetailResponse, WorkspaceGovernanceBindingInput,
+    WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport, WorkspaceResourceBindingInput,
+    WorkspaceRetentionPolicy, WorkspaceSessionHistoryResponse, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -1459,6 +1460,80 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         gov1.governance_policy_revision
     );
     assert!(!gov1.pending_sync);
+
+    // P1-1: PATCH auto_review_override bumps governance_policy_revision, reflects in GET /governance,
+    // and hot-syncs `_effective_playbook.md` on the hosted Agent.
+    let patched_ws1: Workspace = client
+        .patch(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .bearer_auth(adm)
+        .json(&PatchWorkspaceRequest {
+            auto_review_override: Some(WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(AutoReviewMode::OnRisky),
+                auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_ws1.governance_policy_revision,
+        gov1.governance_policy_revision + 1
+    );
+    let gov1_after: WorkspaceGovernanceResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        gov1_after.governance_policy_revision,
+        gov1.governance_policy_revision + 1
+    );
+    assert_eq!(
+        gov1_after.node_synced_governance_revision,
+        gov1_after.governance_policy_revision
+    );
+    assert!(!gov1_after.pending_sync);
+    assert_eq!(
+        gov1_after
+            .effective_policy
+            .as_ref()
+            .unwrap()
+            .review_policy
+            .auto_review_mode,
+        AutoReviewMode::OnRisky
+    );
+    let playbook_path = node_scratch
+        .join("workspaces")
+        .join(&ws1.workspace_id)
+        .join("runtime")
+        .join("profiles")
+        .join("_effective_playbook.md");
+    let playbook_md = std::fs::read_to_string(&playbook_path).unwrap_or_else(|e| {
+        panic!(
+            "expected synced playbook at {}: {e}",
+            playbook_path.display()
+        )
+    });
+    assert!(
+        playbook_md.contains("- Auto independent review mode: ON_RISKY"),
+        "synced _effective_playbook.md did not reflect ON_RISKY override:\n{playbook_md}"
+    );
 
     // Harvest-audit on ws1 shows OK governance_guards after sentinel passes.
     let audit1: WorkspaceHarvestAuditReport = client

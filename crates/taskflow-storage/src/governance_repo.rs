@@ -11,9 +11,9 @@ use taskflow_proto::{
     GuardRunEvidence, PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
     ProcessDataStoreConfig, PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
     PromoteGovernanceLessonSection, ResolvedGovernanceBinding, TaskFlowError, TaskFlowResult,
-    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest,
+    ToggleGovernanceProfileRequest, UpdateGovernanceProfileRequest, WorkspaceAutoReviewOverride,
     WorkspaceGovernanceBindingInput, WorkspaceGovernanceBindingView, WorkspaceGovernanceResponse,
-    compile_effective_governance_policy_pure, normalize_governance_profile_spec,
+    compile_effective_governance_policy_with_workspace_context, normalize_governance_profile_spec,
     validate_extra_charter_rules, validate_governance_profile_name,
     validate_governance_profile_spec, validate_governance_slug,
 };
@@ -1483,6 +1483,32 @@ impl TaskFlowRepo {
         Ok((policy_rev, rows))
     }
 
+    async fn load_workspace_layer3_policy_context_tx(
+        conn: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<(Option<WorkspaceAutoReviewOverride>, bool)> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT auto_review_override_json, process_data_store_json FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(db_err)?;
+        let Some((ov_raw, pds_raw)) = row else {
+            return Ok((None, true));
+        };
+        let auto_review_override = ov_raw
+            .and_then(|raw| serde_json::from_str::<WorkspaceAutoReviewOverride>(&raw).ok())
+            .and_then(|ov| {
+                let norm = ov.normalized();
+                (!norm.is_empty()).then_some(norm)
+            });
+        let pds_enabled = pds_raw
+            .and_then(|raw| serde_json::from_str::<ProcessDataStoreConfig>(&raw).ok())
+            .is_some_and(|pds| pds.enabled);
+        Ok((auto_review_override, pds_enabled))
+    }
+
     pub async fn compile_effective_governance_policy(
         &self,
         workspace_id: &str,
@@ -1490,25 +1516,15 @@ impl TaskFlowRepo {
         let mut conn = self.begin_read().await?;
         let (policy_rev, rows) =
             Self::load_workspace_governance_rows_tx(&mut conn, workspace_id).await?;
-        let pds_row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT process_data_store_json FROM workspaces WHERE workspace_id = ?")
-                .bind(workspace_id)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(db_err)?;
-        let pds_enabled = pds_row
-            .and_then(|(raw,)| raw)
-            .and_then(|raw| serde_json::from_str::<ProcessDataStoreConfig>(&raw).ok())
-            .is_some_and(|pds| pds.enabled);
-        let mut compiled = compile_from_join_rows(workspace_id, policy_rev, rows)?;
-        if !pds_enabled && let Some(policy) = compiled.as_mut() {
-            for rule in &mut policy.guard_rules {
-                if rule.cwd_scope == GuardCwdScope::DataRepo && !rule.file_globs.is_empty() {
-                    rule.cwd_scope = GuardCwdScope::DataRoot;
-                }
-            }
-        }
-        Ok(compiled)
+        let (auto_review_override, pds_enabled) =
+            Self::load_workspace_layer3_policy_context_tx(&mut conn, workspace_id).await?;
+        compile_from_join_rows(
+            workspace_id,
+            policy_rev,
+            rows,
+            auto_review_override.as_ref(),
+            pds_enabled,
+        )
     }
 
     pub async fn get_workspace_governance(
@@ -1614,8 +1630,15 @@ impl TaskFlowRepo {
             }
         }
 
-        let effective_policy =
-            compile_effective_governance_policy_pure(workspace_id, policy_rev, &resolved_inputs);
+        let (auto_review_override, pds_enabled) =
+            Self::load_workspace_layer3_policy_context_tx(&mut conn, workspace_id).await?;
+        let effective_policy = compile_effective_governance_policy_with_workspace_context(
+            workspace_id,
+            policy_rev,
+            &resolved_inputs,
+            auto_review_override.as_ref(),
+            pds_enabled,
+        );
         let synced_rev: i64 = sqlx::query_scalar(
             "SELECT node_synced_governance_revision FROM workspaces WHERE workspace_id = ?",
         )
@@ -1760,13 +1783,13 @@ impl TaskFlowRepo {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("WS-PREVIEW");
-        let policy_rev = if let Some(existing_ws_id) = req
+        let (policy_rev, auto_review_override, pds_enabled) = if let Some(existing_ws_id) = req
             .workspace_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            sqlx::query_as::<_, (i64,)>(
+            let rev = sqlx::query_as::<_, (i64,)>(
                 "SELECT governance_policy_revision FROM workspaces WHERE workspace_id = ?",
             )
             .bind(existing_ws_id)
@@ -1774,13 +1797,21 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?
             .map(|(r,)| r.max(1))
-            .unwrap_or(1)
+            .unwrap_or(1);
+            let (ov, pds) =
+                Self::load_workspace_layer3_policy_context_tx(&mut conn, existing_ws_id).await?;
+            (rev, ov, pds)
         } else {
-            1
+            (1, None, true)
         };
 
-        let effective_policy =
-            compile_effective_governance_policy_pure(ws_id, policy_rev, &resolved_inputs);
+        let effective_policy = compile_effective_governance_policy_with_workspace_context(
+            ws_id,
+            policy_rev,
+            &resolved_inputs,
+            auto_review_override.as_ref(),
+            pds_enabled,
+        );
         let t0_char_count = effective_policy
             .as_ref()
             .map(|p| p.t0_compiled_anchor.chars().count())
@@ -2110,6 +2141,8 @@ fn compile_from_join_rows(
     workspace_id: &str,
     policy_rev: i64,
     rows: Vec<WorkspaceBindingJoinRow>,
+    auto_review_override: Option<&WorkspaceAutoReviewOverride>,
+    pds_enabled: bool,
 ) -> TaskFlowResult<Option<EffectiveGovernancePolicy>> {
     let mut resolved_inputs = Vec::new();
     for row in rows {
@@ -2167,10 +2200,12 @@ fn compile_from_join_rows(
         });
     }
 
-    Ok(compile_effective_governance_policy_pure(
+    Ok(compile_effective_governance_policy_with_workspace_context(
         workspace_id,
         policy_rev,
         &resolved_inputs,
+        auto_review_override,
+        pds_enabled,
     ))
 }
 

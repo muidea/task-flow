@@ -649,7 +649,7 @@ impl TaskFlowRepo {
             let msg = err.to_string();
             if msg.contains("UNIQUE constraint failed") {
                 TaskFlowError::Conflict(format!(
-                    "conflict updating last_reviewed_commits for workspace '{workspace_id}'"
+                    "concurrent active blocking review cycle conflict for workspace '{workspace_id}'"
                 ))
             } else {
                 db_err(err)
@@ -858,7 +858,7 @@ impl TaskFlowRepo {
             let msg = err.to_string();
             if msg.contains("UNIQUE constraint failed") {
                 TaskFlowError::Conflict(format!(
-                    "conflict updating last_reviewed_commits for workspace '{workspace_id}'"
+                    "concurrent active blocking review cycle conflict for workspace '{workspace_id}'"
                 ))
             } else {
                 db_err(err)
@@ -924,10 +924,10 @@ impl TaskFlowRepo {
         findings: Vec<ReviewFinding>,
         last_summary: Option<&str>,
     ) -> TaskFlowResult<WorkspaceReviewCycle> {
-        let clean_summary = last_summary
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let patch_summary = last_summary.map(|raw| {
+            let clean = raw.trim();
+            (!clean.is_empty()).then(|| clean.to_string())
+        });
         self.transition_review_cycle_status_checked(
             workspace_id,
             cycle_id,
@@ -940,7 +940,7 @@ impl TaskFlowRepo {
                 last_p2_count: Some(p2_count),
                 findings: Some(findings),
                 escalation_reason: Some(Some(reason.trim().to_string())),
-                last_summary: clean_summary.map(Some),
+                last_summary: patch_summary,
                 barrier_released: Some(false),
                 ..Default::default()
             },

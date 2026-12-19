@@ -23266,3 +23266,362 @@ async fn v212_skip_stale_released_cycle_never_regresses_baseline() {
         BTreeMap::from([("repo_a".into(), a1), ("repo_b".into(), b1)])
     );
 }
+
+#[tokio::test]
+async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_summary() {
+    use taskflow_proto::{
+        AutoRemediateMode, AutoReviewMode, CreateGovernanceProfileRequest, GovernanceGuardRule,
+        GovernanceProfileCategory, GovernanceProfileSpec, GovernanceReviewPolicy,
+        GovernanceVersionMode, GuardCwdScope, PreviewEffectiveGovernanceRequest, ReviewTriggerTier,
+        ReviewVerdict, WorkspaceAutoReviewOverride, WorkspaceGovernanceBindingInput,
+        WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let create_ws_with_items = |id: &str| CreateWorkspaceRequest {
+        workspace_id: Some(id.into()),
+        name: format!("WS {id}"),
+        owner_group: "default".into(),
+        common_goal: "Verify layer 3 governance parity".into(),
+        retention_policy: WorkspaceRetentionPolicy::default(),
+        git_source: GitRepoSource::default(),
+        default_input_timeout: InteractionTimeoutPolicy::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P2,
+        required_slots: 1,
+        disk_quota_mb: 1024,
+        affinity_tags: vec![],
+        routing_keywords: vec![],
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        governance_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+        context_manifest: None,
+        auto_review_override: None,
+    };
+    let make_cycle = |cycle_id: &str,
+                      ws_id: &str,
+                      task_id: &str,
+                      item_id: &str,
+                      status: WorkspaceReviewCycleStatus,
+                      barrier_released: bool,
+                      base: BTreeMap<String, String>,
+                      target: BTreeMap<String, String>,
+                      created_at: &str| WorkspaceReviewCycle {
+        cycle_id: cycle_id.into(),
+        workspace_id: ws_id.into(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: task_id.into(),
+        source_item_id: item_id.into(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["changed_lines=150".into()],
+        review_base_commits: base,
+        review_target_commits: target,
+        dirty_fingerprint_before: Some(format!("fp-{cycle_id}")),
+        current_review_item_id: Some(item_id.into()),
+        current_review_session_key: Some(format!("review-{cycle_id}")),
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 3,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        barrier_released,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: created_at.into(),
+        updated_at: created_at.into(),
+        finished_at: None,
+    };
+
+    let profile = repo
+        .create_governance_profile(CreateGovernanceProfileRequest {
+            slug: "l3-parity-prof".into(),
+            name: "L3 Parity".into(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "default".into(),
+            tags: vec![],
+            description: "layer 3 parity test".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Check invariants".into()],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    auto_review_mode: AutoReviewMode::Off,
+                    auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                    ..Default::default()
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "rs-fmt".into(),
+                    name: "Fmt".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "cargo fmt --all -- --check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+
+    // Ungoverned workspace: patching auto_review_override must NOT bump governance_policy_revision.
+    let (ws_ungov, _) = repo
+        .create_workspace(create_ws_with_items("ws-l3-ungov"), None)
+        .await
+        .unwrap();
+    assert_eq!(ws_ungov.governance_policy_revision, 0);
+    let ws_ungov_patched = repo
+        .patch_workspace(
+            &ws_ungov.workspace_id,
+            PatchWorkspaceRequest {
+                auto_review_override: Some(WorkspaceAutoReviewOverride {
+                    auto_review_mode: Some(AutoReviewMode::OnRisky),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_ungov_patched.governance_policy_revision, 0);
+
+    // Governed non-PDS workspace: override & !pds_enabled apply consistently across compile, get, preview, and playbook.
+    let (ws_gov, _) = repo
+        .create_workspace(create_ws_with_items("ws-l3-gov"), None)
+        .await
+        .unwrap();
+    let gov_init = repo
+        .put_workspace_governance_bindings(
+            &ws_gov.workspace_id,
+            &[WorkspaceGovernanceBindingInput {
+                profile_id: profile.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    let rev_before = gov_init.governance_policy_revision;
+    assert_eq!(
+        gov_init
+            .effective_policy
+            .as_ref()
+            .unwrap()
+            .review_policy
+            .auto_review_mode,
+        AutoReviewMode::Off
+    );
+    assert_eq!(
+        gov_init.effective_policy.as_ref().unwrap().guard_rules[0].cwd_scope,
+        GuardCwdScope::DataRoot
+    );
+
+    let ws_gov_patched = repo
+        .patch_workspace(
+            &ws_gov.workspace_id,
+            PatchWorkspaceRequest {
+                auto_review_override: Some(WorkspaceAutoReviewOverride {
+                    auto_review_mode: Some(AutoReviewMode::OnRisky),
+                    auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_gov_patched.governance_policy_revision, rev_before + 1);
+
+    let compiled = repo
+        .compile_effective_governance_policy(&ws_gov.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let fetched = repo
+        .get_workspace_governance(&ws_gov.workspace_id)
+        .await
+        .unwrap()
+        .effective_policy
+        .unwrap();
+    let previewed = repo
+        .preview_effective_governance_policy(PreviewEffectiveGovernanceRequest {
+            workspace_id: Some(ws_gov.workspace_id.clone()),
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: profile.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 1,
+            }],
+        })
+        .await
+        .unwrap()
+        .effective_policy
+        .unwrap();
+
+    assert_eq!(compiled.compiled_hash, fetched.compiled_hash);
+    assert_eq!(compiled.compiled_hash, previewed.compiled_hash);
+    assert_eq!(
+        compiled.review_policy.auto_review_mode,
+        AutoReviewMode::OnRisky
+    );
+    assert_eq!(compiled.guard_rules[0].cwd_scope, GuardCwdScope::DataRoot);
+    let md = compiled
+        .materializations
+        .iter()
+        .find(|m| m.rel_path == "_effective_playbook.md")
+        .unwrap();
+    assert!(
+        md.content_markdown
+            .contains("- Auto independent review mode: ON_RISKY")
+    );
+    assert!(md.content_markdown.contains("scope: DATA_ROOT"));
+
+    // No-op patch with identical normalized override must not bump revision again.
+    let ws_gov_noop = repo
+        .patch_workspace(
+            &ws_gov.workspace_id,
+            PatchWorkspaceRequest {
+                auto_review_override: Some(WorkspaceAutoReviewOverride {
+                    auto_review_mode: Some(AutoReviewMode::OnRisky),
+                    auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_gov_noop.governance_policy_revision,
+        ws_gov_patched.governance_policy_revision
+    );
+
+    // P2-1a: mark_review_cycle_awaiting_human_with_summary_from preserves on None and clears on Some("").
+    let t1 = repo
+        .create_work_task(
+            &ws_gov.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "T-SUM-CLEAR".into(),
+                goal_description: "Goal".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it1 = repo
+        .create_task_item(
+            &ws_gov.workspace_id,
+            &t1.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "I-SUM-CLEAR".into(),
+                exec_type: "ACP_AGENT".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "prompt": "run",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.create_review_cycle_if_clear(&make_cycle(
+        "RCY-AH-CLR",
+        &ws_gov.workspace_id,
+        &t1.task_id,
+        &it1.item_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+        false,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        "2026-12-19T00:00:00Z",
+    ))
+    .await
+    .unwrap();
+    let c_set = repo
+        .mark_review_cycle_awaiting_human_with_summary_from(
+            &ws_gov.workspace_id,
+            "RCY-AH-CLR",
+            &[WorkspaceReviewCycleStatus::Reviewing],
+            "needs human",
+            Some(ReviewVerdict::NeedsFix),
+            0,
+            1,
+            0,
+            vec![],
+            Some("initial summary"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_set.last_summary.as_deref(), Some("initial summary"));
+    let c_keep = repo
+        .mark_review_cycle_awaiting_human_with_summary_from(
+            &ws_gov.workspace_id,
+            "RCY-AH-CLR",
+            &[WorkspaceReviewCycleStatus::AwaitingHuman],
+            "still needs human",
+            Some(ReviewVerdict::NeedsFix),
+            0,
+            1,
+            0,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_keep.last_summary.as_deref(), Some("initial summary"));
+    let c_cleared = repo
+        .mark_review_cycle_awaiting_human_with_summary_from(
+            &ws_gov.workspace_id,
+            "RCY-AH-CLR",
+            &[WorkspaceReviewCycleStatus::AwaitingHuman],
+            "cleared summary",
+            Some(ReviewVerdict::NeedsFix),
+            0,
+            1,
+            0,
+            vec![],
+            Some(""),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_cleared.last_summary, None);
+}

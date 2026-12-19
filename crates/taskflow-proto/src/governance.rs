@@ -1583,6 +1583,22 @@ pub fn compile_effective_governance_policy_pure(
     policy_revision: i64,
     inputs: &[ResolvedGovernanceBinding],
 ) -> Option<EffectiveGovernancePolicy> {
+    compile_effective_governance_policy_with_workspace_context(
+        workspace_id,
+        policy_revision,
+        inputs,
+        None,
+        true,
+    )
+}
+
+pub fn compile_effective_governance_policy_with_workspace_context(
+    workspace_id: &str,
+    policy_revision: i64,
+    inputs: &[ResolvedGovernanceBinding],
+    auto_review_override: Option<&WorkspaceAutoReviewOverride>,
+    pds_enabled: bool,
+) -> Option<EffectiveGovernancePolicy> {
     let mut ordered: Vec<&ResolvedGovernanceBinding> =
         inputs.iter().filter(|b| b.profile.enabled).collect();
     if ordered.is_empty() {
@@ -1805,7 +1821,7 @@ pub fn compile_effective_governance_policy_pure(
         blocking_severities.push("P1".to_string());
     }
 
-    let review_policy = GovernanceReviewPolicy {
+    let base_review_policy = GovernanceReviewPolicy {
         blocking_severities,
         p2_as_info: merged_p2_as_info,
         allow_lgtm: merged_allow_lgtm,
@@ -1829,6 +1845,15 @@ pub fn compile_effective_governance_policy_pure(
             .unwrap_or(GOVERNANCE_DEFAULT_DIFF_FILES_THRESHOLD),
         sensitive_path_globs: merged_sensitive_globs,
     };
+    let review_policy =
+        base_review_policy.apply_workspace_auto_review_override(auto_review_override);
+    if !pds_enabled {
+        for rule in &mut guard_rules {
+            if rule.cwd_scope == GuardCwdScope::DataRepo && !rule.file_globs.is_empty() {
+                rule.cwd_scope = GuardCwdScope::DataRoot;
+            }
+        }
+    }
 
     let t0_compiled_anchor = build_t0_compiled_anchor(
         policy_revision,
@@ -2011,7 +2036,7 @@ fn build_runtime_materializations(
     }
     effective_md.push_str("\n## Effective Stop Policy\n");
     effective_md.push_str(&format!(
-        "- Blocking severities: {}\n- P2 treated as INFO (excluded from open_items): {}\n- Allow direct LGTM close: {}\n- Max auto fix rounds (Guard): {}\n- Recheck scope freeze: {}\n- Auto independent review mode: {}\n- Auto review remediate mode: {}\n- Max review auto-remediate rounds: {}\n- Shared max total auto rounds (Guard+Review): {}\n- Review model override: {}\n- Risky trigger thresholds: lines >= {}, files >= {}\n",
+        "- Blocking severities: {}\n- P2 treated as INFO (excluded from open_items): {}\n- Harvest open_items[] scope: technical P0/P1 gaps only (keep user approval / plan-choice / deploy options in prose, not open_items[])\n- Allow direct LGTM close: {}\n- Max auto fix rounds (Guard): {}\n- Recheck scope freeze: {}\n- Auto independent review mode: {}\n- Auto review remediate mode: {}\n- Max review auto-remediate rounds: {}\n- Shared max total auto rounds (Guard+Review): {}\n- Review model override: {}\n- Risky trigger thresholds: lines >= {}, files >= {}\n",
         review_policy.blocking_severities.join(", "),
         review_policy.p2_as_info,
         review_policy.allow_lgtm,
@@ -2604,6 +2629,8 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
                 | "approve"
                 | "approval"
                 | "decision"
+                | "choice"
+                | "selection"
                 | "sign-off"
                 | "signoff"
                 | "acknowledge"
@@ -3814,5 +3841,175 @@ mod tests {
         };
         reconcile_harvest_governance_fields(&mut fallback_harvest, &[], Some(&policy));
         assert_eq!(fallback_harvest.review_verdict, None);
+    }
+
+    #[test]
+    fn compile_with_workspace_context_applies_layer3_override_and_non_pds_scope_downgrade() {
+        let profile = GovernanceProfile {
+            profile_id: "gov-rust".to_string(),
+            slug: "rust-workspace".to_string(),
+            name: "Rust".to_string(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "default".to_string(),
+            tags: vec![],
+            description: String::new(),
+            is_builtin: true,
+            enabled: true,
+            revision: 1,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Run cargo clippy".to_string()],
+                preflight_checklist: vec![],
+                review_policy: GovernanceReviewPolicy {
+                    auto_review_mode: AutoReviewMode::Off,
+                    auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+                    ..Default::default()
+                },
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "rust-fmt".to_string(),
+                    name: "Fmt".to_string(),
+                    file_globs: vec!["**/*.rs".to_string()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "cargo fmt --all -- --check".to_string(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 120,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                playbook_markdown: String::new(),
+            },
+            bound_workspace_count: 1,
+            created_at: "2026-12-19T00:00:00Z".to_string(),
+            updated_at: "2026-12-19T00:00:00Z".to_string(),
+        };
+        let bindings = vec![ResolvedGovernanceBinding {
+            resolved_revision: 1,
+            resolved_spec: profile.spec.clone(),
+            profile,
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            sort_order: 1,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec![],
+        }];
+        let base = compile_effective_governance_policy_pure("WS-L3", 1, &bindings).unwrap();
+        assert_eq!(base.review_policy.auto_review_mode, AutoReviewMode::Off);
+        assert_eq!(base.guard_rules[0].cwd_scope, GuardCwdScope::DataRepo);
+        let base_md = base
+            .materializations
+            .iter()
+            .find(|m| m.rel_path == "_effective_playbook.md")
+            .unwrap();
+        assert!(
+            base_md
+                .content_markdown
+                .contains("- Auto independent review mode: OFF")
+        );
+
+        let ov = WorkspaceAutoReviewOverride {
+            auto_review_mode: Some(AutoReviewMode::OnRisky),
+            auto_remediate_mode: Some(AutoRemediateMode::BlockingOnly),
+            ..Default::default()
+        };
+        let with_ctx = compile_effective_governance_policy_with_workspace_context(
+            "WS-L3",
+            2,
+            &bindings,
+            Some(&ov),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            with_ctx.review_policy.auto_review_mode,
+            AutoReviewMode::OnRisky
+        );
+        assert_eq!(with_ctx.guard_rules[0].cwd_scope, GuardCwdScope::DataRoot);
+        assert_ne!(with_ctx.compiled_hash, base.compiled_hash);
+        let ctx_md = with_ctx
+            .materializations
+            .iter()
+            .find(|m| m.rel_path == "_effective_playbook.md")
+            .unwrap();
+        assert!(
+            ctx_md
+                .content_markdown
+                .contains("- Auto independent review mode: ON_RISKY")
+        );
+        assert!(ctx_md.content_markdown.contains("scope: DATA_ROOT"));
+    }
+
+    #[test]
+    fn p2_5_decision_turn_plan_choice_filter_preserves_fail_closed_defect_guard() {
+        let t367_item = "待用户预览原型并确认交互细节及 3 项设计选择（触发与推基线规则、评审摘要持久化策略、方案 A 一并收口 F-01..F-16 或方案 B）";
+        let en_choice = "Pending user choice between Plan A and Plan B";
+        let en_selection = "Awaiting user selection of Option A/B";
+        let t366_defect_item = "待用户确认 3 项设计决策：防重复触发与跳过推进基线策略、评审内联历史保留策略、以及是否按推荐方案 A 一并收口 RCY-79F1CF27528A 已核实的 F-01..F-16 缺陷";
+        let en_defect_choice = "Pending user choice before fixing broken API crash";
+
+        assert!(is_human_confirmation_open_item(t367_item));
+        assert!(is_human_confirmation_open_item(en_choice));
+        assert!(is_human_confirmation_open_item(en_selection));
+        assert!(!is_human_confirmation_open_item(t366_defect_item));
+        assert!(!is_human_confirmation_open_item(en_defect_choice));
+
+        let filtered = filter_harvest_open_items(
+            vec![
+                t367_item.into(),
+                en_choice.into(),
+                en_selection.into(),
+                t366_defect_item.into(),
+                en_defect_choice.into(),
+            ],
+            true,
+            Some("PASS"),
+            Some("LGTM"),
+            Some(ReviewSeverityCounts {
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            }),
+        );
+        assert_eq!(
+            filtered,
+            vec![t366_defect_item.to_string(), en_defect_choice.to_string()]
+        );
+
+        let profile = GovernanceProfile {
+            profile_id: "gov-p25".into(),
+            slug: "p25-prof".into(),
+            name: "P2-5 Prof".into(),
+            category: GovernanceProfileCategory::Core,
+            owner_group: "default".into(),
+            tags: vec![],
+            description: String::new(),
+            is_builtin: false,
+            enabled: true,
+            revision: 1,
+            spec: GovernanceProfileSpec::default(),
+            bound_workspace_count: 1,
+            created_at: "2026-12-19T00:00:00Z".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+        };
+        let bindings = vec![ResolvedGovernanceBinding {
+            resolved_revision: 1,
+            resolved_spec: profile.spec.clone(),
+            profile,
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            sort_order: 1,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec![],
+        }];
+        let policy = compile_effective_governance_policy_pure("WS-P25", 1, &bindings).unwrap();
+        let md = policy
+            .materializations
+            .iter()
+            .find(|m| m.rel_path == "_effective_playbook.md")
+            .unwrap();
+        assert!(
+            md.content_markdown
+                .contains("Harvest open_items[] scope: technical P0/P1 gaps only")
+        );
     }
 }

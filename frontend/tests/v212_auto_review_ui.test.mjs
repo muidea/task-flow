@@ -414,7 +414,23 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
         if (sel.startsWith('#')) return domById.get(sel.slice(1)) || null;
         return staticElements.find(el => matchesSelector(el, sel)) || null;
       },
-      querySelectorAll: sel => staticElements.filter(el => matchesSelector(el, sel)),
+      querySelectorAll: sel => {
+        const seen = new Set();
+        const out = [];
+        for (const el of staticElements) {
+          if (matchesSelector(el, sel) && !seen.has(el)) {
+            seen.add(el);
+            out.push(el);
+          }
+        }
+        for (const el of domById.values()) {
+          if (matchesSelector(el, sel) && !seen.has(el)) {
+            seen.add(el);
+            out.push(el);
+          }
+        }
+        return out;
+      },
       addEventListener(type, fn) {
         const arr = docListeners.get(type) || [];
         arr.push(fn);
@@ -1842,6 +1858,12 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
   });
 
   state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'] = '请重点核查 F-01 并发锁';
+  const noteEl = createEl('input');
+  noteEl.id = 'wc-inline-review-note-RCY-AH-NOTE';
+  noteEl.setAttribute('data-review-note-for', 'RCY-AH-NOTE');
+  noteEl.value = '请重点核查 F-01 并发锁';
+  domById.set(noteEl.id, noteEl);
+  noteEl.focus();
   const remBtn = createEl('button');
   remBtn.setAttribute('data-action', 'wc-remediate-review-cycle');
   remBtn.setAttribute('data-cycle-id', 'RCY-AH-NOTE');
@@ -1851,6 +1873,10 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
     cycleId: 'RCY-AH-NOTE',
     payload: { user_note: '请重点核查 F-01 并发锁' },
   });
+  assert.equal(noteEl.value, '');
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], undefined);
+  hooks.renderConsoleOutput();
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], undefined);
 });
 
 test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async () => {

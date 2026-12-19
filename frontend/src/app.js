@@ -22657,8 +22657,12 @@ document.addEventListener('click', async e => {
       try {
         const res = await meta.call();
         if (state.liveConsole !== lc || lc.wsId !== wsId) return;
-        if (action === 'wc-remediate-review-cycle' && lc._reviewNotesByCycle) {
-          delete lc._reviewNotesByCycle[cycleId];
+        if (action === 'wc-remediate-review-cycle') {
+          if (lc._reviewNotesByCycle) delete lc._reviewNotesByCycle[cycleId];
+          if (noteEl) noteEl.value = '';
+          for (const el of document.querySelectorAll('[data-review-note-for]') || []) {
+            if (el.getAttribute('data-review-note-for') === cycleId) el.value = '';
+          }
         }
         if (res?.cycle && lc.detail) {
           lc.detail.active_review_cycle = isReviewCycleBlocking(res.cycle) ? res.cycle : null;

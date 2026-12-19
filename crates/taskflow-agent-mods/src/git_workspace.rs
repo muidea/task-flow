@@ -5301,7 +5301,7 @@ impl GitWorkspaceService {
                     hasher.update(b"UNBORN\0");
                 }
                 hasher.update(b"\n--cached-raw--\n");
-                if let Ok(cached_raw) = self
+                match self
                     .run_git_raw_with_timeout(
                         dir,
                         &[],
@@ -5310,11 +5310,16 @@ impl GitWorkspaceService {
                     )
                     .await
                 {
-                    Self::hash_filtered_raw_git_diff_z(&mut hasher, &cached_raw, true);
+                    Ok(cached_raw) => {
+                        Self::hash_filtered_raw_git_diff_z(&mut hasher, &cached_raw, true);
+                    }
+                    Err(_) => {
+                        fp_valid = false;
+                    }
                 }
                 if head_sha.is_some() {
                     hasher.update(b"\n--worktree-raw--\n");
-                    if let Ok(worktree_raw) = self
+                    match self
                         .run_git_raw_with_timeout(
                             dir,
                             &[],
@@ -5323,13 +5328,18 @@ impl GitWorkspaceService {
                         )
                         .await
                     {
-                        Self::hash_filtered_raw_git_diff_z(&mut hasher, &worktree_raw, true);
+                        Ok(worktree_raw) => {
+                            Self::hash_filtered_raw_git_diff_z(&mut hasher, &worktree_raw, true);
+                        }
+                        Err(_) => {
+                            fp_valid = false;
+                        }
                     }
                 }
             } else {
                 hasher.update(head_sha.as_deref().unwrap_or("").as_bytes());
                 hasher.update(b"\n--cached-raw--\n");
-                if let Ok(cached_raw) = self
+                match self
                     .run_git_raw_with_timeout(
                         dir,
                         &[],
@@ -5338,11 +5348,16 @@ impl GitWorkspaceService {
                     )
                     .await
                 {
-                    hasher.update(cached_raw.as_bytes());
+                    Ok(cached_raw) => {
+                        hasher.update(cached_raw.as_bytes());
+                    }
+                    Err(_) => {
+                        fp_valid = false;
+                    }
                 }
                 if head_sha.is_some() {
                     hasher.update(b"\n--worktree-raw--\n");
-                    if let Ok(worktree_raw) = self
+                    match self
                         .run_git_raw_with_timeout(
                             dir,
                             &[],
@@ -5351,7 +5366,12 @@ impl GitWorkspaceService {
                         )
                         .await
                     {
-                        hasher.update(worktree_raw.as_bytes());
+                        Ok(worktree_raw) => {
+                            hasher.update(worktree_raw.as_bytes());
+                        }
+                        Err(_) => {
+                            fp_valid = false;
+                        }
                     }
                 }
             }
@@ -15839,5 +15859,68 @@ source = "git+https://example.com/repo.git#111"
             .expect("docs/note.md should produce diff_stat_summary");
         assert!(summary.contains("docs/note.md"), "got: {summary}");
         assert!(!summary.contains(".taskflow/"), "got: {summary}");
+    }
+
+    #[tokio::test]
+    async fn dirty_fingerprint_fails_closed_when_git_diff_raw_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("fp-corrupt");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_exec = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_exec(&["init", "-b", "master"]);
+        git_exec(&["config", "user.name", "Tester"]);
+        git_exec(&["config", "user.email", "tester@localhost"]);
+        std::fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+        git_exec(&["add", "a.txt"]);
+        git_exec(&["commit", "-m", "init"]);
+
+        // Point diff.external? No, corrupt the committed blob object while keeping HEAD/tree intact so ls-tree passes
+        // and `git diff --raw -z` fails when reading missing/corrupt blob OR remove index? Wait: remove .git/objects/<tree-of-HEAD>
+        // Wait: `ls-tree -r HEAD` reads tree too. Corrupt `git diff --raw -z` cleanly via invalid `core.pager`? No, diff uses `--no-pager`.
+        // Use a fake broken `git` diff driver configured via gitattributes/diff? No, `--raw` skips drivers.
+        // Instead verify `dirty_fingerprint` becomes `None` when `.git/index` is unreadable/invalid.
+        std::fs::write(repo_dir.join(".git/index"), b"not-a-valid-git-index").unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        let opts = InspectRepoGitStatusOpts {
+            workspace_id: "WS-FP-FAIL".into(),
+            scope: GitRepoScope::Data,
+            refresh_remote: false,
+            force_refresh: true,
+            expected_branch: Some("master".into()),
+            fallback_base_ref: Some("master".into()),
+            git_repo_url_for_auth: None,
+            scoped_git_token: None,
+            include_diff_stat: false,
+            base_sha: None,
+        };
+        let st = svc.inspect_repo_git_status(&repo_dir, &opts).await;
+        assert_eq!(
+            st.dirty_fingerprint, None,
+            "dirty_fingerprint must fail closed to None when git diff --raw fails"
+        );
+
+        // Also cover Workspace branch.
+        let ws_opts = InspectRepoGitStatusOpts {
+            scope: GitRepoScope::Workspace,
+            ..opts
+        };
+        let st_ws = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        assert_eq!(
+            st_ws.dirty_fingerprint, None,
+            "workspace dirty_fingerprint must fail closed to None when git diff --raw fails"
+        );
     }
 }

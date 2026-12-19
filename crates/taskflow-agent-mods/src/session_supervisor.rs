@@ -9918,8 +9918,53 @@ fn prompt_looks_like_question(prompt: &str) -> bool {
 }
 
 fn is_short_option_selection_prompt(trimmed: &str) -> bool {
-    let head = trimmed.split(&['(', '（'][..]).next().unwrap_or("").trim();
+    let mut head = trimmed.split(&['(', '（'][..]).next().unwrap_or("").trim();
     if head.is_empty() || head.chars().count() > 40 {
+        return false;
+    }
+    let head_lower = head.to_ascii_lowercase();
+    for ascii_pref in ["option", "plan", "choice"] {
+        if head_lower.starts_with(ascii_pref) {
+            let rest = &head[ascii_pref.len()..];
+            if rest.is_empty()
+                || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))
+            {
+                head =
+                    rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：'));
+                break;
+            }
+        }
+    }
+    for zh_pref in [
+        "按方案",
+        "按选项",
+        "执行方案",
+        "执行选项",
+        "采用方案",
+        "采用选项",
+        "选择方案",
+        "选择选项",
+        "方案",
+        "选项",
+        "选择",
+        "采用",
+        "按",
+    ] {
+        if let Some(rest) = head.strip_prefix(zh_pref) {
+            head = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：'));
+            break;
+        }
+    }
+    for zh_suf in ["执行", "实施", "继续", "收口", "开始", "落地"] {
+        if let Some(rest) = head.strip_suffix(zh_suf) {
+            let cleaned = rest.trim();
+            if !cleaned.is_empty() {
+                head = cleaned;
+                break;
+            }
+        }
+    }
+    if head.is_empty() {
         return false;
     }
     let tokens: Vec<&str> = head
@@ -9953,6 +9998,43 @@ fn is_short_option_selection_prompt(trimmed: &str) -> bool {
     tokens.iter().all(|tok| is_option_tok(tok, multi))
 }
 
+fn has_short_remediation_continuation_cue(trimmed: &str, lower: &str) -> bool {
+    if [
+        "直接收口",
+        "开始收口",
+        "继续收口",
+        "全栈收口",
+        "一次性全栈收口",
+    ]
+    .iter()
+    .any(|kw| trimmed.contains(kw))
+    {
+        return true;
+    }
+    let has_verb = ["修复", "收口", "处理", "解决"]
+        .iter()
+        .any(|kw| trimmed.contains(kw))
+        || ["fix", "resolve", "apply"]
+            .iter()
+            .any(|kw| taskflow_proto::keyword_matches_text(lower, kw));
+    if !has_verb {
+        return false;
+    }
+    let has_batch_scope = ["全部", "所有", "上述", "以上", "这些", "全栈", "全量"]
+        .iter()
+        .any(|kw| trimmed.contains(kw))
+        || ["all", "above", "these", "them"]
+            .iter()
+            .any(|kw| taskflow_proto::keyword_matches_text(lower, kw));
+    if has_batch_scope {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    ["p0", "p1", "p2"]
+        .iter()
+        .any(|sev| taskflow_proto::keyword_matches_text(&upper.to_ascii_lowercase(), sev))
+}
+
 fn has_explicit_phase_step_cue(lower: &str) -> bool {
     if lower.contains("分阶段") || lower.contains("连续推进") {
         return true;
@@ -9982,7 +10064,9 @@ fn is_short_continuation_prompt(prompt: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_lowercase();
-    if has_explicit_phase_step_cue(&lower) {
+    if has_explicit_phase_step_cue(&lower)
+        || has_short_remediation_continuation_cue(trimmed, &lower)
+    {
         return true;
     }
     [
@@ -10375,7 +10459,7 @@ fn compose_continuation_policy_micro_anchor(
         ""
     };
     lines.push(format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only{stop_hint})."
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, not user approval/plan-choice{stop_hint})."
     ));
     lines.join("\n")
 }
@@ -10421,12 +10505,12 @@ fn compose_budgeted_goal_anchor_with_signals(
     };
     let footer = if inp.is_multi_repo {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commits{{}}, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/plan-choice/deploy).",
             inp.task_id
         )
     } else {
         format!(
-            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/deploy).",
+            "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[]{stop_hint} — technical gaps only, not user approval/plan-choice/deploy).",
             inp.task_id
         )
     };
@@ -17780,7 +17864,20 @@ async fn handle_acp_complete_session_turn(
             }
             g.checkpoint_commit_lock.clone()
         };
-        let prev_ckpt_guard = ckpt_lock.lock_owned().await;
+        let lock_wait = loop_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if lock_wait.is_zero() {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} timed out waiting for checkpoint commit lock"
+            )));
+        }
+        let prev_ckpt_guard = match tokio::time::timeout(lock_wait, ckpt_lock.lock_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} timed out waiting for checkpoint commit lock"
+                )));
+            }
+        };
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
             return Ok(ack);
@@ -18595,7 +18692,20 @@ async fn handle_acp_close_session(
             }
             g.checkpoint_commit_lock.clone()
         };
-        let prev_ckpt_guard = ckpt_lock.lock_owned().await;
+        let lock_wait = loop_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if lock_wait.is_zero() {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} timed out waiting for checkpoint commit lock before CloseSession"
+            )));
+        }
+        let prev_ckpt_guard = match tokio::time::timeout(lock_wait, ckpt_lock.lock_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} timed out waiting for checkpoint commit lock before CloseSession"
+                )));
+            }
+        };
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_existing_dedup(&g, workspace_id, cmd)? {
             return Ok(ack);
@@ -31521,6 +31631,14 @@ time.sleep(8)
         for prompt in [
             "A",
             "选项 A",
+            "方案 A",
+            "方案 B",
+            "方案A",
+            "方案 1 + 2",
+            "方案 A（确认是否需要发版）",
+            "按方案 A 执行",
+            "Plan A",
+            "Option B",
             "1，2，3",
             "1，2（P1 + P2）",
             "1 + 2（线上即时调优 + TaskFlow 源码根治）",
@@ -31528,6 +31646,13 @@ time.sleep(8)
             "M1 + S1",
             "同意，开始修改",
             "继续修复",
+            "修复全部 P0/P1（及可选 P2）",
+            "修复全部",
+            "全部修复",
+            "修复 P0 和 P1",
+            "收口上述 2 项 P1",
+            "直接收口",
+            "fix all P0/P1",
             "2 P0 + 19 P1 + 15 P2 一次性全量收口",
             "从 Phase 1 到 Phase 4 分阶段连续推进",
         ] {
@@ -31550,6 +31675,10 @@ time.sleep(8)
             "解释一下这次改造的评审方案和落地影响范围",
             "帮我改造一下登录鉴权流程",
             "把登录鉴权模块的阶段重试逻辑全面改造实施一下",
+            "设计缓存失效方案",
+            "编写数据库分表方案",
+            "修复登录拦截器判断用户是否过期的逻辑",
+            "方案 A 为什么更好",
         ] {
             assert!(
                 !super::is_short_continuation_prompt(qa_or_new_prompt),
@@ -31651,6 +31780,7 @@ time.sleep(8)
         assert!(micro.contains("[T1 Scope (Weight 80)]"));
         assert!(micro.contains("RetryGuards: rust-clippy"));
         assert!(micro.contains("[Harvest Contract]"));
+        assert!(micro.contains("not user approval/plan-choice"));
         assert!(micro.contains("change_kind"));
         assert!(micro.contains("review_verdict + severity_counts"));
         assert!(micro.contains("TSK-5390CFDF"));
@@ -32694,5 +32824,87 @@ time.sleep(8)
         assert!(ack2.accepted);
         assert!(!ack2.deduplicated);
         assert_eq!(stop_rx.try_recv().ok(), Some(super::StopReason::Cancel));
+    }
+
+    #[tokio::test]
+    async fn complete_and_close_session_time_out_when_checkpoint_commit_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-ckpt-timeout");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (_app, deps) = start_test_harness(&tmp.path().join("ws-ckpt-harness")).await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-ckpt-to".into(),
+            control_url: fast_refuse_control_url(),
+            ..SessionSupervisorConfig::default()
+        };
+        let (task, item) = make_test_task_and_item("WS-CKPT-TO", AcpDriverConfig::default());
+        let (rt, _) = make_test_runtime(
+            "WS-CKPT-TO",
+            &ws_dir,
+            Some(task),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let ckpt_lock = rt.lock().await.checkpoint_commit_lock.clone();
+        let _held = ckpt_lock.lock_owned().await;
+
+        let t0 = std::time::Instant::now();
+        let err_complete = super::handle_acp_complete_session_turn(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CKPT-TO",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "to-complete".into(),
+                payload: WorkspaceInputPayload::CompleteSessionTurn {
+                    session_key: "main".into(),
+                    item_id: item.item_id.clone(),
+                },
+            },
+            "main",
+            &item.item_id,
+        )
+        .await
+        .expect_err("held checkpoint_commit_lock must time out CompleteSessionTurn");
+        assert!(
+            matches!(err_complete, TaskFlowError::Conflict(ref m) if m.contains("timed out waiting for checkpoint commit lock")),
+            "{err_complete:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(9));
+
+        let err_close = super::handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CKPT-TO",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "to-close".into(),
+                payload: WorkspaceInputPayload::CloseSession {
+                    session_key: "main".into(),
+                    purge: false,
+                    reclaim_record: None,
+                },
+            },
+            "main",
+            false,
+            None,
+        )
+        .await
+        .expect_err("held checkpoint_commit_lock must time out CloseSession");
+        assert!(
+            matches!(err_close, TaskFlowError::Conflict(ref m) if m.contains("timed out waiting for checkpoint commit lock before CloseSession")),
+            "{err_close:?}"
+        );
     }
 }

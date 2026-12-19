@@ -1965,6 +1965,7 @@ async fn patch_workspace(
     }
     validate_process_data_store(req.process_data_store.as_mut())?;
     let pds_patched = req.process_data_store.is_some();
+    let auto_review_patched = req.auto_review_override.is_some();
     let force_remove_dirty = req.force_remove_dirty;
     let metadata_patched = req.name.is_some()
         || req.common_goal.is_some()
@@ -2219,7 +2220,8 @@ async fn patch_workspace(
     }
 
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
-    let online_node_target = if (pds_patched || metadata_patched)
+    let gov_policy_bumped = updated.governance_policy_revision > prev_ws.governance_policy_revision;
+    let online_node_target = if (pds_patched || metadata_patched || auto_review_patched)
         && updated.status != WorkspaceStatus::Unbound
         && updated.status != WorkspaceStatus::Migrating
         && updated.current_epoch > 0
@@ -2333,7 +2335,9 @@ async fn patch_workspace(
         }
     }
 
-    if metadata_patched && let Some(ref target_node_id) = online_node_target {
+    if (metadata_patched || gov_policy_bumped)
+        && let Some(ref target_node_id) = online_node_target
+    {
         let gov_update = match resolve_governance_sync_update(&lease, &updated).await {
             Ok(up) => up,
             Err(err) => {

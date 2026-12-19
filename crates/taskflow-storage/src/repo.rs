@@ -2527,13 +2527,18 @@ impl TaskFlowRepo {
             || req.common_goal.is_some()
             || req.retention_policy.is_some()
             || req.context_manifest.is_some();
+        let prev_auto_review_override_json = ws.auto_review_override.as_ref().and_then(|ov| {
+            let norm = ov.normalized();
+            (!norm.is_empty())
+                .then(|| serde_json::to_string(&norm).ok())
+                .flatten()
+        });
         let next_auto_review_override_json = match next_auto_review_override_opt {
             Some(v) => v,
-            None => ws
-                .auto_review_override
-                .as_ref()
-                .and_then(|ov| serde_json::to_string(ov).ok()),
+            None => prev_auto_review_override_json.clone(),
         };
+        let auto_review_override_changed =
+            next_auto_review_override_json != prev_auto_review_override_json;
         let next_metadata_version = if metadata_bumped {
             ws.metadata_version.max(1).saturating_add(1)
         } else {
@@ -2869,6 +2874,30 @@ impl TaskFlowRepo {
         {
             default_acp_thought_level = None;
         }
+        let pds_enabled_changed = prev_pds.as_ref().is_some_and(|c| c.enabled)
+            != process_data_store.as_ref().is_some_and(|c| c.enabled);
+        let next_governance_policy_revision = if auto_review_override_changed || pds_enabled_changed
+        {
+            let (active_gov_count,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(1)
+                FROM workspace_governance_bindings b
+                JOIN governance_profiles p ON p.profile_id = b.profile_id
+                WHERE b.workspace_id = ? AND b.enabled != 0 AND p.enabled != 0
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if active_gov_count > 0 {
+                ws.governance_policy_revision.max(0).saturating_add(1)
+            } else {
+                ws.governance_policy_revision
+            }
+        } else {
+            ws.governance_policy_revision
+        };
         let now = now_utc_str();
 
         let upd_res = sqlx::query(
@@ -2882,6 +2911,7 @@ impl TaskFlowRepo {
                 default_acp_model = ?, default_acp_thought_level = ?,
                 metadata_version = ?, context_manifest_json = ?,
                 auto_review_override_json = ?,
+                governance_policy_revision = ?,
                 last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
                 last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                 updated_at = ?, version = version + 1
@@ -2910,8 +2940,9 @@ impl TaskFlowRepo {
         .bind(next_metadata_version)
         .bind(&context_manifest_json)
         .bind(&next_auto_review_override_json)
-        .bind(metadata_bumped || pds_patched)
-        .bind(metadata_bumped || pds_patched)
+        .bind(next_governance_policy_revision)
+        .bind(metadata_bumped || pds_patched || auto_review_override_changed)
+        .bind(metadata_bumped || pds_patched || auto_review_override_changed)
         .bind(&now)
         .bind(workspace_id)
         .bind(expected_metadata_version)
