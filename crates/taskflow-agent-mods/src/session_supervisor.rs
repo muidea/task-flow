@@ -10029,10 +10029,9 @@ fn has_short_remediation_continuation_cue(trimmed: &str, lower: &str) -> bool {
     if has_batch_scope {
         return true;
     }
-    let upper = trimmed.to_ascii_uppercase();
     ["p0", "p1", "p2"]
         .iter()
-        .any(|sev| taskflow_proto::keyword_matches_text(&upper.to_ascii_lowercase(), sev))
+        .any(|sev| taskflow_proto::keyword_matches_text(lower, sev))
 }
 
 fn has_explicit_phase_step_cue(lower: &str) -> bool {
@@ -16215,6 +16214,8 @@ async fn launch_acp_turn(
                                 None
                             };
                             if !is_review_session
+                                && acp_turn_succeeded
+                                && !stop_reason.eq_ignore_ascii_case("cancelled")
                                 && (session_mode == SessionMode::SingleTurn
                                     || (harvest.source_kind == "STRUCTURED_BLOCK"
                                         && is_substantive_t2_delivery_with_repos_and_tag(
@@ -16766,6 +16767,13 @@ fn compute_data_repo_turn_advanced(
         })
 }
 
+fn should_persist_acp_task_outcome_file(outcome_doc: &Value) -> bool {
+    !outcome_doc
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|sr| sr.eq_ignore_ascii_case("cancelled"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_acp_turn_outcome(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -16938,6 +16946,7 @@ async fn commit_acp_turn_outcome(
             && item_status == TaskItemStatus::SessionIdle
             && data_repo_advanced
             && let Some(ref ov) = outcome_val
+            && should_persist_acp_task_outcome_file(ov)
             && let Some(sk) = ov.get("session_key").and_then(Value::as_str)
             && let Some(tc) = ov.get("turn_count").and_then(Value::as_u64)
             && tc > 0
@@ -16956,7 +16965,9 @@ async fn commit_acp_turn_outcome(
                 return;
             }
         }
-        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
+        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val
+            && should_persist_acp_task_outcome_file(outcome_doc)
+        {
             GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
                 .await
                 .ok()
@@ -32908,5 +32919,152 @@ time.sleep(8)
             matches!(err_close, TaskFlowError::Conflict(ref m) if m.contains("timed out waiting for checkpoint commit lock before CloseSession")),
             "{err_close:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_acp_turn_does_not_clobber_existing_task_outcome_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-cancel-clobber");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (_app, deps) = start_test_harness(&tmp.path().join("ws-cancel-harness")).await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-cancel-clobber".into(),
+            control_url: fast_refuse_control_url(),
+            ..SessionSupervisorConfig::default()
+        };
+        let (task, item) = make_test_task_and_item(
+            "WS-CANCEL-CLOBBER",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "run".into(),
+                ..Default::default()
+            },
+        );
+        let sentinel_outcome = json!({
+            "driver": "ACP_AGENT",
+            "session_key": "main",
+            "stop_reason": "end_turn",
+            "turn_count": 2,
+            "turn_harvest": {
+                "scope": task.task_id,
+                "goal_alignment": "PASS",
+                "summary": "valid completed turn",
+                "source_kind": "STRUCTURED_BLOCK"
+            }
+        });
+        GitWorkspaceService::write_task_outcome_atomic(&ws_dir, &task.task_id, &sentinel_outcome)
+            .await
+            .unwrap();
+
+        let (rt, _) = make_test_runtime(
+            "WS-CANCEL-CLOBBER",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let tok = rt.lock().await.instance_token.clone();
+        let outcome_path = ws_dir
+            .join(".taskflow/outcomes")
+            .join(format!("{}.json", task.task_id));
+
+        let seq1 = rt.lock().await.next_item_runtime_seq(&item.item_id);
+        super::commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CANCEL-CLOBBER",
+            1,
+            &tok,
+            seq1,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::SessionIdle,
+            50,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "session_key": "main",
+                "stop_reason": "cancelled",
+                "turn_count": 3,
+                "guard_runs": [],
+                "turn_harvest": {
+                    "scope": "ITM-CANCEL",
+                    "summary": "",
+                    "source_kind": "FINAL_SEGMENT"
+                }
+            })),
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+
+        let after_cancel: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&outcome_path).unwrap()).unwrap();
+        assert_eq!(
+            after_cancel, sentinel_outcome,
+            "cancelled MultiTurn turn must not clobber existing task outcome file"
+        );
+
+        let seq2 = rt.lock().await.next_item_runtime_seq(&item.item_id);
+        super::commit_acp_turn_outcome(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CANCEL-CLOBBER",
+            1,
+            &tok,
+            seq2,
+            &task.task_id,
+            &item.item_id,
+            WorkspaceStatus::Idle,
+            TaskItemStatus::SessionIdle,
+            75,
+            Some(json!({
+                "driver": "ACP_AGENT",
+                "session_key": "main",
+                "stop_reason": "end_turn",
+                "turn_count": 4,
+                "turn_harvest": {
+                    "scope": task.task_id,
+                    "goal_alignment": "PASS",
+                    "summary": "new completed turn",
+                    "source_kind": "STRUCTURED_BLOCK"
+                }
+            })),
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+
+        let after_end_turn: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&outcome_path).unwrap()).unwrap();
+        assert_eq!(after_end_turn["turn_count"], 4);
+        assert_eq!(after_end_turn["stop_reason"], "end_turn");
     }
 }

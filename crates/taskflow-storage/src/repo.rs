@@ -3024,6 +3024,7 @@ impl TaskFlowRepo {
         &self,
         workspace_id: &str,
         pds: Option<&ProcessDataStoreConfig>,
+        governance_policy_revision: Option<i64>,
     ) -> TaskFlowResult<()> {
         let data_store_json = pds.and_then(|d| serde_json::to_string(d).ok());
         let now = now_utc_str();
@@ -3032,12 +3033,16 @@ impl TaskFlowRepo {
             r#"
             UPDATE workspaces
             SET process_data_store_json = ?,
+                governance_policy_revision = COALESCE(?, governance_policy_revision),
+                last_harvest_audit_json = NULL,
+                last_harvest_audited_at = NULL,
                 updated_at = ?,
                 version = version + 1
             WHERE workspace_id = ?
             "#,
         )
         .bind(&data_store_json)
+        .bind(governance_policy_revision)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)

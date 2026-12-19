@@ -11813,18 +11813,6 @@ function applyFetchedConsoleState(wsId, detail, snap) {
       });
     }
   }
-  pruneDestroyedEphemeralSubSessions(lc);
-  renderConsoleReviewBarrierBar();
-  hydrateActiveReviewSessionsForConsole(wsId, lc);
-  if (
-    getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).length > 0 ||
-    Boolean(
-      document.getElementById('wc-primary-viewport')?.querySelector?.('[data-review-card-slot]')
-    )
-  ) {
-    scheduleConsoleRender();
-  }
-
   const detailActiveItemId =
     (Array.isArray(detail?.items) &&
       detail.items.find(it => ['RUNNING', 'AWAITING_INPUT'].includes(it.status))?.item_id) ||
@@ -11947,6 +11935,17 @@ function applyFetchedConsoleState(wsId, detail, snap) {
         lc._idleResyncTimer = null;
       }
     }
+  }
+  pruneDestroyedEphemeralSubSessions(lc);
+  renderConsoleReviewBarrierBar();
+  hydrateActiveReviewSessionsForConsole(wsId, lc);
+  if (
+    getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).length > 0 ||
+    Boolean(
+      document.getElementById('wc-primary-viewport')?.querySelector?.('[data-review-card-slot]')
+    )
+  ) {
+    scheduleConsoleRender();
   }
 }
 
@@ -14182,7 +14181,11 @@ function renderConsoleOutput() {
       lc._reviewNotesByCycle = lc._reviewNotesByCycle || {};
       vp.querySelectorAll('input[data-review-note-for]').forEach(inp => {
         const cid = inp.getAttribute('data-review-note-for') || inp.dataset?.reviewNoteFor;
-        if (cid) lc._reviewNotesByCycle[cid] = String(inp.value || '');
+        if (cid) {
+          const val = String(inp.value || '');
+          if (val) lc._reviewNotesByCycle[cid] = val;
+          else delete lc._reviewNotesByCycle[cid];
+        }
       });
     }
     const prevScrollHeight = vp.scrollHeight;
@@ -15890,13 +15893,15 @@ function renderConsoleReviewBarrierBar() {
     return;
   }
 
-  const activeCycle = lc.detail?.active_review_cycle || null;
-  const blocking = isReviewCycleBlocking(activeCycle) ? activeCycle : null;
+  const unresolvedOrActive = getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, {
+    matchSession: false,
+  });
+  const blocking = unresolvedOrActive.find(c => isReviewCycleBlocking(c)) || null;
   const visibleInlineCycles = getVisibleInlineReviewCycles(lc);
 
   if (!blocking) {
-    const latestCycle = pickLatestReviewCycle(lc.detail);
-    if (!isUnresolvedDiagnosticReviewCycle(latestCycle, lc)) {
+    const latestCycle = unresolvedOrActive[0] || null;
+    if (!latestCycle || !isUnresolvedDiagnosticReviewCycle(latestCycle, lc)) {
       bar.classList.add('hidden');
       setInnerHtmlIfChanged(bar, '');
       return;
@@ -20601,6 +20606,12 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       }
       return;
     }
+    if (!govBindingsChanged && (arChanged || includePds)) {
+      const freshGov = await callGovApi('getWorkspaceGovernance', wsId).catch(() => null);
+      if (freshGov) {
+        state.wsGovernanceById[wsId] = freshGov;
+      }
+    }
     closeModal('patch-workspace-modal');
     toast(`已更新 ${wsId} 配置${govSyncNote}`);
     if (state.openWsId === wsId) await openWsDetail(wsId);
@@ -20608,7 +20619,11 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     if (feState.open && feState.wsId === wsId) {
       await loadWorkspaceFilesTree({ preservePath: true });
     }
-    if (govBindingsChanged && state.liveConsole?.open && state.liveConsole.wsId === wsId) {
+    if (
+      (govBindingsChanged || arChanged || includePds) &&
+      state.liveConsole?.open &&
+      state.liveConsole.wsId === wsId
+    ) {
       loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true }).catch(() => {});
     }
   };

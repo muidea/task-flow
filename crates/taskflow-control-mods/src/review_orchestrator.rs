@@ -1877,7 +1877,7 @@ async fn purge_review_subsession_best_effort(
     };
     let path = format!("/agent/v1/workspaces/{}/input", ws.workspace_id);
     if let Err(err) = transport
-        .post_json(node_id, &path, &cmd, Some(Duration::from_secs(10)))
+        .post_json(node_id, &path, &cmd, Some(Duration::from_secs(20)))
         .await
     {
         tracing::warn!(

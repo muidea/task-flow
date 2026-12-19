@@ -2286,10 +2286,14 @@ async fn patch_workspace(
                         updated = fresh;
                     }
                 } else if topology_changed {
+                    let rollback_gov_rev = (gov_policy_bumped
+                        && updated.auto_review_override == prev_ws.auto_review_override)
+                        .then_some(prev_ws.governance_policy_revision);
                     let _ = lease
                         .restore_workspace_process_data_store(
                             &updated.workspace_id,
                             prev_ws.process_data_store.as_ref(),
+                            rollback_gov_rev,
                         )
                         .await;
                     let _ = lease
@@ -2308,10 +2312,14 @@ async fn patch_workspace(
                 }
             }
             Err(err) if topology_changed => {
+                let rollback_gov_rev = (gov_policy_bumped
+                    && updated.auto_review_override == prev_ws.auto_review_override)
+                    .then_some(prev_ws.governance_policy_revision);
                 let _ = lease
                     .restore_workspace_process_data_store(
                         &updated.workspace_id,
                         prev_ws.process_data_store.as_ref(),
+                        rollback_gov_rev,
                     )
                     .await;
                 let _ = lease

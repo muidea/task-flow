@@ -23625,3 +23625,132 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
         .unwrap();
     assert_eq!(c_cleared.last_summary, None);
 }
+
+#[tokio::test]
+async fn restore_workspace_process_data_store_rolls_back_governance_policy_revision_when_provided()
+{
+    use taskflow_proto::{
+        CreateGovernanceProfileRequest, GovernanceGuardRule, GovernanceProfileCategory,
+        GovernanceProfileSpec, GovernanceVersionMode, GuardCwdScope,
+        WorkspaceGovernanceBindingInput,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-pds-rb".into()),
+                name: "PDS Rollback Test".into(),
+                owner_group: "default".into(),
+                common_goal: "Verify PDS rollback restores governance_policy_revision".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let profile = repo
+        .create_governance_profile(CreateGovernanceProfileRequest {
+            slug: "rb-guard".into(),
+            name: "RB Guard".into(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "default".into(),
+            tags: vec![],
+            description: "desc".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "rb-check".into(),
+                    name: "RB Check".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    command: "cargo check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                }],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let gov_init = repo
+        .put_workspace_governance_bindings(
+            &ws.workspace_id,
+            &[WorkspaceGovernanceBindingInput {
+                profile_id: profile.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                sort_order: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    let prev_rev = gov_init.governance_policy_revision;
+    repo.mark_workspace_governance_synced(&ws.workspace_id, prev_rev)
+        .await
+        .unwrap();
+
+    // Enabling PDS bumps governance_policy_revision by 1.
+    let patched = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    git_repo_url: "https://example.com/repo.git".into(),
+                    base_ref: "master".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.governance_policy_revision, prev_rev + 1);
+
+    // Passing None leaves governance_policy_revision untouched.
+    repo.restore_workspace_process_data_store(&ws.workspace_id, None, None)
+        .await
+        .unwrap();
+    let after_none = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(after_none.process_data_store.is_none());
+    assert_eq!(after_none.governance_policy_revision, prev_rev + 1);
+
+    // Passing Some(prev_rev) reverts governance_policy_revision and clears pending_sync.
+    repo.restore_workspace_process_data_store(&ws.workspace_id, None, Some(prev_rev))
+        .await
+        .unwrap();
+    let after_some = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(after_some.process_data_store.is_none());
+    assert_eq!(after_some.governance_policy_revision, prev_rev);
+    let gov_after = repo
+        .get_workspace_governance(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert!(!gov_after.pending_sync);
+}

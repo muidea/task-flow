@@ -1857,12 +1857,33 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
     payload: { advance_baseline: false },
   });
 
-  state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'] = '请重点核查 F-01 并发锁';
-  const noteEl = createEl('input');
-  noteEl.id = 'wc-inline-review-note-RCY-AH-NOTE';
-  noteEl.setAttribute('data-review-note-for', 'RCY-AH-NOTE');
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [
+    {
+      cycle_id: 'RCY-AH-NOTE',
+      status: 'AWAITING_HUMAN',
+      barrier_released: true,
+      trigger_tier: 'TIER1',
+      last_verdict: 'NEEDS_FIX',
+      last_p0_count: 0,
+      last_p1_count: 1,
+      last_p2_count: 0,
+      created_at: new Date(nowMs - 10_000).toISOString(),
+      findings: [{ id: 'F-01', severity: 'P1', title: 'lock ordering' }],
+    },
+  ];
+  hooks.renderConsoleOutput();
+  const vpNote = domById.get('wc-primary-viewport');
+  const revHostNote = vpNote.querySelector('[data-review-cycles-host="1"]');
+  const ahNoteSlot = revHostNote.children.find(
+    c => c.getAttribute('data-review-card-slot') === 'RCY-AH-NOTE'
+  );
+  assert.ok(ahNoteSlot);
+  const noteEl = ahNoteSlot.querySelectorAll('input[data-review-note-for]')[0];
+  assert.ok(noteEl);
   noteEl.value = '请重点核查 F-01 并发锁';
-  domById.set(noteEl.id, noteEl);
+  await dispatchDocEvent({ type: 'input', target: noteEl });
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], '请重点核查 F-01 并发锁');
   noteEl.focus();
   const remBtn = createEl('button');
   remBtn.setAttribute('data-action', 'wc-remediate-review-cycle');
@@ -1875,7 +1896,27 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
   });
   assert.equal(noteEl.value, '');
   assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], undefined);
+  // Restore AWAITING_HUMAN and re-render to verify DOM input stays cleared after rebuild.
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [
+    {
+      cycle_id: 'RCY-AH-NOTE',
+      status: 'AWAITING_HUMAN',
+      barrier_released: true,
+      trigger_tier: 'TIER1',
+      last_verdict: 'NEEDS_FIX',
+      last_p0_count: 0,
+      last_p1_count: 1,
+      last_p2_count: 0,
+      created_at: new Date(nowMs - 10_000).toISOString(),
+      findings: [{ id: 'F-01', severity: 'P1', title: 'lock ordering' }],
+    },
+  ];
   hooks.renderConsoleOutput();
+  const ahNoteSlotAfter = vpNote
+    .querySelector('[data-review-cycles-host="1"]')
+    .children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-AH-NOTE');
+  assert.equal(ahNoteSlotAfter.querySelectorAll('input[data-review-note-for]')[0].value, '');
   assert.equal(state.liveConsole._reviewNotesByCycle['RCY-AH-NOTE'], undefined);
 });
 
@@ -2962,8 +3003,17 @@ test('v2.12 RCY-1CA059FB8005: F-01 async review-* resurrection guard, F-02 sub-s
     exec_id: 'EX-LONG-RG',
     session_key: chipSk,
     kind: 'command',
-    name: 'rg -n "active_review_cycle|review_cycles|source_session_key|getVisibleInlineReviewCycles|getConsoleActiveOrUnresolvedReviewCycles|pickLatestReviewCycle|isReviewCycleBlocking|data-review-cycles-host|data-review-card-slot|renderConsoleReviewBarrierBar|hydrateActiveReviewSessionsForConsole|hasNewerTurnAfterReviewCycle" /home/rangh/.taskflow/agent/workspaces/desktop-algmm1r-wsl-3628d8/.workdata/WS-20261208-30A0A3/frontend/src/app.js',
-    target: 'rg -n "active_review_cycle|review_cycles|source_session_key|getVisibleInlineReviewCycles|getConsoleActiveOrUnresolvedReviewCycles|pickLatestReviewCycle|isReviewCycleBlocking|data-review-cycles-host|data-review-card-slot|renderConsoleReviewBarrierBar|hydrateActiveReviewSessionsForConsole|hasNewerTurnAfterReviewCycle" /home/rangh/.taskflow/agent/workspaces/desktop-algmm1r-wsl-3628d8/.workdata/WS-20261208-30A0A3/frontend/src/app.js',
+    name: 'rg -n "active_review_cycle|review_cycles|source_session_key|getVisibleInlineReviewCycles|getConsoleActiveOrUnresolvedReviewCycles|pickLatestReviewCycle|isReviewCycleBlocking|data-review-cycles-host|data-review-card-slot|renderConsoleReviewBarrierBar|hydrateActiveReviewSessionsForConsole|hasNewerTurnAfterReviewCycle" /workspace/repo/frontend/src/app.js',
+    target: 'rg -n "active_review_cycle|review_cycles|source_session_key|getVisibleInlineReviewCycles|getConsoleActiveOrUnresolvedReviewCycles|pickLatestReviewCycle|isReviewCycleBlocking|data-review-cycles-host|data-review-card-slot|renderConsoleReviewBarrierBar|hydrateActiveReviewSessionsForConsole|hasNewerTurnAfterReviewCycle" /workspace/repo/frontend/src/app.js',
+    status: 'completed',
+    turn: 1,
+  });
+  state.liveConsole.executions.push({
+    exec_id: 'EX-LONG-PREVIEW',
+    session_key: chipSk,
+    kind: 'command',
+    name: 'CommandExecLongNameExample',
+    target: 'cargo test -p taskflow-control-mods --test integration v212_auto_review_and_barrier_e2e --locked',
     status: 'completed',
     turn: 1,
   });
@@ -2975,5 +3025,146 @@ test('v2.12 RCY-1CA059FB8005: F-01 async review-* resurrection guard, F-02 sub-s
   );
   assert.ok(chipHtml.includes('max-w-full min-w-0'));
   assert.ok(chipHtml.includes('truncate max-w-[320px]'));
+  assert.ok(chipHtml.includes('truncate max-w-[160px]'));
+  assert.ok(chipHtml.includes('max-w-[180px] truncate'));
   assert.ok(chipHtml.includes('shrink-0 whitespace-nowrap">已完成</span>'));
+});
+
+test('v2.12 Option A residual hardening: P2-1 Layer 3 gov refresh, P2-4a barrier single source & P2-4b reconcile-before-hydrate', async () => {
+  const wsId = 'WS-P2-RES';
+  let govFetchCount = 0;
+  let auditFetchCount = 0;
+  const histSkCalls = [];
+  const baseWs = {
+    workspace_id: wsId,
+    name: 'P2 Residual WS',
+    status: 'ACTIVE',
+    assigned_node_id: 'N1',
+    version: 1,
+    priority: 'NORMAL',
+    common_goal: 'goal',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    process_data_store: { enabled: false },
+    auto_review_override: { auto_review_mode: 'OFF' },
+  };
+  const { hooks, domById } = createV212Harness({
+    apiOverrides: {
+      getWorkspaces: async () => [baseWs],
+      getWorkspaceGovernance: async id => {
+        govFetchCount += 1;
+        return {
+          workspace_id: id,
+          governance_policy_revision: 5,
+          node_synced_governance_revision: 5,
+          pending_sync: false,
+          bindings: [],
+          latest_guard_runs: [],
+          effective_policy: { review_policy: { auto_review_mode: 'ON_RISKY' } },
+        };
+      },
+      getWorkspaceHarvestAudit: async () => {
+        auditFetchCount += 1;
+        return { level: 'OK', checks: [] };
+      },
+      getWorkspaceSessionHistory: async (_id, sk) => {
+        histSkCalls.push(sk);
+        return { meta: { turn_count: 0 }, events: [] };
+      },
+    },
+  });
+  const { state } = hooks;
+  state.workspaces = [baseWs];
+
+  // P2-4a: renderConsoleReviewBarrierBar reads blocking cycle from review_cycles even when active_review_cycle is null.
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    _hydratedReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
+    _hydratingReviewSessions: new Set(),
+    detail: {
+      workspace: baseWs,
+      items: [],
+      active_review_cycle: null,
+      review_cycles: [
+        {
+          cycle_id: 'RCY-LIST-ONLY',
+          status: 'REVIEWING',
+          barrier_released: false,
+          trigger_tier: 'TIER1',
+          source_session_key: 'main',
+          created_at: new Date().toISOString(),
+          findings: [],
+        },
+      ],
+    },
+    snapshot: { workspace_status: 'ACTIVE', sessions: [{ session_key: 'main', status: 'IDLE' }] },
+  });
+  hooks.renderConsoleReviewBarrierBar();
+  const barrierBar = domById.get('wc-review-barrier-bar');
+  assert.equal(barrierBar.classList.contains('hidden'), false);
+  assert.ok(barrierBar.innerHTML.includes('RCY-LIST-ONLY'));
+
+  // P2-4b: applyFetchedConsoleState reconciles stale RUNNING review-* item before pruning/hydrating.
+  const staleDetail = {
+    workspace: { ...baseWs, status: 'ACTIVE', active_item_id: 'ITM-STALE-REV' },
+    items: [
+      {
+        item_id: 'ITM-STALE-REV',
+        exec_type: 'ACP_REVIEW',
+        driver_mode: 'ACP_AGENT',
+        status: 'RUNNING',
+        driver_config: { session_key: 'review-rcy-stale-r1' },
+      },
+    ],
+    active_review_cycle: null,
+    review_cycles: [
+      {
+        cycle_id: 'RCY-STALE',
+        status: 'PASSED',
+        barrier_released: true,
+        source_session_key: 'main',
+        current_review_session_key: 'review-rcy-stale-r1',
+        created_at: new Date(Date.now() - 60_000).toISOString(),
+        findings: [],
+      },
+    ],
+  };
+  const idleSnap = {
+    workspace_status: 'IDLE',
+    active_item_id: null,
+    sessions: [{ session_key: 'main', status: 'IDLE' }],
+  };
+  hooks.applyFetchedConsoleState(wsId, staleDetail, idleSnap);
+  await Promise.resolve();
+  assert.equal(
+    histSkCalls.includes('review-rcy-stale-r1'),
+    false,
+    `must not hydrate reconciled stale review-* session, got ${histSkCalls.join(',')}`
+  );
+  assert.notEqual(state.liveConsole.detail.items[0].status, 'RUNNING');
+
+  // P2-1: Patching only auto_review_override refreshes wsGovernanceById and harvest audit without changing bindings.
+  govFetchCount = 0;
+  auditFetchCount = 0;
+  await hooks.openPatchWorkspaceModal(wsId);
+  const govCallsAfterOpen = govFetchCount;
+  const auditCallsBeforeSubmit = auditFetchCount;
+  domById.get('pm-ar-mode').value = 'ON_RISKY';
+  const pmForm = domById.get('patch-workspace-form');
+  await pmForm.dispatchEvent({ type: 'submit' });
+  assert.ok(
+    govFetchCount >= govCallsAfterOpen + 1,
+    `Layer 3 auto_review_override patch must refresh wsGovernanceById (open=${govCallsAfterOpen}, after=${govFetchCount})`
+  );
+  assert.equal(state.wsGovernanceById[wsId]?.governance_policy_revision, 5);
+  assert.ok(
+    auditFetchCount >= auditCallsBeforeSubmit + 1,
+    `Layer 3 auto_review_override patch must refresh harvest audit when console is open (before=${auditCallsBeforeSubmit}, after=${auditFetchCount})`
+  );
 });
