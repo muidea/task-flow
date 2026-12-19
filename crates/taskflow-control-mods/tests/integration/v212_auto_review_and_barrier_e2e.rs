@@ -7661,11 +7661,19 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         WorkspaceReviewCycleStatus::Remediating,
     )
     .await;
-    let rem_prompts = st.send_turn_prompts();
-    let rem_prompt = rem_prompts
-        .iter()
-        .find(|p| p.contains("自动评审受控收口"))
-        .expect("remediation SendTurn prompt must exist");
+    let mut rem_prompt_opt = None;
+    for _ in 0..80 {
+        if let Some(p) = st
+            .send_turn_prompts()
+            .into_iter()
+            .find(|p| p.contains("自动评审受控收口"))
+        {
+            rem_prompt_opt = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rem_prompt = rem_prompt_opt.expect("remediation SendTurn prompt must exist");
     assert!(rem_prompt.contains("Carry into remediation and reverify"));
     assert!(rem_prompt.contains("Queued supplemental note for reviewer"));
 
@@ -7728,7 +7736,16 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
         WorkspaceReviewCycleStatus::Reverifying,
     )
     .await;
-    let rev2_items = st.executed_review_items();
+    let (_, rev2_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    let mut rev2_items = Vec::new();
+    for _ in 0..80 {
+        rev2_items = st.executed_review_items();
+        if rev2_items.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(rev2_items.len(), 2);
     let rev2_prompt = rev2_items[1].item.acp_driver_config().unwrap().prompt;
     assert!(rev2_prompt.contains("Carry into remediation and reverify"));
@@ -7736,8 +7753,6 @@ async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
     assert!(!rev2_prompt.contains("SECRET_QUEUED_PROMPT_NEVER_LEAK"));
 
     // 7. Complete REVERIFYING with LGTM -> PASSED -> POST /notes returns 409 CONFLICT.
-    let (_, rev2_item) =
-        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
     commit_item_state(
         &client,
         &ctrl_url,
