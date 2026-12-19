@@ -118,6 +118,15 @@ impl Drop for ReviewEvalGateGuard {
     }
 }
 
+/// Monotonic CAS guard for rolling back `governance_policy_revision` alongside a failed PDS toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovernanceRevRollbackGuard {
+    pub pds_enabled_changed: bool,
+    pub expected_bumped_rev: i64,
+    pub prev_rev: i64,
+    pub allow_revert_to_prev: bool,
+}
+
 pub(crate) enum AutofixItemConfigMode<'a> {
     RawJson(&'a str),
     ReviewRemediation {
@@ -3024,16 +3033,59 @@ impl TaskFlowRepo {
         &self,
         workspace_id: &str,
         pds: Option<&ProcessDataStoreConfig>,
-        governance_policy_revision: Option<i64>,
+        gov_rollback: Option<GovernanceRevRollbackGuard>,
     ) -> TaskFlowResult<()> {
         let data_store_json = pds.and_then(|d| serde_json::to_string(d).ok());
         let now = now_utc_str();
+        let (pds_changed, safe_allow_revert, expected_rev, prev_rev) = match gov_rollback {
+            Some(g) if g.pds_enabled_changed => (
+                1_i64,
+                i64::from(
+                    g.allow_revert_to_prev
+                        && g.expected_bumped_rev > 0
+                        && g.prev_rev >= 0
+                        && g.prev_rev < g.expected_bumped_rev,
+                ),
+                g.expected_bumped_rev,
+                g.prev_rev,
+            ),
+            _ => (0_i64, 0_i64, 0_i64, 0_i64),
+        };
         let mut tx = self.begin_write().await?;
+        let has_active_gov: i64 = if pds_changed != 0 {
+            let (cnt,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(1)
+                FROM workspace_governance_bindings b
+                JOIN governance_profiles p ON p.profile_id = b.profile_id
+                WHERE b.workspace_id = ? AND b.enabled != 0 AND p.enabled != 0
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            i64::from(cnt > 0)
+        } else {
+            0
+        };
         sqlx::query(
             r#"
             UPDATE workspaces
             SET process_data_store_json = ?,
-                governance_policy_revision = COALESCE(?, governance_policy_revision),
+                governance_policy_revision = CASE
+                    WHEN ? != 0
+                         AND governance_policy_revision = ?
+                         AND node_synced_governance_revision < ?
+                         AND node_synced_governance_revision <= ?
+                    THEN ?
+                    WHEN ? != 0
+                         AND ? != 0
+                         AND governance_policy_revision > 0
+                         AND node_synced_governance_revision >= governance_policy_revision
+                    THEN node_synced_governance_revision + 1
+                    ELSE governance_policy_revision
+                END,
                 last_harvest_audit_json = NULL,
                 last_harvest_audited_at = NULL,
                 updated_at = ?,
@@ -3042,7 +3094,13 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(&data_store_json)
-        .bind(governance_policy_revision)
+        .bind(safe_allow_revert)
+        .bind(expected_rev)
+        .bind(expected_rev)
+        .bind(prev_rev)
+        .bind(prev_rev)
+        .bind(pds_changed)
+        .bind(has_active_gov)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)

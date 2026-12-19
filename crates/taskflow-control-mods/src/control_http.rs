@@ -2221,6 +2221,14 @@ async fn patch_workspace(
 
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
     let gov_policy_bumped = updated.governance_policy_revision > prev_ws.governance_policy_revision;
+    let rollback_gov_guard = build_pds_rollback_gov_guard(
+        prev_ws.process_data_store.as_ref(),
+        updated.process_data_store.as_ref(),
+        prev_ws.auto_review_override.as_ref(),
+        updated.auto_review_override.as_ref(),
+        prev_ws.governance_policy_revision,
+        updated.governance_policy_revision,
+    );
     let online_node_target = if (pds_patched || metadata_patched || auto_review_patched)
         && updated.status != WorkspaceStatus::Unbound
         && updated.status != WorkspaceStatus::Migrating
@@ -2286,14 +2294,11 @@ async fn patch_workspace(
                         updated = fresh;
                     }
                 } else if topology_changed {
-                    let rollback_gov_rev = (gov_policy_bumped
-                        && updated.auto_review_override == prev_ws.auto_review_override)
-                        .then_some(prev_ws.governance_policy_revision);
                     let _ = lease
                         .restore_workspace_process_data_store(
                             &updated.workspace_id,
                             prev_ws.process_data_store.as_ref(),
-                            rollback_gov_rev,
+                            rollback_gov_guard,
                         )
                         .await;
                     let _ = lease
@@ -2312,14 +2317,11 @@ async fn patch_workspace(
                 }
             }
             Err(err) if topology_changed => {
-                let rollback_gov_rev = (gov_policy_bumped
-                    && updated.auto_review_override == prev_ws.auto_review_override)
-                    .then_some(prev_ws.governance_policy_revision);
                 let _ = lease
                     .restore_workspace_process_data_store(
                         &updated.workspace_id,
                         prev_ws.process_data_store.as_ref(),
-                        rollback_gov_rev,
+                        rollback_gov_guard,
                     )
                     .await;
                 let _ = lease
@@ -2380,6 +2382,29 @@ async fn patch_workspace(
             .notify_workspace_catalog_changed("workspace_patched");
     }
     Ok(Json(updated))
+}
+
+fn build_pds_rollback_gov_guard(
+    prev_pds: Option<&ProcessDataStoreConfig>,
+    updated_pds: Option<&ProcessDataStoreConfig>,
+    prev_auto_review: Option<&taskflow_proto::WorkspaceAutoReviewOverride>,
+    updated_auto_review: Option<&taskflow_proto::WorkspaceAutoReviewOverride>,
+    prev_gov_rev: i64,
+    updated_gov_rev: i64,
+) -> Option<taskflow_storage::GovernanceRevRollbackGuard> {
+    let pds_enabled_changed =
+        prev_pds.is_some_and(|c| c.enabled) != updated_pds.is_some_and(|c| c.enabled);
+    if !pds_enabled_changed {
+        return None;
+    }
+    let auto_review_changed = updated_auto_review != prev_auto_review;
+    let gov_rev_bumped_by_this_patch = updated_gov_rev == prev_gov_rev.max(0).saturating_add(1);
+    Some(taskflow_storage::GovernanceRevRollbackGuard {
+        pds_enabled_changed,
+        expected_bumped_rev: updated_gov_rev,
+        prev_rev: prev_gov_rev,
+        allow_revert_to_prev: gov_rev_bumped_by_this_patch && !auto_review_changed,
+    })
 }
 
 pub(crate) enum GovernanceSyncUpdate {
@@ -14132,5 +14157,92 @@ mod tests {
             "Review BARRIER ACTIVE on WS-1"
         ));
         assert!(!super::is_turn_busy_race_conflict("epoch/token mismatch"));
+    }
+
+    #[test]
+    fn build_pds_rollback_gov_guard_handles_pds_toggle_auto_review_and_concurrent_bump() {
+        use taskflow_proto::{AutoReviewMode, ProcessDataStoreConfig, WorkspaceAutoReviewOverride};
+        use taskflow_storage::GovernanceRevRollbackGuard;
+
+        let pds_enabled = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "https://example.com/repo.git".into(),
+            base_ref: "master".into(),
+            ..Default::default()
+        };
+        let pds_enabled_new_url = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "https://example.com/repo-v2.git".into(),
+            base_ref: "master".into(),
+            ..Default::default()
+        };
+        let auto_review_on = WorkspaceAutoReviewOverride {
+            auto_review_mode: Some(AutoReviewMode::Adaptive),
+            ..Default::default()
+        };
+
+        // 1. pds_enabled_changed == false (URL change while enabled), even with concurrent bump.
+        assert_eq!(
+            super::build_pds_rollback_gov_guard(
+                Some(&pds_enabled),
+                Some(&pds_enabled_new_url),
+                None,
+                None,
+                5,
+                6,
+            ),
+            None
+        );
+
+        // 2. Normal PDS toggle with matching +1 bump and unchanged auto_review_override.
+        assert_eq!(
+            super::build_pds_rollback_gov_guard(None, Some(&pds_enabled), None, None, 5, 6),
+            Some(GovernanceRevRollbackGuard {
+                pds_enabled_changed: true,
+                expected_bumped_rev: 6,
+                prev_rev: 5,
+                allow_revert_to_prev: true,
+            })
+        );
+
+        // 3. Combined PDS toggle + auto_review_override change -> must NOT allow revert.
+        assert_eq!(
+            super::build_pds_rollback_gov_guard(
+                None,
+                Some(&pds_enabled),
+                None,
+                Some(&auto_review_on),
+                5,
+                6,
+            ),
+            Some(GovernanceRevRollbackGuard {
+                pds_enabled_changed: true,
+                expected_bumped_rev: 6,
+                prev_rev: 5,
+                allow_revert_to_prev: false,
+            })
+        );
+
+        // 4. Concurrent pre-patch bump (5 -> 7) -> must NOT allow revert.
+        assert_eq!(
+            super::build_pds_rollback_gov_guard(None, Some(&pds_enabled), None, None, 5, 7),
+            Some(GovernanceRevRollbackGuard {
+                pds_enabled_changed: true,
+                expected_bumped_rev: 7,
+                prev_rev: 5,
+                allow_revert_to_prev: false,
+            })
+        );
+
+        // 5. No active governance at patch time (0 -> 0) -> must NOT allow revert.
+        assert_eq!(
+            super::build_pds_rollback_gov_guard(None, Some(&pds_enabled), None, None, 0, 0),
+            Some(GovernanceRevRollbackGuard {
+                pds_enabled_changed: true,
+                expected_bumped_rev: 0,
+                prev_rev: 0,
+                allow_revert_to_prev: false,
+            })
+        );
     }
 }

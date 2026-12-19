@@ -23634,6 +23634,7 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
         GovernanceProfileSpec, GovernanceVersionMode, GuardCwdScope,
         WorkspaceGovernanceBindingInput,
     };
+    use taskflow_storage::GovernanceRevRollbackGuard;
 
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
     let (ws, _) = repo
@@ -23715,42 +23716,285 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
         .await
         .unwrap();
 
+    let pds_on = ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: "https://example.com/repo.git".into(),
+        base_ref: "master".into(),
+        ..Default::default()
+    };
+
     // Enabling PDS bumps governance_policy_revision by 1.
     let patched = repo
         .patch_workspace(
             &ws.workspace_id,
             PatchWorkspaceRequest {
-                process_data_store: Some(ProcessDataStoreConfig {
-                    enabled: true,
-                    git_repo_url: "https://example.com/repo.git".into(),
-                    base_ref: "master".into(),
-                    ..Default::default()
-                }),
+                process_data_store: Some(pds_on.clone()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(patched.governance_policy_revision, prev_rev + 1);
+    let bumped_rev = prev_rev + 1;
+    assert_eq!(patched.governance_policy_revision, bumped_rev);
 
-    // Passing None leaves governance_policy_revision untouched.
+    // 1. Passing None or pds_enabled_changed=false leaves governance_policy_revision untouched.
     repo.restore_workspace_process_data_store(&ws.workspace_id, None, None)
         .await
         .unwrap();
     let after_none = repo.get_workspace(&ws.workspace_id).await.unwrap();
     assert!(after_none.process_data_store.is_none());
-    assert_eq!(after_none.governance_policy_revision, prev_rev + 1);
+    assert_eq!(after_none.governance_policy_revision, bumped_rev);
 
-    // Passing Some(prev_rev) reverts governance_policy_revision and clears pending_sync.
-    repo.restore_workspace_process_data_store(&ws.workspace_id, None, Some(prev_rev))
-        .await
-        .unwrap();
-    let after_some = repo.get_workspace(&ws.workspace_id).await.unwrap();
-    assert!(after_some.process_data_store.is_none());
-    assert_eq!(after_some.governance_policy_revision, prev_rev);
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: false,
+            expected_bumped_rev: bumped_rev,
+            prev_rev,
+            allow_revert_to_prev: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_unchanged_flag = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(after_unchanged_flag.governance_policy_revision, bumped_rev);
+
+    // 2. Normal non-raced CAS revert (cur == bumped_rev, synced == prev_rev) reverts and clears pending_sync.
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: bumped_rev,
+            prev_rev,
+            allow_revert_to_prev: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_revert = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(after_revert.process_data_store.is_none());
+    assert_eq!(after_revert.governance_policy_revision, prev_rev);
     let gov_after = repo
         .get_workspace_governance(&ws.workspace_id)
         .await
         .unwrap();
     assert!(!gov_after.pending_sync);
+
+    // 3. Heartbeat already synced transient PDS (synced == bumped_rev): must NOT regress;
+    //    monotonically advances to bumped_rev + 1 with pending_sync == true.
+    let patched_hb = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(pds_on.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched_hb.governance_policy_revision, bumped_rev);
+    repo.mark_workspace_governance_synced(&ws.workspace_id, bumped_rev)
+        .await
+        .unwrap();
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: bumped_rev,
+            prev_rev,
+            allow_revert_to_prev: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_hb = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(after_hb.process_data_store.is_none());
+    assert_eq!(after_hb.governance_policy_revision, bumped_rev + 1);
+    let gov_hb = repo
+        .get_workspace_governance(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert!(gov_hb.pending_sync);
+
+    // 4a. Concurrent governance update bumped DB during RPC window (cur == expected + 1, synced < cur):
+    //     must NOT regress; preserves cur with pending_sync == true.
+    let cur_4a = bumped_rev + 2;
+    let patched_4a = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(pds_on.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched_4a.governance_policy_revision, cur_4a);
+    let concurrent_rev_4a = cur_4a + 1;
+    repo.put_workspace_governance_bindings(
+        &ws.workspace_id,
+        &[WorkspaceGovernanceBindingInput {
+            profile_id: profile.profile_id.clone(),
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            enabled: true,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec!["concurrent-rule-4a".into()],
+            sort_order: 1,
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .governance_policy_revision,
+        concurrent_rev_4a
+    );
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: cur_4a,
+            prev_rev: bumped_rev + 1,
+            allow_revert_to_prev: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_4a = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(after_4a.process_data_store.is_none());
+    assert_eq!(after_4a.governance_policy_revision, concurrent_rev_4a);
+    assert!(
+        repo.get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_sync
+    );
+
+    // 4b. Heartbeat synced concurrent_rev_4a (with transient PDS): must advance to concurrent_rev_4a + 1.
+    repo.mark_workspace_governance_synced(&ws.workspace_id, concurrent_rev_4a)
+        .await
+        .unwrap();
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: cur_4a,
+            prev_rev: bumped_rev + 1,
+            allow_revert_to_prev: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_4b = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(after_4b.governance_policy_revision, concurrent_rev_4a + 1);
+    assert!(
+        repo.get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_sync
+    );
+
+    // 5a. Combined PDS + auto_review_override change (allow_revert_to_prev=false, synced < cur):
+    //     preserves cur with pending_sync == true.
+    let base_5 = after_4b.governance_policy_revision;
+    let bumped_5 = base_5 + 1;
+    let patched_5 = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(pds_on.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched_5.governance_policy_revision, bumped_5);
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: bumped_5,
+            prev_rev: base_5,
+            allow_revert_to_prev: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_5a = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(after_5a.process_data_store.is_none());
+    assert_eq!(after_5a.governance_policy_revision, bumped_5);
+    assert!(
+        repo.get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_sync
+    );
+
+    // 5b. Combined change where heartbeat already synced transient PDS (synced == bumped_5):
+    //     monotonically advances to bumped_5 + 1 with pending_sync == true.
+    repo.mark_workspace_governance_synced(&ws.workspace_id, bumped_5)
+        .await
+        .unwrap();
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: bumped_5,
+            prev_rev: base_5,
+            allow_revert_to_prev: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_5b = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(after_5b.governance_policy_revision, bumped_5 + 1);
+    assert!(
+        repo.get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_sync
+    );
+
+    // 6. Zero active governance bindings (cur == synced > 0, pds_enabled_changed=true,
+    //    allow_revert_to_prev=false): leaves governance_policy_revision untouched without spurious pending_sync.
+    let cleared_gov = repo
+        .put_workspace_governance_bindings(&ws.workspace_id, &[])
+        .await
+        .unwrap();
+    let cleared_rev = cleared_gov.governance_policy_revision;
+    assert!(cleared_rev > 0);
+    repo.mark_workspace_governance_synced(&ws.workspace_id, cleared_rev)
+        .await
+        .unwrap();
+    repo.restore_workspace_process_data_store(
+        &ws.workspace_id,
+        None,
+        Some(GovernanceRevRollbackGuard {
+            pds_enabled_changed: true,
+            expected_bumped_rev: cleared_rev,
+            prev_rev: cleared_rev,
+            allow_revert_to_prev: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_6 = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(after_6.governance_policy_revision, cleared_rev);
+    assert!(
+        !repo
+            .get_workspace_governance(&ws.workspace_id)
+            .await
+            .unwrap()
+            .pending_sync
+    );
 }
