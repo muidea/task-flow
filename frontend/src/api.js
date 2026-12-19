@@ -1167,4 +1167,14 @@ export class TaskFlowApiClient {
       }
     );
   }
+
+  appendWorkspaceReviewCycleNote(wsId, cycleId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/notes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
 }

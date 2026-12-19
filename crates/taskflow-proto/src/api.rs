@@ -1092,6 +1092,10 @@ pub struct PromoteWorkspaceQueuedTurnResponse {
     pub dispatched_turn: Option<SubmitWorkspaceTurnResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_cycle: Option<WorkspaceReviewCycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note_delivered_live: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1548,6 +1552,25 @@ pub struct RemediateReviewCycleRequest {
     pub scope: Option<crate::governance::AutoRemediateMode>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "note")]
     pub user_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppendReviewCycleNoteRequest {
+    #[serde(default, alias = "note", alias = "user_note")]
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<TurnAttachmentRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppendReviewCycleNoteResponse {
+    pub workspace_id: String,
+    pub cycle: WorkspaceReviewCycle,
+    pub note: ReviewSupplementalNote,
+    #[serde(default)]
+    pub delivered_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3053,6 +3076,8 @@ mod tests {
             queued_turns: Vec::new(),
             dispatched_turn: None,
             fallback_reason: None,
+            review_cycle: None,
+            review_note_delivered_live: None,
         };
         let promote_json = serde_json::to_value(&promote_resp).unwrap();
         assert!(promote_json.get("dispatched_turn").is_none());
@@ -3065,6 +3090,8 @@ mod tests {
             queued_turns: Vec::new(),
             dispatched_turn: None,
             fallback_reason: Some("等待审批中".into()),
+            review_cycle: None,
+            review_note_delivered_live: None,
         };
         let promote_fallback_json = serde_json::to_value(&promote_fallback).unwrap();
         assert_eq!(promote_fallback_json["fallback_reason"], "等待审批中");

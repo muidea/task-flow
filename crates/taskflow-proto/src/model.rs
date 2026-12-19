@@ -1040,6 +1040,23 @@ pub struct ReviewFinding {
     pub blocks_auto_remediate_reason: Option<String>,
 }
 
+pub const MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE: usize = 32;
+pub const MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSupplementalNote {
+    pub note_id: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<TurnAttachmentRef>,
+    pub created_at: String,
+    pub stage: String,
+    #[serde(default)]
+    pub delivered_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_session_key: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceReviewCycle {
     pub cycle_id: String,
@@ -1088,6 +1105,8 @@ pub struct WorkspaceReviewCycle {
     pub escalation_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_notes: Vec<ReviewSupplementalNote>,
     #[serde(default)]
     pub barrier_released: bool,
     #[serde(default = "default_expected_epoch")]
@@ -2423,6 +2442,8 @@ pub enum WorkspaceInputPayload {
         attachments: Vec<TurnAttachmentRef>,
         #[serde(default)]
         turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_review_context: bool,
     },
     CompleteSessionTurn {
         session_key: String,
@@ -2851,6 +2872,7 @@ mod tests {
                 sha256: "deadbeef".to_string(),
             }],
             turn_id: Some("QTN-1".to_string()),
+            allow_review_context: false,
         };
         let json = serde_json::to_value(&full).unwrap();
         assert_eq!(json["action"], "APPEND_TURN");
@@ -2859,6 +2881,7 @@ mod tests {
         assert_eq!(json["prompt"], "follow up note");
         assert_eq!(json["turn_id"], "QTN-1");
         assert_eq!(json["attachments"].as_array().unwrap().len(), 1);
+        assert!(json.get("allow_review_context").is_none());
         let roundtrip: WorkspaceInputPayload = serde_json::from_value(json).unwrap();
         match roundtrip {
             WorkspaceInputPayload::AppendTurn {
@@ -2867,15 +2890,36 @@ mod tests {
                 prompt,
                 attachments,
                 turn_id,
+                allow_review_context,
             } => {
                 assert_eq!(session_key, "main");
                 assert_eq!(item_id.as_deref(), Some("ITM-123"));
                 assert_eq!(prompt, "follow up note");
                 assert_eq!(attachments.len(), 1);
                 assert_eq!(turn_id.as_deref(), Some("QTN-1"));
+                assert!(!allow_review_context);
             }
             other => panic!("expected AppendTurn, got {other:?}"),
         }
+
+        let review_ctx = WorkspaceInputPayload::AppendTurn {
+            session_key: "review-abc".to_string(),
+            item_id: Some("ITM-REV".to_string()),
+            prompt: "supplemental review note".to_string(),
+            attachments: Vec::new(),
+            turn_id: Some("RVN-1".to_string()),
+            allow_review_context: true,
+        };
+        let rev_json = serde_json::to_value(&review_ctx).unwrap();
+        assert_eq!(rev_json["allow_review_context"], true);
+        let rev_rt: WorkspaceInputPayload = serde_json::from_value(rev_json).unwrap();
+        assert!(matches!(
+            rev_rt,
+            WorkspaceInputPayload::AppendTurn {
+                allow_review_context: true,
+                ..
+            }
+        ));
 
         let minimal: WorkspaceInputPayload = serde_json::from_str(
             r#"{"action":"APPEND_TURN","session_key":"main","prompt":"short"}"#,
@@ -2888,15 +2932,31 @@ mod tests {
                 prompt,
                 attachments,
                 turn_id,
+                allow_review_context,
             } => {
                 assert_eq!(session_key, "main");
                 assert!(item_id.is_none());
                 assert_eq!(prompt, "short");
                 assert!(attachments.is_empty());
                 assert!(turn_id.is_none());
+                assert!(!allow_review_context);
             }
             other => panic!("expected AppendTurn, got {other:?}"),
         }
+
+        let note = ReviewSupplementalNote {
+            note_id: "RVN-ABCDEF1234".to_string(),
+            content: "focus on lock ordering".to_string(),
+            attachments: Vec::new(),
+            created_at: "2026-12-19T05:00:00Z".to_string(),
+            stage: "REVIEWING".to_string(),
+            delivered_live: true,
+            delivered_session_key: Some("review-123".to_string()),
+        };
+        let note_json = serde_json::to_value(&note).unwrap();
+        assert!(note_json.get("attachments").is_none());
+        let note_rt: ReviewSupplementalNote = serde_json::from_value(note_json).unwrap();
+        assert_eq!(note_rt, note);
     }
 
     #[test]

@@ -793,6 +793,7 @@
                   <input id="wc-composer-file-input" type="file" multiple class="hidden" />
                   <textarea id="wc-composer-input" rows="1" autocomplete="off" placeholder="输入指令（Enter 发送，Shift+Enter 换行，↑/↓ 复用历史，Ctrl+V 粘贴截图或拖拽文件）" class="composer-ta flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-xs"></textarea>
                   <button id="wc-stop-turn-btn" type="button" class="hidden px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold shrink-0 h-9" title="仅停止当前轮，不撤回原文">停止</button>
+                  <button id="wc-composer-append-review-btn" type="button" data-action="wc-composer-append-review-note" class="hidden px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50 font-semibold shrink-0 h-9" title="将当前输入与附件作为评审补充信息立即追加到自动评审（不中断评审屏障）">追加评审补充</button>
                   <button id="wc-composer-submit" type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 shrink-0 h-9">发送</button>
                 </form>
                 <div id="wc-composer-buffer-hint" class="hidden px-4 py-1.5 border-t border-dashed border-indigo-200 bg-indigo-50/60 flex flex-wrap items-center justify-between gap-2 text-[11px] text-indigo-800 shrink-0"></div>

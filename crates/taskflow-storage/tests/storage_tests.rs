@@ -20531,6 +20531,7 @@ async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -20936,6 +20937,7 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: true,
             expected_epoch: ws_cur.current_epoch,
             context_revision: ws_cur.context_revision,
@@ -21409,6 +21411,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 2,
@@ -22429,6 +22432,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -22509,6 +22513,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -22582,6 +22587,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         findings: vec![],
         escalation_reason: None,
         last_summary: Some("初评发现 P0 并发问题".into()),
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -22635,6 +22641,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         findings: vec![],
         escalation_reason: None,
         last_summary: Some("保留旧摘要供兼容包装使用".into()),
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -22691,6 +22698,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         findings: vec![],
         escalation_reason: Some("escalation".into()),
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -22941,6 +22949,7 @@ async fn v212_skip_stale_released_cycle_never_regresses_baseline() {
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released,
         expected_epoch: 1,
         context_revision: 0,
@@ -23339,6 +23348,7 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released,
         expected_epoch: 1,
         context_revision: 0,
@@ -23997,4 +24007,215 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
             .unwrap()
             .pending_sync
     );
+}
+
+#[tokio::test]
+async fn review_cycle_supplemental_notes_persist_mark_delivered_cap_and_reject_terminal() {
+    use taskflow_proto::{
+        MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE, ReviewSupplementalNote, ReviewTriggerTier,
+        ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-rev-notes".into()),
+                name: "Review Notes Test".into(),
+                owner_group: "default".into(),
+                common_goal: "Verify supplemental review notes storage".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Review Notes Task".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Main Turn".into(),
+                exec_type: "ACP_TURN".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: None,
+                exec_command: "run".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let created = repo
+        .create_review_cycle_if_clear(&WorkspaceReviewCycle {
+            cycle_id: "RCY-NOTES-1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: task.task_id.clone(),
+            source_item_id: item.item_id.clone(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Reviewing,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec!["sensitive".into()],
+            review_base_commits: std::collections::BTreeMap::new(),
+            review_target_commits: std::collections::BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: Some("review-notes-1".into()),
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 1,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 3,
+            last_verdict: None,
+            last_p0_count: 0,
+            last_p1_count: 0,
+            last_p2_count: 0,
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2026-12-19T05:00:00Z".into(),
+            updated_at: "2026-12-19T05:00:00Z".into(),
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(created.supplemental_notes.is_empty());
+
+    let mk_note = |id: &str, text: &str| ReviewSupplementalNote {
+        note_id: id.into(),
+        content: text.into(),
+        attachments: vec![],
+        created_at: "2026-12-19T05:00:01Z".into(),
+        stage: "REVIEWING".into(),
+        delivered_live: false,
+        delivered_session_key: None,
+    };
+
+    let after_add = repo
+        .append_review_cycle_supplemental_note(
+            &ws.workspace_id,
+            "RCY-NOTES-1",
+            mk_note("RVN-1", "Please check lock order"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_add.supplemental_notes.len(), 1);
+    assert!(!after_add.supplemental_notes[0].delivered_live);
+
+    let after_del = repo
+        .mark_review_cycle_supplemental_note_delivered(
+            &ws.workspace_id,
+            "RCY-NOTES-1",
+            "RVN-1",
+            "review-notes-1",
+        )
+        .await
+        .unwrap();
+    assert!(after_del.supplemental_notes[0].delivered_live);
+    assert_eq!(
+        after_del.supplemental_notes[0]
+            .delivered_session_key
+            .as_deref(),
+        Some("review-notes-1")
+    );
+
+    // Reload from DB confirms persistence across reads.
+    let reloaded = repo
+        .get_review_cycle(&ws.workspace_id, "RCY-NOTES-1")
+        .await
+        .unwrap();
+    assert_eq!(reloaded.supplemental_notes.len(), 1);
+    assert_eq!(
+        reloaded.supplemental_notes[0].content,
+        "Please check lock order"
+    );
+    assert!(reloaded.supplemental_notes[0].delivered_live);
+
+    // Enforce MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE cap.
+    for i in 2..=MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE {
+        repo.append_review_cycle_supplemental_note(
+            &ws.workspace_id,
+            "RCY-NOTES-1",
+            mk_note(&format!("RVN-{i}"), "extra"),
+        )
+        .await
+        .unwrap();
+    }
+    let cap_err = repo
+        .append_review_cycle_supplemental_note(
+            &ws.workspace_id,
+            "RCY-NOTES-1",
+            mk_note("RVN-OVER", "overflow"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cap_err, TaskFlowError::Conflict(_)));
+
+    // Terminal cycle rejects new notes with Conflict.
+    repo.complete_review_cycle_passed_and_advance_commits_with_summary(
+        &ws.workspace_id,
+        "RCY-NOTES-1",
+        ReviewVerdict::Lgtm,
+        0,
+        0,
+        0,
+        vec![],
+        Some("clean"),
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let term_err = repo
+        .append_review_cycle_supplemental_note(
+            &ws.workspace_id,
+            "RCY-NOTES-1",
+            mk_note("RVN-TERM", "after pass"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(term_err, TaskFlowError::Conflict(_)));
 }

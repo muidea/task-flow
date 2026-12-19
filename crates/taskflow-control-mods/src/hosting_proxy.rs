@@ -51,6 +51,7 @@ pub struct ProxyInputMsg {
     pub workspace_id: String,
     pub cmd: WorkspaceInputCommand,
     pub skip_eval_gate_wait: bool,
+    pub allow_review_supplement: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +244,7 @@ impl ConcurrentHandler for HostingProxyHandler {
                         &msg.workspace_id,
                         msg.cmd.clone(),
                         msg.skip_eval_gate_wait,
+                        msg.allow_review_supplement,
                     )
                     .await;
                 reply_result(res)
@@ -558,7 +560,7 @@ impl HostingProxyService {
         workspace_id: &str,
         cmd: WorkspaceInputCommand,
     ) -> TaskFlowResult<WorkspaceInputAck> {
-        self.submit_input_with_options(repo, workspace_id, cmd, false)
+        self.submit_input_with_options(repo, workspace_id, cmd, false, false)
             .await
     }
 
@@ -568,6 +570,7 @@ impl HostingProxyService {
         workspace_id: &str,
         cmd: WorkspaceInputCommand,
         skip_eval_gate_wait: bool,
+        allow_review_supplement: bool,
     ) -> TaskFlowResult<WorkspaceInputAck> {
         let ws = repo.get_workspace(workspace_id).await?;
         if cmd.expected_epoch != ws.current_epoch {
@@ -600,6 +603,15 @@ impl HostingProxyService {
             )));
         }
 
+        let is_authorized_review_supplement = allow_review_supplement
+            && matches!(
+                cmd.payload,
+                WorkspaceInputPayload::AppendTurn {
+                    allow_review_context: true,
+                    ..
+                }
+            );
+
         let target_review_sk = match &cmd.payload {
             WorkspaceInputPayload::SendTurn { session_key, .. }
             | WorkspaceInputPayload::AppendTurn { session_key, .. }
@@ -608,9 +620,10 @@ impl HostingProxyService {
             }
             _ => None,
         };
-        if target_review_sk
-            .as_deref()
-            .is_some_and(taskflow_proto::is_review_subsession_key)
+        if !is_authorized_review_supplement
+            && target_review_sk
+                .as_deref()
+                .is_some_and(taskflow_proto::is_review_subsession_key)
         {
             return Err(TaskFlowError::InvalidRequest(
                 "independent read-only review subsession cannot be mutated via /input; use /review-cycles/:cycle_id/skip"
@@ -618,14 +631,15 @@ impl HostingProxyService {
             ));
         }
 
-        let blocked_by_review_barrier = matches!(
-            cmd.payload,
-            WorkspaceInputPayload::SendTurn { .. }
-                | WorkspaceInputPayload::AppendTurn { .. }
-                | WorkspaceInputPayload::RawStdin { .. }
-                | WorkspaceInputPayload::ApproveProposal { .. }
-                | WorkspaceInputPayload::CloseSession { .. }
-        );
+        let blocked_by_review_barrier = !is_authorized_review_supplement
+            && matches!(
+                cmd.payload,
+                WorkspaceInputPayload::SendTurn { .. }
+                    | WorkspaceInputPayload::AppendTurn { .. }
+                    | WorkspaceInputPayload::RawStdin { .. }
+                    | WorkspaceInputPayload::ApproveProposal { .. }
+                    | WorkspaceInputPayload::CloseSession { .. }
+            );
         if blocked_by_review_barrier {
             if !skip_eval_gate_wait {
                 let _ = repo
@@ -941,6 +955,7 @@ mod tests {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: true,
             expected_epoch: 1,
             context_revision: 1,

@@ -8773,7 +8773,34 @@ async function promoteOrUrgentQueueEntry(btn) {
         }
         renderConsoleOutput();
       }
-      if (res?.action === 'PROMOTED_AND_APPENDED') {
+      if (res?.action === 'PROMOTED_AND_APPENDED_REVIEW_NOTE') {
+        if (
+          res?.review_cycle &&
+          state.liveConsole === lc &&
+          lc.wsId === wsId &&
+          lc.open &&
+          lc.detail
+        ) {
+          lc.detail.active_review_cycle = isReviewCycleBlocking(res.review_cycle)
+            ? res.review_cycle
+            : null;
+          const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
+          lc.detail.review_cycles = [
+            res.review_cycle,
+            ...prevCycles.filter(c => c && c.cycle_id !== res.review_cycle.cycle_id),
+          ].slice(0, 20);
+          renderConsoleReviewBarrierBar();
+          renderConsoleOutput();
+          scheduleConsoleDetailRefresh(wsId, 250);
+        }
+        toastForConsoleWorkspace(
+          wsId,
+          lc,
+          res?.review_note_delivered_live
+            ? '已追加为评审补充信息并实时注入当前评审/收口轮'
+            : '已记录为评审补充信息，将在后续评审/收口阶段自动纳入'
+        );
+      } else if (res?.action === 'PROMOTED_AND_APPENDED') {
         toastForConsoleWorkspace(wsId, lc, '已追加到当前执行轮');
       } else if (res?.action === 'PROMOTED_AND_DISPATCHED') {
         toastForConsoleWorkspace(wsId, lc, '已置顶并开始执行');
@@ -13234,6 +13261,11 @@ function renderWorkspaceConsoleControls() {
     if (attachBtn) {
       attachBtn.classList.add('hidden');
     }
+    const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
+    if (appendRevBtn) {
+      appendRevBtn.classList.add('hidden');
+      appendRevBtn.disabled = true;
+    }
     if (submitBtn) {
       submitBtn.disabled = !ptyReady;
       submitBtn.textContent = '发送';
@@ -13246,6 +13278,24 @@ function renderWorkspaceConsoleControls() {
     }
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
+    const activeRevCycle = getConsoleActiveReviewCycleForSupplement(lc);
+    const canShowAppendRevBtn = Boolean(
+      lc.open &&
+        st.code === 'review_barrier' &&
+        activeRevCycle &&
+        activeRevCycle.cycle_id &&
+        !isTerminalReviewStatus(activeRevCycle.status)
+    );
+    const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
+    if (appendRevBtn) {
+      appendRevBtn.classList.toggle('hidden', !canShowAppendRevBtn);
+      appendRevBtn.disabled =
+        isMigrating ||
+        !lc.interactive ||
+        Boolean(lc._uploadingAttachments) ||
+        Boolean(lc._appendingReviewNote);
+      appendRevBtn.textContent = lc._appendingReviewNote ? '追加中...' : '追加评审补充';
+    }
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
     if (attachBtn) {
@@ -13269,11 +13319,13 @@ function renderWorkspaceConsoleControls() {
       inpEl.disabled = isMigrating;
       inpEl.placeholder = isMigrating
         ? '工作区正在迁移中，请稍候...'
-        : st.code === 'busy_other_session'
-          ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
-          : st.isBusy
-            ? `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`
-            : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`;
+        : st.code === 'review_barrier'
+          ? `${st.label}，Enter 加入提交队列，点「追加评审补充」或在队列中点「立即提交」可追加评审补充信息（↑/↓ 复用历史输入）...`
+          : st.code === 'busy_other_session'
+            ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
+            : st.isBusy
+              ? `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`
+              : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`;
     }
     if (submitBtn) {
       submitBtn.disabled = isMigrating || Boolean(lc._uploadingAttachments);
@@ -14045,6 +14097,10 @@ function renderConsolePromptQueueBar() {
     lc.selectedQueueIdx = visible[0].origIdx;
   }
   const acpSt = deriveAcpExecutionStatus();
+  const isReviewBarrier = acpSt?.code === 'review_barrier';
+  const promoteTitleAttr = isReviewBarrier
+    ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
+    : '';
   const canPromoteBase = Boolean(
     lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item'
   );
@@ -14094,7 +14150,7 @@ function renderConsolePromptQueueBar() {
         ${badges}
         <span class="flex-1 min-w-0 truncate" title="${esc(tooltipTitle)}">${esc(preview)}</span>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
+          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${promoteTitleAttr} ${promotingThisWs ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
           ${canPinRow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-indigo-50 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
           <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">↩ 撤回编辑</button>
           <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 disabled:opacity-45 disabled:cursor-not-allowed text-rose-600 text-[10px]">撤销</button>
@@ -14110,10 +14166,10 @@ function renderConsolePromptQueueBar() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2 font-semibold text-indigo-950">
         <span>⏳ 提交队列 (${visible.length})</span>
-        <span class="text-[10px] font-normal text-indigo-700">当前轮完成后将按序自动提交，也可选中任意项立即提交</span>
+        <span class="text-[10px] font-normal text-indigo-700">${isReviewBarrier ? '评审完成后将按序自动提交，也可选中任意项立即提交为评审补充信息' : '当前轮完成后将按序自动提交，也可选中任意项立即提交'}</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
-        <button type="button" data-action="wc-send-selected-queue-now" ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
+        <button type="button" data-action="wc-send-selected-queue-now"${promoteTitleAttr} ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
           ${selIsDispatching ? '派发中...' : `⚡ 立即提交所选 (#${selDisplayPos + 1})`}
         </button>
       </div>
@@ -14453,12 +14509,16 @@ function renderConsoleOutput() {
             : isFailed
               ? `⚠ 派发失败 (#${visIdx + 1})`
               : `${norm.urgent ? '⚡ 优先队列' : '已进入提交队列'} (#${visIdx + 1})`;
+          const isReviewBarrierBubble = acpSt?.code === 'review_barrier';
+          const bubblePromoteTitleAttr = isReviewBarrierBubble
+            ? ' title="将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障"'
+            : '';
           return `
           <div class="flex justify-end">
             <div class="max-w-[80%] space-y-1">
               <div class="flex items-center justify-end gap-2 text-[10px] ${isDispatching || isFailed ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
                 <span>${statusLabel}</span>
-                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="text-rose-600 font-semibold hover:underline disabled:opacity-45 disabled:cursor-not-allowed">立即提交</button>` : ''}
+                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${bubblePromoteTitleAttr} ${promotingThisWs ? 'disabled' : ''} class="text-rose-600 font-semibold hover:underline disabled:opacity-45 disabled:cursor-not-allowed">立即提交</button>` : ''}
                 ${canPinNow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
                 <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="text-indigo-700 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">↩ 撤回编辑</button>
                 <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="text-rose-600 hover:underline disabled:opacity-45 disabled:cursor-not-allowed">撤销</button>
@@ -15748,6 +15808,60 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
   return `<div class="space-y-1.5">${planHtml}${execChipsHtml}${thoughtHtml}${ansHtml}</div>`;
 }
 
+function isTerminalReviewStatus(status) {
+  return ['PASSED', 'CANCELLED_BY_USER', 'FAILED'].includes(
+    String(status || '').toUpperCase()
+  );
+}
+
+function getConsoleActiveReviewCycleForSupplement(lc) {
+  const direct = lc?.detail?.active_review_cycle || null;
+  if (direct?.cycle_id && !isTerminalReviewStatus(direct.status)) return direct;
+  const list = getConsoleActiveOrUnresolvedReviewCycles(lc?.detail, lc, { matchSession: false });
+  return (
+    list.find(c => c?.cycle_id && isReviewCycleBlocking(c) && !isTerminalReviewStatus(c.status)) ||
+    null
+  );
+}
+
+function renderReviewSupplementalNotesHtml(cycle) {
+  const notes = Array.isArray(cycle?.supplemental_notes) ? cycle.supplemental_notes : [];
+  if (!notes.length) return '';
+  const itemsHtml = notes
+    .map(n => {
+      const stage = String(n?.stage || '').trim() || 'REVIEWING';
+      const ts = String(n?.created_at || '').trim();
+      const delivered = Boolean(n?.delivered_live);
+      const badgeHtml = delivered
+        ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-200 text-emerald-800 text-[9.5px] font-semibold">✓ 已实时注入</span>'
+        : '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[9.5px] font-semibold">⏳ 待后续阶段纳入</span>';
+      const atts = Array.isArray(n?.attachments) ? n.attachments : [];
+      const attsHtml = atts.length
+        ? `<div class="flex flex-wrap gap-1 mt-1">${atts
+            .map(
+              a =>
+                `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 text-[9.5px] badge-mono">📎 ${esc(String(a?.filename || a?.rel_path || 'attachment'))}</span>`
+            )
+            .join('')}</div>`
+        : '';
+      const content = String(n?.content || '').trim();
+      return `<div class="rounded border border-amber-200/80 bg-white/90 px-2 py-1.5 space-y-0.5">
+        <div class="flex flex-wrap items-center gap-1.5 text-[9.5px]">
+          <span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-900 font-semibold">${esc(stage)}</span>
+          ${badgeHtml}
+          ${ts ? `<span class="badge-mono text-slate-500">${esc(ts)}</span>` : ''}
+        </div>
+        ${content ? `<div class="text-[11px] text-slate-800 whitespace-pre-wrap break-words">${esc(content)}</div>` : ''}
+        ${attsHtml}
+      </div>`;
+    })
+    .join('');
+  return `<div data-review-supplemental-notes="1" class="rounded-lg border border-amber-200 bg-amber-50/70 p-2 space-y-1.5">
+    <div class="text-[10px] font-semibold text-amber-950">评审补充信息 (${notes.length})</div>
+    <div class="space-y-1 max-h-40 overflow-y-auto">${itemsHtml}</div>
+  </div>`;
+}
+
 function renderInlineReviewCycleCard(cycle, lc) {
   if (!cycle || !cycle.cycle_id) return '';
   const cid = String(cycle.cycle_id);
@@ -15789,6 +15903,7 @@ function renderInlineReviewCycleCard(cycle, lc) {
             </div>
             ${reasons.length ? `<div class="text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
             ${escReason ? `<div class="text-[11px] text-slate-700 bg-white/80 border border-slate-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">${isPassed ? '补充说明：' : '跳过/升级说明：'}</span>${esc(escReason)}</div>` : ''}
+            ${renderReviewSupplementalNotesHtml(cycle)}
             <div data-review-scroll="findings" class="space-y-1.5 max-h-56 overflow-y-auto">${renderReviewFindingsListHtml(findings)}</div>
           </div>
         </details>
@@ -15837,6 +15952,10 @@ function renderInlineReviewCycleCard(cycle, lc) {
     ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
     : [];
   const hasFindings = Array.isArray(cycle.findings) && cycle.findings.length > 0;
+  const hasSupplementalNotes =
+    Array.isArray(cycle.supplemental_notes) && cycle.supplemental_notes.length > 0;
+  const canRemediate = hasFindings || hasSupplementalNotes;
+  const supplementalNotesHtml = renderReviewSupplementalNotesHtml(cycle);
   const evidenceHtml = renderConsoleReviewEvidenceDetailsHtml(lc, cycle, {
     openByDefault: statusUpper === 'AWAITING_HUMAN' && !cycle.barrier_released,
   });
@@ -15845,8 +15964,9 @@ function renderInlineReviewCycleCard(cycle, lc) {
     statusUpper === 'AWAITING_HUMAN'
       ? `<div class="pt-2 border-t border-rose-200/70 space-y-2">
            <div class="flex flex-wrap items-center gap-2">
-             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入附加修复说明给受控收口智能体（可选）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cid)}" ${inFlight || !hasFindings ? 'disabled' : ''}${!hasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入附加修复说明或评审补充信息（Enter 追加补充）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
+             <button type="button" data-action="wc-append-review-note" data-cycle-id="${esc(cid)}" ${inFlight || !lc.interactive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '＋ 追加补充'}</button>
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cid)}" ${inFlight || !canRemediate ? 'disabled' : ''}${!canRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              ${!cycle.barrier_released ? `<button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>` : ''}
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
@@ -15855,9 +15975,13 @@ function renderInlineReviewCycleCard(cycle, lc) {
       : ['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING', 'PENDING_REMEDIATE', 'REMEDIATING'].includes(
             statusUpper
           )
-        ? `<div class="pt-1.5 border-t border-slate-200/70 flex flex-wrap items-center justify-end gap-1.5">
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+        ? `<div class="pt-1.5 border-t border-slate-200/70 space-y-2">
+             <div class="flex flex-wrap items-center gap-2">
+               <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入评审补充信息（实时追加给当前评审/收口，不阻塞）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
+               <button type="button" data-action="wc-append-review-note" data-cycle-id="${esc(cid)}" ${inFlight || !lc.interactive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '＋ 追加评审补充'}</button>
+               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+             </div>
            </div>`
         : '';
 
@@ -15878,6 +16002,7 @@ function renderInlineReviewCycleCard(cycle, lc) {
       </div>
       ${cycle.last_summary ? `<div class="px-2.5 py-1.5 rounded-lg bg-white/80 border border-slate-200 text-slate-700">${esc(String(cycle.last_summary))}</div>` : ''}
       ${streamHtml}
+      ${supplementalNotesHtml}
       ${evidenceHtml}
       ${actionsHtml}
     </div>`;
@@ -15911,6 +16036,9 @@ function renderConsoleReviewBarrierBar() {
     const diagId = String(latestCycle.cycle_id || '');
     const inFlight = isReviewCycleActionInFlight(lc.wsId, diagId);
     const diagHasFindings = Array.isArray(latestCycle.findings) && latestCycle.findings.length > 0;
+    const diagHasNotes =
+      Array.isArray(latestCycle.supplemental_notes) && latestCycle.supplemental_notes.length > 0;
+    const diagCanRemediate = diagHasFindings || diagHasNotes;
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
     const jumpBtn =
@@ -15934,7 +16062,7 @@ function renderConsoleReviewBarrierBar() {
            </div>
            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
              ${jumpBtn}
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagHasFindings ? 'disabled' : ''}${!diagHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagCanRemediate ? 'disabled' : ''}${!diagCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
            </div>
@@ -16003,6 +16131,9 @@ function renderConsoleReviewBarrierBar() {
   } else {
     const reasonText = String(blocking.escalation_reason || '').trim();
     const blockingHasFindings = Array.isArray(blocking.findings) && blocking.findings.length > 0;
+    const blockingHasNotes =
+      Array.isArray(blocking.supplemental_notes) && blocking.supplemental_notes.length > 0;
+    const blockingCanRemediate = blockingHasFindings || blockingHasNotes;
     bannerHtml = `
       <div class="flex flex-wrap items-center justify-between gap-2 text-rose-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -16013,7 +16144,7 @@ function renderConsoleReviewBarrierBar() {
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           ${jumpBtn}
-          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingHasFindings ? 'disabled' : ''}${!blockingHasFindings ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingCanRemediate ? 'disabled' : ''}${!blockingCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
           <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
           <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
           <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
@@ -16917,6 +17048,12 @@ function closeLiveConsole() {
   state.liveConsole._hydratedReviewSessions = new Set();
   state.liveConsole._hydratingReviewSessions = new Set();
   state.liveConsole._reviewHydrateRetryAt = {};
+  state.liveConsole._appendingReviewNote = false;
+  const appendRevBtn = document.getElementById('wc-composer-append-review-btn');
+  if (appendRevBtn) {
+    appendRevBtn.classList.add('hidden');
+    appendRevBtn.disabled = true;
+  }
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
   renderConsoleReviewBarrierBar();
@@ -22721,6 +22858,11 @@ document.addEventListener('click', async e => {
           onConfirm: doSkip,
         });
       }
+    } else if (action === 'wc-append-review-note') {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      await appendReviewCycleNoteFromInlineInput(cycleId);
+    } else if (action === 'wc-composer-append-review-note') {
+      await appendReviewCycleNoteFromComposer();
     } else if (action === 'wc-jump-review-card') {
       const cycleId = String(btn.dataset.cycleId || '').trim();
       const lc = state.liveConsole;
@@ -29795,6 +29937,19 @@ document.getElementById('fe-tree-search')?.addEventListener('input', e => {
 });
 
 document.addEventListener('keydown', e => {
+  if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && !e.shiftKey) {
+    const revNoteInp = e.target?.closest?.('input[data-review-note-for]');
+    if (revNoteInp) {
+      const cid = String(
+        revNoteInp.getAttribute?.('data-review-note-for') || revNoteInp.dataset?.reviewNoteFor || ''
+      ).trim();
+      if (cid) {
+        e.preventDefault();
+        void appendReviewCycleNoteFromInlineInput(cid);
+        return;
+      }
+    }
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && feState.open && feState.editing) {
     e.preventDefault();
     feSaveEditedFile({ autoDispatch: true });
@@ -36661,6 +36816,183 @@ function isReviewCycleBlocking(cycle) {
     'REVERIFYING',
     'AWAITING_HUMAN',
   ].includes(st);
+}
+
+async function submitReviewCycleSupplementalNote(wsId, cycleId, content, attachments = [], opts = {}) {
+  const lc = state.liveConsole;
+  if (!lc || !wsId || !cycleId || lc.wsId !== wsId) return false;
+  const cleanContent = String(content || '').trim();
+  const cleanAtts = Array.isArray(attachments) ? attachments : [];
+  if (!cleanContent && cleanAtts.length === 0) {
+    toast('请输入评审补充信息或添加附件后再追加', true);
+    return false;
+  }
+  const globalInFlight = getReviewCycleActionInFlightSet();
+  const flightKey = `${wsId}:${cycleId}`;
+  if (globalInFlight.has(flightKey) || lc._appendingReviewNote) return false;
+  globalInFlight.add(flightKey);
+  lc._appendingReviewNote = true;
+  renderWorkspaceConsoleControls();
+  renderConsoleReviewBarrierBar();
+  renderConsoleOutput();
+  try {
+    const res = await api.appendWorkspaceReviewCycleNote(wsId, cycleId, {
+      content: cleanContent,
+      attachments: cleanAtts,
+    });
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return false;
+    if (opts.clearInlineInput) {
+      if (lc._reviewNotesByCycle) delete lc._reviewNotesByCycle[cycleId];
+      for (const el of document.querySelectorAll('[data-review-note-for]') || []) {
+        if (el.getAttribute('data-review-note-for') === cycleId) el.value = '';
+      }
+    }
+    if (res?.cycle && lc.detail) {
+      lc.detail.active_review_cycle = isReviewCycleBlocking(res.cycle) ? res.cycle : null;
+      const prevCycles = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
+      lc.detail.review_cycles = [
+        res.cycle,
+        ...prevCycles.filter(c => c && c.cycle_id !== res.cycle.cycle_id),
+      ].slice(0, 20);
+    }
+    if (lc.open) {
+      renderConsoleReviewBarrierBar();
+      renderConsoleOutput();
+      scheduleConsoleDetailRefresh(wsId, 250);
+    }
+    toastForConsoleWorkspace(
+      wsId,
+      lc,
+      res?.delivered_live
+        ? '已记录评审补充信息并实时注入当前评审/收口轮'
+        : res?.delivery_detail || '已记录评审补充信息，将在后续评审/收口阶段自动纳入'
+    );
+    return true;
+  } catch (err) {
+    if (state.liveConsole === lc && lc.wsId === wsId) {
+      toastForConsoleWorkspace(wsId, lc, `追加评审补充信息失败: ${err?.message || err}`, true);
+    }
+    return false;
+  } finally {
+    globalInFlight.delete(flightKey);
+    if (state.liveConsole === lc) {
+      lc._appendingReviewNote = false;
+      if (lc.open && lc.wsId === wsId) {
+        renderWorkspaceConsoleControls();
+        renderConsoleReviewBarrierBar();
+        renderConsoleOutput();
+      }
+    }
+  }
+}
+
+async function appendReviewCycleNoteFromInlineInput(cycleId) {
+  const lc = state.liveConsole;
+  const wsId = lc?.wsId;
+  if (!cycleId || !lc || !wsId) return false;
+  const noteEl =
+    Array.from(document.querySelectorAll('[data-review-note-for]') || []).find(
+      el => el.getAttribute('data-review-note-for') === cycleId
+    ) || null;
+  const raw = String(noteEl?.value || lc._reviewNotesByCycle?.[cycleId] || '').trim();
+  if (!raw) {
+    toast('请输入评审补充信息后再追加', true);
+    return false;
+  }
+  return submitReviewCycleSupplementalNote(wsId, cycleId, raw, [], { clearInlineInput: true });
+}
+
+async function appendReviewCycleNoteFromComposer() {
+  const lc = state.liveConsole;
+  const wsId = lc?.wsId;
+  if (!lc?.open || lc.channel !== 'acp' || !wsId) return false;
+  if (lc._uploadingAttachments || lc._appendingReviewNote) return false;
+  const activeCycle = getConsoleActiveReviewCycleForSupplement(lc);
+  if (!activeCycle?.cycle_id || isTerminalReviewStatus(activeCycle.status)) {
+    toast('当前没有可追加补充信息的活跃自动评审周期', true);
+    return false;
+  }
+  const inp = document.getElementById('wc-composer-input');
+  const txt = String(inp?.value ?? '');
+  const pendingAtts = Array.isArray(lc.pendingAttachments) ? [...lc.pendingAttachments] : [];
+  if (!txt.trim() && pendingAtts.length === 0) {
+    toast('请输入评审补充信息或添加附件后再追加', true);
+    return false;
+  }
+  const sessionKey = lc.sessionKey;
+  let uploadedRefs = pendingAtts.filter(a => a.uploadedRef && !a.file).map(a => a.uploadedRef);
+  const toUpload = pendingAtts.filter(a => a.file);
+  if (inp) {
+    inp.value = '';
+    inp.style.height = 'auto';
+  }
+  lc.pendingAttachments = [];
+  lc.inputHistoryIdx = -1;
+  lc.inputHistoryDraft = '';
+  renderConsoleComposerAttachments();
+  if (toUpload.length > 0) {
+    lc._uploadingAttachments = true;
+    renderWorkspaceConsoleControls();
+    try {
+      const fd = new FormData();
+      toUpload.forEach(a => fd.append('files', a.file, a.file.name || 'attachment'));
+      const up = await api.uploadWorkspaceChatAttachments(wsId, fd);
+      const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
+      uploadedRefs = [...uploadedRefs, ...freshRefs];
+    } catch (err) {
+      const cur = state.liveConsole;
+      if (
+        cur === lc &&
+        cur.open &&
+        cur.channel === 'acp' &&
+        cur.wsId === wsId &&
+        cur.sessionKey === sessionKey
+      ) {
+        restorePromptIntoComposer(txt, pendingAtts);
+      } else {
+        revokeAttachmentPreviewUrls(pendingAtts);
+      }
+      showAttachmentUploadErrorToast(err);
+      return false;
+    } finally {
+      if (state.liveConsole === lc) {
+        lc._uploadingAttachments = false;
+        if (lc.open && lc.wsId === wsId) {
+          renderWorkspaceConsoleControls();
+        }
+      }
+    }
+    const curAfter = state.liveConsole;
+    if (
+      curAfter !== lc ||
+      !curAfter.open ||
+      curAfter.channel !== 'acp' ||
+      curAfter.wsId !== wsId ||
+      curAfter.sessionKey !== sessionKey
+    ) {
+      revokeAttachmentPreviewUrls(pendingAtts);
+      return false;
+    }
+  }
+  revokeAttachmentPreviewUrls(pendingAtts);
+  const ok = await submitReviewCycleSupplementalNote(
+    wsId,
+    String(activeCycle.cycle_id),
+    txt,
+    uploadedRefs
+  );
+  if (ok) {
+    if (txt.trim()) recordConsoleInputHistory(wsId, txt);
+  } else if (
+    state.liveConsole === lc &&
+    lc.open &&
+    lc.channel === 'acp' &&
+    lc.wsId === wsId &&
+    lc.sessionKey === sessionKey
+  ) {
+    restorePromptIntoComposer(txt, uploadedRefsToPendingAtts(uploadedRefs));
+  }
+  return ok;
 }
 
 function normalizeAutoReviewOverridePayload(ov) {

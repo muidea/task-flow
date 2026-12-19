@@ -552,6 +552,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   sandbox.window.history = sandbox.history;
   sandbox.window.scrollTo = () => {};
   sandbox.window.addEventListener = () => {};
+  sandbox.FormData = globalThis.FormData;
   docRef = sandbox.document;
 
   vm.createContext(sandbox);
@@ -3167,4 +3168,296 @@ test('v2.12 Option A residual hardening: P2-1 Layer 3 gov refresh, P2-4a barrier
     auditFetchCount >= auditCallsBeforeSubmit + 1,
     `Layer 3 auto_review_override patch must refresh harvest audit when console is open (before=${auditCallsBeforeSubmit}, after=${auditFetchCount})`
   );
+});
+
+test('v2.12 DRF-20261219-CDD427: supplemental review notes inline, composer, queue promote & AWAITING_HUMAN remediation', async () => {
+  const wsId = 'WS-REV-SUPP-UI';
+  const noteCalls = [];
+  let failNextNote = false;
+  let promoteCalls = [];
+  let uploadCalls = 0;
+  const baseWs = {
+    workspace_id: wsId,
+    name: 'Review Supplement WS',
+    status: 'ACTIVE',
+    assigned_node_id: 'N1',
+    version: 1,
+    priority: 'NORMAL',
+    common_goal: 'goal',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    process_data_store: { enabled: false },
+    auto_review_override: { auto_review_mode: 'ON_RISKY' },
+  };
+  const makeCycle = (status, notes = [], findings = []) => ({
+    cycle_id: 'RCY-SUPP-1',
+    workspace_id: wsId,
+    status,
+    barrier_released: false,
+    trigger_tier: 'TIER2',
+    trigger_reasons: ['sensitive'],
+    source_session_key: 'main',
+    current_review_session_key: status === 'REVIEWING' ? 'review-supp-r1' : null,
+    review_base_commits: { workspace: '1'.repeat(40) },
+    review_target_commits: { workspace: '2'.repeat(40) },
+    findings,
+    supplemental_notes: notes,
+    created_at: new Date().toISOString(),
+  });
+  const { hooks, domById, dispatchDocEvent, toasts } = createV212Harness({
+    apiOverrides: {
+      getWorkspaces: async () => [baseWs],
+      getWorkspaceDetail: async () => hooks.state.liveConsole.detail,
+      getWorkspaceRuntime: async () => hooks.state.liveConsole.snapshot,
+      uploadWorkspaceChatAttachments: async () => {
+        uploadCalls += 1;
+        return {
+          attachments: [
+            {
+              attachment_id: 'att-supp-1',
+              rel_path: 'chat-attachments/supp.png',
+              filename: 'supp.png',
+              mime_type: 'image/png',
+              size_bytes: 12,
+              sha256: 'abcd',
+            },
+          ],
+        };
+      },
+      appendWorkspaceReviewCycleNote: async (id, cid, payload) => {
+        noteCalls.push({ id, cid, payload });
+        if (failNextNote) {
+          failNextNote = false;
+          throw new Error('simulated note failure');
+        }
+        const newNote = {
+          note_id: `RVN-${noteCalls.length}`,
+          content: payload.content,
+          attachments: payload.attachments || [],
+          created_at: '2026-12-19T05:10:00Z',
+          stage: hooks.state.liveConsole.detail.active_review_cycle?.status || 'REVIEWING',
+          delivered_live: noteCalls.length === 1,
+        };
+        const cur = hooks.state.liveConsole.detail.active_review_cycle;
+        const nextCycle = { ...cur, supplemental_notes: [...(cur.supplemental_notes || []), newNote] };
+        return {
+          workspace_id: id,
+          cycle: nextCycle,
+          note: newNote,
+          delivered_live: newNote.delivered_live,
+          delivery_detail: newNote.delivered_live
+            ? '已记录评审补充信息并实时注入当前评审/收口轮'
+            : '已记录评审补充信息，将在后续评审/收口阶段自动纳入',
+        };
+      },
+      promoteWorkspaceQueuedTurn: async (id, qid, payload) => {
+        promoteCalls.push({ id, qid, payload });
+        const cur = hooks.state.liveConsole.detail.active_review_cycle;
+        const nextCycle = {
+          ...cur,
+          supplemental_notes: [
+            ...(cur.supplemental_notes || []),
+            {
+              note_id: 'RVN-Q1',
+              content: 'queued supplement',
+              attachments: [],
+              created_at: '2026-12-19T05:11:00Z',
+              stage: cur.status,
+              delivered_live: true,
+            },
+          ],
+        };
+        return {
+          workspace_id: id,
+          queue_id: qid,
+          action: 'PROMOTED_AND_APPENDED_REVIEW_NOTE',
+          queued_turns: [],
+          review_cycle: nextCycle,
+          review_note_delivered_live: true,
+        };
+      },
+    },
+  });
+  const { state } = hooks;
+  const cyc0 = makeCycle('REVIEWING', [
+    {
+      note_id: 'RVN-XSS',
+      content: '<img src=x onerror=alert(1)> live note',
+      attachments: [{ filename: 'spec.md', rel_path: 'chat-attachments/spec.md' }],
+      created_at: '2026-12-19T05:05:00Z',
+      stage: 'REVIEWING',
+      delivered_live: true,
+    },
+    {
+      note_id: 'RVN-PEND',
+      content: 'carry to next stage',
+      attachments: [],
+      created_at: '2026-12-19T05:06:00Z',
+      stage: 'PENDING_REVIEW',
+      delivered_live: false,
+    },
+  ]);
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    pendingAttachments: [],
+    queuedPrompts: [
+      {
+        queue_id: 'QTN-SUPP-1',
+        prompt: 'queued supplement',
+        session_key: 'main',
+        status: 'QUEUED',
+      },
+    ],
+    _reviewNotesByCycle: {},
+    _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
+    detail: {
+      workspace: baseWs,
+      items: [],
+      active_review_cycle: cyc0,
+      review_cycles: [cyc0],
+    },
+    snapshot: { workspace_status: 'ACTIVE', sessions: [{ session_key: 'main', status: 'IDLE' }] },
+  });
+
+  // 1. Inline card renders supplemental_notes (XSS-escaped, live & pending badges, attachment chips) and input.
+  const cardHtml = hooks.renderInlineReviewCycleCard(cyc0, state.liveConsole);
+  assert.ok(cardHtml.includes('评审补充信息 (2)'));
+  assert.ok(cardHtml.includes('✓ 已实时注入'));
+  assert.ok(cardHtml.includes('⏳ 待后续阶段纳入'));
+  assert.ok(cardHtml.includes('spec.md'));
+  assert.ok(!cardHtml.includes('<img src=x onerror=alert(1)>'));
+  assert.ok(cardHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(cardHtml.includes('data-action="wc-append-review-note"'));
+  assert.ok(cardHtml.includes('＋ 追加评审补充'));
+
+  // 2. Composer append button visible during review_barrier, hidden when PTY or closed.
+  hooks.renderWorkspaceConsoleControls();
+  const appendBtn = domById.get('wc-composer-append-review-btn');
+  assert.equal(appendBtn.classList.contains('hidden'), false);
+  assert.equal(appendBtn.disabled, false);
+
+  const mkActionBtn = attrs => {
+    const el = {
+      tagName: 'BUTTON',
+      dataset: {},
+      disabled: false,
+      textContent: '',
+      getAttribute(k) {
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          return this.dataset[camel] ?? null;
+        }
+        return null;
+      },
+      closest(sel) {
+        if (sel === '[data-action]' && this.dataset.action) return this;
+        return null;
+      },
+      contains() {
+        return false;
+      },
+    };
+    Object.assign(el.dataset, attrs);
+    return el;
+  };
+
+  // 3. Inline append via button click clears draft on success; failure preserves draft.
+  state.liveConsole._reviewNotesByCycle['RCY-SUPP-1'] = 'inline note draft';
+  await dispatchDocEvent({
+    type: 'click',
+    target: mkActionBtn({ action: 'wc-append-review-note', cycleId: 'RCY-SUPP-1' }),
+  });
+  assert.equal(noteCalls.length, 1);
+  assert.equal(noteCalls[0].payload.content, 'inline note draft');
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-SUPP-1'], undefined);
+  assert.equal(state.liveConsole.detail.active_review_cycle.supplemental_notes.length, 3);
+  assert.ok(toasts.some(t => t.msg.includes('实时注入')));
+
+  // Failure preserves draft
+  failNextNote = true;
+  const renderedNoteInp = domById
+    .get('wc-primary-viewport')
+    .querySelector('[data-review-cycles-host="1"]')
+    .children.find(c => c.getAttribute('data-review-card-slot') === 'RCY-SUPP-1')
+    .querySelectorAll('input[data-review-note-for]')[0];
+  renderedNoteInp.value = 'keep me on error';
+  await dispatchDocEvent({ type: 'input', target: renderedNoteInp });
+  await dispatchDocEvent({
+    type: 'click',
+    target: mkActionBtn({ action: 'wc-append-review-note', cycleId: 'RCY-SUPP-1' }),
+  });
+  assert.equal(noteCalls.length, 2);
+  assert.equal(state.liveConsole._reviewNotesByCycle['RCY-SUPP-1'], 'keep me on error');
+
+  // 4. Inline Enter keydown triggers append.
+  await dispatchDocEvent({
+    type: 'keydown',
+    key: 'Enter',
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 13,
+    preventDefault: () => {},
+    target: {
+      closest: sel =>
+        sel === 'input[data-review-note-for]'
+          ? {
+              getAttribute: k => (k === 'data-review-note-for' ? 'RCY-SUPP-1' : null),
+              dataset: { reviewNoteFor: 'RCY-SUPP-1' },
+            }
+          : null,
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(noteCalls.length, 3);
+
+  // 5. Composer append button uploads pending file attachments & calls appendWorkspaceReviewCycleNote.
+  domById.get('wc-composer-input').value = 'composer supplement';
+  state.liveConsole.pendingAttachments = [
+    { file: new Blob(['hello'], { type: 'image/png' }), previewUrl: 'blob:test' },
+  ];
+  await dispatchDocEvent({
+    type: 'click',
+    target: mkActionBtn({ action: 'wc-composer-append-review-note' }),
+  });
+  assert.equal(uploadCalls, 1);
+  assert.equal(noteCalls.length, 4);
+  assert.equal(noteCalls[3].payload.content, 'composer supplement');
+  assert.equal(noteCalls[3].payload.attachments.length, 1);
+
+  // 6. Queue promote returning PROMOTED_AND_APPENDED_REVIEW_NOTE updates active_review_cycle & keeps button text.
+  hooks.renderWorkspaceConsoleControls();
+  assert.ok(domById.get('wc-prompt-queue-bar').innerHTML.includes('>立即提交</button>'));
+  await dispatchDocEvent({
+    type: 'click',
+    target: mkActionBtn({ action: 'wc-send-queued-now', idx: '0', queueId: 'QTN-SUPP-1' }),
+  });
+  assert.equal(promoteCalls.length, 1);
+  assert.equal(state.liveConsole.detail.active_review_cycle.supplemental_notes.length, 6);
+
+  // 7. AWAITING_HUMAN enables 一键按评审收口 when supplemental_notes is non-empty even with empty findings.
+  const ahCycle = makeCycle('AWAITING_HUMAN', cyc0.supplemental_notes, []);
+  const ahHtml = hooks.renderInlineReviewCycleCard(ahCycle, state.liveConsole);
+  const remBtnMatch = ahHtml.match(/<button[^>]*data-action="wc-remediate-review-cycle"[^>]*>/);
+  assert.ok(remBtnMatch, 'remediate button must exist');
+  assert.ok(
+    !/\sdisabled(?=[\s>])/.test(remBtnMatch[0]),
+    `remediate button must be enabled when supplemental_notes exist: ${remBtnMatch[0]}`
+  );
+
+  // 8. PTY channel and closeLiveConsole hide #wc-composer-append-review-btn.
+  state.liveConsole.channel = 'pty';
+  hooks.renderWorkspaceConsoleControls();
+  assert.equal(appendBtn.classList.contains('hidden'), true);
+  state.liveConsole.channel = 'acp';
+  hooks.renderWorkspaceConsoleControls();
+  assert.equal(appendBtn.classList.contains('hidden'), false);
+  hooks.closeLiveConsole();
+  assert.equal(appendBtn.classList.contains('hidden'), true);
 });

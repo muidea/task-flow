@@ -5,9 +5,10 @@ use crate::repo::{
 use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::BTreeMap;
 use taskflow_proto::{
-    ReviewAutoFixMeta, ReviewFinding, ReviewFindingSeverity, ReviewTriggerTier, ReviewVerdict,
-    TaskFlowError, TaskFlowResult, TaskItemStatus, WorkspaceReviewCycle,
-    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE, ReviewAutoFixMeta, ReviewFinding,
+    ReviewFindingSeverity, ReviewSupplementalNote, ReviewTriggerTier, ReviewVerdict, TaskFlowError,
+    TaskFlowResult, TaskItemStatus, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+    WorkspaceReviewSourceKind, WorkspaceStatus,
 };
 
 const REVIEW_CYCLE_SELECT: &str = r#"
@@ -18,7 +19,7 @@ const REVIEW_CYCLE_SELECT: &str = r#"
            current_remediate_item_id, remediate_round, max_remediate_rounds,
            total_auto_rounds_used, max_total_auto_rounds, last_verdict,
            last_p0_count, last_p1_count, last_p2_count, findings_json,
-           escalation_reason, last_summary, barrier_released, expected_epoch, context_revision,
+           escalation_reason, last_summary, supplemental_notes_json, barrier_released, expected_epoch, context_revision,
            created_at, updated_at, finished_at
     FROM workspace_review_cycles
 "#;
@@ -52,6 +53,7 @@ struct ReviewCycleRow {
     findings_json: String,
     escalation_reason: Option<String>,
     last_summary: Option<String>,
+    supplemental_notes_json: String,
     barrier_released: i64,
     expected_epoch: i64,
     context_revision: i64,
@@ -99,6 +101,8 @@ impl ReviewCycleRow {
             serde_json::from_str(&self.review_target_commits_json).unwrap_or_default();
         let findings: Vec<ReviewFinding> =
             serde_json::from_str(&self.findings_json).unwrap_or_default();
+        let supplemental_notes: Vec<ReviewSupplementalNote> =
+            serde_json::from_str(&self.supplemental_notes_json).unwrap_or_default();
 
         Ok(WorkspaceReviewCycle {
             cycle_id: self.cycle_id,
@@ -128,6 +132,7 @@ impl ReviewCycleRow {
             findings,
             escalation_reason: self.escalation_reason,
             last_summary: self.last_summary,
+            supplemental_notes,
             barrier_released: self.barrier_released != 0,
             expected_epoch: self.expected_epoch,
             context_revision: self.context_revision,
@@ -328,6 +333,8 @@ impl TaskFlowRepo {
         let review_target_commits_json =
             serde_json::to_string(&cycle.review_target_commits).unwrap_or_else(|_| "{}".into());
         let findings_json = serde_json::to_string(&cycle.findings).unwrap_or_else(|_| "[]".into());
+        let supplemental_notes_json =
+            serde_json::to_string(&cycle.supplemental_notes).unwrap_or_else(|_| "[]".into());
 
         let insert_res = sqlx::query(
             r#"
@@ -339,10 +346,10 @@ impl TaskFlowRepo {
                 current_remediate_item_id, remediate_round, max_remediate_rounds,
                 total_auto_rounds_used, max_total_auto_rounds, last_verdict,
                 last_p0_count, last_p1_count, last_p2_count, findings_json,
-                escalation_reason, last_summary, barrier_released, expected_epoch, context_revision,
+                escalation_reason, last_summary, supplemental_notes_json, barrier_released, expected_epoch, context_revision,
                 created_at, updated_at, finished_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             "#,
         )
@@ -373,6 +380,7 @@ impl TaskFlowRepo {
         .bind(findings_json)
         .bind(&cycle.escalation_reason)
         .bind(&cycle.last_summary)
+        .bind(supplemental_notes_json)
         .bind(if cycle.barrier_released { 1 } else { 0 })
         .bind(cycle.expected_epoch)
         .bind(cycle.context_revision)
@@ -401,6 +409,89 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         self.emit_review_cycle_notice(notice);
         Ok(created)
+    }
+
+    pub async fn append_review_cycle_supplemental_note(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        note: ReviewSupplementalNote,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        let mut tx = self.begin_write().await?;
+        let mut current = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        if current.status.is_terminal() {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is already terminal ({})",
+                current.status.as_str()
+            )));
+        }
+        if current.supplemental_notes.len() >= MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' reached maximum supplemental notes limit ({MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE})"
+            )));
+        }
+        current.supplemental_notes.push(note);
+        let notes_json =
+            serde_json::to_string(&current.supplemental_notes).unwrap_or_else(|_| "[]".into());
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE workspace_review_cycles SET supplemental_notes_json = ?, updated_at = ? WHERE workspace_id = ? AND cycle_id = ?",
+        )
+        .bind(notes_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
+        Ok(updated)
+    }
+
+    pub async fn mark_review_cycle_supplemental_note_delivered(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        note_id: &str,
+        session_key: &str,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        let mut tx = self.begin_write().await?;
+        let mut current = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let Some(target) = current
+            .supplemental_notes
+            .iter_mut()
+            .find(|n| n.note_id == note_id)
+        else {
+            return Ok(current);
+        };
+        if target.delivered_live && target.delivered_session_key.as_deref() == Some(session_key) {
+            return Ok(current);
+        }
+        target.delivered_live = true;
+        target.delivered_session_key = Some(session_key.to_string());
+        let notes_json =
+            serde_json::to_string(&current.supplemental_notes).unwrap_or_else(|_| "[]".into());
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE workspace_review_cycles SET supplemental_notes_json = ?, updated_at = ? WHERE workspace_id = ? AND cycle_id = ?",
+        )
+        .bind(notes_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
+        Ok(updated)
     }
 
     /// Returns the single active queue-blocking `WorkspaceReviewCycle` for `workspace_id`, if any.

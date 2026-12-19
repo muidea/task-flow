@@ -3718,6 +3718,7 @@ async fn reclaim_draft_subsession_best_effort(
             workspace_id: ws_id.to_string(),
             cmd,
             skip_eval_gate_wait: false,
+            allow_review_supplement: false,
         },
         MessageOptions::default(),
     ) {

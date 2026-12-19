@@ -24,13 +24,15 @@ use taskflow_proto::{
     AcpDriverConfig, AcpPermissionMode, AutoRemediateMode, AutoReviewMode, CommitReason,
     CreateTaskItemRequest, CreateWorkTaskRequest, DataRepoSyncPolicy, ExecutionDriverMode,
     GitStatusScopeFilter, GovernanceReviewPolicy, GuardEnforcementMode, GuardRunEvidence,
-    GuardRunStatus, HostedWorkspaceSnapshot, NodeAdminStatus, NodeHealthStatus, ReviewAutoFixMeta,
-    ReviewFinding, ReviewFindingSeverity, ReviewTriggerTier, ReviewVerdict, SessionMode,
-    TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus, TaskPriority,
-    TurnChangeKind, TurnHarvestRecord, UpdateRole, WorkTask, Workspace, WorkspaceGitStatusQuery,
-    WorkspaceGitStatusResponse, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceReviewCycle,
-    WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
-    collect_matching_sensitive_paths, is_review_subsession_key, is_sim_endpoint,
+    GuardRunStatus, HostedWorkspaceSnapshot, MAX_QUEUED_TURN_ATTACHMENTS,
+    MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, NodeAdminStatus, NodeHealthStatus, ReviewAutoFixMeta,
+    ReviewFinding, ReviewFindingSeverity, ReviewSupplementalNote, ReviewTriggerTier, ReviewVerdict,
+    SessionMode, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus,
+    TaskPriority, TurnAttachmentRef, TurnChangeKind, TurnHarvestRecord, UpdateRole, WorkTask,
+    Workspace, WorkspaceGitStatusQuery, WorkspaceGitStatusResponse, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
+    WorkspaceReviewSourceKind, WorkspaceStatus, collect_matching_sensitive_paths,
+    is_review_subsession_key, is_sim_endpoint, validate_turn_attachments,
 };
 use taskflow_storage::TaskFlowRepo;
 use uuid::Uuid;
@@ -201,7 +203,10 @@ pub async fn resolve_effective_review_policy(
     Ok(base.apply_workspace_auto_review_override(ws.auto_review_override.as_ref()))
 }
 
-async fn load_workspace_redaction_secrets(repo: &TaskFlowRepo, workspace_id: &str) -> Vec<String> {
+pub(crate) async fn load_workspace_redaction_secrets(
+    repo: &TaskFlowRepo,
+    workspace_id: &str,
+) -> Vec<String> {
     let mut secrets: Vec<String> = repo
         .build_workspace_resources_payload(workspace_id)
         .await
@@ -1235,6 +1240,275 @@ fn matched_t1_spec_files(ws: &Workspace, touched_files: &[String]) -> Vec<String
     specs.into_iter().take(12).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewSupplementTargetKind {
+    ReviewSession,
+    RemediationSession,
+}
+
+pub fn collect_supplemental_note_attachments(
+    notes: &[ReviewSupplementalNote],
+) -> Vec<TurnAttachmentRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for note in notes {
+        for att in &note.attachments {
+            let key = att.rel_path.trim().to_string();
+            if !key.is_empty() && seen.insert(key) {
+                out.push(att.clone());
+                if out.len() >= MAX_QUEUED_TURN_ATTACHMENTS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn append_supplemental_notes_section(
+    out: &mut String,
+    notes: &[ReviewSupplementalNote],
+    extra_secrets: &[String],
+) {
+    if notes.is_empty() {
+        return;
+    }
+    out.push_str("\n## [用户追加评审补充信息]\n");
+    out.push_str(
+        "以下为评审/收口期间用户补充的上下文信息，请结合核查或落实（仍需严格遵守当前阶段只读/受控边界）：\n",
+    );
+    let start = notes.len().saturating_sub(16);
+    for note in &notes[start..] {
+        let content = redact_field(&note.content, 1200, extra_secrets);
+        let atts_suffix = if note.attachments.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = note
+                .attachments
+                .iter()
+                .map(|a| redact_field(&a.filename, 120, extra_secrets))
+                .collect();
+            format!(" [附件: {}]", names.join(", "))
+        };
+        out.push_str(&format!(
+            "- [{}] [{}] ({}): {}{}\n",
+            note.note_id, note.stage, note.created_at, content, atts_suffix
+        ));
+    }
+    out.push('\n');
+}
+
+pub fn resolve_live_review_supplement_target(
+    ws: &Workspace,
+    cycle: &WorkspaceReviewCycle,
+) -> Option<(String, String, ReviewSupplementTargetKind)> {
+    if ws.status != WorkspaceStatus::Active || ws.pending_interaction.is_some() {
+        return None;
+    }
+    match cycle.status {
+        WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying => {
+            let item_id = cycle
+                .current_review_item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let sk = cycle
+                .current_review_session_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some((
+                sk.to_string(),
+                item_id.to_string(),
+                ReviewSupplementTargetKind::ReviewSession,
+            ))
+        }
+        WorkspaceReviewCycleStatus::Remediating => {
+            let item_id = cycle
+                .current_remediate_item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let sk = taskflow_proto::sanitize_session_key(&cycle.source_session_key);
+            Some((
+                sk,
+                item_id.to_string(),
+                ReviewSupplementTargetKind::RemediationSession,
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub fn format_live_review_supplement_prompt(
+    content: &str,
+    kind: ReviewSupplementTargetKind,
+) -> String {
+    match kind {
+        ReviewSupplementTargetKind::ReviewSession => format!(
+            "[用户追加评审补充信息]\n{content}\n\n（请结合以上补充信息继续并更新当前独立只读评审结论；仍须严格遵守只读约束并在回复末段输出完整的 ```taskflow-review JSON 块。）"
+        ),
+        ReviewSupplementTargetKind::RemediationSession => format!(
+            "[用户追加评审收口补充信息]\n{content}\n\n（请结合以上补充信息继续当前受控收口修复并完成门禁验证。）"
+        ),
+    }
+}
+
+pub fn prepare_redacted_review_supplemental_note(
+    raw_content: &str,
+    attachments: Vec<TurnAttachmentRef>,
+    stage: WorkspaceReviewCycleStatus,
+    extra_secrets: &[String],
+) -> TaskFlowResult<ReviewSupplementalNote> {
+    let trimmed = raw_content.trim();
+    if trimmed.is_empty() && attachments.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "supplemental review note requires non-empty content or at least one attachment".into(),
+        ));
+    }
+    if trimmed.len() > MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "supplemental review note exceeds {MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES} bytes"
+        )));
+    }
+    validate_turn_attachments(&attachments)?;
+    let redacted = if trimmed.is_empty() {
+        String::new()
+    } else {
+        redact_field(trimmed, MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, extra_secrets)
+    };
+    let nonce = Uuid::new_v4().simple().to_string();
+    Ok(ReviewSupplementalNote {
+        note_id: format!("RVN-{}", nonce[..10].to_ascii_uppercase()),
+        content: redacted,
+        attachments,
+        created_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        stage: stage.as_str().to_string(),
+        delivered_live: false,
+        delivered_session_key: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_review_supplemental_note_live(
+    external: &modorch::ExternalEventHub,
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    ws_id: &str,
+    expected_epoch: i64,
+    cycle_id: &str,
+    note: &ReviewSupplementalNote,
+    live_target: Option<(String, String, ReviewSupplementTargetKind)>,
+    mut fallback_cycle: WorkspaceReviewCycle,
+) -> (WorkspaceReviewCycle, bool, Option<String>) {
+    let fallback_msg = "已记录评审补充信息，将在后续评审/收口阶段自动纳入".to_string();
+    let Some((target_sk, target_iid, target_kind)) = live_target else {
+        let cycle = match repo_handle.acquire() {
+            Ok(lease) => lease.get_review_cycle(ws_id, cycle_id).await.ok(),
+            Err(_) => None,
+        };
+        return (cycle.unwrap_or(fallback_cycle), false, Some(fallback_msg));
+    };
+
+    let cmd = WorkspaceInputCommand {
+        expected_epoch,
+        idempotency_key: format!("revnote-{}", note.note_id),
+        payload: WorkspaceInputPayload::AppendTurn {
+            session_key: target_sk.clone(),
+            item_id: Some(target_iid),
+            prompt: format_live_review_supplement_prompt(&note.content, target_kind),
+            attachments: note.attachments.clone(),
+            turn_id: Some(note.note_id.clone()),
+            allow_review_context: true,
+        },
+    };
+    let rpc_res = match external.request::<_, Value>(
+        crate::hosting_proxy::HOSTING_PROXY_INPUT,
+        modorch::Destination::Component(modorch::ComponentRef::module("hosting-proxy")),
+        crate::hosting_proxy::ProxyInputMsg {
+            workspace_id: ws_id.to_string(),
+            cmd,
+            skip_eval_gate_wait: true,
+            allow_review_supplement: true,
+        },
+        modorch::MessageOptions::default(),
+    ) {
+        Ok(h) => match h.wait(Duration::from_secs(22)).await {
+            Ok(reply) => {
+                crate::messages::decode_reply::<WorkspaceInputAck>(reply).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(crate::messages::map_hub_err(e).to_string()),
+        },
+        Err(e) => Err(crate::messages::map_hub_err(e).to_string()),
+    };
+
+    match rpc_res {
+        Ok(ack) if ack.accepted => {
+            if let Ok(lease) = repo_handle.acquire()
+                && let Ok(updated) = lease
+                    .mark_review_cycle_supplemental_note_delivered(
+                        ws_id,
+                        cycle_id,
+                        &note.note_id,
+                        &target_sk,
+                    )
+                    .await
+            {
+                return (
+                    updated,
+                    true,
+                    Some("已记录评审补充信息并实时注入当前评审/收口轮".to_string()),
+                );
+            }
+            if let Ok(lease) = repo_handle.acquire()
+                && let Ok(latest) = lease.get_review_cycle(ws_id, cycle_id).await
+            {
+                return (
+                    latest,
+                    true,
+                    Some("已记录评审补充信息并实时注入当前评审/收口轮".to_string()),
+                );
+            }
+            if let Some(target_note) = fallback_cycle
+                .supplemental_notes
+                .iter_mut()
+                .find(|n| n.note_id == note.note_id)
+            {
+                target_note.delivered_live = true;
+                target_note.delivered_session_key = Some(target_sk);
+            }
+            return (
+                fallback_cycle,
+                true,
+                Some("已记录评审补充信息并实时注入当前评审/收口轮".to_string()),
+            );
+        }
+        Ok(_) => {
+            tracing::info!(
+                workspace_id = %ws_id,
+                cycle_id = %cycle_id,
+                note_id = %note.note_id,
+                target_session = %target_sk,
+                "live review supplement append returned accepted=false; persisted for next stage"
+            );
+        }
+        Err(err) => {
+            tracing::info!(
+                workspace_id = %ws_id,
+                cycle_id = %cycle_id,
+                note_id = %note.note_id,
+                target_session = %target_sk,
+                error = %err,
+                "live review supplement append skipped/rejected; persisted for next stage"
+            );
+        }
+    }
+    let latest = match repo_handle.acquire() {
+        Ok(lease) => lease.get_review_cycle(ws_id, cycle_id).await.ok(),
+        Err(_) => None,
+    };
+    (latest.unwrap_or(fallback_cycle), false, Some(fallback_msg))
+}
+
 /// Builds an isolated, strictly redacted M1 read-only review prompt.
 /// Never injects queued turns (`workspace_queued_turns`) or unrelated `draft-*`/`sub-*` status.
 #[allow(clippy::too_many_arguments)]
@@ -1251,6 +1525,7 @@ pub fn build_readonly_review_prompt(
     metrics: &DiffMetrics,
     prior_findings: Option<&[ReviewFinding]>,
     reverify_scope_frozen: bool,
+    supplemental_notes: &[ReviewSupplementalNote],
     extra_secrets: &[String],
 ) -> String {
     let mut out = String::new();
@@ -1342,6 +1617,8 @@ pub fn build_readonly_review_prompt(
         }
     }
 
+    append_supplemental_notes_section(&mut out, supplemental_notes, extra_secrets);
+
     out.push_str("\n## [M1 三维度核查清单]\n");
     out.push_str(
         "1. **正确性、异常分支与边界条件**：状态机合法转换、错误传播、空态/越界/资源清理。\n",
@@ -1415,11 +1692,16 @@ pub fn build_review_remediation_prompt(
             redact_field(&f.fix_hint, 600, extra_secrets),
         ));
     }
+    append_supplemental_notes_section(&mut out, &cycle.supplemental_notes, extra_secrets);
     if let Some(note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!(
-            "## 人工补充指令\n{}\n\n",
-            redact_field(note, 800, extra_secrets)
-        ));
+        let redacted_note = redact_field(note, 800, extra_secrets);
+        let already_listed = cycle
+            .supplemental_notes
+            .iter()
+            .any(|n| n.content.trim() == redacted_note.trim());
+        if !already_listed {
+            out.push_str(&format!("## 人工补充指令\n{redacted_note}\n\n"));
+        }
     }
     out.push_str("注意：切勿引入新 Cargo 依赖或无关重构；修复后请确认 `REQUIRED` 门禁全绿。\n");
     out
@@ -2042,17 +2324,30 @@ async fn create_and_dispatch_review_item(
                 }
             });
 
+        let mut final_prompt = prompt;
+        let missing_notes: Vec<ReviewSupplementalNote> = cycle
+            .supplemental_notes
+            .iter()
+            .filter(|n| !final_prompt.contains(&n.note_id))
+            .cloned()
+            .collect();
+        if !missing_notes.is_empty() {
+            let secrets = load_workspace_redaction_secrets(&lease, workspace_id).await;
+            append_supplemental_notes_section(&mut final_prompt, &missing_notes, &secrets);
+        }
+        let review_attachments = collect_supplemental_note_attachments(&cycle.supplemental_notes);
+
         let drv_cfg = AcpDriverConfig {
             agent_profile,
             session_key: Some(review_session_key.clone()),
             session_mode: SessionMode::SingleTurn,
             permission_mode: AcpPermissionMode::ReadOnly,
-            prompt: prompt.clone(),
+            prompt: final_prompt.clone(),
             extra_args: Vec::new(),
             model,
             thought_level,
             agent_name: Some("AutoReviewer".to_string()),
-            attachments: Vec::new(),
+            attachments: review_attachments,
             system_context: None,
             turn_id: None,
             guard_auto_fix: None,
@@ -2071,7 +2366,7 @@ async fn create_and_dispatch_review_item(
                     exec_type: "ACP_REVIEW".to_string(),
                     driver_mode: ExecutionDriverMode::AcpAgent,
                     driver_config: serde_json::to_value(&drv_cfg).ok(),
-                    exec_command: prompt,
+                    exec_command: final_prompt,
                     quiesce_hook_cmd: None,
                     env_overrides: BTreeMap::new(),
                     resumable: false,
@@ -2334,6 +2629,7 @@ enum RemediatePlan {
         source_item: Box<TaskItem>,
         snapshot: Box<taskflow_storage::SessionIdleAutofixPrepareSnapshot>,
         prompt: String,
+        attachments: Vec<TurnAttachmentRef>,
         session_key: String,
         meta: ReviewAutoFixMeta,
         prev_remediate_round: u8,
@@ -2351,6 +2647,7 @@ struct ConsoleRemediatePlanArgs {
     source_item: Box<TaskItem>,
     snapshot: Box<taskflow_storage::SessionIdleAutofixPrepareSnapshot>,
     prompt: String,
+    attachments: Vec<TurnAttachmentRef>,
     session_key: String,
     meta: ReviewAutoFixMeta,
     prev_remediate_round: u8,
@@ -2429,7 +2726,11 @@ async fn dispatch_review_remediation(
             })
             .map(|f| f.id.clone())
             .collect();
-        if blocking_ids.is_empty() && user_note.map(str::trim).unwrap_or("").is_empty() {
+        let rem_attachments = collect_supplemental_note_attachments(&cycle.supplemental_notes);
+        if blocking_ids.is_empty()
+            && cycle.supplemental_notes.is_empty()
+            && user_note.map(str::trim).unwrap_or("").is_empty()
+        {
             return Err(TaskFlowError::InvalidRequest(
                 "review cycle has no matching findings for the requested remediation scope and no user_note"
                     .into(),
@@ -2564,6 +2865,7 @@ async fn dispatch_review_remediation(
                 source_item: Box::new(prepared_item),
                 snapshot: Box::new(snap),
                 prompt,
+                attachments: rem_attachments,
                 session_key: sk,
                 meta,
                 prev_remediate_round,
@@ -2587,6 +2889,7 @@ async fn dispatch_review_remediation(
                 | AcpPermissionMode::ReadOnly => AcpPermissionMode::AutoInWorkspace,
             };
             drv.prompt = prompt.clone();
+            drv.attachments = rem_attachments;
             drv.system_context = None;
             drv.turn_id = None;
             drv.guard_auto_fix = None;
@@ -2673,6 +2976,7 @@ async fn dispatch_review_remediation(
             source_item,
             snapshot,
             prompt,
+            attachments,
             session_key,
             meta,
             prev_remediate_round,
@@ -2693,6 +2997,7 @@ async fn dispatch_review_remediation(
                     source_item,
                     snapshot,
                     prompt,
+                    attachments,
                     session_key,
                     meta,
                     prev_remediate_round,
@@ -2735,6 +3040,7 @@ async fn execute_console_multiturn_remediation_plan(
         source_item,
         snapshot,
         prompt,
+        attachments,
         session_key,
         meta,
         prev_remediate_round,
@@ -2775,7 +3081,7 @@ async fn execute_console_multiturn_remediation_plan(
             prompt,
             model: cfg.model,
             thought_level: cfg.thought_level,
-            attachments: Vec::new(),
+            attachments,
             system_context: None,
             turn_id: None,
             guard_auto_fix: None,
@@ -4301,6 +4607,7 @@ async fn handle_remediate_finished_lifecycle(
         &metrics,
         Some(&cycle.findings),
         reverify_scope_frozen,
+        &cycle.supplemental_notes,
         &secrets,
     );
     let reverify_round = cycle.remediate_round.saturating_add(1);
@@ -4781,6 +5088,7 @@ async fn handle_evaluate_new_review_trigger(
                     )
                 }),
                 last_summary: None,
+                supplemental_notes: vec![],
                 barrier_released: false,
                 expected_epoch: ws.current_epoch,
                 context_revision: ws.context_revision,
@@ -4871,6 +5179,7 @@ async fn handle_evaluate_new_review_trigger(
         &metrics,
         None,
         false,
+        &[],
         &secrets,
     );
 
@@ -5262,11 +5571,35 @@ pub async fn manual_remediate_review_cycle(
                 is_severity_blocking(&policy, f.severity)
             }
         });
-        if !has_matching_findings && user_note.map(str::trim).unwrap_or("").is_empty() {
+        if !has_matching_findings
+            && cycle.supplemental_notes.is_empty()
+            && user_note.map(str::trim).unwrap_or("").is_empty()
+        {
             return Err(TaskFlowError::InvalidRequest(
                 "review cycle has no matching findings for scope and no user_note to remediate"
                     .into(),
             ));
+        }
+        if let Some(clean_note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
+            let secrets = load_workspace_redaction_secrets(&lease, workspace_id).await;
+            let redacted_check =
+                redact_field(clean_note, MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, &secrets);
+            let should_persist = cycle
+                .supplemental_notes
+                .last()
+                .is_none_or(|n| n.content.trim() != redacted_check.trim());
+            if should_persist
+                && let Ok(note_rec) = prepare_redacted_review_supplemental_note(
+                    clean_note,
+                    Vec::new(),
+                    cycle.status,
+                    &secrets,
+                )
+            {
+                let _ = lease
+                    .append_review_cycle_supplemental_note(workspace_id, cycle_id, note_rec)
+                    .await;
+            }
         }
         chosen
     };
@@ -6563,6 +6896,7 @@ mod tests {
             &DiffMetrics::default(),
             None,
             false,
+            &[],
             &secrets,
         );
         assert!(!prompt.contains("supersecret"));
@@ -6609,6 +6943,7 @@ mod tests {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -6700,6 +7035,7 @@ mod tests {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -7219,6 +7555,7 @@ mod tests {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: true,
             expected_epoch: 1,
             context_revision: 1,
@@ -7737,6 +8074,7 @@ mod tests {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -7917,6 +8255,7 @@ mod tests {
             Some(&parsed.findings[..1]),
             true,
             &[],
+            &[],
         );
         assert!(frozen_prompt.contains("[SCOPE_FREEZE=true]"));
         assert!(frozen_prompt.contains("进度播报"));
@@ -8016,6 +8355,7 @@ mod tests {
             findings: vec![],
             escalation_reason: None,
             last_summary: None,
+            supplemental_notes: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -8070,6 +8410,7 @@ mod tests {
             &DiffMetrics::default(),
             Some(&[finding]),
             false,
+            &[],
             &[],
         );
         assert!(!unfrozen_prompt.contains("[SCOPE_FREEZE=true]"));

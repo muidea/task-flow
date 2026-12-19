@@ -810,6 +810,10 @@ fn build_router(state: HttpState) -> Router {
             post(release_workspace_review_cycle_queue),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/notes",
+            post(append_workspace_review_cycle_note),
+        )
+        .route(
             "/api/v1/workspaces/{ws_id}/sessions/{session_key}/history",
             get(get_workspace_session_history),
         )
@@ -8239,9 +8243,16 @@ async fn post_workspace_input(
     if let WorkspaceInputPayload::AppendTurn {
         ref prompt,
         ref attachments,
+        allow_review_context,
         ..
     } = cmd.payload
     {
+        if allow_review_context {
+            return Err(TaskFlowError::InvalidRequest(
+                "use /review-cycles/:cycle_id/notes to append supplemental review context".into(),
+            )
+            .into());
+        }
         if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
                 "AppendTurn requires a non-empty prompt or at least one attachment".into(),
@@ -8321,6 +8332,7 @@ async fn post_workspace_input(
                 workspace_id: ws_id.clone(),
                 cmd,
                 skip_eval_gate_wait: false,
+                allow_review_supplement: false,
             },
             MessageOptions::default(),
         )
@@ -8804,19 +8816,150 @@ async fn promote_workspace_queued_turn(
                     Some("已置顶，将在当前评审闭环或人工释放屏障后优先执行".to_string());
             }
             PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive => {
-                let err_reason = check_append_active_eligibility(
-                    &ws,
-                    active_item.as_ref(),
-                    &promoted,
-                    blocking_review.as_ref(),
-                )
-                .err()
-                .unwrap_or_else(|| {
-                    "当前工作区处于评审屏障保护期，已置顶待屏障释放后优先执行".to_string()
-                });
-                let _ = dispatch_guard.take();
-                action = "PROMOTED_FALLBACK_QUEUED".to_string();
-                fallback_reason = Some(err_reason);
+                let active_sk = sanitize_session_key(&rev_cyc.source_session_key);
+                let queued_sk = sanitize_session_key(&promoted.session_key);
+                let pre_err = if matches!(
+                    ws.status,
+                    WorkspaceStatus::Migrating | WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+                ) {
+                    Some(format!(
+                        "当前工作区处于 {} 状态，暂无法追加评审补充信息，已置顶待恢复后优先执行",
+                        ws.status.as_str()
+                    ))
+                } else if let Some(target_nid) = promoted.target_node_id.as_deref()
+                    && ws.assigned_node_id.as_deref() != Some(target_nid)
+                {
+                    Some(
+                        "目标执行节点与当前托管节点不一致，无法追加评审补充信息，已置顶待匹配后处理"
+                            .to_string(),
+                    )
+                } else if active_sk != queued_sk {
+                    Some(format!(
+                        "当前自动评审归属会话「{active_sk}」，暂不能直接将「{queued_sk}」的排队指令追加为评审补充信息，已置顶待释放后优先执行"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(reason) = pre_err {
+                    let _ = dispatch_guard.take();
+                    action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                    fallback_reason = Some(reason);
+                } else {
+                    let claimed = lease
+                        .claim_workspace_queued_turn_by_id(&ws_id, &queue_id)
+                        .await?;
+                    let Some(claimed) = claimed else {
+                        let _ = dispatch_guard.take();
+                        action = "PROMOTED_FALLBACK_QUEUED".to_string();
+                        fallback_reason =
+                            Some("当前已有排队指令正在派发中，已置顶待随后优先执行".to_string());
+                        let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
+                        return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                            workspace_id: ws_id,
+                            queue_id,
+                            action,
+                            queued_turns,
+                            dispatched_turn: None,
+                            fallback_reason,
+                            review_cycle: None,
+                            review_note_delivered_live: None,
+                        }));
+                    };
+                    let secrets = crate::review_orchestrator::load_workspace_redaction_secrets(
+                        &lease, &ws_id,
+                    )
+                    .await;
+                    let note =
+                        match crate::review_orchestrator::prepare_redacted_review_supplemental_note(
+                            &claimed.prompt,
+                            claimed.attachments.clone(),
+                            rev_cyc.status,
+                            &secrets,
+                        ) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let _ =
+                                    release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await;
+                                let _ = dispatch_guard.take();
+                                let queued_turns =
+                                    lease.list_workspace_queued_turns(&ws_id).await?;
+                                return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                                    workspace_id: ws_id,
+                                    queue_id,
+                                    action: "PROMOTED_FALLBACK_QUEUED".to_string(),
+                                    queued_turns,
+                                    dispatched_turn: None,
+                                    fallback_reason: Some(format!("无法转为评审补充信息：{e}")),
+                                    review_cycle: None,
+                                    review_note_delivered_live: None,
+                                }));
+                            }
+                        };
+                    let updated_cycle = match lease
+                        .append_review_cycle_supplemental_note(
+                            &ws_id,
+                            &rev_cyc.cycle_id,
+                            note.clone(),
+                        )
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = release_queued_turn_with_retry(&lease, &ws_id, &queue_id).await;
+                            let _ = dispatch_guard.take();
+                            let queued_turns = lease.list_workspace_queued_turns(&ws_id).await?;
+                            return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                                workspace_id: ws_id,
+                                queue_id,
+                                action: "PROMOTED_FALLBACK_QUEUED".to_string(),
+                                queued_turns,
+                                dispatched_turn: None,
+                                fallback_reason: Some(format!("记录评审补充信息失败：{e}")),
+                                review_cycle: None,
+                                review_note_delivered_live: None,
+                            }));
+                        }
+                    };
+                    if !lease.complete_workspace_queued_turn(&queue_id).await? {
+                        let _ = lease.delete_workspace_queued_turn(&ws_id, &queue_id).await;
+                    }
+                    let live_target =
+                        crate::review_orchestrator::resolve_live_review_supplement_target(
+                            &ws,
+                            &updated_cycle,
+                        );
+                    let expected_epoch = ws.current_epoch;
+                    let cycle_id = rev_cyc.cycle_id.clone();
+                    let _ = dispatch_guard.take();
+                    drop(lease);
+                    let (final_cycle, delivered_live, _detail) =
+                        crate::review_orchestrator::deliver_review_supplemental_note_live(
+                            &s.external,
+                            &s.repo_handle,
+                            &ws_id,
+                            expected_epoch,
+                            &cycle_id,
+                            &note,
+                            live_target,
+                            updated_cycle,
+                        )
+                        .await;
+                    let after_lease = s
+                        .repo_handle
+                        .acquire()
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                    let queued_turns = after_lease.list_workspace_queued_turns(&ws_id).await?;
+                    return Ok(Json(PromoteWorkspaceQueuedTurnResponse {
+                        workspace_id: ws_id,
+                        queue_id,
+                        action: "PROMOTED_AND_APPENDED_REVIEW_NOTE".to_string(),
+                        queued_turns,
+                        dispatched_turn: None,
+                        fallback_reason: None,
+                        review_cycle: Some(final_cycle),
+                        review_note_delivered_live: Some(delivered_live),
+                    }));
+                }
             }
             PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive => {
                 if !cancel_review_cycle {
@@ -8863,6 +9006,8 @@ async fn promote_workspace_queued_turn(
                         queued_turns,
                         dispatched_turn: None,
                         fallback_reason: None,
+                        review_cycle: None,
+                        review_note_delivered_live: None,
                     }));
                 }
             }
@@ -8892,6 +9037,8 @@ async fn promote_workspace_queued_turn(
             queued_turns,
             dispatched_turn: None,
             fallback_reason,
+            review_cycle: None,
+            review_note_delivered_live: None,
         }));
     } else if active_item.is_none()
         && matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active)
@@ -8943,6 +9090,8 @@ async fn promote_workspace_queued_turn(
                         queued_turns,
                         dispatched_turn: None,
                         fallback_reason,
+                        review_cycle: None,
+                        review_note_delivered_live: None,
                     }));
                 };
                 let cmd = WorkspaceInputCommand {
@@ -8954,6 +9103,7 @@ async fn promote_workspace_queued_turn(
                         prompt: claimed.prompt.clone(),
                         attachments: claimed.attachments.clone(),
                         turn_id: Some(claimed.queue_id.clone()),
+                        allow_review_context: false,
                     },
                 };
                 let rpc_res = match s.external.request::<_, Value>(
@@ -8963,6 +9113,7 @@ async fn promote_workspace_queued_turn(
                         workspace_id: ws_id.clone(),
                         cmd,
                         skip_eval_gate_wait: false,
+                        allow_review_supplement: false,
                     },
                     MessageOptions::default(),
                 ) {
@@ -9079,6 +9230,7 @@ async fn promote_workspace_queued_turn(
                 workspace_id: ws_id.clone(),
                 cmd,
                 skip_eval_gate_wait: false,
+                allow_review_supplement: false,
             },
             MessageOptions::default(),
         ) && let Ok(reply) = h.wait(Duration::from_secs(10)).await
@@ -9124,6 +9276,8 @@ async fn promote_workspace_queued_turn(
         queued_turns,
         dispatched_turn: None,
         fallback_reason,
+        review_cycle: None,
+        review_note_delivered_live: None,
     }))
 }
 
@@ -10080,6 +10234,70 @@ async fn release_workspace_review_cycle_queue(
     Ok(Json(res))
 }
 
+async fn append_workspace_review_cycle_note(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id)): Path<(String, String)>,
+    Json(req): Json<taskflow_proto::AppendReviewCycleNoteRequest>,
+) -> Result<Json<taskflow_proto::AppendReviewCycleNoteResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (note, expected_epoch, live_target, updated_cycle) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(&ws_id).await?;
+        let cycle = lease.get_review_cycle(&ws_id, &cycle_id).await?;
+        if cycle.status.is_terminal() {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is already terminal ({})",
+                cycle.status.as_str()
+            ))
+            .into());
+        }
+        let secrets =
+            crate::review_orchestrator::load_workspace_redaction_secrets(&lease, &ws_id).await;
+        let note = crate::review_orchestrator::prepare_redacted_review_supplemental_note(
+            &req.content,
+            req.attachments,
+            cycle.status,
+            &secrets,
+        )?;
+        let updated_cycle = lease
+            .append_review_cycle_supplemental_note(&ws_id, &cycle_id, note.clone())
+            .await?;
+        let live_target =
+            crate::review_orchestrator::resolve_live_review_supplement_target(&ws, &updated_cycle);
+        (note, ws.current_epoch, live_target, updated_cycle)
+    };
+
+    let (final_cycle, delivered_live, delivery_detail) =
+        crate::review_orchestrator::deliver_review_supplemental_note_live(
+            &s.external,
+            &s.repo_handle,
+            &ws_id,
+            expected_epoch,
+            &cycle_id,
+            &note,
+            live_target,
+            updated_cycle,
+        )
+        .await;
+    let final_note = final_cycle
+        .supplemental_notes
+        .iter()
+        .find(|n| n.note_id == note.note_id)
+        .cloned()
+        .unwrap_or(note);
+    Ok(Json(taskflow_proto::AppendReviewCycleNoteResponse {
+        workspace_id: ws_id,
+        cycle: final_cycle,
+        note: final_note,
+        delivered_live,
+        delivery_detail,
+    }))
+}
+
 fn format_chat_attachment_unavailable_reason(
     ws: &Workspace,
     node: Option<&WorkerNodeView>,
@@ -10752,6 +10970,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     workspace_id: ws_id.clone(),
                     cmd,
                     skip_eval_gate_wait: true,
+                    allow_review_supplement: false,
                 },
                 MessageOptions::default(),
             ) {

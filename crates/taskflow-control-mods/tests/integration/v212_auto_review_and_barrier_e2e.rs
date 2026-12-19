@@ -215,6 +215,8 @@ struct MockAgentState {
     activated_items: Arc<Mutex<Vec<Option<taskflow_proto::TaskItem>>>>,
     executed_items: Arc<Mutex<Vec<ExecuteWorkspaceItemRequest>>>,
     send_turns: Arc<Mutex<Vec<Value>>>,
+    append_turns: Arc<Mutex<Vec<Value>>>,
+    reject_append_turn: Arc<std::sync::atomic::AtomicBool>,
     send_turn_idempotency_keys: Arc<Mutex<Vec<String>>>,
     close_sessions: Arc<Mutex<Vec<(String, bool)>>>,
     interrupts: Arc<Mutex<Vec<Option<String>>>>,
@@ -437,6 +439,29 @@ async fn spawn_mock_agent_tunnel(
                     "prompt": prompt,
                     "guard_auto_fix": guard_auto_fix,
                     "review_auto_fix": review_auto_fix,
+                }));
+            }
+            WorkspaceInputPayload::AppendTurn {
+                session_key,
+                item_id,
+                prompt,
+                allow_review_context,
+                ..
+            } => {
+                if st.reject_append_turn.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "code": "CONFLICT",
+                            "message": "ACP agent does not support mid-turn append"
+                        })),
+                    );
+                }
+                st.append_turns.lock().unwrap().push(json!({
+                    "session_key": session_key,
+                    "item_id": item_id,
+                    "prompt": prompt,
+                    "allow_review_context": allow_review_context,
                 }));
             }
             WorkspaceInputPayload::CloseSession {
@@ -1109,10 +1134,68 @@ async fn v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm_inner() {
         .unwrap();
     assert_eq!(q_list.queued_turns.len(), 1);
 
-    // Promote AppendActive must be rejected cleanly with PROMOTED_FALLBACK_QUEUED
+    // PinOnly keeps queued turn untouched as PROMOTED; InterruptActive without cancel_review_cycle
+    // returns PROMOTED_FALLBACK_QUEUED without interrupting review or leaking the queued prompt.
+    let prom_pin: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{queue_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: false,
+            delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::PinOnly),
+            cancel_review_cycle: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom_pin.action, "PROMOTED");
+
     let prom: PromoteWorkspaceQueuedTurnResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{queue_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: true,
+            delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::InterruptActive),
+            cancel_review_cycle: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom.action, "PROMOTED_FALLBACK_QUEUED");
+
+    // Cross-session AppendActive must also reject cleanly as PROMOTED_FALLBACK_QUEUED
+    let q_other_sess: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "other session note must stay queued".into(),
+            session_key: Some("other-sub".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_other_id = q_other_sess.queued_turn.unwrap().queue_id;
+    let prom_cross: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_other_id}/promote",
             ws.workspace_id
         ))
         .json(&PromoteWorkspaceQueuedTurnRequest {
@@ -1126,7 +1209,17 @@ async fn v212_e2e_barrier_blocks_queue_and_drains_after_passed_lgtm_inner() {
         .json()
         .await
         .unwrap();
-    assert_eq!(prom.action, "PROMOTED_FALLBACK_QUEUED");
+    assert_eq!(prom_cross.action, "PROMOTED_FALLBACK_QUEUED");
+    client
+        .delete(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_other_id}",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 
     // 4. Complete review-* item with LGTM -> PASSED -> last_reviewed_commits advances -> queued turn dispatches!
     commit_item_state(
@@ -2139,6 +2232,7 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
         max_total_auto_rounds: 3,
         last_verdict: None,
         last_summary: None,
+        supplemental_notes: vec![],
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
@@ -2310,6 +2404,7 @@ async fn v212_e2e_remediation_hardening_guards_input_barrier_and_sse_inner() {
                 prompt: "bypass barrier".into(),
                 attachments: vec![],
                 turn_id: None,
+                allow_review_context: false,
             },
         })
         .send()
@@ -7115,6 +7210,7 @@ async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_releas
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: settled.workspace.current_epoch,
         context_revision: settled.workspace.context_revision,
@@ -7198,6 +7294,7 @@ async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_releas
         findings: vec![],
         escalation_reason: None,
         last_summary: None,
+        supplemental_notes: vec![],
         barrier_released: false,
         expected_epoch: cur_ws.current_epoch,
         context_revision: cur_ws.context_revision,
@@ -7269,6 +7366,386 @@ async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_releas
         "F-04: unreviewed live HEAD must not be marked reviewed: {:?}",
         det_final.workspace.last_reviewed_commits
     );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage() {
+    Box::pin(e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner()).await;
+}
+
+async fn e2e_v212_append_review_supplemental_notes_live_and_next_stage_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-sup").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "WS Review Supplemental Notes",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "1".repeat(40);
+    st.set_git(
+        &sha1,
+        "fp-sup-1",
+        Some(" crates/core/src/engine.rs | 160 ++++++++++\n 1 file changed, 160 insertions(+)"),
+    );
+
+    // 1. Start main turn 1 and commit IdleSuspend to trigger REVIEWING cycle.
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "implement engine feature".into(),
+            target_node_id: Some("node-v212-sup".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main_item) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+
+    // Enqueue a passive prompt that must stay untouched (M1 isolation).
+    let q_passive: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SECRET_QUEUED_PROMPT_NEVER_LEAK".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_passive.dispatched_action, "QUEUED");
+
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    let rev_sk = cyc.current_review_session_key.clone().unwrap();
+
+    // 2. Direct POST /notes during REVIEWING -> delivered_live=true and AppendTurn{allow_review_context:true} to review-*.
+    let note_resp: taskflow_proto::AppendReviewCycleNoteResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/notes",
+            ws.workspace_id, cyc.cycle_id
+        ))
+        .json(&taskflow_proto::AppendReviewCycleNoteRequest {
+            content: "Please double-check lock order in engine.rs".into(),
+            attachments: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(note_resp.delivered_live);
+    assert!(note_resp.note.delivered_live);
+    assert_eq!(
+        note_resp.note.delivered_session_key.as_deref(),
+        Some(rev_sk.as_str())
+    );
+    assert_eq!(note_resp.cycle.supplemental_notes.len(), 1);
+    {
+        let apps = st.append_turns.lock().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["session_key"], rev_sk);
+        assert_eq!(apps[0]["allow_review_context"], true);
+        assert!(
+            apps[0]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Please double-check lock order in engine.rs")
+        );
+    }
+
+    // 3. External POST /input with allow_review_context=true MUST be rejected with 400 BAD_REQUEST.
+    let detail_cur = get_detail(&client, &ctrl_url, &ws.workspace_id).await;
+    let spoof_res = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: detail_cur.workspace.current_epoch,
+            idempotency_key: "spoof-rev-ctx-1".into(),
+            payload: WorkspaceInputPayload::AppendTurn {
+                session_key: rev_sk.clone(),
+                item_id: Some(rev_item.item_id.clone()),
+                prompt: "spoofed".into(),
+                attachments: vec![],
+                turn_id: None,
+                allow_review_context: true,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_res.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Queued APPEND_ACTIVE during REVIEWING -> PROMOTED_AND_APPENDED_REVIEW_NOTE (live delivery),
+    //    while passive queued turn SECRET_QUEUED_PROMPT_NEVER_LEAK stays untouched.
+    let q_sup: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "Queued supplemental note for reviewer".into(),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_sup_id = q_sup.queued_turn.unwrap().queue_id;
+    let prom_sup: PromoteWorkspaceQueuedTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/queued-turns/{q_sup_id}/promote",
+            ws.workspace_id
+        ))
+        .json(&PromoteWorkspaceQueuedTurnRequest {
+            interrupt_active: false,
+            delivery_mode: Some(PromoteWorkspaceQueuedTurnDeliveryMode::AppendActive),
+            cancel_review_cycle: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom_sup.action, "PROMOTED_AND_APPENDED_REVIEW_NOTE");
+    assert_eq!(prom_sup.review_note_delivered_live, Some(true));
+    assert_eq!(prom_sup.review_cycle.unwrap().supplemental_notes.len(), 2);
+    assert_eq!(prom_sup.queued_turns.len(), 1);
+    assert!(
+        prom_sup.queued_turns[0]
+            .prompt
+            .contains("SECRET_QUEUED_PROMPT_NEVER_LEAK")
+    );
+
+    // 5. With reject_append_turn=true, POST /notes still persists cleanly (delivered_live=false)
+    //    and carries into REMEDIATING and REVERIFYING prompts!
+    st.reject_append_turn.store(true, Ordering::SeqCst);
+    let fallback_note: taskflow_proto::AppendReviewCycleNoteResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/notes",
+            ws.workspace_id, cyc.cycle_id
+        ))
+        .json(&taskflow_proto::AppendReviewCycleNoteRequest {
+            content: "Carry into remediation and reverify".into(),
+            attachments: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!fallback_note.delivered_live);
+    assert_eq!(fallback_note.cycle.supplemental_notes.len(), 3);
+
+    let needs_fix_report = json!({
+        "verdict": "NEEDS_FIX",
+        "summary": "Found P1 bug",
+        "findings": [{
+            "id": "F-01",
+            "severity": "P1",
+            "category": "CORRECTNESS",
+            "file": "crates/core/src/engine.rs",
+            "line_start": 42,
+            "title": "Fix bug",
+            "evidence": "broken branch",
+            "fix_hint": "repair branch",
+            "needs_human_decision": false
+        }]
+    });
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_item.item_id,
+        &rev_item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_report_raw": serde_json::to_string(&needs_fix_report).unwrap() })),
+        vec![],
+    )
+    .await;
+
+    let rem_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    let rem_prompts = st.send_turn_prompts();
+    let rem_prompt = rem_prompts
+        .iter()
+        .find(|p| p.contains("自动评审受控收口"))
+        .expect("remediation SendTurn prompt must exist");
+    assert!(rem_prompt.contains("Carry into remediation and reverify"));
+    assert!(rem_prompt.contains("Queued supplemental note for reviewer"));
+
+    // 6. Live POST /notes during REMEDIATING delivers to main session!
+    st.reject_append_turn.store(false, Ordering::SeqCst);
+    let rem_live_note: taskflow_proto::AppendReviewCycleNoteResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/notes",
+            ws.workspace_id, rem_cyc.cycle_id
+        ))
+        .json(&taskflow_proto::AppendReviewCycleNoteRequest {
+            content: "Also keep existing unit test names during fix".into(),
+            attachments: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rem_live_note.delivered_live);
+    assert_eq!(
+        rem_live_note.note.delivered_session_key.as_deref(),
+        Some("main")
+    );
+    {
+        let apps = st.append_turns.lock().unwrap();
+        let last = apps.last().unwrap();
+        assert_eq!(last["session_key"], "main");
+        assert_eq!(last["allow_review_context"], true);
+    }
+
+    // Complete remediation -> REVERIFYING prompt includes all supplemental notes!
+    let sha2 = "2".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-sup-2",
+        Some(" crates/core/src/engine.rs | 20 +++++---\n 1 file changed, 12 insertions(+), 8 deletions(-)"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 2 })),
+        vec![],
+    )
+    .await;
+    let _rev2_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let rev2_items = st.executed_review_items();
+    assert_eq!(rev2_items.len(), 2);
+    let rev2_prompt = rev2_items[1].item.acp_driver_config().unwrap().prompt;
+    assert!(rev2_prompt.contains("Carry into remediation and reverify"));
+    assert!(rev2_prompt.contains("Also keep existing unit test names during fix"));
+    assert!(!rev2_prompt.contains("SECRET_QUEUED_PROMPT_NEVER_LEAK"));
+
+    // 7. Complete REVERIFYING with LGTM -> PASSED -> POST /notes returns 409 CONFLICT.
+    let (_, rev2_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev2_item.item_id,
+        &rev2_item.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "review_report_raw": "{\"verdict\":\"LGTM\",\"summary\":\"clean\",\"findings\":[]}"
+        })),
+        vec![],
+    )
+    .await;
+    let _passed = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    let term_res = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/notes",
+            ws.workspace_id, cyc.cycle_id
+        ))
+        .json(&taskflow_proto::AppendReviewCycleNoteRequest {
+            content: "too late".into(),
+            attachments: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(term_res.status(), StatusCode::CONFLICT);
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

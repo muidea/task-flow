@@ -6871,6 +6871,7 @@ async fn handle_workspace_input(
             prompt,
             attachments,
             turn_id,
+            allow_review_context,
         } => {
             handle_acp_append_turn(
                 &rt,
@@ -6881,6 +6882,7 @@ async fn handle_workspace_input(
                 prompt,
                 attachments,
                 turn_id.as_deref(),
+                *allow_review_context,
             )
             .await
         }
@@ -14895,7 +14897,7 @@ async fn launch_acp_turn(
 
             let (append_tx, mut append_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PendingAppendTurn>();
-            let mut append_rx_open = session_mode == SessionMode::MultiTurn;
+            let mut append_rx_open = session_mode == SessionMode::MultiTurn || is_review_session;
             let mut mid_turn_append_mode = mid_turn_append_mode;
 
             let prompt_timeout_cfg = config
@@ -17664,6 +17666,7 @@ async fn handle_acp_append_turn(
     prompt: &str,
     attachments: &[TurnAttachmentRef],
     turn_id: Option<&str>,
+    allow_review_context: bool,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
@@ -17704,7 +17707,14 @@ async fn handle_acp_append_turn(
         let active_turn = g.active_acp_turn.as_ref().ok_or_else(|| {
             TaskFlowError::Conflict(format!("workspace {workspace_id} has no active ACP turn"))
         })?;
-        if active_turn.session_mode != SessionMode::MultiTurn {
+        if active_turn.is_review_session && !allow_review_context {
+            return Err(TaskFlowError::Conflict(
+                "cannot append into an automated read-only review subsession".into(),
+            ));
+        }
+        if active_turn.session_mode != SessionMode::MultiTurn
+            && !(allow_review_context && active_turn.is_review_session)
+        {
             return Err(TaskFlowError::Conflict(
                 "mid-turn append is only supported for MultiTurn ACP sessions".into(),
             ));
@@ -17714,17 +17724,12 @@ async fn handle_acp_append_turn(
                 "cannot append into an automated subsession review/reclaim turn".into(),
             ));
         }
-        if active_turn.is_review_session {
-            return Err(TaskFlowError::Conflict(
-                "cannot append into an automated read-only review subsession".into(),
-            ));
-        }
         if active_turn.guard_auto_fix {
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated guard auto-fix turn".into(),
             ));
         }
-        if active_turn.review_auto_fix {
+        if active_turn.review_auto_fix && !allow_review_context {
             return Err(TaskFlowError::Conflict(
                 "cannot append into an automated review remediation turn".into(),
             ));
@@ -27910,6 +27915,7 @@ for raw in sys.stdin:
                     prompt: "P2_FOLLOW_UP DRF-20261215-BB0002".into(),
                     attachments: Vec::new(),
                     turn_id: Some("QTN-TEST-1".into()),
+                    allow_review_context: false,
                 },
             },
         )
@@ -28244,6 +28250,7 @@ for raw in sys.stdin:
                     prompt: "STEER_OK_MSG".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -28271,6 +28278,7 @@ for raw in sys.stdin:
                     prompt: "[REJECT_FALSE]".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -28301,6 +28309,7 @@ for raw in sys.stdin:
                     prompt: "[METHOD_NOT_FOUND]".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -28521,6 +28530,7 @@ for raw in sys.stdin:
                     prompt: "SHOULD_NOT_APPEND".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -28738,6 +28748,7 @@ for raw in sys.stdin:
                     prompt: "P2_FINISH_FIRST".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -28948,6 +28959,7 @@ for raw in sys.stdin:
                         prompt: "STEER_WHILE_CANCEL".into(),
                         attachments: Vec::new(),
                         turn_id: None,
+                        allow_review_context: false,
                     },
                 },
             )
@@ -29077,6 +29089,7 @@ for raw in sys.stdin:
                     prompt: oversize,
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -29111,6 +29124,7 @@ for raw in sys.stdin:
                         sha256: "0".repeat(64),
                     }],
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -29155,6 +29169,7 @@ for raw in sys.stdin:
                     prompt: "cannot append to reclaim".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -30715,6 +30730,7 @@ for raw in sys.stdin:
                 prompt: "user interruption".into(),
                 attachments: Vec::new(),
                 turn_id: None,
+                allow_review_context: false,
             },
         };
         let err = super::handle_workspace_input(
@@ -31169,6 +31185,7 @@ time.sleep(8)
                     prompt: "interrupt".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -31216,6 +31233,7 @@ time.sleep(8)
                     prompt: "contaminate review".into(),
                     attachments: Vec::new(),
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
         )
@@ -31225,6 +31243,104 @@ time.sleep(8)
             matches!(err_rev, TaskFlowError::Conflict(ref m) if m.contains("read-only review subsession")),
             "got {err_rev:?}"
         );
+
+        // 2b. With allow_review_context=true, both review_auto_fix (MultiTurn) and review-* (SingleTurn)
+        //     pass the review-context guard (stopping at the next capability check when no session is registered).
+        {
+            let (tx_ok_raf, _rx_ok_raf) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "main".to_string(),
+                    acp_session_id: Some("sid-raf".to_string()),
+                    client: None,
+                    session_mode: SessionMode::MultiTurn,
+                    turn_id: None,
+                    guard_auto_fix: false,
+                    review_auto_fix: true,
+                    is_review_session: false,
+                    stop_tx: None,
+                    append_tx: Some(tx_ok_raf),
+                    finished_rx: None,
+                });
+            }
+            let err_raf_allowed = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-raf-ctx-ok".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "supplemental remediation note".into(),
+                        attachments: Vec::new(),
+                        turn_id: Some("RVN-SUP-RAF".into()),
+                        allow_review_context: true,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_raf_allowed, TaskFlowError::Conflict(ref m) if m.contains("does not support mid-turn append")),
+                "allow_review_context=true must bypass review remediation guard, got {err_raf_allowed:?}"
+            );
+
+            let (tx_ok_rev, _rx_ok_rev) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "review-cyc1-r0".to_string(),
+                    acp_session_id: Some("sid-rev".to_string()),
+                    client: None,
+                    session_mode: SessionMode::SingleTurn,
+                    turn_id: None,
+                    guard_auto_fix: false,
+                    review_auto_fix: false,
+                    is_review_session: true,
+                    stop_tx: None,
+                    append_tx: Some(tx_ok_rev),
+                    finished_rx: None,
+                });
+            }
+            let err_rev_allowed = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-rev-ctx-ok".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "review-cyc1-r0".into(),
+                        item_id: None,
+                        prompt: "supplemental review context".into(),
+                        attachments: Vec::new(),
+                        turn_id: Some("RVN-SUP-1".into()),
+                        allow_review_context: true,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_rev_allowed, TaskFlowError::Conflict(ref m) if m.contains("does not support mid-turn append")),
+                "allow_review_context=true must bypass review subsession & SingleTurn guards, got {err_rev_allowed:?}"
+            );
+        }
 
         // 3. Fenced taskflow-review block extraction + full redactor + ring eviction fallback + 48 KiB JSON.
         let redactor = crate::runtime_resources::SecretRedactor::from_entries(&[
@@ -32745,6 +32861,7 @@ time.sleep(8)
                     prompt: "hi".into(),
                     attachments: vec![],
                     turn_id: None,
+                    allow_review_context: false,
                 },
             },
             "!!!",
@@ -32752,6 +32869,7 @@ time.sleep(8)
             "hi",
             &[],
             None,
+            false,
         )
         .await
         .expect_err("all-invalid session_key on AppendTurn must return InvalidRequest");
@@ -33066,5 +33184,275 @@ time.sleep(8)
             serde_json::from_str(&std::fs::read_to_string(&outcome_path).unwrap()).unwrap();
         assert_eq!(after_end_turn["turn_count"], 4);
         assert_eq!(after_end_turn["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_review_single_turn_accepts_append_only_with_allow_review_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-ACP-REV-APP");
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let bare_ok = std::process::Command::new("git")
+            .args(["init", "--bare", "-q", &bare.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(bare_ok.success());
+        std::fs::write(ws_dir.join("seed.txt"), "seed\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test User"],
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "init"],
+            vec!["branch", "-M", "ws/WS-ACP-REV-APP/epoch-1"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&ws_dir)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?} failed");
+        }
+        let remote_ok = std::process::Command::new("git")
+            .args(["remote", "add", "origin", &bare.to_string_lossy()])
+            .current_dir(&ws_dir)
+            .status()
+            .unwrap();
+        assert!(remote_ok.success());
+        let py_bin = test_python_bin();
+        let (app, deps) = start_test_harness(&ws_root).await;
+
+        let script_path = tmp.path().join("mock_rev_append.py");
+        let log_path = tmp.path().join("mock_rev_append.jsonl");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"import json, sys, threading, time
+log_file = open({:?}, "a", encoding="utf-8")
+def record(obj):
+    log_file.write(json.dumps(obj) + "\n")
+    log_file.flush()
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+p1_rid = None
+p2_arrived = threading.Event()
+def run_p1(rid):
+    send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "reviewing..."}}}}}})
+    p2_arrived.wait(timeout=8.0)
+def run_p2(rid):
+    send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "```taskflow-review\n{{\"verdict\":\"LGTM\",\"summary\":\"with supplement\",\"findings\":[]}}\n```"}}}}}})
+    time.sleep(0.05)
+    send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"method": m, "params": params}})
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.30"}}, "agentCapabilities": {{"_meta": {{"antigravity": {{"tier": True}}}}}}}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sid-rev-app-1"}}}})
+    elif m == "session/prompt":
+        txt = "\n".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+        if "INITIAL_REVIEW" in txt:
+            p1_rid = rid
+            threading.Thread(target=run_p1, args=(rid,), daemon=True).start()
+        elif "REV_SUPP_OK" in txt:
+            p2_arrived.set()
+            if p1_rid is not None:
+                send({{"jsonrpc": "2.0", "id": p1_rid, "result": {{"stopReason": "end_turn"}}}})
+            threading.Thread(target=run_p2, args=(rid,), daemon=True).start()
+        else:
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path.to_string_lossy().to_string()
+            ),
+        )
+        .unwrap();
+
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item1) = make_test_task_and_item(
+            "WS-ACP-REV-APP",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("review-cyc1-r1".to_string()),
+                session_mode: SessionMode::SingleTurn,
+                permission_mode: taskflow_proto::AcpPermissionMode::ReadOnly,
+                prompt: "INITIAL_REVIEW".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-ACP-REV-APP",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item1.clone()),
+            WorkspaceStatus::Active,
+        );
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare.to_string_lossy().to_string();
+        }
+
+        use axum::{Router, http::StatusCode, routing::post};
+        let states_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(|| async { (StatusCode::OK, "{}") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, states_router).await;
+        });
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-rev-app".to_string(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let git_lease = deps.git_handle.acquire().unwrap();
+        super::execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-REV-APP",
+            &task,
+            &item1,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .expect("review-* item must start");
+
+        let mut ready = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < dl {
+            let ok = {
+                let g = rt.lock().await;
+                let has_tx = g
+                    .active_acp_turn
+                    .as_ref()
+                    .is_some_and(|t| t.append_tx.is_some());
+                let has_msg = g.ring.lock().unwrap().entries.iter().any(|(_, _, ev)| {
+                    matches!(
+                        ev,
+                        ConsoleStreamEvent::SessionUpdate { update }
+                            if update.kind == SessionUpdateKind::AgentMessageChunk
+                    )
+                });
+                has_tx && has_msg
+            };
+            if ok {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready, "review-* SingleTurn must publish append_tx");
+
+        let err = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-REV-APP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "rev-app-deny".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "review-cyc1-r1".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "SHOULD_REJECT".into(),
+                    attachments: vec![],
+                    turn_id: None,
+                    allow_review_context: false,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::Conflict(ref m) if m.contains("read-only review subsession")),
+            "got {err:?}"
+        );
+
+        let ack = super::handle_workspace_input(
+            &workspaces,
+            None,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-ACP-REV-APP",
+            WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "rev-app-allow".into(),
+                payload: WorkspaceInputPayload::AppendTurn {
+                    session_key: "review-cyc1-r1".into(),
+                    item_id: Some(item1.item_id.clone()),
+                    prompt: "REV_SUPP_OK".into(),
+                    attachments: vec![],
+                    turn_id: Some("RVN-MOCK-1".into()),
+                    allow_review_context: true,
+                },
+            },
+        )
+        .await
+        .expect("allow_review_context=true must succeed on live review-* SingleTurn");
+        assert!(ack.accepted);
+
+        let mut finished = false;
+        let finish_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < finish_dl {
+            let done = {
+                let g = rt.lock().await;
+                g.active_acp_turn.is_none()
+            };
+            if done {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            finished,
+            "review-* SingleTurn should finish cleanly after supplement"
+        );
+        assert!(
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("REV_SUPP_OK"),
+            "mock ACP server must receive supplemental prompt"
+        );
+        srv.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }
