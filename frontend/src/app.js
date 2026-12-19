@@ -30503,18 +30503,6 @@ document.addEventListener('keydown', e => {
     { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
     { id: 'draft-reroute-modal', fn: () => closeModal('draft-reroute-modal') },
     {
-      id: 'ws-file-preview-modal',
-      fn: () => {
-        if (qfpState.fullscreen) {
-          qfpState.fullscreen = false;
-          syncFullscreenBodyLock();
-          renderQuickFilePreview();
-          return;
-        }
-        closeModal('ws-file-preview-modal');
-      },
-    },
-    {
       id: 'ws-git-diff-modal',
       fn: () => {
         if (gitDiffState.fullscreen) {
@@ -30524,6 +30512,18 @@ document.addEventListener('keydown', e => {
           return;
         }
         closeModal('ws-git-diff-modal');
+      },
+    },
+    {
+      id: 'ws-file-preview-modal',
+      fn: () => {
+        if (qfpState.fullscreen) {
+          qfpState.fullscreen = false;
+          syncFullscreenBodyLock();
+          renderQuickFilePreview();
+          return;
+        }
+        closeModal('ws-file-preview-modal');
       },
     },
     { id: 'draft-dispatch-modal', fn: () => closeModal('draft-dispatch-modal') },
@@ -38453,14 +38453,10 @@ function resolveMultiRepoPathForDiff(wsObj, rawPath, selectedRepoId = '') {
   const cleanLower = clean.toLowerCase();
   if (selectedRepoId && selectedRepoId !== 'ALL') {
     const matched = repos.find(r => r.repo_id.toLowerCase() === String(selectedRepoId).toLowerCase());
-    if (matched) {
-      const prefix = `${matched.mount_path.toLowerCase()}/`;
-      const relPath = cleanLower.startsWith(prefix) ? clean.slice(matched.mount_path.length + 1) : clean;
-      return { repoId: matched.repo_id, relPath };
-    }
-    return { repoId: selectedRepoId, relPath: clean };
+    return { repoId: matched ? matched.repo_id : selectedRepoId, relPath: clean };
   }
-  for (const r of repos) {
+  const sortedRepos = [...repos].sort((a, b) => b.mount_path.length - a.mount_path.length);
+  for (const r of sortedRepos) {
     const prefix = `${r.mount_path.toLowerCase()}/`;
     if (cleanLower.startsWith(prefix)) {
       return { repoId: r.repo_id, relPath: clean.slice(r.mount_path.length + 1) };
@@ -38475,36 +38471,39 @@ function findDirtyFileMetaInGitStatus(wsId, scope, path, repoId = '') {
   const gs = state.wsGitStatusById[wsId];
   if (!gs) return null;
   const cleanTarget = String(path).replace(/^\/+|\/+$/g, '');
-  const matchSample = (sampleList, mountPrefix = '') => {
+  const matchSampleExact = sampleList => {
     if (!Array.isArray(sampleList)) return null;
     for (const entry of sampleList) {
       const parsed = parseDirtySampleEntryPath(entry?.path);
       if (parsed.path === cleanTarget) return entry;
-      if (mountPrefix && `${mountPrefix}/${parsed.path}` === cleanTarget) return entry;
-      if (mountPrefix && cleanTarget.startsWith(`${mountPrefix}/`) && parsed.path === cleanTarget.slice(mountPrefix.length + 1)) {
-        return entry;
-      }
+    }
+    return null;
+  };
+  const matchSampleMounted = (sampleList, mountPrefix) => {
+    if (!Array.isArray(sampleList) || !mountPrefix) return null;
+    for (const entry of sampleList) {
+      const parsed = parseDirtySampleEntryPath(entry?.path);
+      if (`${mountPrefix}/${parsed.path}` === cleanTarget) return entry;
     }
     return null;
   };
   if (scope === 'workspace') {
-    return matchSample(gs.workspace_repo?.dirty_sample);
+    return matchSampleExact(gs.workspace_repo?.dirty_sample);
   }
   if (gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos)) {
     if (repoId && repoId !== 'ALL') {
       const nr = gs.data_repos.find(r => r && r.repo_id === repoId);
-      const mp = String(nr?.mount_path || nr?.repo_id || '').replace(/^\/+|\/+$/g, '');
-      return matchSample(nr?.status?.dirty_sample, mp);
+      return matchSampleExact(nr?.status?.dirty_sample);
     }
     for (const nr of gs.data_repos) {
       if (!nr || nr.enabled === false) continue;
       const mp = String(nr.mount_path || nr.repo_id || '').replace(/^\/+|\/+$/g, '');
-      const hit = matchSample(nr.status?.dirty_sample, mp);
+      const hit = matchSampleMounted(nr.status?.dirty_sample, mp);
       if (hit) return hit;
     }
     return null;
   }
-  return matchSample(gs.data_repo?.dirty_sample);
+  return matchSampleExact(gs.data_repo?.dirty_sample);
 }
 
 function parseUnifiedDiffPatch(patchText) {

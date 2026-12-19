@@ -612,3 +612,111 @@ test('git diff renders binary, empty, and error states cleanly', async () => {
   assert.ok(h.domById.get('gd-diff-body').innerHTML.includes('二进制文件不支持文本逐行差异比对'));
   assert.equal(h.domById.get('gd-copy-patch-btn').disabled, true);
 });
+
+test('MULTI_SUBDIR concrete repoId preserves same-name top-level dir and matches dirty sample strictly', () => {
+  const { hooks } = createDiffHarness();
+  const wsId = 'WS-MULTI-SAME';
+  hooks.state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Same Name Subdir',
+      process_data_store: {
+        enabled: true,
+        layout_mode: 'MULTI_SUBDIR',
+        repos: [
+          { repo_id: 'backend', mount_path: 'backend', sync_policy: 'AUTO_COMMIT_PUSH' },
+          { repo_id: 'api', mount_path: 'services/api', sync_policy: 'AUTO_COMMIT_PUSH' },
+        ],
+      },
+    },
+  ];
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    data_repos: [
+      {
+        repo_id: 'backend',
+        mount_path: 'backend',
+        enabled: true,
+        status: {
+          dirty_sample: [{ code: ' M', path: 'backend/src/main.rs' }],
+        },
+      },
+      {
+        repo_id: 'api',
+        mount_path: 'services/api',
+        enabled: true,
+        status: {
+          dirty_sample: [{ code: ' M', path: 'src/main.rs' }],
+        },
+      },
+    ],
+  };
+
+  assert.deepEqual(
+    { ...hooks.resolveMultiRepoPathForDiff(hooks.state.workspaces[0], 'backend/src/main.rs', 'backend') },
+    { repoId: 'backend', relPath: 'backend/src/main.rs' }
+  );
+  assert.deepEqual(
+    { ...hooks.resolveMultiRepoPathForDiff(hooks.state.workspaces[0], 'backend/backend/src/main.rs', 'ALL') },
+    { repoId: 'backend', relPath: 'backend/src/main.rs' }
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend')?.code,
+    ' M'
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'src/main.rs', 'backend'),
+    null
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'api'),
+    null
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/backend/src/main.rs', 'ALL')?.code,
+    ' M'
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', ''),
+    null
+  );
+  hooks.state.wsGitStatusById[wsId].data_repos[0].status.dirty_sample = [
+    { code: ' M', path: 'src/main.rs' },
+  ];
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend'),
+    null
+  );
+});
+
+test('stacked ws-file-preview-modal and ws-git-diff-modal follow reverse DOM Escape z-order', async () => {
+  const { hooks, domById, dispatchDocEvent } = createDiffHarness();
+  const previewModal = domById.get('ws-file-preview-modal');
+  const diffModal = domById.get('ws-git-diff-modal');
+
+  // 1. Open quick file preview, then open git diff modal on top in fullscreen
+  hooks.openModal('ws-file-preview-modal');
+  assert.equal(previewModal.classList.contains('hidden'), false);
+
+  await hooks.openWorkspaceGitDiffModal('WS-STACK', { scope: 'workspace', path: 'src/lib.rs' });
+  hooks.gitDiffState.fullscreen = true;
+  hooks.renderWorkspaceGitDiffModal();
+  assert.equal(diffModal.classList.contains('hidden'), false);
+  assert.equal(diffModal.classList.contains('gd-fullscreen-backdrop'), true);
+
+  // 2. 1st Escape exits diff fullscreen only; both modals remain open
+  dispatchDocEvent('keydown', { key: 'Escape' });
+  assert.equal(hooks.gitDiffState.fullscreen, false);
+  assert.equal(diffModal.classList.contains('hidden'), false);
+  assert.equal(previewModal.classList.contains('hidden'), false);
+
+  // 3. 2nd Escape closes top ws-git-diff-modal only; underlying ws-file-preview-modal stays open
+  dispatchDocEvent('keydown', { key: 'Escape' });
+  assert.equal(diffModal.classList.contains('hidden'), true);
+  assert.equal(hooks.gitDiffState.open, false);
+  assert.equal(previewModal.classList.contains('hidden'), false);
+
+  // 4. 3rd Escape closes ws-file-preview-modal
+  dispatchDocEvent('keydown', { key: 'Escape' });
+  assert.equal(previewModal.classList.contains('hidden'), true);
+});

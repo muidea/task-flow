@@ -78,39 +78,34 @@ struct PorcelainDiffEntry {
 
 pub(crate) fn is_git_diff_hidden_path(scope: GitRepoScope, rel_path: &str) -> bool {
     let norm = rel_path.trim().replace('\\', "/");
-    let norm = norm.strip_prefix("./").unwrap_or(&norm);
-    let norm = norm.trim_end_matches('/');
-    if norm.is_empty() || norm == ".git" || norm.starts_with(".git/") {
+    let lower = norm
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if lower.is_empty() || lower.split('/').any(|seg| seg == ".git") {
         return true;
     }
     if scope == GitRepoScope::Workspace {
-        if is_internal_taskflow_runtime_path(norm) {
+        if lower == ".taskflow"
+            || lower.starts_with(".taskflow/")
+            || lower == "tmp"
+            || is_internal_taskflow_runtime_path(&lower)
+        {
             return true;
         }
         for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
-            if norm == base
-                || norm.starts_with(&format!("{base}/"))
-                || norm == format!("{base}.staging")
-                || norm.starts_with(&format!("{base}.staging/"))
-                || norm == format!("{base}.old")
-                || norm.starts_with(&format!("{base}.old/"))
+            if lower == base
+                || lower.starts_with(&format!("{base}/"))
+                || lower == format!("{base}.staging")
+                || lower.starts_with(&format!("{base}.staging/"))
+                || lower == format!("{base}.old")
+                || lower.starts_with(&format!("{base}.old/"))
             {
                 return true;
             }
         }
     }
     false
-}
-
-fn strip_repo_mount_prefix(clean_path: &str, mount_path: Option<&str>) -> String {
-    if let Some(mp) = mount_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let mp_clean = mp.trim_matches('/');
-        let prefix_lower = format!("{}/", mp_clean.to_ascii_lowercase());
-        if clean_path.to_ascii_lowercase().starts_with(&prefix_lower) {
-            return clean_path[mp_clean.len() + 1..].to_string();
-        }
-    }
-    clean_path.to_string()
 }
 
 fn parse_porcelain_diff_entries(
@@ -7843,9 +7838,8 @@ impl GitWorkspaceService {
             Err(msg) => return Err(TaskFlowError::Conflict(msg)),
         };
 
-        let raw_clean_path = normalize_and_validate_workspace_file_path(&req.path)
+        let clean_path = normalize_and_validate_workspace_file_path(&req.path)
             .map_err(TaskFlowError::InvalidRequest)?;
-        let clean_path = strip_repo_mount_prefix(&raw_clean_path, mount_path_out.as_deref());
         let clean_old_path = match req
             .old_path
             .as_deref()
@@ -7855,8 +7849,7 @@ impl GitWorkspaceService {
             Some(op) => {
                 let norm = normalize_and_validate_workspace_file_path(op)
                     .map_err(TaskFlowError::InvalidRequest)?;
-                let stripped = strip_repo_mount_prefix(&norm, mount_path_out.as_deref());
-                (stripped != clean_path).then_some(stripped)
+                (norm != clean_path).then_some(norm)
             }
             None => None,
         };
@@ -7901,6 +7894,18 @@ impl GitWorkspaceService {
         if !self.is_strict_git_repo_root(&dir).await {
             return Err(TaskFlowError::Conflict(
                 "当前目录不是独立 Git 仓库，暂不支持差异比对".to_string(),
+            ));
+        }
+
+        if tokio::fs::symlink_metadata(dir.join(&clean_path))
+            .await
+            .is_ok_and(|m| m.file_type().is_dir())
+            || clean_old_path.as_deref().is_some_and(|op| {
+                std::fs::symlink_metadata(dir.join(op)).is_ok_and(|m| m.file_type().is_dir())
+            })
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "git diff path must refer to a regular file, not a directory".to_string(),
             ));
         }
 
@@ -7976,6 +7981,7 @@ impl GitWorkspaceService {
                 &dir,
                 &[],
                 &[
+                    "--literal-pathspecs",
                     "--no-optional-locks",
                     "status",
                     "--porcelain=v1",
@@ -8076,6 +8082,7 @@ impl GitWorkspaceService {
         pathspecs.push(clean_path.as_str());
 
         let mut ns_args: Vec<&str> = vec![
+            "--literal-pathspecs",
             "--no-optional-locks",
             "diff",
             "--numstat",
@@ -8084,6 +8091,7 @@ impl GitWorkspaceService {
             base_spec.as_str(),
         ];
         let mut st_args: Vec<&str> = vec![
+            "--literal-pathspecs",
             "--no-optional-locks",
             "diff",
             "--name-status",
@@ -8092,6 +8100,7 @@ impl GitWorkspaceService {
             base_spec.as_str(),
         ];
         let mut diff_args: Vec<&str> = vec![
+            "--literal-pathspecs",
             "--no-optional-locks",
             "diff",
             unified_flag.as_str(),
@@ -8113,18 +8122,101 @@ impl GitWorkspaceService {
 
         let ns_raw = self
             .run_git_raw_with_timeout(&dir, &[], &ns_args, GIT_DIFF_TIMEOUT)
-            .await
-            .unwrap_or_default();
+            .await?;
         let st_raw = self
             .run_git_raw_with_timeout(&dir, &[], &st_args, GIT_DIFF_TIMEOUT)
-            .await
-            .unwrap_or_default();
+            .await?;
         let diff_raw = self
             .run_git_raw_with_timeout(&dir, &[], &diff_args, GIT_DIFF_TIMEOUT)
             .await?;
 
         let parsed_ns = parse_git_numstat_z(&ns_raw);
         let parsed_st = parse_git_name_status_z(&st_raw);
+        let is_allowed_hit = |p: &str| p == clean_path || clean_old_path.as_deref() == Some(p);
+        if (clean_old_path.is_none() && (parsed_st.len() > 1 || parsed_ns.len() > 1))
+            || parsed_st.len() > 2
+            || parsed_ns.len() > 2
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "git diff path must match a single file, not a directory or multiple files"
+                    .to_string(),
+            ));
+        }
+        for (_, op, p) in &parsed_st {
+            if is_git_diff_hidden_path(req.scope, p)
+                || op
+                    .as_deref()
+                    .is_some_and(|old_p| is_git_diff_hidden_path(req.scope, old_p))
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to internal or runtime path diff is forbidden".to_string(),
+                ));
+            }
+            if req.scope == GitRepoScope::Workspace
+                && (self.is_diff_blocked_secret_path(
+                    req.scope,
+                    &safe_ws_id,
+                    req.work_dir.as_deref(),
+                    &dir.join(p),
+                ) || op.as_deref().is_some_and(|old_p| {
+                    self.is_diff_blocked_secret_path(
+                        req.scope,
+                        &safe_ws_id,
+                        req.work_dir.as_deref(),
+                        &dir.join(old_p),
+                    )
+                }))
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".to_string(),
+                ));
+            }
+            if !is_allowed_hit(p) || op.as_deref().is_some_and(|old_p| !is_allowed_hit(old_p)) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "git diff path must exactly match the requested single file".to_string(),
+                ));
+            }
+        }
+        for (op, p, _, _, _) in &parsed_ns {
+            if is_git_diff_hidden_path(req.scope, p)
+                || op
+                    .as_deref()
+                    .is_some_and(|old_p| is_git_diff_hidden_path(req.scope, old_p))
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to internal or runtime path diff is forbidden".to_string(),
+                ));
+            }
+            if req.scope == GitRepoScope::Workspace
+                && (self.is_diff_blocked_secret_path(
+                    req.scope,
+                    &safe_ws_id,
+                    req.work_dir.as_deref(),
+                    &dir.join(p),
+                ) || op.as_deref().is_some_and(|old_p| {
+                    self.is_diff_blocked_secret_path(
+                        req.scope,
+                        &safe_ws_id,
+                        req.work_dir.as_deref(),
+                        &dir.join(old_p),
+                    )
+                }))
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".to_string(),
+                ));
+            }
+            if !is_allowed_hit(p) || op.as_deref().is_some_and(|old_p| !is_allowed_hit(old_p)) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "git diff path must exactly match the requested single file".to_string(),
+                ));
+            }
+        }
+        if !diff_raw.trim().is_empty() && parsed_st.is_empty() && parsed_ns.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "unexpected git diff output without matching file entry".to_string(),
+            ));
+        }
         let matched_ns = parsed_ns
             .iter()
             .find(|(_, p, _, _, _)| p == &clean_path)
@@ -17877,11 +17969,16 @@ source = "git+https://example.com/repo.git#111"
         assert!(bin_diff.is_binary);
         assert!(bin_diff.patch.is_empty());
 
-        // Blocked runtime/secret paths rejected
+        // Blocked runtime/secret/directory/case-variant paths rejected
         for blocked in [
+            ".taskflow",
+            ".Taskflow/sessions/main.jsonl",
             ".taskflow/runtime/id_rsa",
             ".taskflow/sessions/main.jsonl",
+            "tmp",
             ".git/config",
+            "sub/.git/config",
+            "artifacts",
         ] {
             let err = svc
                 .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
@@ -17905,6 +18002,42 @@ source = "git+https://example.com/repo.git#111"
                 matches!(err, TaskFlowError::InvalidRequest(_)),
                 "expected InvalidRequest for {blocked}, got {err:?}"
             );
+        }
+
+        // Magic/glob pathspecs must never expand to hidden or real files
+        for magic in [
+            "*",
+            ".taskflo[w]/sessions/main.jsonl",
+            ":(glob).taskflow/**",
+            ":(glob)**",
+        ] {
+            match svc
+                .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                    workspace_id: ws_id.into(),
+                    work_dir: Some(ws_id.into()),
+                    scope: GitRepoScope::Workspace,
+                    repo_id: None,
+                    mode: GitDiffCompareMode::WorkingTree,
+                    path: magic.into(),
+                    old_path: None,
+                    context_lines: None,
+                    max_bytes: None,
+                    process_data_store: None,
+                    workspace_base_ref: Some("master".into()),
+                    workspace_expected_branch: Some("master".into()),
+                    data_expected_branch: None,
+                })
+                .await
+            {
+                Ok(resp) => assert!(
+                    resp.patch.is_empty() && resp.additions == 0 && resp.deletions == 0,
+                    "magic pathspec {magic} leaked diff content: {resp:?}"
+                ),
+                Err(err) => assert!(
+                    matches!(err, TaskFlowError::InvalidRequest(_)),
+                    "unexpected error for magic pathspec {magic}: {err:?}"
+                ),
+            }
         }
 
         // LastCommit on root commit diffs cleanly against empty tree
@@ -17999,5 +18132,193 @@ source = "git+https://example.com/repo.git#111"
         assert!(ren_patch.patch.contains("rename from old.rs"));
         assert!(ren_patch.patch.contains("-pub fn a() -> i32 { 1 }"));
         assert!(ren_patch.patch.contains("+pub fn a() -> i32 { 2 }"));
+    }
+
+    #[tokio::test]
+    async fn git_diff_hidden_path_case_insensitive_and_removed_dir_rejected() {
+        for hidden in [
+            ".taskflow",
+            ".Taskflow/context.json",
+            ".TASKFLOW/sessions/main.jsonl",
+            "tmp",
+            "TMP",
+            ".git",
+            ".GIT/config",
+            "sub/.git/config",
+        ] {
+            assert!(
+                is_git_diff_hidden_path(GitRepoScope::Workspace, hidden),
+                "expected Workspace hidden path: {hidden}"
+            );
+        }
+        assert!(!is_git_diff_hidden_path(
+            GitRepoScope::Workspace,
+            "artifacts/doc.md"
+        ));
+        assert!(is_git_diff_hidden_path(
+            GitRepoScope::Data,
+            "sub/.GIT/config"
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let ws_root = root.path().join("ws-root");
+        let scratch_root = root.path().join("scratch");
+        let ws_id = "WS-DIFF-SEC";
+        let ws_dir = ws_root.join("workspaces").join(ws_id);
+        std::fs::create_dir_all(ws_dir.join("removed_dir")).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+        };
+        run_git(&ws_dir, &["init", "-b", "master"]);
+        run_git(&ws_dir, &["config", "user.name", "Sec Tester"]);
+        run_git(&ws_dir, &["config", "user.email", "sec@example.com"]);
+        std::fs::write(ws_dir.join("removed_dir/item.txt"), "old content\n").unwrap();
+        std::fs::write(ws_dir.join("keep.txt"), "keep\n").unwrap();
+        run_git(&ws_dir, &["add", "."]);
+        run_git(&ws_dir, &["commit", "-m", "add removed_dir"]);
+        std::fs::remove_dir_all(ws_dir.join("removed_dir")).unwrap();
+        run_git(&ws_dir, &["add", "-A"]);
+        run_git(&ws_dir, &["commit", "-m", "remove removed_dir"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let err = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::LastCommit,
+                path: "removed_dir".into(),
+                old_path: None,
+                context_lines: None,
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: Some("master".into()),
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::InvalidRequest(_)),
+            "expected InvalidRequest for removed_dir in LastCommit, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_diff_multi_subdir_preserves_same_name_top_level_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_root = root.path().join("ws-root");
+        let scratch_root = root.path().join("scratch");
+        let ws_id = "WS-DIFF-MULTI";
+        let data_dir = ws_root.join(".workdata").join(ws_id);
+        let sub_dir = data_dir.join("backend");
+        let bare_dir = root.path().join("backend.git");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+        };
+        run_git(&bare_dir, &["init", "--bare", "-b", "master"]);
+        run_git(&sub_dir, &["init", "-b", "master"]);
+        run_git(&sub_dir, &["config", "user.name", "Multi Tester"]);
+        run_git(&sub_dir, &["config", "user.email", "multi@example.com"]);
+        let remote_url = format!("file://{}", bare_dir.to_string_lossy());
+        run_git(&sub_dir, &["remote", "add", "origin", &remote_url]);
+        std::fs::create_dir_all(sub_dir.join("backend/src")).unwrap();
+        std::fs::write(
+            sub_dir.join("backend/src/main.rs"),
+            "fn main() { /* v1 */ }\n",
+        )
+        .unwrap();
+        run_git(&sub_dir, &["add", "."]);
+        run_git(&sub_dir, &["commit", "-m", "init backend"]);
+        run_git(&sub_dir, &["push", "-u", "origin", "master"]);
+
+        std::fs::write(
+            sub_dir.join("backend/src/main.rs"),
+            "fn main() { /* v2 */ }\n",
+        )
+        .unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "backend".into(),
+                mount_path: "backend".into(),
+                git_repo_url: remote_url,
+                base_ref: "master".into(),
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                role: DataRepoRole::Primary,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+
+        let listed = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: Some("backend".into()),
+                mode: GitDiffCompareMode::WorkingTree,
+                process_data_store: Some(pds.clone()),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert!(
+            listed.files.iter().any(|f| f.path == "backend/src/main.rs"),
+            "expected backend/src/main.rs in {:?}",
+            listed.files
+        );
+
+        let diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: Some("backend".into()),
+                mode: GitDiffCompareMode::WorkingTree,
+                path: "backend/src/main.rs".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: Some(pds),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(diff.path, "backend/src/main.rs");
+        assert!(diff.patch.contains("-fn main() { /* v1 */ }"));
+        assert!(diff.patch.contains("+fn main() { /* v2 */ }"));
     }
 }

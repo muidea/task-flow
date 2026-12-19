@@ -2599,6 +2599,50 @@ async fn e2e_workspace_and_data_git_diff_files_and_patch_with_security_guards() 
         .unwrap();
     assert_eq!(bad_traversal.status(), reqwest::StatusCode::BAD_REQUEST);
 
+    for blocked_path in [
+        ".taskflow",
+        ".Taskflow/sessions/main.jsonl",
+        "tmp",
+        "sub/.git/config",
+        "artifacts",
+    ] {
+        let resp = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}/git-diff/file",
+                ws.workspace_id
+            ))
+            .query(&[("scope", "workspace"), ("path", blocked_path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for blocked git diff path={blocked_path}"
+        );
+    }
+
+    for magic_path in ["*", ":(glob).taskflow/**"] {
+        let resp = client
+            .get(format!(
+                "{control_url}/api/v1/workspaces/{}/git-diff/file",
+                ws.workspace_id
+            ))
+            .query(&[("scope", "workspace"), ("path", magic_path)])
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == reqwest::StatusCode::OK {
+            let body: taskflow_proto::WorkspaceGitDiffFileResponse = resp.json().await.unwrap();
+            assert!(
+                body.patch.is_empty() && body.additions == 0 && body.deletions == 0,
+                "magic pathspec {magic_path} must not leak diff content: {body:?}"
+            );
+        } else {
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+    }
+
     let _ = agent_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

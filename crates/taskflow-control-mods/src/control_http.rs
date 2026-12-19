@@ -3738,27 +3738,13 @@ fn reject_blocked_git_diff_path(
         .trim_start_matches("./")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    if clean.is_empty() || clean == ".git" || clean.starts_with(".git/") {
+    if clean.is_empty() || clean.split('/').any(|seg| seg == ".git") {
         return Err(TaskFlowError::InvalidRequest(
             "access to '.git' path diff is forbidden".into(),
         )
         .into());
     }
     if scope == WorkspaceFileScope::Workspace {
-        if clean == ".taskflow/runtime_state.json"
-            || clean == ".taskflow/context.json"
-            || clean == ".taskflow/data_repos.json"
-            || clean == ".taskflow/runtime_epoch"
-            || clean == ".taskflow/sessions"
-            || clean.starts_with(".taskflow/sessions/")
-            || clean == ".taskflow/outcomes"
-            || clean.starts_with(".taskflow/outcomes/")
-        {
-            return Err(TaskFlowError::InvalidRequest(
-                "access to internal or runtime path diff is forbidden".into(),
-            )
-            .into());
-        }
         for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
             if clean == base
                 || clean.starts_with(&format!("{base}/"))
@@ -3772,6 +3758,12 @@ fn reject_blocked_git_diff_path(
                 )
                 .into());
             }
+        }
+        if clean == ".taskflow" || clean.starts_with(".taskflow/") || clean == "tmp" {
+            return Err(TaskFlowError::InvalidRequest(
+                "access to internal or runtime path diff is forbidden".into(),
+            )
+            .into());
         }
     }
     reject_blocked_workspace_runtime_path(scope, rel_path)
