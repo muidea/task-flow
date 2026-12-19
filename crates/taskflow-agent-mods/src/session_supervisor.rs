@@ -17809,6 +17809,8 @@ async fn handle_acp_append_turn(
     })
 }
 
+const CHECKPOINT_COMMIT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(8000);
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_complete_session_turn(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -17827,7 +17829,7 @@ async fn handle_acp_complete_session_turn(
             return Ok(ack);
         }
     }
-    let loop_deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
+    let loop_deadline = tokio::time::Instant::now() + CHECKPOINT_COMMIT_LOCK_WAIT_TIMEOUT;
     let (
         epoch,
         instance_token,
@@ -18654,7 +18656,7 @@ async fn handle_acp_close_session(
             return Ok(ack);
         }
     }
-    let loop_deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
+    let loop_deadline = tokio::time::Instant::now() + CHECKPOINT_COMMIT_LOCK_WAIT_TIMEOUT;
     let (
         epoch,
         instance_token,
@@ -20609,7 +20611,7 @@ for line in sys.stdin:
 
         let cfg = SessionSupervisorConfig {
             node_id: "node-orch".to_string(),
-            control_url: "http://127.0.0.1:1".to_string(),
+            control_url: fast_refuse_control_url(),
             auto_detect_acp_agents: false,
             ..Default::default()
         };
@@ -20836,7 +20838,7 @@ for line in sys.stdin:
 
         let cfg = SessionSupervisorConfig {
             node_id: "node-reclaim".to_string(),
-            control_url: "http://127.0.0.1:1".to_string(),
+            control_url: fast_refuse_control_url(),
             auto_detect_acp_agents: false,
             ..Default::default()
         };
@@ -21377,7 +21379,7 @@ while True:
 
         let cfg = SessionSupervisorConfig {
             node_id: "node-replay".to_string(),
-            control_url: "http://127.0.0.1:1".to_string(),
+            control_url: fast_refuse_control_url(),
             auto_detect_acp_agents: false,
             ..Default::default()
         };
@@ -21562,7 +21564,7 @@ while True:
 
         let cfg = SessionSupervisorConfig {
             node_id: "node-purge".to_string(),
-            control_url: "http://127.0.0.1:1".to_string(),
+            control_url: fast_refuse_control_url(),
             auto_detect_acp_agents: false,
             ..Default::default()
         };
@@ -22004,7 +22006,7 @@ while True:
 
         let cfg = SessionSupervisorConfig {
             node_id: "node-cfg-sync".to_string(),
-            control_url: "http://127.0.0.1:1".to_string(),
+            control_url: fast_refuse_control_url(),
             auto_detect_acp_agents: false,
             ..Default::default()
         };
@@ -32878,7 +32880,7 @@ time.sleep(8)
             matches!(err_complete, TaskFlowError::Conflict(ref m) if m.contains("timed out waiting for checkpoint commit lock")),
             "{err_complete:?}"
         );
-        assert!(t0.elapsed() < Duration::from_secs(9));
+        assert!(t0.elapsed() < Duration::from_secs(12));
 
         let err_close = super::handle_acp_close_session(
             &rt,
