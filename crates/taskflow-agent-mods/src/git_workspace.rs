@@ -1267,6 +1267,8 @@ pub struct GitWorkspaceService {
     dir_size_cache: Arc<std::sync::Mutex<HashMap<PathBuf, (Instant, u64)>>>,
     dir_size_inflight:
         Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<u64>>>>>,
+    #[cfg(test)]
+    test_fail_git_raw_args: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 fn normalize_workspace_path(path: PathBuf) -> PathBuf {
@@ -1370,7 +1372,15 @@ impl GitWorkspaceService {
             workspace_redactors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             dir_size_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dir_size_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_fail_git_raw_args: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn set_test_fail_git_raw_args(&self, fail_args: Option<Vec<&str>>) {
+        *self.test_fail_git_raw_args.lock().unwrap() =
+            fail_args.map(|v| v.into_iter().map(String::from).collect());
     }
 
     pub fn with_remote_status_cooldown(mut self, cooldown: Duration) -> Self {
@@ -1911,6 +1921,17 @@ impl GitWorkspaceService {
         args: &[&str],
         timeout: Duration,
     ) -> TaskFlowResult<String> {
+        #[cfg(test)]
+        {
+            if let Some(target) = self.test_fail_git_raw_args.lock().unwrap().as_ref()
+                && target.len() == args.len()
+                && target.iter().zip(args.iter()).all(|(a, b)| a == b)
+            {
+                return Err(TaskFlowError::Internal(format!(
+                    "injected test failure for git {args:?}"
+                )));
+            }
+        }
         let prepare_cmd = |snap: &crate::host_env::HostEnvSnapshot| -> Command {
             let mut c = build_tokio_git_command_with_snap(cwd, snap);
             c.kill_on_drop(true)
@@ -15864,7 +15885,7 @@ source = "git+https://example.com/repo.git#111"
     #[tokio::test]
     async fn dirty_fingerprint_fails_closed_when_git_diff_raw_fails() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo_dir = tmp.path().join("fp-corrupt");
+        let repo_dir = tmp.path().join("fp-diff-fail");
         std::fs::create_dir_all(&repo_dir).unwrap();
         let git_exec = |args: &[&str]| {
             let out = std::process::Command::new("git")
@@ -15885,16 +15906,11 @@ source = "git+https://example.com/repo.git#111"
         std::fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
         git_exec(&["add", "a.txt"]);
         git_exec(&["commit", "-m", "init"]);
-
-        // Point diff.external? No, corrupt the committed blob object while keeping HEAD/tree intact so ls-tree passes
-        // and `git diff --raw -z` fails when reading missing/corrupt blob OR remove index? Wait: remove .git/objects/<tree-of-HEAD>
-        // Wait: `ls-tree -r HEAD` reads tree too. Corrupt `git diff --raw -z` cleanly via invalid `core.pager`? No, diff uses `--no-pager`.
-        // Use a fake broken `git` diff driver configured via gitattributes/diff? No, `--raw` skips drivers.
-        // Instead verify `dirty_fingerprint` becomes `None` when `.git/index` is unreadable/invalid.
-        std::fs::write(repo_dir.join(".git/index"), b"not-a-valid-git-index").unwrap();
+        // Create a real dirty modification while keeping `.git/index` healthy so `git status` succeeds.
+        std::fs::write(repo_dir.join("a.txt"), "hello dirty\n").unwrap();
 
         let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
-        let opts = InspectRepoGitStatusOpts {
+        let data_opts = InspectRepoGitStatusOpts {
             workspace_id: "WS-FP-FAIL".into(),
             scope: GitRepoScope::Data,
             refresh_remote: false,
@@ -15906,21 +15922,78 @@ source = "git+https://example.com/repo.git#111"
             include_diff_stat: false,
             base_sha: None,
         };
-        let st = svc.inspect_repo_git_status(&repo_dir, &opts).await;
-        assert_eq!(
-            st.dirty_fingerprint, None,
-            "dirty_fingerprint must fail closed to None when git diff --raw fails"
-        );
-
-        // Also cover Workspace branch.
         let ws_opts = InspectRepoGitStatusOpts {
             scope: GitRepoScope::Workspace,
-            ..opts
+            ..data_opts.clone()
         };
-        let st_ws = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
-        assert_eq!(
-            st_ws.dirty_fingerprint, None,
-            "workspace dirty_fingerprint must fail closed to None when git diff --raw fails"
+
+        for (label, opts) in [("Data", &data_opts), ("Workspace", &ws_opts)] {
+            svc.set_test_fail_git_raw_args(None);
+            let baseline = svc.inspect_repo_git_status(&repo_dir, opts).await;
+            assert!(
+                baseline.error.is_none(),
+                "{label} baseline git status failed unexpectedly: {:?}",
+                baseline.error
+            );
+            assert!(
+                baseline.dirty_fingerprint.is_some(),
+                "{label} baseline should produce a dirty_fingerprint"
+            );
+
+            svc.set_test_fail_git_raw_args(Some(vec![
+                "--no-optional-locks",
+                "diff",
+                "--raw",
+                "-z",
+                "--cached",
+            ]));
+            let cached_fail = svc.inspect_repo_git_status(&repo_dir, opts).await;
+            assert!(
+                cached_fail.error.is_none(),
+                "{label} cached diff failure test must pass git status first: {:?}",
+                cached_fail.error
+            );
+            assert_eq!(
+                cached_fail.dirty_fingerprint, None,
+                "{label} dirty_fingerprint must fail closed when diff --raw -z --cached fails"
+            );
+
+            svc.set_test_fail_git_raw_args(Some(vec![
+                "--no-optional-locks",
+                "diff",
+                "--raw",
+                "-z",
+            ]));
+            let worktree_fail = svc.inspect_repo_git_status(&repo_dir, opts).await;
+            assert!(
+                worktree_fail.error.is_none(),
+                "{label} worktree diff failure test must pass git status first: {:?}",
+                worktree_fail.error
+            );
+            assert_eq!(
+                worktree_fail.dirty_fingerprint, None,
+                "{label} dirty_fingerprint must fail closed when diff --raw -z fails"
+            );
+        }
+
+        // Also cover Workspace `ls-tree -r -z HEAD` failure branch.
+        svc.set_test_fail_git_raw_args(Some(vec![
+            "--no-optional-locks",
+            "ls-tree",
+            "-r",
+            "-z",
+            "HEAD",
+        ]));
+        let ls_tree_fail = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
+        assert!(
+            ls_tree_fail.error.is_none(),
+            "Workspace ls-tree failure test must pass git status first: {:?}",
+            ls_tree_fail.error
         );
+        assert_eq!(
+            ls_tree_fail.dirty_fingerprint, None,
+            "Workspace dirty_fingerprint must fail closed when ls-tree -r -z HEAD fails"
+        );
+        svc.set_test_fail_git_raw_args(None);
     }
 }

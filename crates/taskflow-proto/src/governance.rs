@@ -2629,8 +2629,6 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
                 | "approve"
                 | "approval"
                 | "decision"
-                | "choice"
-                | "selection"
                 | "sign-off"
                 | "signoff"
                 | "acknowledge"
@@ -2641,7 +2639,9 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
         return true;
     }
 
-    let has_review_or_input = lead_window.iter().any(|w| matches!(*w, "review" | "input"));
+    let has_actor_gated_word = lead_window
+        .iter()
+        .any(|w| matches!(*w, "review" | "input" | "choice" | "selection"));
     let has_human_actor = lead_window.iter().any(|w| {
         matches!(
             *w,
@@ -2656,7 +2656,7 @@ pub fn is_human_confirmation_open_item(item: &str) -> bool {
                 | "operator"
         )
     });
-    has_review_or_input && has_human_actor
+    has_actor_gated_word && has_human_actor
 }
 
 /// Alias delegating to `is_human_confirmation_open_item`.
@@ -3946,12 +3946,18 @@ mod tests {
         let en_selection = "Awaiting user selection of Option A/B";
         let t366_defect_item = "待用户确认 3 项设计决策：防重复触发与跳过推进基线策略、评审内联历史保留策略、以及是否按推荐方案 A 一并收口 RCY-79F1CF27528A 已核实的 F-01..F-16 缺陷";
         let en_defect_choice = "Pending user choice before fixing broken API crash";
+        let en_tech_selection = "Needs model selection fallback in scheduler";
+        let en_tech_choice = "Requires provider choice validation in config";
+        let en_tech_branch = "Pending branch selection for release pipeline";
 
         assert!(is_human_confirmation_open_item(t367_item));
         assert!(is_human_confirmation_open_item(en_choice));
         assert!(is_human_confirmation_open_item(en_selection));
         assert!(!is_human_confirmation_open_item(t366_defect_item));
         assert!(!is_human_confirmation_open_item(en_defect_choice));
+        assert!(!is_human_confirmation_open_item(en_tech_selection));
+        assert!(!is_human_confirmation_open_item(en_tech_choice));
+        assert!(!is_human_confirmation_open_item(en_tech_branch));
 
         let filtered = filter_harvest_open_items(
             vec![
@@ -3960,6 +3966,9 @@ mod tests {
                 en_selection.into(),
                 t366_defect_item.into(),
                 en_defect_choice.into(),
+                en_tech_selection.into(),
+                en_tech_choice.into(),
+                en_tech_branch.into(),
             ],
             true,
             Some("PASS"),
@@ -3972,7 +3981,13 @@ mod tests {
         );
         assert_eq!(
             filtered,
-            vec![t366_defect_item.to_string(), en_defect_choice.to_string()]
+            vec![
+                t366_defect_item.to_string(),
+                en_defect_choice.to_string(),
+                en_tech_selection.to_string(),
+                en_tech_choice.to_string(),
+                en_tech_branch.to_string(),
+            ]
         );
 
         let profile = GovernanceProfile {
