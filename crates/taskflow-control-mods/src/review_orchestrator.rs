@@ -115,6 +115,7 @@ pub struct WritableRepoSnapshot {
     pub head_sha: Option<String>,
     pub dirty_fingerprint: Option<String>,
     pub diff_stat_summary: Option<String>,
+    pub diff_patch_preview: Option<String>,
     pub dirty_paths: Vec<String>,
     pub dirty_count: u32,
     pub cargo_manifest_version_bump_only: Option<bool>,
@@ -264,6 +265,7 @@ pub fn build_git_status_query_for_review(
         },
         force: true,
         include_diff_stat: true,
+        include_diff_patch: true,
         base_sha: None,
         workspace_base_sha,
         data_base_sha,
@@ -288,6 +290,7 @@ pub fn collect_writable_repo_snapshots(
                 .or_else(|| ws.head_commit_sha.clone()),
             dirty_fingerprint: wr.dirty_fingerprint.clone(),
             diff_stat_summary: wr.diff_stat_summary.clone(),
+            diff_patch_preview: wr.diff_patch_preview.clone(),
             dirty_paths: wr
                 .dirty_sample
                 .iter()
@@ -319,6 +322,7 @@ pub fn collect_writable_repo_snapshots(
                 head_sha: nr.status.head_sha.clone().filter(|s| !s.trim().is_empty()),
                 dirty_fingerprint: nr.status.dirty_fingerprint.clone(),
                 diff_stat_summary: nr.status.diff_stat_summary.clone(),
+                diff_patch_preview: nr.status.diff_patch_preview.clone(),
                 dirty_paths: nr
                     .status
                     .dirty_sample
@@ -346,6 +350,7 @@ pub fn collect_writable_repo_snapshots(
             .or_else(|| ws.data_repo_head_sha.clone()),
         dirty_fingerprint: dr.dirty_fingerprint.clone(),
         diff_stat_summary: dr.diff_stat_summary.clone(),
+        diff_patch_preview: dr.diff_patch_preview.clone(),
         dirty_paths: dr
             .dirty_sample
             .iter()
@@ -702,9 +707,30 @@ pub fn compute_diff_metrics(
     }
 
     let touched_files: Vec<String> = files.into_iter().collect();
+    let touches_cargo = touched_files.iter().any(|p| is_cargo_file_path(p));
+    let any_snap_gap = snap_cargo_checks.iter().any(|(_, _, gap)| *gap);
+    let any_snap_touched_cargo = snap_cargo_checks.iter().any(|(_, tc, _)| *tc);
+    let cargo_bump_verified = touches_cargo
+        && !snapshots.is_empty()
+        && !any_snap_gap
+        && !snap_cargo_checks
+            .iter()
+            .any(|(flag, _, _)| *flag == Some(false))
+        && if any_snap_touched_cargo {
+            snap_cargo_checks
+                .iter()
+                .filter(|(_, tc, _)| *tc)
+                .all(|(flag, _, _)| *flag == Some(true))
+        } else {
+            snap_cargo_checks
+                .iter()
+                .all(|(flag, _, _)| *flag == Some(true))
+        };
+    let ignore_verified_cargo = |p: &str| cargo_bump_verified && is_cargo_file_path(p);
+
     let total_source_files = (repo_scoped_files
         .iter()
-        .filter(|(_, p)| !is_non_code_doc_path(p))
+        .filter(|(_, p)| !is_non_code_doc_path(p) && !ignore_verified_cargo(p))
         .count() as u32)
         .max(out_files);
 
@@ -713,6 +739,9 @@ pub fn compute_diff_metrics(
     let mut has_frontend = false;
 
     for path in &touched_files {
+        if ignore_verified_cargo(path) {
+            continue;
+        }
         let norm = path.trim().replace('\\', "/");
         if norm.starts_with("crates/") {
             if let Some(crate_name) = norm
@@ -736,30 +765,13 @@ pub fn compute_diff_metrics(
     }
     let mut sensitive_hits =
         collect_matching_sensitive_paths(&policy.sensitive_path_globs, &touched_files);
+    if touches_cargo && cargo_bump_verified {
+        sensitive_hits.retain(|p| !is_cargo_file_path(p));
+    }
 
     let any_code_changes = touched_files.iter().any(|p| !is_non_code_doc_path(p))
         || total_source_files > 0
         || total_lines > 0 && touched_files.is_empty();
-
-    let touches_cargo = touched_files.iter().any(|p| is_cargo_file_path(p));
-    let any_snap_gap = snap_cargo_checks.iter().any(|(_, _, gap)| *gap);
-    let any_snap_touched_cargo = snap_cargo_checks.iter().any(|(_, tc, _)| *tc);
-    let cargo_bump_verified = touches_cargo
-        && !snapshots.is_empty()
-        && !any_snap_gap
-        && !snap_cargo_checks
-            .iter()
-            .any(|(flag, _, _)| *flag == Some(false))
-        && if any_snap_touched_cargo {
-            snap_cargo_checks
-                .iter()
-                .filter(|(_, tc, _)| *tc)
-                .all(|(flag, _, _)| *flag == Some(true))
-        } else {
-            snap_cargo_checks
-                .iter()
-                .all(|(flag, _, _)| *flag == Some(true))
-        };
 
     let change_kind = harvest.and_then(|h| h.change_kind);
     let all_non_code =
@@ -771,9 +783,6 @@ pub fn compute_diff_metrics(
         && change_kind != Some(TurnChangeKind::Feature)
         && (!touches_cargo || cargo_bump_verified)
         && (touches_cargo || all_non_code || total_lines <= 60);
-    if pure_release_manifest && touches_cargo && cargo_bump_verified {
-        sensitive_hits.retain(|p| !is_cargo_file_path(p));
-    }
     let only_non_code_or_release_bump =
         !any_stat_truncated && sensitive_hits.is_empty() && (all_non_code || pure_release_manifest);
 
@@ -1600,6 +1609,45 @@ pub fn build_readonly_review_prompt(
         }
     }
 
+    const REVIEW_PROMPT_DIFF_PATCH_BUDGET_BYTES: usize = 24_576;
+    let mut remaining_patch_budget = REVIEW_PROMPT_DIFF_PATCH_BUDGET_BYTES;
+    let is_reverify_prompt = prior_findings.is_some();
+    for snap in snapshots {
+        if remaining_patch_budget == 0 {
+            break;
+        }
+        let Some(ref raw_patch) = snap.diff_patch_preview else {
+            continue;
+        };
+        if raw_patch.trim().is_empty() {
+            continue;
+        }
+        let base_s = base_commits
+            .get(&snap.repo_id)
+            .map(String::as_str)
+            .unwrap_or("<initial>");
+        let tgt_s = target_commits
+            .get(&snap.repo_id)
+            .map(String::as_str)
+            .unwrap_or("<head>");
+        let patch_excerpt = redact_field(raw_patch, remaining_patch_budget, extra_secrets);
+        remaining_patch_budget = remaining_patch_budget.saturating_sub(patch_excerpt.len());
+        if is_reverify_prompt {
+            out.push_str(&format!(
+                "\n### REVERIFYING 收口增量 Diff 预览（repo `{}`: {}..{}）\n````diff\n{}\n````\n",
+                snap.repo_id, base_s, tgt_s, patch_excerpt
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n### 预内联变更 Diff 预览（repo `{}`: {}..{}）\n````diff\n{}\n````\n",
+                snap.repo_id, base_s, tgt_s, patch_excerpt
+            ));
+        }
+        out.push_str(
+            "> 如未截断，请直接基于上方 diff 与按需读取上下文核查，无需重复全量执行 `git diff`。\n",
+        );
+    }
+
     if let Some(prev) = prior_findings.filter(|f| !f.is_empty()) {
         out.push_str("\n## [REVERIFYING 增量复核要求]\n");
         if reverify_scope_frozen {
@@ -2094,6 +2142,7 @@ pub(crate) fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnap
                 .or_else(|| ws.head_commit_sha.clone()),
             dirty_fingerprint: None,
             diff_stat_summary: None,
+            diff_patch_preview: None,
             dirty_paths: Vec::new(),
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
@@ -2114,6 +2163,7 @@ pub(crate) fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnap
                 head_sha: st.and_then(|s| s.head_sha.clone()),
                 dirty_fingerprint: None,
                 diff_stat_summary: None,
+                diff_patch_preview: None,
                 dirty_paths: Vec::new(),
                 dirty_count: st.map(|s| s.dirty_count).unwrap_or(0),
                 cargo_manifest_version_bump_only: None,
@@ -2129,6 +2179,7 @@ pub(crate) fn fallback_snapshots_from_ws(ws: &Workspace) -> Vec<WritableRepoSnap
         head_sha: ws.data_repo_head_sha.clone(),
         dirty_fingerprint: None,
         diff_stat_summary: None,
+        diff_patch_preview: None,
         dirty_paths: Vec::new(),
         dirty_count: ws.data_repo_dirty_count,
         cargo_manifest_version_bump_only: None,
@@ -6848,6 +6899,7 @@ mod tests {
             remote_checked_live: false,
             remote_checked_at: None,
             diff_stat_summary: Some("crates/app/src/main.rs | 25 ++++++++++".into()),
+            diff_patch_preview: None,
             dirty_fingerprint: Some("fp-1".into()),
             cargo_manifest_version_bump_only: None,
             error: None,
@@ -7064,6 +7116,7 @@ mod tests {
                 " Cargo.toml | 2 +-\n src/lib.rs | 5 +++++\n crates/{auth_token.rs => plain.rs} | 1 +\n"
                     .into(),
             ),
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
@@ -7073,6 +7126,7 @@ mod tests {
             head_sha: Some("2222".into()),
             dirty_fingerprint: None,
             diff_stat_summary: Some(" src/lib.rs | 3 +++\n".into()),
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
@@ -8163,6 +8217,7 @@ mod tests {
                 " Cargo.toml | 2 +-\n crates/taskflow-proto/Cargo.toml | 2 +-\n Cargo.lock | 18 +++++++++---------\n README.md | 6 +++---\n 4 files changed, 14 insertions(+), 14 deletions(-)\n"
                     .into(),
             ),
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
@@ -8279,6 +8334,7 @@ mod tests {
             diff_stat_summary: Some(
                 " Cargo.toml | 2 +-\n ...[truncated 14 files, 800 bytes]\n".into(),
             ),
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
@@ -8297,6 +8353,7 @@ mod tests {
             diff_stat_summary: Some(
                 " Cargo.toml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n".into(),
             ),
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(true),
@@ -8308,6 +8365,7 @@ mod tests {
             diff_stat_summary: Some(
                 " README.md | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n".into(),
             ),
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: Some(false),
@@ -8382,6 +8440,7 @@ mod tests {
             head_sha: Some("3".repeat(40)),
             dirty_fingerprint: Some("fp-3".into()),
             diff_stat_summary: None,
+            diff_patch_preview: None,
             dirty_paths: vec![],
             dirty_count: 0,
             cargo_manifest_version_bump_only: None,
@@ -8436,6 +8495,7 @@ mod tests {
                 head_sha: Some("4".repeat(40)),
                 dirty_fingerprint: Some("fp-4".into()),
                 diff_stat_summary: None,
+                diff_patch_preview: None,
                 dirty_paths: vec![],
                 dirty_count: 0,
                 cargo_manifest_version_bump_only: None,
@@ -8452,5 +8512,132 @@ mod tests {
         );
         assert!(metrics_taskflow_and_doc.only_non_code_or_release_bump);
         assert!(!metrics_taskflow_and_doc.any_code_changes);
+    }
+
+    #[test]
+    fn verified_cargo_version_bump_with_small_test_fix_does_not_escalate_to_sensitive_tier2() {
+        let policy = GovernanceReviewPolicy::default();
+        let base = BTreeMap::from([("default".to_string(), "1111111".to_string())]);
+        let verified_snap = WritableRepoSnapshot {
+            repo_id: "default".into(),
+            head_sha: Some("2222222".into()),
+            dirty_fingerprint: Some("fp-bump-test".into()),
+            diff_stat_summary: Some(
+                " Cargo.toml | 2 +-\n crates/taskflow-proto/Cargo.toml | 2 +-\n Cargo.lock | 14 +++++++-------\n crates/taskflow-control-mods/tests/integration/flaky.rs | 23 +++++++++++++++++++++++\n 4 files changed, 32 insertions(+), 9 deletions(-)\n"
+                    .into(),
+            ),
+            diff_patch_preview: None,
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: Some(true),
+        };
+        let metrics = compute_diff_metrics(
+            std::slice::from_ref(&verified_snap),
+            &base,
+            None,
+            None,
+            &policy,
+            &[],
+        );
+        assert!(
+            metrics.hit_sensitive_paths.is_empty(),
+            "verified cargo version bump must not leak Cargo.toml/Cargo.lock into sensitive_hits: {:?}",
+            metrics.hit_sensitive_paths
+        );
+        assert_eq!(metrics.total_source_files, 1);
+        assert_eq!(metrics.touched_crates_count, 1);
+        assert!(!metrics.only_non_code_or_release_bump);
+
+        let mut dep_change = verified_snap;
+        dep_change.cargo_manifest_version_bump_only = Some(false);
+        let dep_metrics = compute_diff_metrics(&[dep_change], &base, None, None, &policy, &[]);
+        assert!(
+            dep_metrics
+                .hit_sensitive_paths
+                .iter()
+                .any(|p| p == "Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn build_readonly_review_prompt_inlines_bounded_diff_patch_for_r1_and_r2_with_redaction() {
+        let mut ws = test_ws();
+        ws.workspace_id = "WS-PROMPT-DIFF".into();
+        ws.name = "Prompt Diff".into();
+        ws.common_goal = "ship fast".into();
+        let policy = GovernanceReviewPolicy::default();
+        let big_patch = format!(
+            "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n+const SECRET: &str = \"super-secret-xyz\";\n{}",
+            "+pub fn line() {}\n".repeat(2000)
+        );
+        let snap = WritableRepoSnapshot {
+            repo_id: "default".into(),
+            head_sha: Some("bbb222".into()),
+            dirty_fingerprint: Some("fp-diff".into()),
+            diff_stat_summary: Some(" crates/a/src/lib.rs | 20 +".into()),
+            diff_patch_preview: Some(big_patch),
+            dirty_paths: vec![],
+            dirty_count: 0,
+            cargo_manifest_version_bump_only: None,
+        };
+        let base = BTreeMap::from([("default".to_string(), "aaa111".to_string())]);
+        let target = BTreeMap::from([("default".to_string(), "bbb222".to_string())]);
+        let metrics = DiffMetrics::default();
+        let secrets = vec!["super-secret-xyz".to_string()];
+
+        let r1 = build_readonly_review_prompt(
+            &ws,
+            &policy,
+            WorkspaceReviewSourceKind::ConsoleMultiturn,
+            "r1 summary",
+            ReviewTriggerTier::Tier1,
+            &["code_change".to_string()],
+            &base,
+            &target,
+            std::slice::from_ref(&snap),
+            &metrics,
+            None,
+            false,
+            &[],
+            &secrets,
+        );
+        assert!(r1.contains("### 预内联变更 Diff 预览（repo `default`: aaa111..bbb222）"));
+        assert!(r1.contains("````diff"));
+        assert!(!r1.contains("super-secret-xyz"));
+        assert!(r1.contains("...[truncated]"));
+
+        let finding = ReviewFinding {
+            id: "F-01".into(),
+            severity: ReviewFindingSeverity::P1,
+            category: "CORRECTNESS".into(),
+            file: "crates/a/src/lib.rs".into(),
+            line_start: Some(1),
+            line_end: Some(2),
+            title: "check".into(),
+            evidence: "ev".into(),
+            fix_hint: "fix".into(),
+            needs_human_decision: false,
+            blocks_auto_remediate_reason: None,
+        };
+        let r2 = build_readonly_review_prompt(
+            &ws,
+            &policy,
+            WorkspaceReviewSourceKind::ConsoleMultiturn,
+            "r2 summary",
+            ReviewTriggerTier::Tier1,
+            &["reverify".to_string()],
+            &base,
+            &target,
+            &[snap],
+            &metrics,
+            Some(&[finding]),
+            true,
+            &[],
+            &secrets,
+        );
+        assert!(
+            r2.contains("### REVERIFYING 收口增量 Diff 预览（repo `default`: aaa111..bbb222）")
+        );
+        assert!(!r2.contains("super-secret-xyz"));
     }
 }

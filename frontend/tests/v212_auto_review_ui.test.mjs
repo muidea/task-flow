@@ -564,7 +564,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -3783,4 +3783,204 @@ test('v2.12 RCY-5F71EF313CAE F-03: non-blocking cycle update does not clear diff
     timestamp: new Date().toISOString(),
   });
   assert.equal(state.liveConsole.detail.active_review_cycle, null);
+});
+
+test('Option A UI: multiline cmd preview, unified tool chip, REMEDIATING collapse, deduped waiting/stop/skip, live guard progress, and turn count', () => {
+  const wsId = 'WS-OPT-A-UI';
+  const { hooks, domById } = createV212Harness();
+  const state = hooks.state;
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main'],
+    agentProfile: 'agy',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    executions: [],
+    turnsBySession: {},
+    _openReviewDetails: {},
+    detail: {
+      workspace: {
+        workspace_id: wsId,
+        work_dir: wsId,
+        active_data_dir: `/home/alice/.taskflow/agent/workspaces/node/.workdata/${wsId}`,
+        status: 'ACTIVE',
+      },
+      items: [],
+      review_cycles: [],
+      active_review_cycle: null,
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [{ session_key: 'main', status: 'RUNNING', turn_count: 384 }],
+    },
+  });
+  state.workspaces = [state.liveConsole.detail.workspace];
+
+  // 1. formatAcpCommandPreview strips multi-line env/cd boilerplate while preserving inline env prefixes
+  assert.equal(
+    hooks.formatAcpCommandPreview('DATA_DIR="/home/alice/repo"\ngit -C "$DATA_DIR" diff --stat'),
+    'git -C "$DATA_DIR" diff --stat'
+  );
+  assert.equal(
+    hooks.formatAcpCommandPreview('export FOO=1\ncd /tmp/repo\nrg -n "foo" src/'),
+    'rg -n "foo" src/'
+  );
+  assert.equal(
+    hooks.formatAcpCommandPreview('DATA="/tmp/d"; WS="/tmp/w"; cd "$DATA" && RUST_MIN_STACK=1048576 cargo test --locked'),
+    'RUST_MIN_STACK=1048576 cargo test --locked'
+  );
+
+  // 2. formatAcpToolChip deduplicates file paths keeping tail filename and redacts home directories
+  const wsCtx = {
+    wsId,
+    workDir: wsId,
+    activeDataDir: state.liveConsole.detail.workspace.active_data_dir,
+    source: 'auto',
+  };
+  const dataFileChip = hooks.formatAcpToolChip(
+    {
+      kind: 'tool',
+      name: `File ../../.workdata/${wsId}/crates/taskflow-control-mods/src/hosting_proxy.rs`,
+      target: `${state.liveConsole.detail.workspace.active_data_dir}/crates/taskflow-control-mods/src/hosting_proxy.rs`,
+      detail: 'type=read',
+    },
+    wsCtx
+  );
+  assert.equal(dataFileChip.badgeKind, 'READ');
+  assert.equal(dataFileChip.detail, '');
+  assert.ok(dataFileChip.label.startsWith('[data] '), `expected [data] prefix, got ${dataFileChip.label}`);
+  assert.ok(dataFileChip.label.endsWith('hosting_proxy.rs'), `expected tail filename, got ${dataFileChip.label}`);
+
+  const homeRedactedChip = hooks.formatAcpToolChip(
+    {
+      kind: 'tool',
+      name: 'File ../../../../../../.gemini/antigravity-cli/brain/abc/file.txt',
+      target: '/home/rangh/.gemini/antigravity-cli/brain/abc/file.txt',
+      detail: 'type=read',
+    },
+    wsCtx
+  );
+  assert.equal(homeRedactedChip.detail, '');
+  assert.ok(homeRedactedChip.label.startsWith('~'), `expected ~ redaction, got ${homeRedactedChip.label}`);
+  assert.ok(!homeRedactedChip.label.includes('/home/rangh'));
+  assert.ok(homeRedactedChip.label.endsWith('file.txt'));
+
+  // 3. REMEDIATING collapses r1 stream by default (persists when opened) & removes duplicate skip buttons from active inline card
+  const reviewSk = 'review-RCY-OPT-A-r1';
+  const rBucket = hooks.ensureSessionBucket(reviewSk);
+  rBucket.turnOrder = [1];
+  rBucket.turns[1] = {
+    turnIndex: 1,
+    completed: true,
+    assistantText: '已完成 r1 只读核查',
+    thoughtText: '',
+    planEntries: [],
+    execIds: ['REV-EX-1'],
+  };
+  state.liveConsole.executions.push({
+    exec_id: 'REV-EX-1',
+    session_key: reviewSk,
+    kind: 'command',
+    name: 'git diff --stat',
+    target: 'git diff --stat',
+    status: 'completed',
+    turn: 1,
+  });
+  const remCycle = {
+    cycle_id: 'RCY-OPT-A',
+    status: 'REMEDIATING',
+    trigger_tier: 'TIER2',
+    remediate_round: 1,
+    max_remediate_rounds: 1,
+    last_p0_count: 0,
+    last_p1_count: 2,
+    last_p2_count: 1,
+    current_review_session_key: reviewSk,
+    findings: [{ id: 'F-01', severity: 'P1', title: 'fix race' }],
+  };
+  const collapsedCardHtml = hooks.renderInlineReviewCycleCard(remCycle, state.liveConsole);
+  assert.ok(collapsedCardHtml.includes('data-review-detail="stream-RCY-OPT-A"'));
+  assert.ok(!/data-review-detail="stream-RCY-OPT-A"[^>]*\bopen\b/.test(collapsedCardHtml));
+  assert.ok(collapsedCardHtml.includes('r1 独立评审过程记录'));
+  assert.equal(collapsedCardHtml.includes('data-action="wc-skip-review-cycle"'), false);
+
+  state.liveConsole._openReviewDetails['stream-RCY-OPT-A'] = true;
+  const openCardHtml = hooks.renderInlineReviewCycleCard(remCycle, state.liveConsole);
+  assert.ok(/data-review-detail="stream-RCY-OPT-A"[^>]*\bopen\b/.test(openCardHtml));
+
+  // AWAITING_HUMAN card still retains full decision actions including skip
+  const ahHtml = hooks.renderInlineReviewCycleCard({ ...remCycle, status: 'AWAITING_HUMAN' }, state.liveConsole);
+  assert.ok(ahHtml.includes('data-action="wc-skip-review-cycle"'));
+
+  // 4. Waiting prose suppressed once turn has tools, preserved on blank open turn; stop button says 中止收口 for reviewAutoFix
+  const mainBucket = hooks.ensureSessionBucket('main');
+  mainBucket.turnOrder = [385];
+  mainBucket.turns[385] = {
+    turnIndex: 385,
+    completed: false,
+    userText: 'fix findings',
+    assistantText: '',
+    thoughtText: '',
+    planEntries: [],
+    execIds: [],
+    reviewAutoFix: { cycleId: 'RCY-OPT-A', round: 1, maxRounds: 1, blockingFindingIds: ['F-01'] },
+  };
+  const blankCardHtml = hooks.renderAcpTurnCard(mainBucket.turns[385]);
+  assert.ok(blankCardHtml.includes('正在等待智能体响应...'));
+
+  hooks.syncComposerStopButton({ code: 'running_tools', isBusy: true, tone: 'emerald' });
+  const stopBtn = domById.get('wc-stop-turn-btn');
+  if (stopBtn) {
+    assert.equal(stopBtn.textContent, '中止收口');
+  }
+
+  // 5. guard_progress live card renders during active turn and disappears after turn completes
+  hooks.ingestSessionUpdate({
+    seq: 9001,
+    workspace_id: wsId,
+    session_key: 'main',
+    turn_index: 385,
+    kind: 'TOOL_CALL_UPDATE',
+    timestamp: new Date().toISOString(),
+    payload: {
+      toolCallId: 'guard-runner-main-ITM-1-turn-385',
+      title: '客观门禁校验 (Guard Runner)',
+      kind: 'execute',
+      status: 'in_progress',
+      guard_progress: [
+        { rule_id: 'rust-fmt', rule_name: 'Rust fmt', enforcement: 'REQUIRED', status: 'PASSED', duration_ms: 2300 },
+        { rule_id: 'rust-lib-unit', rule_name: 'Rust lib unit', enforcement: 'ADVISORY', status: 'RUNNING', duration_ms: 0, scope_note: 'scoped: taskflow-proto' },
+      ],
+    },
+  });
+  const liveCardHtml = hooks.renderAcpTurnCard(mainBucket.turns[385]);
+  assert.equal(liveCardHtml.includes('正在等待智能体响应...'), false);
+  assert.ok(liveCardHtml.includes('data-live-guard-progress="1"'));
+  assert.ok(liveCardHtml.includes('已完成 1/2'));
+  assert.ok(liveCardHtml.includes('scoped: taskflow-proto'));
+
+  mainBucket.turns[385].completed = true;
+  const doneCardHtml = hooks.renderAcpTurnCard(mainBucket.turns[385]);
+  assert.equal(doneCardHtml.includes('data-live-guard-progress="1"'), false);
+
+  // 6. resolveSessionDisplayTurnCount reflects active Turn #385 ahead of snap.turn_count=384, and 0 when empty recalled turn hidden
+  assert.equal(hooks.resolveSessionDisplayTurnCount('main'), 385);
+  const emptyBucket = hooks.ensureSessionBucket('empty-recall');
+  emptyBucket.turnOrder = [1];
+  emptyBucket.turns[1] = {
+    turnIndex: 1,
+    completed: true,
+    userText: 'oops',
+    assistantText: '',
+    thoughtText: '',
+    planEntries: [],
+    execIds: [],
+  };
+  state.liveConsole._recalledTurnsBySession = {
+    'empty-recall': { 1: { pending: false, userText: 'oops' } },
+  };
+  assert.equal(hooks.resolveSessionDisplayTurnCount('empty-recall'), 0);
 });

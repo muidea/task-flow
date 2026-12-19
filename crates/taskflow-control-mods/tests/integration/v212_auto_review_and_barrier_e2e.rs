@@ -546,6 +546,7 @@ async fn spawn_mock_agent_tunnel(
             remote_checked_live: false,
             remote_checked_at: None,
             diff_stat_summary: g.diff_stat_summary,
+            diff_patch_preview: None,
             dirty_fingerprint: Some(g.dirty_fingerprint),
             cargo_manifest_version_bump_only: g.cargo_manifest_version_bump_only,
             error: None,

@@ -782,6 +782,20 @@ pub struct GuardRunEvidence {
     pub executed_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardRuleProgressItem {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub enforcement: GuardEnforcementMode,
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_note: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ReviewSeverityCounts {
     #[serde(default)]

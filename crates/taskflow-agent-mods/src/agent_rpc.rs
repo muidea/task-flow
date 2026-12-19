@@ -1976,6 +1976,7 @@ async fn get_workspace_files_tree(
                             git_repo_url_for_auth: None,
                             scoped_git_token: None,
                             include_diff_stat: false,
+                            include_diff_patch: false,
                             base_sha: None,
                         };
                         let st = git
@@ -2037,6 +2038,7 @@ async fn get_workspace_files_tree(
                         git_repo_url_for_auth: None,
                         scoped_git_token: None,
                         include_diff_stat: false,
+                        include_diff_patch: false,
                         base_sha: None,
                     };
                     let st = git.inspect_repo_git_status(&root, &opts).await;

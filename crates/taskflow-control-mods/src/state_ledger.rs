@@ -4828,6 +4828,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                     },
                     force: false,
                     include_diff_stat: true,
+                    include_diff_patch: false,
                     base_sha: None,
                     workspace_base_sha: ws_review_base_sha,
                     data_base_sha: data_review_base_sha,

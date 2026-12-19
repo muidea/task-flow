@@ -2,14 +2,15 @@ use crate::pty_driver::{build_tokio_shell_command, send_sigkill_group};
 use crate::runtime_resources::SecretRedactor;
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskflow_proto::{
     DataRepoSyncPolicy, DataStoreLayoutMode, EffectiveGovernancePolicy, EffectiveGuardRule,
-    GOVERNANCE_MAX_TIMEOUT_SECS, GOVERNANCE_MIN_TIMEOUT_SECS, GuardCwdScope, GuardRunEvidence,
-    GuardRunStatus, ProcessDataStoreConfig,
+    GOVERNANCE_MAX_TIMEOUT_SECS, GOVERNANCE_MIN_TIMEOUT_SECS, GuardCwdScope, GuardEnforcementMode,
+    GuardRuleProgressItem, GuardRunEvidence, GuardRunStatus, ProcessDataStoreConfig,
 };
 use tokio::io::AsyncReadExt;
 
@@ -61,6 +62,7 @@ pub struct GuardExecutionContext<'a> {
     pub manual_run: bool,
     pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub host_env: Option<&'a crate::host_env::HostEnvCache>,
+    pub progress_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<GuardRuleProgressItem>>>,
 }
 
 pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardRunEvidence> {
@@ -264,7 +266,539 @@ struct TargetInvocation {
     root: PathBuf,
     repo_id: Option<String>,
     matched_files: Vec<String>,
+    all_matched_files: Vec<String>,
     extra_env: BTreeMap<String, String>,
+}
+
+enum CargoLibScopeDecision {
+    FullWorkspace,
+    Scoped { command: String, scope_note: String },
+    Skip(String),
+}
+
+struct WorkspaceMemberInfo {
+    rel_dir: String,
+    name: String,
+    has_lib: bool,
+    raw_deps: Vec<String>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_quoted_strings(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut val = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    val.push(c);
+                    escaped = false;
+                    continue;
+                }
+                if quote == '"' && c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == quote {
+                    break;
+                }
+                val.push(c);
+            }
+            if !val.is_empty() {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+fn parse_toml_first_string_value(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        return parse_toml_quoted_strings(trimmed).into_iter().next();
+    }
+    None
+}
+
+fn parse_workspace_members_from_cargo_toml(content: &str) -> Option<Vec<String>> {
+    let mut in_workspace = false;
+    let mut collecting_members = false;
+    let mut members_buf = String::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if collecting_members {
+            members_buf.push(' ');
+            members_buf.push_str(line);
+            if line.contains(']') {
+                let members = parse_toml_quoted_strings(&members_buf);
+                if members.is_empty()
+                    || members
+                        .iter()
+                        .any(|m| m.contains('*') || m.contains('?') || m.contains('['))
+                {
+                    return None;
+                }
+                return Some(members);
+            }
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let sec_name = sec.trim();
+            in_workspace = sec_name == "workspace";
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim() == "members"
+        {
+            let v = val.trim();
+            if v.contains('[') && v.contains(']') {
+                let members = parse_toml_quoted_strings(v);
+                if members.is_empty()
+                    || members
+                        .iter()
+                        .any(|m| m.contains('*') || m.contains('?') || m.contains('['))
+                {
+                    return None;
+                }
+                return Some(members);
+            }
+            if v.contains('[') {
+                collecting_members = true;
+                members_buf.push_str(v);
+            } else {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn is_dependency_section(sec: &str) -> Option<Option<String>> {
+    let base = sec.trim();
+    let is_dep_kind = |k: &str| {
+        matches!(
+            k,
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        )
+    };
+    if is_dep_kind(base) {
+        return Some(None);
+    }
+    for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
+        if let Some(rest) = base.strip_prefix(prefix) {
+            let clean = rest.trim().trim_matches('"').trim_matches('\'');
+            return Some(Some(clean.to_string()));
+        }
+    }
+    if base.starts_with("target.") {
+        for marker in [".dependencies", ".dev-dependencies", ".build-dependencies"] {
+            if base.ends_with(marker) {
+                return Some(None);
+            }
+            let with_dot = format!("{marker}.");
+            if let Some(pos) = base.rfind(&with_dot) {
+                let rest = &base[pos + with_dot.len()..];
+                let clean = rest.trim().trim_matches('"').trim_matches('\'');
+                return Some(Some(clean.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<WorkspaceMemberInfo> {
+    let content = std::fs::read_to_string(member_dir.join("Cargo.toml")).ok()?;
+    let mut name: Option<String> = None;
+    let mut has_lib_section = false;
+    let mut section = String::new();
+    let mut subtable_dep: Option<String> = None;
+    let mut raw_deps: Vec<String> = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = sec.trim().to_string();
+            if section == "lib" {
+                has_lib_section = true;
+            }
+            if let Some(sub) = is_dependency_section(&section) {
+                subtable_dep = sub.clone();
+                if let Some(dep_name) = sub {
+                    raw_deps.push(dep_name);
+                }
+            } else {
+                subtable_dep = None;
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim();
+        if section == "package" && key == "name" {
+            name = parse_toml_first_string_value(val);
+            continue;
+        }
+        if is_dependency_section(&section).is_some() {
+            if let Some(ref _sub) = subtable_dep {
+                if key == "package"
+                    && let Some(pkg) = parse_toml_first_string_value(val)
+                {
+                    raw_deps.push(pkg);
+                }
+            } else {
+                let dep_key = key
+                    .split('.')
+                    .next()
+                    .unwrap_or(key)
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if !dep_key.is_empty() {
+                    raw_deps.push(dep_key.to_string());
+                }
+                if let Some(pkg_pos) = val.find("package") {
+                    let after = val[pkg_pos + "package".len()..].trim_start();
+                    if let Some(after_eq) = after.strip_prefix('=')
+                        && let Some(pkg) = parse_toml_first_string_value(after_eq)
+                    {
+                        raw_deps.push(pkg);
+                    }
+                }
+            }
+        }
+    }
+
+    let pkg_name = name?;
+    let has_lib = has_lib_section || member_dir.join("src/lib.rs").is_file();
+    Some(WorkspaceMemberInfo {
+        rel_dir: rel_dir
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string(),
+        name: pkg_name,
+        has_lib,
+        raw_deps,
+    })
+}
+
+fn try_scope_cargo_workspace_lib_test(
+    rule: &EffectiveGuardRule,
+    safe_cwd: &Path,
+    all_matched_files: &[String],
+    manual_run: bool,
+) -> CargoLibScopeDecision {
+    if manual_run || rule.enforcement != GuardEnforcementMode::Advisory {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let cmd = rule.command.trim();
+    if ["&&", "||", ";", "|", "$", "`", "\n", "\r"]
+        .iter()
+        .any(|tok| cmd.contains(tok))
+    {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    if tokens.len() < 4 || tokens[0] != "cargo" || tokens[1] != "test" {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    let arg_end = tokens
+        .iter()
+        .position(|t| *t == "--")
+        .unwrap_or(tokens.len());
+    let arg_slice = &tokens[..arg_end];
+    let Some(ws_flag_pos) = arg_slice.iter().position(|t| *t == "--workspace") else {
+        return CargoLibScopeDecision::FullWorkspace;
+    };
+    if !arg_slice.contains(&"--lib")
+        || arg_slice.iter().any(|t| {
+            *t == "-p" || *t == "--package" || t.starts_with("-p=") || t.starts_with("--package=")
+        })
+    {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+    if all_matched_files.is_empty() {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+
+    let root_toml_path = safe_cwd.join("Cargo.toml");
+    let Ok(root_toml) = std::fs::read_to_string(&root_toml_path) else {
+        return CargoLibScopeDecision::FullWorkspace;
+    };
+    let Some(member_paths) = parse_workspace_members_from_cargo_toml(&root_toml) else {
+        return CargoLibScopeDecision::FullWorkspace;
+    };
+
+    let mut members = Vec::with_capacity(member_paths.len());
+    for mp in member_paths {
+        let norm_mp = mp
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if norm_mp.is_empty() || norm_mp.contains("..") {
+            return CargoLibScopeDecision::FullWorkspace;
+        }
+        let mdir = safe_cwd.join(&norm_mp);
+        let Some(info) = parse_member_cargo_toml(&norm_mp, &mdir) else {
+            return CargoLibScopeDecision::FullWorkspace;
+        };
+        members.push(info);
+    }
+
+    let member_by_name: BTreeMap<String, bool> = members
+        .iter()
+        .map(|m| (m.name.clone(), m.has_lib))
+        .collect();
+    let total_lib_crates = member_by_name.values().filter(|v| **v).count();
+    if total_lib_crates == 0 {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+
+    let mut reverse_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in &members {
+        for dep in &m.raw_deps {
+            if member_by_name.contains_key(dep) && dep != &m.name {
+                reverse_deps
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(m.name.clone());
+            }
+        }
+    }
+
+    let mut directly_touched = BTreeSet::new();
+    for raw_file in all_matched_files {
+        let norm_file = raw_file
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let best_member = members
+            .iter()
+            .filter(|m| {
+                norm_file == m.rel_dir
+                    || norm_file
+                        .strip_prefix(&m.rel_dir)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|m| m.rel_dir.len());
+        let Some(member) = best_member else {
+            return CargoLibScopeDecision::FullWorkspace;
+        };
+        let sub = norm_file
+            .strip_prefix(&member.rel_dir)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or("");
+        if sub.starts_with("tests/") || sub.starts_with("benches/") || sub.starts_with("examples/")
+        {
+            continue;
+        }
+        directly_touched.insert(member.name.clone());
+    }
+
+    if directly_touched.is_empty() {
+        return CargoLibScopeDecision::Skip(
+            "only integration tests/examples/benches changed; no lib target affected".to_string(),
+        );
+    }
+
+    let mut affected = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for name in directly_touched {
+        if affected.insert(name.clone()) {
+            queue.push_back(name);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(deps) = reverse_deps.get(&cur) {
+            for dependent in deps {
+                if affected.insert(dependent.clone()) {
+                    queue.push_back(dependent.clone());
+                }
+            }
+        }
+    }
+
+    let affected_libs: Vec<String> = affected
+        .into_iter()
+        .filter(|name| member_by_name.get(name).copied().unwrap_or(false))
+        .collect();
+    if affected_libs.is_empty() {
+        return CargoLibScopeDecision::Skip(
+            "only binary crate(s) touched; no lib target affected".to_string(),
+        );
+    }
+    if affected_libs.len() >= total_lib_crates {
+        return CargoLibScopeDecision::FullWorkspace;
+    }
+
+    let mut new_tokens: Vec<String> = Vec::with_capacity(tokens.len() + affected_libs.len() * 2);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx == ws_flag_pos {
+            for pkg in &affected_libs {
+                new_tokens.push("-p".to_string());
+                new_tokens.push(pkg.clone());
+            }
+        } else {
+            new_tokens.push((*tok).to_string());
+        }
+    }
+    CargoLibScopeDecision::Scoped {
+        command: new_tokens.join(" "),
+        scope_note: format!("scoped: {}", affected_libs.join(", ")),
+    }
+}
+
+fn segment_leading_executable(segment: &str) -> Option<&str> {
+    for tok in segment.split_whitespace() {
+        if tok == "export" {
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
+fn classify_guard_lane(command: &str, safe_cwd: &Path) -> String {
+    let cmd = command.trim();
+    let cwd_key = safe_cwd.to_string_lossy();
+    // Quote-aware scan: split top-level `&&` / `;` and fall back to serial lane
+    // only for unquoted complex shell operators (`||`, `|`, `` ` ``, `$(`, `>`, `<`).
+    let mut segments = Vec::new();
+    let mut cur_start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_chain = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b'|' || b == b'`' || b == b'>' || b == b'<' {
+                return format!("serial:{cwd_key}");
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                return format!("serial:{cwd_key}");
+            }
+            if b == b';' {
+                has_chain = true;
+                let seg = cmd[cur_start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                cur_start = i + 1;
+                i += 1;
+                continue;
+            }
+            if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                has_chain = true;
+                let seg = cmd[cur_start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                cur_start = i + 2;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        return format!("serial:{cwd_key}");
+    }
+    let tail = cmd[cur_start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    if !has_chain && segments.len() == 1 {
+        let tokens: Vec<&str> = cmd.split_whitespace().collect();
+        if tokens.len() >= 3
+            && tokens[0] == "cargo"
+            && tokens[1] == "fmt"
+            && tokens.contains(&"--check")
+        {
+            return format!("cargo-fmt-check:{cwd_key}");
+        }
+    }
+    if !segments.is_empty() {
+        let mut exes = Vec::with_capacity(segments.len());
+        for seg in segments {
+            if let Some(exe) = segment_leading_executable(seg) {
+                exes.push(exe);
+            } else {
+                return format!("serial:{cwd_key}");
+            }
+        }
+        let is_js_tool = |e: &str| matches!(e, "node" | "npm" | "npx" | "pnpm" | "yarn" | "bun");
+        if exes.iter().all(|e| is_js_tool(e)) {
+            return format!("node:{cwd_key}");
+        }
+        if exes.contains(&"cargo") {
+            return format!("cargo:{cwd_key}");
+        }
+    }
+    format!("serial:{cwd_key}")
 }
 
 fn normalize_repo_selector(raw: &str) -> Option<String> {
@@ -420,36 +954,36 @@ fn resolve_rule_targets(
 
     match rule.cwd_scope {
         GuardCwdScope::Workspace => {
-            let matched: Vec<String> = match globset {
-                None => ctx
-                    .ws_changed_files
-                    .iter()
-                    .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
-                    .cloned()
-                    .collect(),
+            let all_matched: Vec<String> = match globset {
+                None => ctx.ws_changed_files.to_vec(),
                 Some(gs) => ctx
                     .ws_changed_files
                     .iter()
                     .filter(|p| gs.is_match(p.as_str()))
-                    .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                     .cloned()
                     .collect(),
             };
-            if globset.is_some() && matched.is_empty() && !ctx.manual_run {
+            if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
                 return Err(mk_skip("no workspace files matched file_globs"));
             }
+            let matched = all_matched
+                .iter()
+                .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                .cloned()
+                .collect();
             Ok(vec![TargetInvocation {
                 cwd: ctx.workspace_dir.to_path_buf(),
                 root: ctx.workspace_dir.to_path_buf(),
                 repo_id: None,
                 matched_files: matched,
+                all_matched_files: all_matched,
                 extra_env: BTreeMap::new(),
             }])
         }
         GuardCwdScope::DataRoot => {
             let (ddir, cfg) =
                 validate_data_store_for_guard(ctx, globset, "DATA_ROOT", &mk_skip, &mk_err)?;
-            let matched: Vec<String> = match cfg.layout_mode {
+            let all_matched: Vec<String> = match cfg.layout_mode {
                 DataStoreLayoutMode::SingleRoot => {
                     if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                         return Err(mk_skip("single-root data store is READ_ONLY_PULL"));
@@ -459,14 +993,12 @@ fn resolve_rule_targets(
                             .data_changed_files
                             .iter()
                             .map(|(_, p)| p.clone())
-                            .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                             .collect(),
                         Some(gs) => ctx
                             .data_changed_files
                             .iter()
                             .filter(|(_, p)| gs.is_match(p.as_str()))
                             .map(|(_, p)| p.clone())
-                            .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                             .collect(),
                     }
                 }
@@ -498,18 +1030,23 @@ fn resolve_rule_targets(
                                 Some(_) => None,
                             }
                         })
-                        .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                         .collect()
                 }
             };
-            if globset.is_some() && matched.is_empty() && !ctx.manual_run {
+            if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
                 return Err(mk_skip("no data files matched file_globs"));
             }
+            let matched = all_matched
+                .iter()
+                .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                .cloned()
+                .collect();
             Ok(vec![TargetInvocation {
                 cwd: ddir.to_path_buf(),
                 root: ddir.to_path_buf(),
                 repo_id: None,
                 matched_files: matched,
+                all_matched_files: all_matched,
                 extra_env: BTreeMap::new(),
             }])
         }
@@ -520,24 +1057,27 @@ fn resolve_rule_targets(
                 if cfg.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
                     return Err(mk_skip("single-root data repo is READ_ONLY_PULL"));
                 }
-                let matched: Vec<String> = match globset {
+                let all_matched: Vec<String> = match globset {
                     None => ctx
                         .data_changed_files
                         .iter()
                         .map(|(_, p)| p.clone())
-                        .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                         .collect(),
                     Some(gs) => ctx
                         .data_changed_files
                         .iter()
                         .filter(|(_, p)| gs.is_match(p.as_str()))
                         .map(|(_, p)| p.clone())
-                        .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                         .collect(),
                 };
-                if globset.is_some() && matched.is_empty() && !ctx.manual_run {
+                if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
                     return Err(mk_skip("no single-root data files matched file_globs"));
                 }
+                let matched = all_matched
+                    .iter()
+                    .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                    .cloned()
+                    .collect();
                 let mut extra_env = BTreeMap::new();
                 extra_env.insert(
                     "TASKFLOW_REPO_DIR".to_string(),
@@ -548,6 +1088,7 @@ fn resolve_rule_targets(
                     root: ddir.to_path_buf(),
                     repo_id: None,
                     matched_files: matched,
+                    all_matched_files: all_matched,
                     extra_env,
                 }]);
             }
@@ -588,30 +1129,30 @@ fn resolve_rule_targets(
                     })
                     .map(|(_, p)| p.as_str())
                     .collect();
-                let matched: Vec<String> = match globset {
-                    None => repo_files
-                        .iter()
-                        .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
-                        .map(|s| (*s).to_string())
-                        .collect(),
+                let all_matched: Vec<String> = match globset {
+                    None => repo_files.iter().map(|s| (*s).to_string()).collect(),
                     Some(gs) => repo_files
                         .iter()
                         .filter(|p| gs.is_match(p))
-                        .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
                         .map(|s| (*s).to_string())
                         .collect(),
                 };
-                if globset.is_some() && matched.is_empty() && !ctx.manual_run {
+                if globset.is_some() && all_matched.is_empty() && !ctx.manual_run {
                     continue;
                 }
                 if ctx.manual_run
                     && selector.is_none()
                     && let Some(gs) = globset
-                    && matched.is_empty()
+                    && all_matched.is_empty()
                     && !subrepo_has_file_matching_globset(&sub_dir, gs)
                 {
                     continue;
                 }
+                let matched = all_matched
+                    .iter()
+                    .take(GUARD_MATCHED_FILES_PREVIEW_LIMIT)
+                    .cloned()
+                    .collect();
                 let mut extra_env = BTreeMap::new();
                 extra_env.insert("TASKFLOW_REPO_ID".to_string(), repo.repo_id.clone());
                 extra_env.insert("TASKFLOW_REPO_MOUNT_PATH".to_string(), mount.clone());
@@ -624,6 +1165,7 @@ fn resolve_rule_targets(
                     root: ddir.to_path_buf(),
                     repo_id: Some(repo.repo_id),
                     matched_files: matched,
+                    all_matched_files: all_matched,
                     extra_env,
                 });
             }
@@ -632,6 +1174,27 @@ fn resolve_rule_targets(
             }
             Ok(invocations)
         }
+    }
+}
+
+struct PreparedGuardJob<'a> {
+    order_idx: usize,
+    progress_idx: usize,
+    rule: &'a EffectiveGuardRule,
+    target: TargetInvocation,
+    safe_cwd: PathBuf,
+    command: String,
+    scope_note: Option<String>,
+}
+
+fn emit_guard_progress(
+    state: &Arc<Mutex<Vec<GuardRuleProgressItem>>>,
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<Vec<GuardRuleProgressItem>>>,
+) {
+    if let Some(sender) = tx
+        && let Ok(guard) = state.lock()
+    {
+        let _ = sender.send(guard.clone());
     }
 }
 
@@ -644,9 +1207,12 @@ pub(crate) async fn run_governance_guards_with_limits(
     let total_budget = Duration::from_secs(total_budget_secs.max(1));
     let current_os = crate::host_env::current_os_tag();
 
-    let mut out = Vec::new();
-    let mut cancel_rx_opt = ctx.cancel_rx.clone();
-    'rules: for rule in &ctx.policy.guard_rules {
+    let mut ordered_results: Vec<(usize, GuardRunEvidence)> = Vec::new();
+    let mut progress_items: Vec<GuardRuleProgressItem> = Vec::new();
+    let mut lanes: BTreeMap<String, Vec<PreparedGuardJob<'_>>> = BTreeMap::new();
+    let mut next_order_idx = 0usize;
+
+    for rule in &ctx.policy.guard_rules {
         if !ctx.manual_run && !rule.auto_run {
             continue;
         }
@@ -658,8 +1224,9 @@ pub(crate) async fn run_governance_guards_with_limits(
         {
             continue;
         }
-        if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
-            out.push(GuardRunEvidence {
+        if ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let order_idx = next_order_idx;
+            let ev = GuardRunEvidence {
                 rule_id: rule.rule_id.clone(),
                 rule_name: rule.name.clone(),
                 source_profile_slug: rule.source_profile_slug.clone(),
@@ -671,8 +1238,18 @@ pub(crate) async fn run_governance_guards_with_limits(
                 repo_id: None,
                 output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
                 executed_at: guard_executed_at_now(),
+            };
+            progress_items.push(GuardRuleProgressItem {
+                rule_id: ev.rule_id.clone(),
+                rule_name: ev.rule_name.clone(),
+                enforcement: ev.enforcement,
+                status: ev.status.as_str().to_string(),
+                duration_ms: 0,
+                repo_id: None,
+                scope_note: None,
             });
-            break 'rules;
+            ordered_results.push((order_idx, ev));
+            break;
         }
 
         if !rule.platforms.is_empty()
@@ -681,7 +1258,9 @@ pub(crate) async fn run_governance_guards_with_limits(
                 .iter()
                 .any(|p| p.trim().eq_ignore_ascii_case(current_os))
         {
-            out.push(GuardRunEvidence {
+            let order_idx = next_order_idx;
+            next_order_idx += 1;
+            let ev = GuardRunEvidence {
                 rule_id: rule.rule_id.clone(),
                 rule_name: rule.name.clone(),
                 source_profile_slug: rule.source_profile_slug.clone(),
@@ -693,14 +1272,26 @@ pub(crate) async fn run_governance_guards_with_limits(
                 repo_id: None,
                 output_tail_redacted: format!("skipped on platform '{current_os}'"),
                 executed_at: guard_executed_at_now(),
+            };
+            progress_items.push(GuardRuleProgressItem {
+                rule_id: ev.rule_id.clone(),
+                rule_name: ev.rule_name.clone(),
+                enforcement: ev.enforcement,
+                status: ev.status.as_str().to_string(),
+                duration_ms: 0,
+                repo_id: None,
+                scope_note: None,
             });
+            ordered_results.push((order_idx, ev));
             continue;
         }
 
         let globset = match compile_rule_globset(rule) {
             Ok(gs) => gs,
             Err(err) => {
-                out.push(GuardRunEvidence {
+                let order_idx = next_order_idx;
+                next_order_idx += 1;
+                let ev = GuardRunEvidence {
                     rule_id: rule.rule_id.clone(),
                     rule_name: rule.name.clone(),
                     source_profile_slug: rule.source_profile_slug.clone(),
@@ -712,7 +1303,17 @@ pub(crate) async fn run_governance_guards_with_limits(
                     repo_id: None,
                     output_tail_redacted: err,
                     executed_at: guard_executed_at_now(),
+                };
+                progress_items.push(GuardRuleProgressItem {
+                    rule_id: ev.rule_id.clone(),
+                    rule_name: ev.rule_name.clone(),
+                    enforcement: ev.enforcement,
+                    status: ev.status.as_str().to_string(),
+                    duration_ms: 0,
+                    repo_id: None,
+                    scope_note: None,
                 });
+                ordered_results.push((order_idx, ev));
                 continue;
             }
         };
@@ -720,53 +1321,29 @@ pub(crate) async fn run_governance_guards_with_limits(
         let targets = match resolve_rule_targets(rule, globset.as_ref(), ctx) {
             Ok(t) => t,
             Err(ev) => {
-                out.push(*ev);
+                let order_idx = next_order_idx;
+                next_order_idx += 1;
+                progress_items.push(GuardRuleProgressItem {
+                    rule_id: ev.rule_id.clone(),
+                    rule_name: ev.rule_name.clone(),
+                    enforcement: ev.enforcement,
+                    status: ev.status.as_str().to_string(),
+                    duration_ms: 0,
+                    repo_id: ev.repo_id.clone(),
+                    scope_note: None,
+                });
+                ordered_results.push((order_idx, *ev));
                 continue;
             }
         };
 
         for target in targets {
-            if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
-                out.push(GuardRunEvidence {
-                    rule_id: rule.rule_id.clone(),
-                    rule_name: rule.name.clone(),
-                    source_profile_slug: rule.source_profile_slug.clone(),
-                    enforcement: rule.enforcement,
-                    status: GuardRunStatus::Error,
-                    exit_code: None,
-                    duration_ms: 0,
-                    matched_files: target.matched_files,
-                    repo_id: target.repo_id,
-                    output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
-                    executed_at: guard_executed_at_now(),
-                });
-                break 'rules;
-            }
-            let elapsed_turn = turn_started.elapsed();
-            if elapsed_turn >= total_budget {
-                out.push(GuardRunEvidence {
-                    rule_id: rule.rule_id.clone(),
-                    rule_name: rule.name.clone(),
-                    source_profile_slug: rule.source_profile_slug.clone(),
-                    enforcement: rule.enforcement,
-                    status: GuardRunStatus::TimedOut,
-                    exit_code: None,
-                    duration_ms: 0,
-                    matched_files: target.matched_files,
-                    repo_id: target.repo_id,
-                    output_tail_redacted: format!(
-                        "turn guard total budget ({}s) exhausted before starting",
-                        total_budget.as_secs()
-                    ),
-                    executed_at: guard_executed_at_now(),
-                });
-                continue;
-            }
-
+            let order_idx = next_order_idx;
+            next_order_idx += 1;
             let safe_cwd = match verify_cwd_contained(&target.root, &target.cwd) {
                 Ok(c) => c,
                 Err(err) => {
-                    out.push(GuardRunEvidence {
+                    let ev = GuardRunEvidence {
                         rule_id: rule.rule_id.clone(),
                         rule_name: rule.name.clone(),
                         source_profile_slug: rule.source_profile_slug.clone(),
@@ -778,254 +1355,439 @@ pub(crate) async fn run_governance_guards_with_limits(
                         repo_id: target.repo_id,
                         output_tail_redacted: err,
                         executed_at: guard_executed_at_now(),
+                    };
+                    progress_items.push(GuardRuleProgressItem {
+                        rule_id: ev.rule_id.clone(),
+                        rule_name: ev.rule_name.clone(),
+                        enforcement: ev.enforcement,
+                        status: ev.status.as_str().to_string(),
+                        duration_ms: 0,
+                        repo_id: ev.repo_id.clone(),
+                        scope_note: None,
                     });
+                    ordered_results.push((order_idx, ev));
                     continue;
                 }
             };
 
-            let mut env = target.extra_env;
-            if env.contains_key("TASKFLOW_REPO_DIR") {
-                env.insert(
-                    "TASKFLOW_REPO_DIR".to_string(),
-                    safe_cwd.to_string_lossy().to_string(),
-                );
-            }
-            env.insert(
-                "TASKFLOW_WORKSPACE_DIR".to_string(),
-                ctx.workspace_dir.to_string_lossy().to_string(),
-            );
-            env.insert("TASKFLOW_GUARD_RULE_ID".to_string(), rule.rule_id.clone());
-
-            let rule_secs = rule
-                .timeout_secs
-                .clamp(min_rule_timeout_secs, GOVERNANCE_MAX_TIMEOUT_SECS);
-            let remaining = total_budget.saturating_sub(elapsed_turn);
-            let effective_timeout = Duration::from_secs(rule_secs).min(remaining);
-
-            let host_env_cache = match ctx.host_env {
-                Some(h) => h,
-                None => crate::host_env::global_host_env(),
-            };
-            let base_env = env.clone();
-            let mut host_snapshot = host_env_cache.snapshot().await;
-            let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
-            host_snapshot.inject_into_env(&mut env);
-
-            let required_cmds = crate::host_env::merge_required_executables(
-                crate::host_env::extract_required_executables(&rule.command),
-                &rule.required_tools,
-                true,
-            );
-            if !required_cmds.is_empty() {
-                let mut did_refresh_host_env = false;
-                let mut missing_cmds: Vec<String> = required_cmds
-                    .iter()
-                    .filter(|c| {
-                        crate::host_env::resolve_executable_from_env_map(c, &env, Some(&safe_cwd))
-                            .is_none()
-                    })
-                    .cloned()
-                    .collect();
-                if !missing_cmds.is_empty() && !caller_supplied_path {
-                    let (refreshed_snap, did_refresh) = host_env_cache
-                        .refresh_if_allowed(false, Some(host_snapshot.captured_at))
-                        .await;
-                    if did_refresh {
-                        host_snapshot = refreshed_snap;
-                        did_refresh_host_env = true;
-                        env = base_env;
-                        host_snapshot.inject_into_env(&mut env);
-                        missing_cmds = required_cmds
-                            .iter()
-                            .filter(|c| {
-                                crate::host_env::resolve_executable_from_env_map(
-                                    c,
-                                    &env,
-                                    Some(&safe_cwd),
-                                )
-                                .is_none()
-                            })
-                            .cloned()
-                            .collect();
-                    }
-                }
-                if !missing_cmds.is_empty() {
-                    let banner = crate::host_env::format_preflight_missing_banner(
-                        &format!("规则：{} ({})", rule.name, rule.rule_id),
-                        &missing_cmds,
-                        &host_snapshot,
-                        did_refresh_host_env,
-                    );
-                    let tail = truncate_utf8_tail_and_redact_with_prefix(
-                        &[],
-                        ctx.secret_redactor,
-                        Some(&banner),
-                    );
-                    out.push(GuardRunEvidence {
+            let (command, scope_note) = match try_scope_cargo_workspace_lib_test(
+                rule,
+                &safe_cwd,
+                &target.all_matched_files,
+                ctx.manual_run,
+            ) {
+                CargoLibScopeDecision::FullWorkspace => (rule.command.clone(), None),
+                CargoLibScopeDecision::Scoped {
+                    command,
+                    scope_note,
+                } => (command, Some(scope_note)),
+                CargoLibScopeDecision::Skip(reason) => {
+                    let ev = GuardRunEvidence {
                         rule_id: rule.rule_id.clone(),
                         rule_name: rule.name.clone(),
                         source_profile_slug: rule.source_profile_slug.clone(),
                         enforcement: rule.enforcement,
-                        status: GuardRunStatus::Error,
+                        status: GuardRunStatus::SkippedNoMatch,
                         exit_code: None,
                         duration_ms: 0,
                         matched_files: target.matched_files,
                         repo_id: target.repo_id,
-                        output_tail_redacted: tail,
+                        output_tail_redacted: reason,
                         executed_at: guard_executed_at_now(),
-                    });
-                    continue;
-                }
-            }
-
-            let run_started = Instant::now();
-            let mut cmd = build_guard_shell_command(&rule.command, &safe_cwd, &env);
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(err) => {
-                    out.push(GuardRunEvidence {
-                        rule_id: rule.rule_id.clone(),
-                        rule_name: rule.name.clone(),
-                        source_profile_slug: rule.source_profile_slug.clone(),
-                        enforcement: rule.enforcement,
-                        status: GuardRunStatus::Error,
-                        exit_code: None,
-                        duration_ms: run_started.elapsed().as_millis() as u64,
-                        matched_files: target.matched_files,
-                        repo_id: target.repo_id,
-                        output_tail_redacted: format!("failed spawning guard process: {err}"),
-                        executed_at: guard_executed_at_now(),
-                    });
-                    continue;
-                }
-            };
-
-            let pid_opt = child.id();
-            #[cfg(windows)]
-            let mut job_guard = pid_opt.and_then(crate::pty_driver::JobObjectGuard::attach_pid);
-            let stdout_task = child
-                .stdout
-                .take()
-                .map(|r| tokio::spawn(read_stream_bounded(r)));
-            let stderr_task = child
-                .stderr
-                .take()
-                .map(|r| tokio::spawn(read_stream_bounded(r)));
-
-            enum GuardWaitOutcome {
-                Completed(std::io::Result<std::process::ExitStatus>),
-                TimedOut,
-                Cancelled,
-            }
-
-            let wait_outcome = tokio::select! {
-                biased;
-                _ = async {
-                    match cancel_rx_opt.as_mut() {
-                        Some(rx) => {
-                            if !*rx.borrow() {
-                                let _ = rx.changed().await;
-                            }
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => GuardWaitOutcome::Cancelled,
-                wait_res = tokio::time::timeout(effective_timeout, child.wait()) => match wait_res {
-                    Ok(res) => GuardWaitOutcome::Completed(res),
-                    Err(_) => GuardWaitOutcome::TimedOut,
-                }
-            };
-
-            let mut cancelled = false;
-            let (status, exit_code) = match wait_outcome {
-                GuardWaitOutcome::Completed(Ok(exit_status)) => {
-                    let code = exit_status.code();
-                    let st = if exit_status.success() {
-                        GuardRunStatus::Passed
-                    } else {
-                        GuardRunStatus::Failed
                     };
-                    (st, code)
-                }
-                GuardWaitOutcome::Completed(Err(_err)) => (GuardRunStatus::Error, None),
-                GuardWaitOutcome::TimedOut => {
-                    if let Some(pid) = pid_opt {
-                        send_sigkill_group(pid).await;
-                    }
-                    let _ = child.kill().await;
-                    #[cfg(windows)]
-                    drop(job_guard.take());
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    (GuardRunStatus::TimedOut, None)
-                }
-                GuardWaitOutcome::Cancelled => {
-                    cancelled = true;
-                    if let Some(pid) = pid_opt {
-                        send_sigkill_group(pid).await;
-                    }
-                    let _ = child.kill().await;
-                    #[cfg(windows)]
-                    drop(job_guard.take());
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    (GuardRunStatus::Error, None)
+                    progress_items.push(GuardRuleProgressItem {
+                        rule_id: ev.rule_id.clone(),
+                        rule_name: ev.rule_name.clone(),
+                        enforcement: ev.enforcement,
+                        status: ev.status.as_str().to_string(),
+                        duration_ms: 0,
+                        repo_id: ev.repo_id.clone(),
+                        scope_note: None,
+                    });
+                    ordered_results.push((order_idx, ev));
+                    continue;
                 }
             };
 
-            let mut stdout_bytes = Vec::new();
-            if let Some(mut t) = stdout_task {
-                match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
-                    Ok(Ok(bytes)) => stdout_bytes = bytes,
-                    Ok(Err(_)) => {}
-                    Err(_) => t.abort(),
-                }
-            }
-            let mut stderr_bytes = Vec::new();
-            if let Some(mut t) = stderr_task {
-                match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
-                    Ok(Ok(bytes)) => stderr_bytes = bytes,
-                    Ok(Err(_)) => {}
-                    Err(_) => t.abort(),
-                }
-            }
-
-            let notice_str = match status {
-                GuardRunStatus::TimedOut => Some(format!(
-                    "[TIMED_OUT after {}s]",
-                    effective_timeout.as_secs().max(1)
-                )),
-                _ if cancelled => Some("[CANCELLED] guard execution cancelled".to_string()),
-                GuardRunStatus::Failed => {
-                    crate::host_env::format_runtime_not_found_diagnostic(exit_code, &host_snapshot)
-                }
-                _ => None,
-            };
-            let tail = format_guard_streams_tail_redacted(
-                &stdout_bytes,
-                &stderr_bytes,
-                ctx.secret_redactor,
-                notice_str.as_deref(),
-            );
-
-            out.push(GuardRunEvidence {
+            let progress_idx = progress_items.len();
+            progress_items.push(GuardRuleProgressItem {
                 rule_id: rule.rule_id.clone(),
                 rule_name: rule.name.clone(),
-                source_profile_slug: rule.source_profile_slug.clone(),
                 enforcement: rule.enforcement,
-                status,
-                exit_code,
-                duration_ms: run_started.elapsed().as_millis() as u64,
-                matched_files: target.matched_files,
-                repo_id: target.repo_id,
-                output_tail_redacted: tail,
-                executed_at: guard_executed_at_now(),
+                status: "PENDING".to_string(),
+                duration_ms: 0,
+                repo_id: target.repo_id.clone(),
+                scope_note: scope_note.clone(),
             });
-            if cancelled {
-                break 'rules;
-            }
+            let lane_key = classify_guard_lane(&command, &safe_cwd);
+            lanes.entry(lane_key).or_default().push(PreparedGuardJob {
+                order_idx,
+                progress_idx,
+                rule,
+                target,
+                safe_cwd,
+                command,
+                scope_note,
+            });
         }
     }
-    out
+
+    let progress_state = Arc::new(Mutex::new(progress_items));
+    emit_guard_progress(&progress_state, ctx.progress_tx.as_ref());
+
+    let lane_futures = lanes.into_values().map(|jobs| {
+        let mut cancel_rx_opt = ctx.cancel_rx.clone();
+        let progress_state = Arc::clone(&progress_state);
+        let progress_tx = ctx.progress_tx.clone();
+        async move {
+            let mut lane_out: Vec<(usize, GuardRunEvidence)> = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    let ev = GuardRunEvidence {
+                        rule_id: job.rule.rule_id.clone(),
+                        rule_name: job.rule.name.clone(),
+                        source_profile_slug: job.rule.source_profile_slug.clone(),
+                        enforcement: job.rule.enforcement,
+                        status: GuardRunStatus::Error,
+                        exit_code: None,
+                        duration_ms: 0,
+                        matched_files: job.target.matched_files,
+                        repo_id: job.target.repo_id,
+                        output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
+                        executed_at: guard_executed_at_now(),
+                    };
+                    if let Ok(mut g) = progress_state.lock()
+                        && let Some(item) = g.get_mut(job.progress_idx)
+                    {
+                        item.status = ev.status.as_str().to_string();
+                        item.duration_ms = 0;
+                    }
+                    emit_guard_progress(&progress_state, progress_tx.as_ref());
+                    lane_out.push((job.order_idx, ev));
+                    break;
+                }
+
+                let elapsed_turn = turn_started.elapsed();
+                if elapsed_turn >= total_budget {
+                    let ev = GuardRunEvidence {
+                        rule_id: job.rule.rule_id.clone(),
+                        rule_name: job.rule.name.clone(),
+                        source_profile_slug: job.rule.source_profile_slug.clone(),
+                        enforcement: job.rule.enforcement,
+                        status: GuardRunStatus::TimedOut,
+                        exit_code: None,
+                        duration_ms: 0,
+                        matched_files: job.target.matched_files,
+                        repo_id: job.target.repo_id,
+                        output_tail_redacted: format!(
+                            "turn guard total budget ({}s) exhausted before starting",
+                            total_budget.as_secs()
+                        ),
+                        executed_at: guard_executed_at_now(),
+                    };
+                    if let Ok(mut g) = progress_state.lock()
+                        && let Some(item) = g.get_mut(job.progress_idx)
+                    {
+                        item.status = ev.status.as_str().to_string();
+                        item.duration_ms = 0;
+                    }
+                    emit_guard_progress(&progress_state, progress_tx.as_ref());
+                    lane_out.push((job.order_idx, ev));
+                    continue;
+                }
+
+                let mut env = job.target.extra_env;
+                if env.contains_key("TASKFLOW_REPO_DIR") {
+                    env.insert(
+                        "TASKFLOW_REPO_DIR".to_string(),
+                        job.safe_cwd.to_string_lossy().to_string(),
+                    );
+                }
+                env.insert(
+                    "TASKFLOW_WORKSPACE_DIR".to_string(),
+                    ctx.workspace_dir.to_string_lossy().to_string(),
+                );
+                env.insert(
+                    "TASKFLOW_GUARD_RULE_ID".to_string(),
+                    job.rule.rule_id.clone(),
+                );
+
+                let rule_secs = job
+                    .rule
+                    .timeout_secs
+                    .clamp(min_rule_timeout_secs, GOVERNANCE_MAX_TIMEOUT_SECS);
+                let remaining = total_budget.saturating_sub(elapsed_turn);
+                let effective_timeout = Duration::from_secs(rule_secs).min(remaining);
+
+                let host_env_cache = match ctx.host_env {
+                    Some(h) => h,
+                    None => crate::host_env::global_host_env(),
+                };
+                let base_env = env.clone();
+                let mut host_snapshot = host_env_cache.snapshot().await;
+                let caller_supplied_path = base_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+                host_snapshot.inject_into_env(&mut env);
+
+                let required_cmds = crate::host_env::merge_required_executables(
+                    crate::host_env::extract_required_executables(&job.command),
+                    &job.rule.required_tools,
+                    true,
+                );
+                if !required_cmds.is_empty() {
+                    let mut did_refresh_host_env = false;
+                    let mut missing_cmds: Vec<String> = required_cmds
+                        .iter()
+                        .filter(|c| {
+                            crate::host_env::resolve_executable_from_env_map(
+                                c,
+                                &env,
+                                Some(&job.safe_cwd),
+                            )
+                            .is_none()
+                        })
+                        .cloned()
+                        .collect();
+                    if !missing_cmds.is_empty() && !caller_supplied_path {
+                        let (refreshed_snap, did_refresh) = host_env_cache
+                            .refresh_if_allowed(false, Some(host_snapshot.captured_at))
+                            .await;
+                        if did_refresh {
+                            host_snapshot = refreshed_snap;
+                            did_refresh_host_env = true;
+                            env = base_env;
+                            host_snapshot.inject_into_env(&mut env);
+                            missing_cmds = required_cmds
+                                .iter()
+                                .filter(|c| {
+                                    crate::host_env::resolve_executable_from_env_map(
+                                        c,
+                                        &env,
+                                        Some(&job.safe_cwd),
+                                    )
+                                    .is_none()
+                                })
+                                .cloned()
+                                .collect();
+                        }
+                    }
+                    if !missing_cmds.is_empty() {
+                        let banner = crate::host_env::format_preflight_missing_banner(
+                            &format!("规则：{} ({})", job.rule.name, job.rule.rule_id),
+                            &missing_cmds,
+                            &host_snapshot,
+                            did_refresh_host_env,
+                        );
+                        let tail = truncate_utf8_tail_and_redact_with_prefix(
+                            &[],
+                            ctx.secret_redactor,
+                            Some(&banner),
+                        );
+                        let ev = GuardRunEvidence {
+                            rule_id: job.rule.rule_id.clone(),
+                            rule_name: job.rule.name.clone(),
+                            source_profile_slug: job.rule.source_profile_slug.clone(),
+                            enforcement: job.rule.enforcement,
+                            status: GuardRunStatus::Error,
+                            exit_code: None,
+                            duration_ms: 0,
+                            matched_files: job.target.matched_files,
+                            repo_id: job.target.repo_id,
+                            output_tail_redacted: tail,
+                            executed_at: guard_executed_at_now(),
+                        };
+                        if let Ok(mut g) = progress_state.lock()
+                            && let Some(item) = g.get_mut(job.progress_idx)
+                        {
+                            item.status = ev.status.as_str().to_string();
+                            item.duration_ms = 0;
+                        }
+                        emit_guard_progress(&progress_state, progress_tx.as_ref());
+                        lane_out.push((job.order_idx, ev));
+                        continue;
+                    }
+                }
+
+                if let Ok(mut g) = progress_state.lock()
+                    && let Some(item) = g.get_mut(job.progress_idx)
+                {
+                    item.status = "RUNNING".to_string();
+                    item.scope_note = job.scope_note.clone();
+                }
+                emit_guard_progress(&progress_state, progress_tx.as_ref());
+
+                let run_started = Instant::now();
+                let mut cmd = build_guard_shell_command(&job.command, &job.safe_cwd, &env);
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let dur = run_started.elapsed().as_millis() as u64;
+                        let ev = GuardRunEvidence {
+                            rule_id: job.rule.rule_id.clone(),
+                            rule_name: job.rule.name.clone(),
+                            source_profile_slug: job.rule.source_profile_slug.clone(),
+                            enforcement: job.rule.enforcement,
+                            status: GuardRunStatus::Error,
+                            exit_code: None,
+                            duration_ms: dur,
+                            matched_files: job.target.matched_files,
+                            repo_id: job.target.repo_id,
+                            output_tail_redacted: format!("failed spawning guard process: {err}"),
+                            executed_at: guard_executed_at_now(),
+                        };
+                        if let Ok(mut g) = progress_state.lock()
+                            && let Some(item) = g.get_mut(job.progress_idx)
+                        {
+                            item.status = ev.status.as_str().to_string();
+                            item.duration_ms = dur;
+                        }
+                        emit_guard_progress(&progress_state, progress_tx.as_ref());
+                        lane_out.push((job.order_idx, ev));
+                        continue;
+                    }
+                };
+
+                let pid_opt = child.id();
+                #[cfg(windows)]
+                let mut job_guard = pid_opt.and_then(crate::pty_driver::JobObjectGuard::attach_pid);
+                let stdout_task = child
+                    .stdout
+                    .take()
+                    .map(|r| tokio::spawn(read_stream_bounded(r)));
+                let stderr_task = child
+                    .stderr
+                    .take()
+                    .map(|r| tokio::spawn(read_stream_bounded(r)));
+
+                enum GuardWaitOutcome {
+                    Completed(std::io::Result<std::process::ExitStatus>),
+                    TimedOut,
+                    Cancelled,
+                }
+
+                let wait_outcome = tokio::select! {
+                    biased;
+                    _ = async {
+                        match cancel_rx_opt.as_mut() {
+                            Some(rx) => {
+                                if !*rx.borrow() {
+                                    let _ = rx.changed().await;
+                                }
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => GuardWaitOutcome::Cancelled,
+                    wait_res = tokio::time::timeout(effective_timeout, child.wait()) => match wait_res {
+                        Ok(res) => GuardWaitOutcome::Completed(res),
+                        Err(_) => GuardWaitOutcome::TimedOut,
+                    }
+                };
+
+                let mut cancelled = false;
+                let (status, exit_code) = match wait_outcome {
+                    GuardWaitOutcome::Completed(Ok(exit_status)) => {
+                        let code = exit_status.code();
+                        let st = if exit_status.success() {
+                            GuardRunStatus::Passed
+                        } else {
+                            GuardRunStatus::Failed
+                        };
+                        (st, code)
+                    }
+                    GuardWaitOutcome::Completed(Err(_err)) => (GuardRunStatus::Error, None),
+                    GuardWaitOutcome::TimedOut => {
+                        if let Some(pid) = pid_opt {
+                            send_sigkill_group(pid).await;
+                        }
+                        let _ = child.kill().await;
+                        #[cfg(windows)]
+                        drop(job_guard.take());
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                        (GuardRunStatus::TimedOut, None)
+                    }
+                    GuardWaitOutcome::Cancelled => {
+                        cancelled = true;
+                        if let Some(pid) = pid_opt {
+                            send_sigkill_group(pid).await;
+                        }
+                        let _ = child.kill().await;
+                        #[cfg(windows)]
+                        drop(job_guard.take());
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                        (GuardRunStatus::Error, None)
+                    }
+                };
+
+                let mut stdout_bytes = Vec::new();
+                if let Some(mut t) = stdout_task {
+                    match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
+                        Ok(Ok(bytes)) => stdout_bytes = bytes,
+                        Ok(Err(_)) => {}
+                        Err(_) => t.abort(),
+                    }
+                }
+                let mut stderr_bytes = Vec::new();
+                if let Some(mut t) = stderr_task {
+                    match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
+                        Ok(Ok(bytes)) => stderr_bytes = bytes,
+                        Ok(Err(_)) => {}
+                        Err(_) => t.abort(),
+                    }
+                }
+
+                let notice_str = match status {
+                    GuardRunStatus::TimedOut => Some(format!(
+                        "[TIMED_OUT after {}s]",
+                        effective_timeout.as_secs().max(1)
+                    )),
+                    _ if cancelled => Some("[CANCELLED] guard execution cancelled".to_string()),
+                    GuardRunStatus::Failed => crate::host_env::format_runtime_not_found_diagnostic(
+                        exit_code,
+                        &host_snapshot,
+                    ),
+                    _ => None,
+                };
+                let tail = format_guard_streams_tail_redacted(
+                    &stdout_bytes,
+                    &stderr_bytes,
+                    ctx.secret_redactor,
+                    notice_str.as_deref(),
+                );
+                let dur = run_started.elapsed().as_millis() as u64;
+                let ev = GuardRunEvidence {
+                    rule_id: job.rule.rule_id.clone(),
+                    rule_name: job.rule.name.clone(),
+                    source_profile_slug: job.rule.source_profile_slug.clone(),
+                    enforcement: job.rule.enforcement,
+                    status,
+                    exit_code,
+                    duration_ms: dur,
+                    matched_files: job.target.matched_files,
+                    repo_id: job.target.repo_id,
+                    output_tail_redacted: tail,
+                    executed_at: guard_executed_at_now(),
+                };
+                if let Ok(mut g) = progress_state.lock()
+                    && let Some(item) = g.get_mut(job.progress_idx)
+                {
+                    item.status = ev.status.as_str().to_string();
+                    item.duration_ms = dur;
+                }
+                emit_guard_progress(&progress_state, progress_tx.as_ref());
+                lane_out.push((job.order_idx, ev));
+                if cancelled {
+                    break;
+                }
+            }
+            lane_out
+        }
+    });
+
+    for lane_res in futures_util::future::join_all(lane_futures).await {
+        ordered_results.extend(lane_res);
+    }
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+    ordered_results.into_iter().map(|(_, ev)| ev).collect()
 }
 
 #[cfg(test)]
@@ -1113,6 +1875,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
 
@@ -1202,6 +1965,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
 
@@ -1256,6 +2020,7 @@ mod tests {
                 manual_run: false,
                 cancel_rx: None,
                 host_env: None,
+                progress_tx: None,
             },
             10,
             1,
@@ -1311,6 +2076,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(res_manual.len(), 1);
@@ -1330,6 +2096,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(res_err.len(), 1);
@@ -1361,6 +2128,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(res_ro.len(), 1);
@@ -1423,6 +2191,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(res_env.len(), 1);
@@ -1468,6 +2237,7 @@ mod tests {
             manual_run: true,
             cancel_rx: Some(rx),
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -1511,6 +2281,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: Some(&host_env),
+            progress_tx: None,
         })
         .await;
 
@@ -1610,6 +2381,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: Some(&cache),
+            progress_tx: None,
         })
         .await;
         assert_eq!(res_missing.len(), 1);
@@ -1638,6 +2410,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: Some(&cache),
+            progress_tx: None,
         })
         .await;
         assert_eq!(res_ok.len(), 1);
@@ -1698,6 +2471,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: Some(&cache),
+            progress_tx: None,
         })
         .await;
         assert_eq!(res.len(), 1);
@@ -1785,6 +2559,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
 
@@ -1887,6 +2662,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
 
@@ -1919,6 +2695,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(skipped.len(), 1);
@@ -2014,6 +2791,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
 
@@ -2103,6 +2881,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(results.len(), 1);
@@ -2124,6 +2903,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(bad_res.len(), 1);
@@ -2214,6 +2994,7 @@ mod tests {
             manual_run: true,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
 
@@ -2290,6 +3071,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(multi_res.len(), 1);
@@ -2333,6 +3115,7 @@ mod tests {
             manual_run: false,
             cancel_rx: None,
             host_env: None,
+            progress_tx: None,
         })
         .await;
         assert_eq!(single_res.len(), 1);
@@ -2363,5 +3146,253 @@ mod tests {
         );
         chrono::DateTime::parse_from_rfc3339(&ts)
             .unwrap_or_else(|e| panic!("invalid RFC3339 timestamp '{ts}': {e}"));
+    }
+
+    #[test]
+    fn cargo_workspace_lib_scoping_narrows_to_affected_crates_and_reverse_deps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[workspace]
+members = [
+    "crates/proto",
+    "crates/storage",
+    "crates/control-mods",
+    "crates/agent-mods",
+    "bins/control",
+]
+"#,
+        )
+        .unwrap();
+
+        let mk_crate = |rel: &str, toml: &str, has_lib: bool| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(p.join("Cargo.toml"), toml).unwrap();
+            if has_lib {
+                std::fs::write(p.join("src/lib.rs"), "").unwrap();
+            } else {
+                std::fs::write(p.join("src/main.rs"), "fn main() {}").unwrap();
+            }
+        };
+        mk_crate(
+            "crates/proto",
+            "[package]\nname = \"proto\"\nversion = \"0.1.0\"\n",
+            true,
+        );
+        mk_crate(
+            "crates/storage",
+            "[package]\nname = \"storage\"\nversion = \"0.1.0\"\n[dependencies]\nproto.workspace = true\n",
+            true,
+        );
+        mk_crate(
+            "crates/control-mods",
+            "[package]\nname = \"control-mods\"\nversion = \"0.1.0\"\n[dependencies]\nproto = { path = \"../proto\" }\nstorage.workspace = true\n",
+            true,
+        );
+        mk_crate(
+            "crates/agent-mods",
+            "[package]\nname = \"agent-mods\"\nversion = \"0.1.0\"\n[dependencies]\nproto.workspace = true\n",
+            true,
+        );
+        mk_crate(
+            "bins/control",
+            "[package]\nname = \"control\"\nversion = \"0.1.0\"\n[dependencies]\ncontrol-mods.workspace = true\n",
+            false,
+        );
+
+        let rule = mk_rule(
+            "rust-lib-unit",
+            vec!["**/*.rs", "**/Cargo.toml"],
+            GuardCwdScope::DataRepo,
+            "cargo test --workspace --lib --locked -- --test-threads=4",
+            GuardEnforcementMode::Advisory,
+        );
+
+        // 1. Touch control-mods only -> scoped to control-mods (binary bin crate excluded)
+        match try_scope_cargo_workspace_lib_test(
+            &rule,
+            root,
+            &["crates/control-mods/src/lib.rs".to_string()],
+            false,
+        ) {
+            CargoLibScopeDecision::Scoped {
+                command,
+                scope_note,
+            } => {
+                assert_eq!(
+                    command,
+                    "cargo test -p control-mods --lib --locked -- --test-threads=4"
+                );
+                assert_eq!(scope_note, "scoped: control-mods");
+            }
+            _ => panic!("expected scoped control-mods"),
+        }
+
+        // 2. Touch storage -> storage + control-mods (not agent-mods)
+        match try_scope_cargo_workspace_lib_test(
+            &rule,
+            root,
+            &["crates/storage/src/lib.rs".to_string()],
+            false,
+        ) {
+            CargoLibScopeDecision::Scoped {
+                command,
+                scope_note,
+            } => {
+                assert_eq!(
+                    command,
+                    "cargo test -p control-mods -p storage --lib --locked -- --test-threads=4"
+                );
+                assert_eq!(scope_note, "scoped: control-mods, storage");
+            }
+            _ => panic!("expected scoped control-mods + storage"),
+        }
+
+        // 3. Touch proto -> all 4 lib crates -> FullWorkspace
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                root,
+                &["crates/proto/src/lib.rs".to_string()],
+                false,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+
+        // 4. Touch integration tests only -> Skip
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                root,
+                &["crates/control-mods/tests/e2e.rs".to_string()],
+                false,
+            ),
+            CargoLibScopeDecision::Skip(_)
+        ));
+
+        // 5. Touch binary crate only -> Skip
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                root,
+                &["bins/control/src/main.rs".to_string()],
+                false,
+            ),
+            CargoLibScopeDecision::Skip(_)
+        ));
+
+        // 6. Touch root Cargo.toml -> fail-closed FullWorkspace
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(&rule, root, &["Cargo.toml".to_string()], false),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+
+        // 7. manual_run=true never scopes
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                root,
+                &["crates/control-mods/src/lib.rs".to_string()],
+                true,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+    }
+
+    #[tokio::test]
+    async fn parallel_lanes_run_cargo_and_node_concurrently_and_emit_progress_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        assert_eq!(
+            classify_guard_lane("cargo fmt --all -- --check", &ws),
+            format!("cargo-fmt-check:{}", ws.display())
+        );
+        assert_eq!(
+            classify_guard_lane("cargo clippy --workspace --locked", &ws),
+            format!("cargo:{}", ws.display())
+        );
+        assert_eq!(
+            classify_guard_lane("node --check a.js && node b.mjs", &ws),
+            format!("node:{}", ws.display())
+        );
+        assert_eq!(
+            classify_guard_lane("python3 -c \"print('ok')\"", &ws),
+            format!("serial:{}", ws.display())
+        );
+
+        let policy = mk_policy(vec![
+            mk_rule(
+                "r1-cargo-fmt",
+                vec![],
+                GuardCwdScope::Workspace,
+                "cargo --version",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "r2-node",
+                vec![],
+                GuardCwdScope::Workspace,
+                "node -e \"console.log('ok')\"",
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "r3-skip",
+                vec!["**/*.nope"],
+                GuardCwdScope::Workspace,
+                "echo never",
+                GuardEnforcementMode::Advisory,
+            ),
+        ]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let redactor = SecretRedactor::empty();
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &["README.md".to_string()],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: Some(tx),
+        })
+        .await;
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].rule_id, "r1-cargo-fmt");
+        assert_eq!(results[1].rule_id, "r2-node");
+        assert_eq!(results[2].rule_id, "r3-skip");
+        assert_eq!(results[2].status, GuardRunStatus::SkippedNoMatch);
+
+        let mut snapshots = Vec::new();
+        while let Ok(snap) = rx.try_recv() {
+            snapshots.push(snap);
+        }
+        assert!(
+            snapshots.len() >= 3,
+            "expected initial + running + terminal progress snapshots, got {}",
+            snapshots.len()
+        );
+        assert!(snapshots.iter().any(|s| {
+            s.iter()
+                .any(|it| it.status == "PENDING" || it.status == "RUNNING")
+        }));
+        let last = snapshots.last().unwrap();
+        assert_eq!(last[0].rule_id, "r1-cargo-fmt");
+        assert_eq!(last[1].rule_id, "r2-node");
+        assert_eq!(last[2].status, "SKIPPED_NO_MATCH");
+        assert!(
+            last.iter()
+                .all(|it| it.status != "RUNNING" && it.status != "PENDING")
+        );
     }
 }

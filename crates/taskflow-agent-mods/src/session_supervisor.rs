@@ -3075,6 +3075,7 @@ async fn handle_run_workspace_guards(
         manual_run: true,
         cancel_rx: None,
         host_env: None,
+        progress_tx: None,
     })
     .await;
 
@@ -4411,6 +4412,7 @@ async fn spawn_item_into_runtime(
                         manual_run: false,
                         cancel_rx: Some(guard_cancel_rx),
                         host_env: None,
+                        progress_tx: None,
                     })
                     .await;
                     if !pty_guard_runs.is_empty() {
@@ -15872,6 +15874,73 @@ async fn launch_acp_turn(
                             guard_cancel_rx.clone(),
                         )
                         .await;
+                    let (guard_progress_tx, mut guard_progress_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<
+                            Vec<taskflow_proto::GuardRuleProgressItem>,
+                        >();
+                    let latest_guard_progress = std::sync::Arc::new(std::sync::Mutex::new(
+                        Vec::<taskflow_proto::GuardRuleProgressItem>::new(),
+                    ));
+                    let progress_consumer = if has_auto_run {
+                        let ring_p = ring.clone();
+                        let rt_p = rt.clone();
+                        let ws_id_p = ws_id.clone();
+                        let task_id_p = task.task_id.clone();
+                        let item_id_p = item.item_id.clone();
+                        let sk_p = session_key.clone();
+                        let tool_id_p = guard_tool_call_id.clone();
+                        let latest_p = latest_guard_progress.clone();
+                        Some(tokio::spawn(async move {
+                            while let Some(items) = guard_progress_rx.recv().await {
+                                if let Ok(mut g_p) = latest_p.lock() {
+                                    *g_p = items.clone();
+                                }
+                                let summary = items
+                                    .iter()
+                                    .map(|it| format!("{}={}", it.rule_id, it.status))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let mut payload = json!({
+                                    "toolCallId": tool_id_p,
+                                    "title": "客观门禁校验 (Guard Runner)",
+                                    "kind": "execute",
+                                    "status": "in_progress",
+                                    "rawOutput": summary,
+                                    "guard_progress": items,
+                                });
+                                taskflow_proto::compact_session_update_payload(
+                                    SessionUpdateKind::ToolCallUpdate,
+                                    &mut payload,
+                                );
+                                let rec = SessionUpdateRecord {
+                                    seq: 0,
+                                    workspace_id: ws_id_p.clone(),
+                                    task_id: task_id_p.clone(),
+                                    item_id: item_id_p.clone(),
+                                    session_key: sk_p.clone(),
+                                    turn_index,
+                                    kind: SessionUpdateKind::ToolCallUpdate,
+                                    payload,
+                                    timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                                };
+                                // Real-time SSE ring only: never append intermediate frames to main.jsonl.
+                                ring_p.lock().unwrap().push_session_update_preredacted(rec);
+                                let mut g_rt = rt_p.lock().await;
+                                if !g_rt.fenced
+                                    && !g_rt.quiescing
+                                    && g_rt
+                                        .active_acp_turn
+                                        .as_ref()
+                                        .is_some_and(|t| t.session_key == sk_p)
+                                {
+                                    touch_active_session_activity(&mut g_rt, &sk_p, Utc::now());
+                                }
+                            }
+                        }))
+                    } else {
+                        drop(guard_progress_rx);
+                        None
+                    };
                     let runs = if let Some(ref gov_pol) = gov_snap
                         && has_auto_run
                         && guard_stop_rx.borrow().is_none()
@@ -15889,11 +15958,18 @@ async fn launch_acp_turn(
                             manual_run: false,
                             cancel_rx: Some(guard_cancel_rx),
                             host_env: None,
+                            progress_tx: Some(guard_progress_tx),
                         })
                         .await
                     } else {
+                        drop(guard_progress_tx);
                         Vec::new()
                     };
+                    if let Some(mut handle) = progress_consumer {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(200), &mut handle).await;
+                        handle.abort();
+                    }
                     drop(guard_keepalive_drop);
                     drop(_guard_cancel_bridge_drop);
                     let post_guard_stop = *guard_stop_rx.borrow();
@@ -15972,6 +16048,11 @@ async fn launch_acp_turn(
                                 runs.len()
                             )
                         };
+                        let final_progress = latest_guard_progress
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone())
+                            .filter(|v| !v.is_empty());
                         let mut payload = json!({
                             "toolCallId": guard_tool_call_id,
                             "title": "客观门禁校验 (Guard Runner)",
@@ -15979,6 +16060,11 @@ async fn launch_acp_turn(
                             "status": if has_failed { "failed" } else { "completed" },
                             "rawOutput": summary_text,
                         });
+                        if let Some(fp) = final_progress
+                            && let Some(obj) = payload.as_object_mut()
+                        {
+                            obj.insert("guard_progress".to_string(), json!(fp));
+                        }
                         taskflow_proto::compact_session_update_payload(
                             SessionUpdateKind::ToolCallUpdate,
                             &mut payload,

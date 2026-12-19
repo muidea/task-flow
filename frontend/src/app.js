@@ -9223,12 +9223,38 @@ function ensureSessionBucket(sessionKey) {
 }
 
 function formatAcpCommandPreview(rawCmd) {
-  let s = String(rawCmd || '').replace(/\s+/g, ' ').trim();
-  if (!s) return '';
-  const shellWrap = /^(?:bash|sh|zsh)\s+-(?:l?c|c)\s+(['"])([\s\S]*)\1$/.exec(s);
+  let raw = String(rawCmd || '').replace(/\r\n?/g, '\n').trim();
+  if (!raw) return '';
+  const shellWrap = /^(?:bash|sh|zsh)\s+-(?:l?c|c)\s+(['"])([\s\S]*)\1$/.exec(raw);
   if (shellWrap) {
-    s = shellWrap[2].trim();
+    raw = shellWrap[2].replace(/\r\n?/g, '\n').trim();
   }
+  const lines = raw.split('\n');
+  let startLine = 0;
+  const pureEnvLineRe =
+    /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'[^']*'|[^\s;&]+)(?:\s*(?:;|&&)\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'[^']*'|[^\s;&]+))*\s*(?:;|&&)?\s*$/;
+  while (startLine < lines.length) {
+    const ln = lines[startLine].trim();
+    if (!ln || ln.startsWith('#')) {
+      startLine += 1;
+      continue;
+    }
+    if (/^set\s+-[A-Za-z]+(?:\s+-[A-Za-z]+)*\s*(?:;|&&)?$/.test(ln)) {
+      startLine += 1;
+      continue;
+    }
+    if (/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)?$/.test(ln)) {
+      startLine += 1;
+      continue;
+    }
+    if (pureEnvLineRe.test(ln)) {
+      startLine += 1;
+      continue;
+    }
+    break;
+  }
+  const sliced = lines.slice(startLine).join('\n').trim();
+  let s = (sliced || raw).replace(/\s+/g, ' ').trim();
   for (let i = 0; i < 6; i++) {
     const next = s
       .replace(/^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)\s*/, '')
@@ -10372,6 +10398,117 @@ function formatAcpExecTarget(target, wsCtx) {
   return raw;
 }
 
+function shortenPathKeepingTail(pathStr, maxLen = 36) {
+  let raw = String(pathStr || '').trim();
+  if (!raw) return '';
+  let scopePrefix = '';
+  const prefixMatch = /^(\[(?:data|ws|tmp)\]\s*)/.exec(raw);
+  if (prefixMatch) {
+    scopePrefix = prefixMatch[1];
+    raw = raw.slice(prefixMatch[0].length).trim();
+  }
+  raw = raw
+    .replace(/^\/home\/[^/]+(?=\/|$)/, '~')
+    .replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, '~');
+  if (raw.length <= maxLen) return `${scopePrefix}${raw}`;
+  const sep = raw.includes('\\') && !raw.includes('/') ? '\\' : '/';
+  const homePrefix = raw.startsWith('~/') || raw.startsWith('~\\') ? `~${sep}` : '';
+  const body = homePrefix ? raw.slice(2) : raw;
+  const parts = body.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 1) {
+    return `${scopePrefix}${homePrefix}…${body.slice(-(Math.max(12, maxLen - 1 - homePrefix.length)))}`;
+  }
+  const fileName = parts[parts.length - 1];
+  const parentName = parts[parts.length - 2];
+  const twoTail = `${parentName}${sep}${fileName}`;
+  if (homePrefix.length + twoTail.length + 2 <= maxLen) {
+    return `${scopePrefix}${homePrefix}…${sep}${twoTail}`;
+  }
+  if (homePrefix.length + fileName.length + 2 <= maxLen) {
+    return `${scopePrefix}${homePrefix}…${sep}${fileName}`;
+  }
+  return `${scopePrefix}${homePrefix}…${fileName.slice(-(Math.max(10, maxLen - 1 - homePrefix.length)))}`;
+}
+
+function formatAcpToolChip(ex, wsCtx) {
+  const rawName = String(ex?.name || '').trim();
+  const rawTarget = String(ex?.target || '').trim();
+  const detailStr = String(ex?.detail || '').trim();
+  const isGuardRunner =
+    rawName.includes('Guard Runner') || rawName.includes('客观门禁校验');
+  if (isGuardRunner) {
+    return {
+      badgeKind: 'GUARD',
+      label: '🛡 Guard Runner',
+      detail: '',
+      tooltip: String(ex?.output || rawName || ''),
+      isGuardRunner: true,
+    };
+  }
+  if (ex?.kind === 'command') {
+    const cmdName = formatAcpCommandPreview(rawName) || rawName;
+    const cmdTarget = formatAcpCommandPreview(rawTarget);
+    const showDetail = Boolean(
+      cmdTarget &&
+        cmdTarget !== cmdName &&
+        !cmdName.includes(cmdTarget) &&
+        !cmdTarget.includes(cmdName)
+    );
+    return {
+      badgeKind: 'CMD',
+      label: cmdName,
+      detail: showDetail ? cmdTarget : '',
+      tooltip: rawTarget || rawName,
+      isGuardRunner: false,
+    };
+  }
+  const filePrefixMatch = /^(File|Read|Edit|Write|View)\s+(.+)$/i.exec(rawName);
+  const targetLooksPath =
+    Boolean(rawTarget) &&
+    /^(?:\/|[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|crates\/|bins\/|frontend\/|docs\/|artifacts\/|drafts\/|scripts\/)/.test(
+      rawTarget
+    );
+  const nameLooksFile =
+    Boolean(filePrefixMatch) ||
+    (targetLooksPath && rawName.includes(rawTarget.split(/[\\/]/).pop() || ''));
+  if (nameLooksFile) {
+    const candidatePath = targetLooksPath
+      ? rawTarget
+      : filePrefixMatch
+        ? filePrefixMatch[2].trim()
+        : rawTarget || rawName;
+    const resolvedTarget = formatAcpExecTarget(candidatePath, wsCtx) || candidatePath;
+    const shortLabel = shortenPathKeepingTail(resolvedTarget, 38);
+    const verbRaw = `${filePrefixMatch?.[1] || ''} ${detailStr}`.toLowerCase();
+    const badgeKind = /edit|write|patch|replace/.test(verbRaw)
+      ? 'EDIT'
+      : /read|view/.test(verbRaw)
+        ? 'READ'
+        : 'FILE';
+    return {
+      badgeKind,
+      label: shortLabel,
+      detail: '',
+      tooltip: resolvedTarget,
+      isGuardRunner: false,
+    };
+  }
+  const cleanTarget = rawTarget
+    ? shortenPathKeepingTail(formatAcpExecTarget(rawTarget, wsCtx), 36)
+    : '';
+  const showDetail = Boolean(
+    cleanTarget && cleanTarget !== rawName && !rawName.includes(rawTarget)
+  );
+  return {
+    badgeKind: 'TOOL',
+    label: rawName || 'tool_call',
+    detail: showDetail ? cleanTarget : '',
+    tooltip: rawTarget || rawName,
+    isGuardRunner: false,
+  };
+}
+
 function resolveWorkspaceFailedItemError(items, preferredItemId) {
   const list = Array.isArray(items) ? items : [];
   if (preferredItemId) {
@@ -10889,6 +11026,7 @@ function ingestSessionUpdate(rec, opts = {}) {
         turn: turnIdx,
         output: formatToolOutputText(payload),
         detail: payload.kind ? `type=${payload.kind}` : '',
+        guardProgress: Array.isArray(payload.guard_progress) ? payload.guard_progress : null,
       };
       lc.executions.unshift(ex);
     } else {
@@ -10897,6 +11035,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       if (!ex.target && resolvedTargetLoc) ex.target = resolvedTargetLoc;
       const nextOut = formatToolOutputText(payload);
       if (nextOut) ex.output = nextOut;
+      if (Array.isArray(payload.guard_progress)) ex.guardProgress = payload.guard_progress;
     }
     if (!turn.execIds.includes(execId)) {
       turn.execIds.push(execId);
@@ -12259,13 +12398,24 @@ function resolveSessionDisplayTurnCount(sessionKey) {
   const hiddenCount = bucket
     ? (bucket.turnOrder || []).filter(idx => isTurnHiddenAsEmptyRecall(bucket.turns[idx], lc, sk)).length
     : 0;
+  let latestVisibleTurnIdx = 0;
+  if (bucket && Array.isArray(bucket.turnOrder)) {
+    for (const idx of bucket.turnOrder) {
+      const t = bucket.turns?.[idx];
+      if (!t || isTurnHiddenAsEmptyRecall(t, lc, sk)) continue;
+      const tNum = Math.floor(Number(t.turnIndex || idx || 0));
+      if (Number.isFinite(tNum) && tNum > latestVisibleTurnIdx) {
+        latestVisibleTurnIdx = tNum;
+      }
+    }
+  }
   const bucketCount = Math.max(0, Number(bucket?.turnOrder?.length || 0) - hiddenCount);
   const snapSess = Array.isArray(lc.snapshot?.sessions)
     ? lc.snapshot.sessions.find(s => s.session_key === sk)
     : null;
   const snapCount = Math.max(0, Number(snapSess?.turn_count || 0) - hiddenCount);
   const metaCount = Math.max(0, Number(bucket?.metaTurnCount || 0) - hiddenCount);
-  return Math.max(bucketCount, snapCount, metaCount);
+  return Math.max(bucketCount, snapCount, metaCount, latestVisibleTurnIdx);
 }
 
 function syncAcpDefaultSelectPair(modelInputId, thoughtSelectId, initialModel = '', initialThought = '') {
@@ -12798,8 +12948,16 @@ function syncComposerStopButton(st = deriveAcpExecutionStatus()) {
   );
   stopBtn.classList.toggle('hidden', !canStop);
   if (canStop) {
+    const curBucket = lc.turnsBySession?.[lc.sessionKey || 'main'];
+    const lastIdx = curBucket?.turnOrder?.at(-1);
+    const activeTurn = lastIdx != null ? curBucket.turns?.[lastIdx] : null;
+    const stopLabel = activeTurn?.reviewAutoFix
+      ? '中止收口'
+      : activeTurn?.guardAutoFix
+        ? '中止修复'
+        : '停止';
     stopBtn.disabled = Boolean(lc._urgentInterrupting);
-    stopBtn.textContent = lc._urgentInterrupting ? '中断中...' : '停止';
+    stopBtn.textContent = lc._urgentInterrupting ? '中断中...' : stopLabel;
   }
 }
 
@@ -13224,7 +13382,23 @@ function renderWorkspaceConsoleControls() {
       badgeEl.textContent = `运行中 ${runCnt}`;
     } else {
       badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600';
-      badgeEl.textContent = String(lc.executions.length);
+      const curBucket = lc.turnsBySession?.[lc.sessionKey || 'main'];
+      const curVisIdx = curBucket
+        ? (curBucket.turnOrder || [])
+            .filter(
+              idx => !isTurnHiddenAsEmptyRecall(curBucket.turns[idx], lc, lc.sessionKey || 'main')
+            )
+            .at(-1)
+        : null;
+      const curTurnToolCnt =
+        curVisIdx != null ? Number(curBucket.turns[curVisIdx]?.execIds?.length || 0) : 0;
+      if (curTurnToolCnt > 0 && lc.executions.length > curTurnToolCnt) {
+        badgeEl.textContent = `${curTurnToolCnt}/${lc.executions.length}`;
+        badgeEl.title = `本轮 ${curTurnToolCnt} 项 / 累计 ${lc.executions.length} 项`;
+      } else {
+        badgeEl.textContent = String(lc.executions.length);
+        badgeEl.title = `累计 ${lc.executions.length} 项`;
+      }
     }
   }
   const toggleBtn = document.getElementById('wc-tools-toggle-btn');
@@ -13817,19 +13991,12 @@ function renderAcpTurnCard(turn) {
                   : ex.status === 'stopped'
                     ? '<span class="text-slate-500 font-semibold">已中止</span>'
                     : '<span class="text-emerald-700 font-semibold">已完成</span>';
-          const previewName =
-            ex.kind === 'command'
-              ? formatAcpCommandPreview(ex.name || '') || ex.name
-              : ex.name;
-          const shortTarget =
-            ex.kind === 'command'
-              ? formatAcpCommandPreview(String(ex.target || '').trim())
-              : formatAcpExecTarget(ex.target, wsCtx);
+          const chip = formatAcpToolChip(ex, wsCtx);
           return `
-            <button type="button" data-open-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || lc.sessionKey || 'main')}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition" title="${esc(ex.target || ex.name || '')}">
-              <span class="badge-mono text-[10px] text-slate-500">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
-              <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(previewName)}</span>
-              ${shortTarget ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(ex.target)}">${esc(shortTarget)}</code>` : ''}
+            <button type="button" data-open-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || lc.sessionKey || 'main')}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${chip.isGuardRunner ? 'border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900' : 'border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200'} text-[11px] text-left transition" title="${esc(chip.tooltip)}">
+              <span class="badge-mono text-[10px] text-slate-500">${esc(chip.badgeKind)}</span>
+              <span class="badge-mono font-semibold text-slate-800 max-w-[260px] truncate">${esc(chip.label)}</span>
+              ${chip.detail ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(chip.tooltip)}">${esc(chip.detail)}</code>` : ''}
               ${stBadge}
             </button>
           `;
@@ -13875,11 +14042,15 @@ function renderAcpTurnCard(turn) {
     Boolean(turn.completed) &&
     (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
   const guardRuns = resolveTurnGuardRuns(lc, turn, bucketForTurn, visibleOrder);
+  const liveGuardProgressHtml = renderLiveGuardProgressHtml(execRefs, Boolean(turn.completed));
   const guardEvidenceHtml = renderTurnGuardEvidenceHtml(guardRuns, turn.turnIndex, lc);
   const reviewExemption = findTurnReviewExemption(lc, turn, bucketForTurn, visibleOrder);
   const reviewExemptionHtml = reviewExemption
     ? `<div class="wc-review-exemption-pill"><span>🛡 已豁免独立评审</span><span class="text-slate-600">${reviewExemption.baseline_advanced ? '纯文档 / 内部版本升版 · 评审基线已自动推进' : reviewExemption.backlog_preserved ? '纯文档 / 内部版本升版（保留既有代码待审积压）' : '无新增代码阻塞变更'}</span></div>`
     : '';
+  const hasActiveProgressContext = Boolean(
+    execRefs.length || turn.thoughtText || turn.planEntries?.length
+  );
   const proseHtml = trimmedAssistantBody
     ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
     : lastHarvest
@@ -13895,7 +14066,7 @@ function renderAcpTurnCard(turn) {
                 ? '<span class="text-slate-500">本轮已完成，点击右上角「✓ 已核对」查看交付汇总详情。</span>'
                 : '<span class="text-slate-500">本轮已完成，展开下方交付汇总记录查看详情。</span>')
       : !turn.completed
-        ? '<span class="text-slate-400">正在等待智能体响应...</span>'
+        ? (hasActiveProgressContext ? '' : '<span class="text-slate-400">正在等待智能体响应...</span>')
         : isCancelledBadge
           ? (recallInfo ? '' : '<span class="text-slate-500">已停止执行</span>')
           : '';
@@ -13939,6 +14110,7 @@ function renderAcpTurnCard(turn) {
           ${planHtml}
           ${execHtml}
           ${proseHtml ? `<div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>` : ''}
+          ${liveGuardProgressHtml}
           ${guardEvidenceHtml}
           ${reviewExemptionHtml}
           ${recallSideFxNotice}
@@ -15745,32 +15917,28 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
   }
   const visibleExecs = execs.filter(ex => pickedExecs.has(ex)).reverse();
 
+  const w = getConsoleWorkspace();
+  const wsCtx = {
+    wsId: lc.wsId,
+    workDir: w?.work_dir || lc.wsId,
+    activeDataDir: w?.active_data_dir || '',
+    source: 'auto',
+  };
   const execChipsHtml = visibleExecs.length
     ? `<div class="flex flex-wrap gap-1.5 items-center">
          ${visibleExecs
            .map(ex => {
-             const preview =
-               ex.kind === 'command'
-                 ? formatAcpCommandPreview(ex.target || ex.name || '') || ex.name
-                 : ex.target || ex.name;
-             const isGuardRunner =
-               String(ex.name || '').includes('Guard Runner') ||
-               String(ex.name || '').includes('客观门禁校验');
-             const chipLabel = isGuardRunner
-               ? '🛡 Guard Runner'
-               : ex.kind === 'command'
-                 ? formatAcpCommandPreview(ex.name || '') || ex.name
-                 : ex.name;
-             const showPreview = Boolean(preview && preview !== ex.name && preview !== chipLabel);
+             const chip = formatAcpToolChip(ex, wsCtx);
+             const showPreview = Boolean(chip.detail);
              const badge =
                ex.status === 'running'
                  ? '<span class="text-emerald-700 font-semibold shrink-0 whitespace-nowrap">● 进行中</span>'
                  : ex.status === 'failed'
                    ? '<span class="text-rose-700 font-semibold shrink-0 whitespace-nowrap">失败</span>'
                    : '<span class="text-slate-600 shrink-0 whitespace-nowrap">已完成</span>';
-             return `<span class="inline-flex items-center gap-1 max-w-full min-w-0 px-2 py-0.5 rounded border ${isGuardRunner ? 'border-indigo-200 bg-indigo-50 text-indigo-900' : 'border-slate-200 bg-white/90 text-slate-700'} text-[10.5px]" title="${esc(ex.target || ex.name || '')}">
-               <span class="badge-mono font-semibold truncate ${showPreview ? 'max-w-[160px]' : 'max-w-[320px]'}">${esc(chipLabel)}</span>
-               ${showPreview ? `<code class="badge-mono text-slate-500 max-w-[180px] truncate">${esc(preview)}</code>` : ''}
+             return `<span class="inline-flex items-center gap-1 max-w-full min-w-0 px-2 py-0.5 rounded border ${chip.isGuardRunner ? 'border-indigo-200 bg-indigo-50 text-indigo-900' : 'border-slate-200 bg-white/90 text-slate-700'} text-[10.5px]" title="${esc(chip.tooltip)}">
+               <span class="badge-mono font-semibold truncate ${showPreview ? 'max-w-[160px]' : 'max-w-[320px]'}">${esc(chip.label)}</span>
+               ${showPreview ? `<code class="badge-mono text-slate-500 max-w-[180px] truncate">${esc(chip.detail)}</code>` : ''}
                ${badge}
              </span>`;
            })
@@ -15950,6 +16118,22 @@ function renderInlineReviewCycleCard(cycle, lc) {
     activeReviewItem?.driver_config?.session_key ||
     '';
   const streamHtml = renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid);
+  const revBucket = reviewSk ? lc.turnsBySession?.[reviewSk] || null : null;
+  const revTurnIdx = revBucket?.turnOrder?.at(-1);
+  const revExecCount = reviewSk
+    ? (lc.executions || []).filter(
+        ex => ex.session_key === reviewSk && (!revTurnIdx || ex.turn === revTurnIdx)
+      ).length
+    : 0;
+  const isRemediateStage = ['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper);
+  const isStreamOpen = Boolean(lc._openReviewDetails?.[`stream-${cid}`]);
+  const wrappedStreamHtml =
+    isRemediateStage && streamHtml
+      ? `<details data-review-detail="stream-${esc(cid)}" ${isStreamOpen ? 'open' : ''} class="rounded-lg border border-indigo-200/80 bg-white/75 px-2.5 py-1.5 space-y-1.5">
+           <summary class="cursor-pointer select-none text-[10.5px] font-semibold text-indigo-900">r${esc(String(rDisp))} 独立评审过程记录（${revExecCount} 项工具 · P0:${esc(String(Number(cycle.last_p0_count || 0)))} P1:${esc(String(Number(cycle.last_p1_count || 0)))} P2:${esc(String(Number(cycle.last_p2_count || 0)))}）</summary>
+           <div class="pt-1.5 border-t border-indigo-100">${streamHtml}</div>
+         </details>`
+      : streamHtml;
   const reasons = Array.isArray(cycle.trigger_reasons)
     ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
     : [];
@@ -15981,8 +16165,6 @@ function renderInlineReviewCycleCard(cycle, lc) {
              <div class="flex flex-wrap items-center gap-2">
                <input id="wc-inline-review-note-${esc(cid)}" data-review-note-for="${esc(cid)}" type="text" value="" placeholder="输入评审补充信息（实时追加给当前评审/收口，不阻塞）" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800" />
                <button type="button" data-action="wc-append-review-note" data-cycle-id="${esc(cid)}" ${inFlight || !lc.interactive ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '＋ 追加评审补充'}</button>
-               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cid)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
              </div>
            </div>`
         : '';
@@ -16003,7 +16185,7 @@ function renderInlineReviewCycleCard(cycle, lc) {
         ${reasons.length ? `<span class="text-[11px] text-slate-600">· 触发：${esc(reasons.join('、'))}</span>` : ''}
       </div>
       ${cycle.last_summary ? `<div class="px-2.5 py-1.5 rounded-lg bg-white/80 border border-slate-200 text-slate-700">${esc(String(cycle.last_summary))}</div>` : ''}
-      ${streamHtml}
+      ${wrappedStreamHtml}
       ${supplementalNotesHtml}
       ${evidenceHtml}
       ${actionsHtml}
@@ -37101,6 +37283,63 @@ function formatMarkdownErrorBlock(label, rawError) {
     return `**${label}**：\n\n~~~~text\n${safeBody}\n~~~~`;
   }
   return `**${label}**：\`${raw}\``;
+}
+
+function renderLiveGuardProgressHtml(execRefs, turnCompleted) {
+  if (turnCompleted || !Array.isArray(execRefs) || !execRefs.length) return '';
+  const guardExec = execRefs.find(
+    ex =>
+      ex &&
+      ex.status === 'running' &&
+      Array.isArray(ex.guardProgress) &&
+      ex.guardProgress.length > 0
+  );
+  if (!guardExec) return '';
+  const items = guardExec.guardProgress;
+  const doneCnt = items.filter(
+    it => !['PENDING', 'RUNNING'].includes(String(it?.status || '').toUpperCase())
+  ).length;
+  const total = items.length;
+  const pillsHtml = items
+    .map(it => {
+      const st = String(it?.status || 'PENDING').toUpperCase();
+      const durMs = Number(it?.duration_ms || 0);
+      const durText =
+        durMs >= 1000 ? `${(durMs / 1000).toFixed(1)}s` : durMs > 0 ? `${durMs}ms` : '';
+      const scopeNote = String(it?.scope_note || '').trim();
+      let cls = 'bg-slate-100 border-slate-200 text-slate-600';
+      let icon = '○';
+      let label = st;
+      if (st === 'PASSED') {
+        cls = 'bg-emerald-50 border-emerald-200 text-emerald-800';
+        icon = '✓';
+        label = durText ? `PASSED ${durText}` : 'PASSED';
+      } else if (st === 'RUNNING') {
+        cls = 'bg-indigo-50 border-indigo-200 text-indigo-800';
+        icon = '●';
+        label = '运行中';
+      } else if (st === 'SKIPPED_NO_MATCH' || st === 'SKIPPED_UNSUPPORTED_PLATFORM') {
+        cls = 'bg-slate-50 border-slate-200 text-slate-500';
+        icon = '◌';
+        label = 'SKIPPED';
+      } else if (['FAILED', 'TIMED_OUT', 'ERROR'].includes(st)) {
+        cls = 'bg-rose-50 border-rose-200 text-rose-800';
+        icon = '✕';
+        label = durText ? `${st} ${durText}` : st;
+      }
+      const rid = String(it?.rule_id || '');
+      const scopeSuffix = scopeNote
+        ? ` <span class="text-[9.5px] opacity-80">(${esc(scopeNote)})</span>`
+        : '';
+      return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] badge-mono ${cls}" title="${esc(String(it?.rule_name || rid))}">${icon} <span>${esc(rid)}</span> <span class="font-semibold">${esc(label)}</span>${scopeSuffix}</span>`;
+    })
+    .join('');
+  return `<div data-live-guard-progress="1" class="rounded-xl border border-indigo-200 bg-indigo-50/50 px-3 py-2 text-[11px] space-y-1.5">
+    <div class="flex items-center justify-between gap-2 text-indigo-900 font-semibold">
+      <span>🛡 客观门禁校验进行中（已完成 ${doneCnt}/${total}）</span>
+    </div>
+    <div class="flex flex-wrap gap-1.5">${pillsHtml}</div>
+  </div>`;
 }
 
 function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc) {

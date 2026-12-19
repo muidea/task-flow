@@ -542,6 +542,8 @@ pub struct AgentWorkspaceGitStatusRequest {
     #[serde(default)]
     pub include_diff_stat: bool,
     #[serde(default)]
+    pub include_diff_patch: bool,
+    #[serde(default)]
     pub base_sha: Option<String>,
     #[serde(default)]
     pub workspace_base_sha: Option<String>,
@@ -587,6 +589,7 @@ impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
             )
             .field("data_expected_branch", &self.data_expected_branch)
             .field("include_diff_stat", &self.include_diff_stat)
+            .field("include_diff_patch", &self.include_diff_patch)
             .field("base_sha", &self.base_sha)
             .field("workspace_base_sha", &self.workspace_base_sha)
             .field("data_base_sha", &self.data_base_sha)

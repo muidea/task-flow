@@ -14,6 +14,9 @@ const DIFF_CONTEXT_CHARS: usize = 160;
 const FIELD_TRUNCATE_THRESHOLD_CHARS: usize = 8192;
 const FIELD_HEAD_CHARS: usize = 6000;
 const FIELD_TAIL_CHARS: usize = 1500;
+const READ_TOOL_TRUNCATE_THRESHOLD_CHARS: usize = 2048;
+const READ_TOOL_HEAD_CHARS: usize = 1200;
+const READ_TOOL_TAIL_CHARS: usize = 400;
 const MAX_COMPACT_PAYLOAD_BYTES: usize = 32_768;
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -519,6 +522,84 @@ fn compact_turn_completed_guard_runs(payload: &mut Value) {
     }
 }
 
+fn has_non_empty_content(content: Option<&Value>) -> bool {
+    let Some(Value::Array(items)) = content else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("diff") {
+            return true;
+        }
+        if obj
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        obj.get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn dedup_raw_output_against_content(map: &mut serde_json::Map<String, Value>) {
+    if !has_non_empty_content(map.get("content")) || !map.contains_key("rawOutput") {
+        return;
+    }
+    match map.get("rawOutput") {
+        Some(Value::String(_)) => {
+            map.remove("rawOutput");
+        }
+        Some(Value::Object(ro)) if ro.get("output").is_some_and(Value::is_string) => {
+            let exit_code = ro
+                .get("exit_code")
+                .or_else(|| ro.get("exitCode"))
+                .filter(|v| v.is_i64() || v.is_u64())
+                .cloned();
+            let has_other_keys = ro
+                .keys()
+                .any(|k| !matches!(k.as_str(), "output" | "exit_code" | "exitCode"));
+            if let Some(code) = exit_code {
+                map.entry("exit_code".to_string()).or_insert(code);
+            }
+            if !has_other_keys {
+                map.remove("rawOutput");
+            } else if let Some(Value::Object(ro_mut)) = map.get_mut("rawOutput") {
+                ro_mut.remove("output");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_read_only_file_tool(map: &serde_json::Map<String, Value>) -> bool {
+    let has_diff = map
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+        });
+    if has_diff {
+        return false;
+    }
+    let kind_is_read = map
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("read"));
+    let name_is_read = map.get("name").and_then(Value::as_str).is_some_and(|n| {
+        n.eq_ignore_ascii_case("read_file")
+            || n.eq_ignore_ascii_case("view_file")
+            || n.eq_ignore_ascii_case("read")
+    });
+    kind_is_read || name_is_read
+}
+
 /// Compacts oversized `ToolCall` / `ToolCallUpdate` payloads and large
 /// `TurnCompleted.guard_runs` evidence while leaving all other session update kinds untouched.
 pub fn compact_session_update_payload(kind: SessionUpdateKind, payload: &mut Value) {
@@ -547,15 +628,26 @@ pub fn compact_session_update_payload(kind: SessionUpdateKind, payload: &mut Val
             let summarized = compact_raw_input_summary(raw_input);
             map.insert("rawInput".to_string(), summarized);
         }
+        dedup_raw_output_against_content(map);
     }
 
     compact_diff_entries(payload);
-    truncate_strings_recursive(
-        payload,
-        FIELD_TRUNCATE_THRESHOLD_CHARS,
-        FIELD_HEAD_CHARS,
-        FIELD_TAIL_CHARS,
-    );
+    let is_read_tool = payload.as_object().is_some_and(is_read_only_file_tool);
+    if is_read_tool {
+        truncate_strings_recursive(
+            payload,
+            READ_TOOL_TRUNCATE_THRESHOLD_CHARS,
+            READ_TOOL_HEAD_CHARS,
+            READ_TOOL_TAIL_CHARS,
+        );
+    } else {
+        truncate_strings_recursive(
+            payload,
+            FIELD_TRUNCATE_THRESHOLD_CHARS,
+            FIELD_HEAD_CHARS,
+            FIELD_TAIL_CHARS,
+        );
+    }
     enforce_max_payload_bytes(payload);
 }
 
@@ -775,5 +867,88 @@ mod tests {
         assert_eq!(arr[1]["enforcement"].as_str(), Some("REQUIRED"));
         assert_eq!(arr[1]["status"].as_str(), Some("ERROR"));
         assert_eq!(arr[1]["exit_code"].as_i64(), Some(1));
+    }
+
+    #[test]
+    fn dedups_raw_output_string_and_command_output_object_when_content_present() {
+        let big_file = "fn demo_line() { let x = 1; }\n".repeat(300);
+        let mut read_payload = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-READ-1",
+            "name": "read_file",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "path": "crates/demo/src/lib.rs" },
+            "rawOutput": big_file.clone(),
+            "content": [{ "type": "content", "content": { "type": "text", "text": big_file } }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut read_payload);
+        assert!(
+            read_payload.get("rawOutput").is_none(),
+            "duplicate string rawOutput must be removed when content is present"
+        );
+        let read_len = serde_json::to_string(&read_payload).unwrap().len();
+        assert!(
+            read_len <= 2200,
+            "compacted read_file event must be <= 2200 bytes, got {read_len}"
+        );
+
+        let cmd_out = "test ok\n".repeat(500);
+        let mut cmd_payload = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-CMD-1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "completed",
+            "rawOutput": { "exit_code": 0, "output": cmd_out.clone() },
+            "content": [{ "type": "content", "text": cmd_out.clone() }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut cmd_payload);
+        assert!(
+            cmd_payload.get("rawOutput").is_none(),
+            "command rawOutput object with only output+exit_code must be dropped when content exists"
+        );
+        assert_eq!(
+            cmd_payload.get("exit_code").and_then(Value::as_i64),
+            Some(0)
+        );
+        assert!(
+            cmd_payload
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("test ok"))
+        );
+
+        let mut cmd_extra = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-CMD-2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "completed",
+            "rawOutput": { "exit_code": 2, "output": "boom", "signal": "SIGTERM" },
+            "content": [{ "type": "content", "text": "boom" }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut cmd_extra);
+        assert_eq!(cmd_extra.get("exit_code").and_then(Value::as_i64), Some(2));
+        assert!(cmd_extra.pointer("/rawOutput/output").is_none());
+        assert_eq!(
+            cmd_extra
+                .pointer("/rawOutput/signal")
+                .and_then(Value::as_str),
+            Some("SIGTERM")
+        );
+
+        let mut guard_payload = json!({
+            "toolCallId": "guard-runner-main-1-turn-1",
+            "title": "客观门禁校验 (Guard Runner)",
+            "kind": "execute",
+            "status": "completed",
+            "rawOutput": "客观门禁完成: passed=3, failed=0, skipped=2 (total=5)"
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut guard_payload);
+        assert_eq!(
+            guard_payload.get("rawOutput").and_then(Value::as_str),
+            Some("客观门禁完成: passed=3, failed=0, skipped=2 (total=5)")
+        );
     }
 }

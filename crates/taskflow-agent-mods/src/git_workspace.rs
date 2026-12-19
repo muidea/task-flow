@@ -99,6 +99,7 @@ pub struct InspectRepoGitStatusOpts {
     pub git_repo_url_for_auth: Option<String>,
     pub scoped_git_token: Option<String>,
     pub include_diff_stat: bool,
+    pub include_diff_patch: bool,
     pub base_sha: Option<String>,
 }
 
@@ -5148,6 +5149,7 @@ impl GitWorkspaceService {
             remote_checked_live: false,
             remote_checked_at: None,
             diff_stat_summary: None,
+            diff_patch_preview: None,
             dirty_fingerprint: None,
             cargo_manifest_version_bump_only: None,
             error: None,
@@ -5437,6 +5439,19 @@ impl GitWorkspaceService {
                     opts.scope,
                 )
                 .await;
+            if opts.include_diff_patch {
+                status.diff_patch_preview = self
+                    .collect_repo_diff_patch_preview(
+                        &opts.workspace_id,
+                        dir,
+                        status.dirty_count,
+                        status.head_sha.as_deref(),
+                        opts.base_sha.as_deref(),
+                        opts.scoped_git_token.as_deref(),
+                        opts.scope,
+                    )
+                    .await;
+            }
             status.cargo_manifest_version_bump_only = self
                 .collect_cargo_manifest_version_bump_only(
                     dir,
@@ -6201,6 +6216,143 @@ impl GitWorkspaceService {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_repo_diff_patch_preview(
+        &self,
+        workspace_id: &str,
+        dir: &Path,
+        dirty_count: u32,
+        head_sha: Option<&str>,
+        base_sha: Option<&str>,
+        scoped_git_token: Option<&str>,
+        scope: GitRepoScope,
+    ) -> Option<String> {
+        const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
+        const MAX_DIFF_PATCH_BYTES: usize = 20_480;
+        const EXCLUDE_PATHSPECS: [&str; 12] = [
+            ":(exclude).taskflow/runtime",
+            ":(exclude)ssh",
+            ":(exclude).ssh",
+            ":(exclude,glob)**/ssh/**",
+            ":(exclude,glob)**/.ssh/**",
+            ":(exclude,glob)**/ssh",
+            ":(exclude,glob)**/.ssh",
+            ":(exclude)Cargo.lock",
+            ":(exclude,glob)**/Cargo.lock",
+            ":(exclude,glob)**/package-lock.json",
+            ":(exclude,glob)**/pnpm-lock.yaml",
+            ":(exclude,glob)**/yarn.lock",
+        ];
+        const WORKSPACE_EXCLUDE_PATHSPECS: [&str; 10] = [
+            ":(exclude).taskflow/context.json",
+            ":(exclude).taskflow/runtime_state.json",
+            ":(exclude).taskflow/data_repos.json",
+            ":(exclude).taskflow/runtime_epoch",
+            ":(exclude).taskflow/runtime.staging",
+            ":(exclude).taskflow/runtime.old",
+            ":(exclude).taskflow/sessions",
+            ":(exclude).taskflow/outcomes",
+            ":(exclude,glob).taskflow/*.tmp",
+            ":(exclude,glob).taskflow/**/*.tmp",
+        ];
+
+        let raw_base = base_sha.map(str::trim).filter(|s| !s.is_empty());
+        let mut resolved_base_ref: Option<String> = None;
+        if head_sha.is_some()
+            && let Some(rb) = raw_base
+        {
+            let is_valid_hex =
+                (7..=40).contains(&rb.len()) && rb.bytes().all(|b| b.is_ascii_hexdigit());
+            if !is_valid_hex {
+                return None;
+            }
+            let Ok(resolved) = self
+                .run_git_with_timeout(
+                    dir,
+                    &[],
+                    &["rev-parse", "--verify", &format!("{rb}^{{commit}}")],
+                    DIFF_TIMEOUT,
+                )
+                .await
+            else {
+                return None;
+            };
+            let trimmed = resolved.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            resolved_base_ref = Some(trimmed.to_string());
+        }
+
+        let range_storage: String;
+        let mut args: Vec<&str> = if dirty_count > 0 {
+            if head_sha.is_some() {
+                vec![
+                    "--no-optional-locks",
+                    "diff",
+                    "--unified=3",
+                    "--no-color",
+                    resolved_base_ref.as_deref().unwrap_or("HEAD"),
+                    "--",
+                    ".",
+                ]
+            } else {
+                vec![
+                    "--no-optional-locks",
+                    "diff",
+                    "--unified=3",
+                    "--no-color",
+                    "--cached",
+                    "--",
+                    ".",
+                ]
+            }
+        } else if let (Some(h), Some(rb)) = (head_sha, resolved_base_ref.as_deref()) {
+            if rb.eq_ignore_ascii_case(h) {
+                return None;
+            }
+            range_storage = format!("{rb}..HEAD");
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--unified=3",
+                "--no-color",
+                range_storage.as_str(),
+                "--",
+                ".",
+            ]
+        } else {
+            return None;
+        };
+        args.extend_from_slice(&EXCLUDE_PATHSPECS);
+        if scope == GitRepoScope::Workspace {
+            args.extend_from_slice(&WORKSPACE_EXCLUDE_PATHSPECS);
+        }
+
+        let Ok(patch) = self
+            .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
+            .await
+        else {
+            return None;
+        };
+        if patch.trim().is_empty() {
+            return None;
+        }
+        let eff_redactor = self
+            .workspace_redactor(workspace_id)
+            .with_extra_secret(scoped_git_token, "[REDACTED:git_token]");
+        let redacted = Self::redact_embedded_url_credentials_multiline(
+            &eff_redactor.redact_str(patch.trim_end()),
+        );
+        const SUFFIX: &str =
+            "\n... [diff patch truncated at 20 KiB; inspect remaining files via git diff]";
+        Some(Self::truncate_utf8_bytes_with_suffix(
+            &redacted,
+            MAX_DIFF_PATCH_BYTES,
+            SUFFIX,
+        ))
+    }
+
     fn hash_filtered_raw_git_diff_z(hasher: &mut Sha256, raw: &str, filter_runtime: bool) {
         if !filter_runtime {
             hasher.update(raw.as_bytes());
@@ -6598,6 +6750,7 @@ impl GitWorkspaceService {
                     git_repo_url_for_auth: req.workspace_git_repo_url.clone(),
                     scoped_git_token: req.workspace_scoped_git_token.clone(),
                     include_diff_stat: req.include_diff_stat,
+                    include_diff_patch: req.include_diff_patch,
                     base_sha: req
                         .workspace_base_sha
                         .clone()
@@ -6644,6 +6797,8 @@ impl GitWorkspaceService {
                                 scoped_git_token: resolved_pds_git_token(pds).map(str::to_string),
                                 include_diff_stat: req.include_diff_stat
                                     && pds.sync_policy != DataRepoSyncPolicy::ReadOnlyPull,
+                                include_diff_patch: req.include_diff_patch
+                                    && pds.sync_policy != DataRepoSyncPolicy::ReadOnlyPull,
                                 base_sha: req
                                     .data_base_sha
                                     .clone()
@@ -6682,6 +6837,7 @@ impl GitWorkspaceService {
                             remote_checked_live: false,
                             remote_checked_at: None,
                             diff_stat_summary: None,
+                            diff_patch_preview: None,
                             dirty_fingerprint: None,
                             cargo_manifest_version_bump_only: None,
                             error: Some("中间数据目录尚未在节点检出".to_string()),
@@ -6762,6 +6918,7 @@ impl GitWorkspaceService {
                                 git_repo_url_for_auth: Some(repo.git_repo_url.clone()),
                                 scoped_git_token: resolved_repo_tok.clone(),
                                 include_diff_stat: want_diff_now,
+                                include_diff_patch: req.include_diff_patch && want_diff_now,
                                 base_sha: base_sha.clone(),
                             };
                             let mut st = self
@@ -6778,6 +6935,7 @@ impl GitWorkspaceService {
                                     refresh_remote: false,
                                     force_refresh: false,
                                     include_diff_stat: true,
+                                    include_diff_patch: req.include_diff_patch,
                                     ..opts
                                 };
                                 let refreshed_diff_st = self
@@ -6788,6 +6946,7 @@ impl GitWorkspaceService {
                                     )
                                     .await;
                                 st.diff_stat_summary = refreshed_diff_st.diff_stat_summary;
+                                st.diff_patch_preview = refreshed_diff_st.diff_patch_preview;
                                 st.cargo_manifest_version_bump_only =
                                     refreshed_diff_st.cargo_manifest_version_bump_only;
                             }
@@ -6822,6 +6981,7 @@ impl GitWorkspaceService {
                             remote_checked_live: false,
                             remote_checked_at: None,
                             diff_stat_summary: None,
+                            diff_patch_preview: None,
                             dirty_fingerprint: None,
                             cargo_manifest_version_bump_only: None,
                             error: Some("子仓库尚未在节点检出".to_string()),
@@ -11001,6 +11161,7 @@ mod tests {
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
                     include_diff_stat: false,
+                    include_diff_patch: false,
                     base_sha: None,
                 },
             )
@@ -11028,6 +11189,7 @@ mod tests {
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
                     include_diff_stat: false,
+                    include_diff_patch: false,
                     base_sha: None,
                 },
             )
@@ -11050,6 +11212,7 @@ mod tests {
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
                     include_diff_stat: false,
+                    include_diff_patch: false,
                     base_sha: None,
                 },
             )
@@ -11087,6 +11250,7 @@ mod tests {
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
                     include_diff_stat: false,
+                    include_diff_patch: false,
                     base_sha: None,
                 },
             )
@@ -11119,6 +11283,7 @@ mod tests {
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
                     include_diff_stat: false,
+                    include_diff_patch: false,
                     base_sha: None,
                 },
             )
@@ -11166,6 +11331,7 @@ mod tests {
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
                     include_diff_stat: false,
+                    include_diff_patch: false,
                     base_sha: None,
                 },
             )
@@ -11217,6 +11383,7 @@ mod tests {
             git_repo_url_for_auth: None,
             scoped_git_token: None,
             include_diff_stat: false,
+            include_diff_patch: false,
             base_sha: None,
         };
 
@@ -11460,6 +11627,7 @@ mod tests {
             git_repo_url_for_auth: None,
             scoped_git_token: None,
             include_diff_stat: false,
+            include_diff_patch: false,
             base_sha: None,
         };
         let first = svc.inspect_repo_git_status(&work, &opts).await;
@@ -13930,6 +14098,7 @@ mod tests {
                 }),
                 data_expected_branch: Some("main".into()),
                 include_diff_stat: true,
+                include_diff_patch: false,
                 base_sha: None,
                 workspace_base_sha: Some(ws_base_sha),
                 data_base_sha: Some(data_base_sha),
@@ -14191,6 +14360,7 @@ mod tests {
                 process_data_store: Some(pds_local),
                 data_expected_branch: None,
                 include_diff_stat: false,
+                include_diff_patch: false,
                 base_sha: None,
                 workspace_base_sha: None,
                 data_base_sha: None,
@@ -14527,6 +14697,7 @@ mod tests {
                 process_data_store: Some(pds),
                 data_expected_branch: None,
                 include_diff_stat: true,
+                include_diff_patch: false,
                 base_sha: None,
                 workspace_base_sha: None,
                 data_base_sha: None,
@@ -15360,6 +15531,7 @@ mod tests {
             git_repo_url_for_auth: None,
             scoped_git_token: None,
             include_diff_stat: false,
+            include_diff_patch: false,
             base_sha: None,
         };
 
@@ -15720,6 +15892,7 @@ source = "git+https://example.com/repo.git#111"
             git_repo_url_for_auth: None,
             scoped_git_token: None,
             include_diff_stat: true,
+            include_diff_patch: false,
             base_sha: Some(base_sha.clone()),
         };
 
@@ -15855,6 +16028,7 @@ source = "git+https://example.com/repo.git#111"
             git_repo_url_for_auth: None,
             scoped_git_token: None,
             include_diff_stat: true,
+            include_diff_patch: false,
             base_sha: Some(base_sha.clone()),
         };
         let st_internal_only = svc.inspect_repo_git_status(&repo_dir, &ws_opts).await;
@@ -15920,6 +16094,7 @@ source = "git+https://example.com/repo.git#111"
             git_repo_url_for_auth: None,
             scoped_git_token: None,
             include_diff_stat: false,
+            include_diff_patch: false,
             base_sha: None,
         };
         let ws_opts = InspectRepoGitStatusOpts {
@@ -15995,5 +16170,100 @@ source = "git+https://example.com/repo.git#111"
             "Workspace dirty_fingerprint must fail closed when ls-tree -r -z HEAD fails"
         );
         svc.set_test_fail_git_raw_args(None);
+    }
+
+    #[tokio::test]
+    async fn collect_repo_diff_patch_preview_excludes_lockfiles_redacts_and_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "master"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("src.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo_dir.join("Cargo.lock"), "lock v1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        // Clean & same HEAD -> None
+        assert_eq!(
+            svc.collect_repo_diff_patch_preview(
+                "WS-PATCH",
+                &repo_dir,
+                0,
+                Some(&base_sha),
+                Some(&base_sha),
+                None,
+                GitRepoScope::Data,
+            )
+            .await,
+            None
+        );
+
+        // Dirty change touching lockfile, .taskflow runtime, and secret token
+        std::fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(repo_dir.join(".taskflow/sessions/main.jsonl"), "noise\n").unwrap();
+        std::fs::write(repo_dir.join("Cargo.lock"), "lock v2\n").unwrap();
+        std::fs::write(
+            repo_dir.join("src.rs"),
+            "pub fn v() -> i32 { 2 } // https://user:super_secret_tok@example.com/repo.git\n",
+        )
+        .unwrap();
+        let ws_preview = svc
+            .collect_repo_diff_patch_preview(
+                "WS-PATCH",
+                &repo_dir,
+                2,
+                Some(&base_sha),
+                Some(&base_sha),
+                Some("super_secret_tok"),
+                GitRepoScope::Workspace,
+            )
+            .await
+            .expect("expected patch preview");
+        assert!(ws_preview.contains("src.rs"));
+        assert!(
+            !ws_preview.contains("Cargo.lock"),
+            "lockfile must be excluded"
+        );
+        assert!(
+            !ws_preview.contains("super_secret_tok"),
+            "secret token must be redacted: {ws_preview}"
+        );
+        assert!(
+            !ws_preview.contains("main.jsonl"),
+            ".taskflow/sessions must be excluded"
+        );
+
+        // Oversized diff > 20 KiB truncates cleanly with suffix
+        let big = (0..1200)
+            .map(|i| format!("pub const LINE_{i}: &str = \"payload_value_{i}\";\n"))
+            .collect::<String>();
+        std::fs::write(repo_dir.join("src.rs"), big).unwrap();
+        let trunc = svc
+            .collect_repo_diff_patch_preview(
+                "WS-PATCH",
+                &repo_dir,
+                1,
+                Some(&base_sha),
+                Some(&base_sha),
+                None,
+                GitRepoScope::Data,
+            )
+            .await
+            .expect("expected truncated preview");
+        assert!(trunc.len() <= 20_600, "got {} bytes", trunc.len());
+        assert!(trunc.contains("diff patch truncated at 20 KiB"));
     }
 }

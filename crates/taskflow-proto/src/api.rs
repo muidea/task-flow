@@ -1484,6 +1484,8 @@ pub struct RepoGitStatus {
     #[serde(default)]
     pub diff_stat_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_patch_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_manifest_version_bump_only: Option<bool>,
@@ -1521,6 +1523,7 @@ impl RepoGitStatus {
             remote_checked_live: false,
             remote_checked_at: None,
             diff_stat_summary: None,
+            diff_patch_preview: None,
             dirty_fingerprint: None,
             cargo_manifest_version_bump_only: None,
             error: None,
@@ -1594,6 +1597,8 @@ pub struct WorkspaceGitStatusQuery {
     pub force: bool,
     #[serde(default)]
     pub include_diff_stat: bool,
+    #[serde(default)]
+    pub include_diff_patch: bool,
     #[serde(default)]
     pub base_sha: Option<String>,
     #[serde(default)]
