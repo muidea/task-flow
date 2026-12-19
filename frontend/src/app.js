@@ -11794,7 +11794,12 @@ function applyFetchedConsoleState(wsId, detail, snap) {
     }
     renderConsoleReviewBarrierBar();
     hydrateActiveReviewSessionsForConsole(wsId, lc);
-    if (detail.active_review_cycle || (Array.isArray(detail.review_cycles) && detail.review_cycles.length > 0)) {
+    if (
+      getConsoleActiveOrUnresolvedReviewCycles(detail, lc, { matchSession: false }).length > 0 ||
+      Boolean(
+        document.getElementById('wc-primary-viewport')?.querySelector?.('[data-review-card-slot]')
+      )
+    ) {
       scheduleConsoleRender();
     }
   }
@@ -14795,13 +14800,11 @@ function pruneDestroyedEphemeralSubSessions(lc) {
   );
 
   const activeReviewSkSet = new Set();
-  if (lc.detail?.active_review_cycle?.current_review_session_key) {
-    activeReviewSkSet.add(lc.detail.active_review_cycle.current_review_session_key);
-  }
-  (Array.isArray(lc.detail?.review_cycles) ? lc.detail.review_cycles : []).forEach(c => {
+  getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).forEach(c => {
     if (c?.current_review_session_key) activeReviewSkSet.add(c.current_review_session_key);
   });
   items.forEach(it => {
+    if (!['PENDING', 'READY', 'RUNNING', 'AWAITING_INPUT'].includes(it?.status)) return;
     const sk = it?.driver_config?.session_key;
     if (sk && isReviewSubsessionKey(sk)) activeReviewSkSet.add(sk);
   });
@@ -15454,13 +15457,96 @@ async function ensureReviewSessionHydrated(wsId, reviewSk, opts = {}) {
   return hist;
 }
 
+function getReviewCycleSourceSessionKey(cycle) {
+  return String(cycle?.source_session_key || '').trim() || 'main';
+}
+
+function hasNewerTurnAfterReviewCycle(lc, cycle) {
+  const cyTs =
+    parseTimestampMs(cycle?.finished_at || cycle?.updated_at || cycle?.created_at) || 0;
+  if (!cyTs) return false;
+  const sk = getReviewCycleSourceSessionKey(cycle);
+  const bucket = lc?.turnsBySession?.[sk];
+  const order = Array.isArray(bucket?.turnOrder) ? bucket.turnOrder : [];
+  for (let i = order.length - 1; i >= 0; i--) {
+    const turn = bucket.turns?.[order[i]];
+    if (!turn || turn.reviewAutoFix || turn.guardAutoFix) continue;
+    if (isTurnHiddenAsEmptyRecall(turn, lc, sk)) continue;
+    const tTs = parseTimestampMs(turn.timestamp) || 0;
+    if (tTs > cyTs + 1000) return true;
+    if (tTs > 0) return false;
+  }
+  return false;
+}
+
+function pickLatestReviewCycle(detail) {
+  if (!detail) return null;
+  const active = detail.active_review_cycle;
+  if (isReviewCycleBlocking(active)) return active;
+  const recent = Array.isArray(detail.review_cycles) ? detail.review_cycles : [];
+  let best = null;
+  let bestTs = -1;
+  for (const c of recent) {
+    if (!c || !c.cycle_id) continue;
+    const ts = parseTimestampMs(c.created_at) || 0;
+    if (!best || ts > bestTs) {
+      best = c;
+      bestTs = ts;
+    }
+  }
+  return best;
+}
+
+function isUnresolvedDiagnosticReviewCycle(cycle, lc) {
+  if (!cycle || typeof cycle !== 'object') return false;
+  const st = String(cycle.status || '').toUpperCase();
+  if (st === 'AWAITING_HUMAN' && Boolean(cycle.barrier_released)) return true;
+  if (st === 'FAILED' && !hasNewerTurnAfterReviewCycle(lc, cycle)) return true;
+  return false;
+}
+
+function getConsoleActiveOrUnresolvedReviewCycles(detail, lc, { matchSession = true } = {}) {
+  if (!detail) return [];
+  const byId = new Map();
+  const recent = Array.isArray(detail.review_cycles) ? detail.review_cycles : [];
+  recent.forEach(c => {
+    if (c && c.cycle_id && !byId.has(c.cycle_id)) {
+      byId.set(c.cycle_id, c);
+    }
+  });
+  const active = detail.active_review_cycle;
+  if (active && active.cycle_id) {
+    byId.set(active.cycle_id, active);
+  }
+  const all = Array.from(byId.values());
+  let picked = all.filter(c => isReviewCycleBlocking(c));
+  if (picked.length === 0) {
+    const latest = pickLatestReviewCycle(detail);
+    if (isUnresolvedDiagnosticReviewCycle(latest, lc)) {
+      picked = [latest];
+    }
+  }
+  if (matchSession) {
+    const curSk = String(lc?.sessionKey || '').trim() || 'main';
+    picked = picked.filter(c => getReviewCycleSourceSessionKey(c) === curSk);
+  }
+  picked.sort((a, b) => {
+    const ta = parseTimestampMs(a.created_at) || 0;
+    const tb = parseTimestampMs(b.created_at) || 0;
+    if (ta !== tb) return ta - tb;
+    const ab = isReviewCycleBlocking(a) ? 1 : 0;
+    const bb = isReviewCycleBlocking(b) ? 1 : 0;
+    return ab - bb;
+  });
+  return picked;
+}
+
 function hydrateActiveReviewSessionsForConsole(wsId, lc, opts = {}) {
   if (!lc || !lc.open || lc.wsId !== wsId) return;
   const keys = new Set();
-  const activeCy = lc.detail?.active_review_cycle;
-  if (activeCy?.current_review_session_key) keys.add(activeCy.current_review_session_key);
-  const recentCy = Array.isArray(lc.detail?.review_cycles) ? lc.detail.review_cycles[0] : null;
-  if (recentCy?.current_review_session_key) keys.add(recentCy.current_review_session_key);
+  getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: false }).forEach(c => {
+    if (c?.current_review_session_key) keys.add(c.current_review_session_key);
+  });
   (lc.detail?.items || []).forEach(it => {
     if (['RUNNING', 'AWAITING_INPUT'].includes(it.status)) {
       const sk = it.driver_config?.session_key;
@@ -15477,34 +15563,7 @@ function hydrateActiveReviewSessionsForConsole(wsId, lc, opts = {}) {
 
 function getVisibleInlineReviewCycles(lc) {
   if (!lc?.open || !lc.detail) return [];
-  const byId = new Map();
-  const recent = Array.isArray(lc.detail.review_cycles) ? lc.detail.review_cycles : [];
-  recent.forEach(c => {
-    if (c && c.cycle_id && !byId.has(c.cycle_id)) {
-      byId.set(c.cycle_id, c);
-    }
-  });
-  const active = lc.detail.active_review_cycle;
-  if (active && active.cycle_id) {
-    byId.set(active.cycle_id, active);
-  }
-  const all = Array.from(byId.values());
-  const important = all.filter(c => {
-    const st = String(c.status || '').toUpperCase();
-    return isReviewCycleBlocking(c) || st === 'AWAITING_HUMAN' || st === 'FAILED';
-  });
-  const terminal = all.filter(c => !important.includes(c)).slice(0, 6);
-  const combined = [...terminal, ...important];
-  const uniq = Array.from(new Map(combined.map(c => [c.cycle_id, c])).values());
-  uniq.sort((a, b) => {
-    const ta = parseTimestampMs(a.created_at) || 0;
-    const tb = parseTimestampMs(b.created_at) || 0;
-    if (ta !== tb) return ta - tb;
-    const ab = isReviewCycleBlocking(a) ? 1 : 0;
-    const bb = isReviewCycleBlocking(b) ? 1 : 0;
-    return ab - bb;
-  });
-  return uniq;
+  return getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, { matchSession: true });
 }
 
 function renderInlineReviewPipelineHtml(statusUpper, cycle) {
@@ -15773,28 +15832,26 @@ function renderConsoleReviewBarrierBar() {
   }
 
   const activeCycle = lc.detail?.active_review_cycle || null;
-  const recentCycles = Array.isArray(lc.detail?.review_cycles) ? lc.detail.review_cycles : [];
-  const latestCycle = recentCycles[0] || activeCycle || null;
   const blocking = isReviewCycleBlocking(activeCycle) ? activeCycle : null;
+  const visibleInlineCycles = getVisibleInlineReviewCycles(lc);
 
   if (!blocking) {
-    const diagStatus = String(latestCycle?.status || '').toUpperCase();
-    const isReleasedAwaitingHuman = Boolean(
-      latestCycle && diagStatus === 'AWAITING_HUMAN' && latestCycle.barrier_released
-    );
-    const isFailedDiag = Boolean(latestCycle && diagStatus === 'FAILED');
-    if (!isReleasedAwaitingHuman && !isFailedDiag) {
+    const latestCycle = pickLatestReviewCycle(lc.detail);
+    if (!isUnresolvedDiagnosticReviewCycle(latestCycle, lc)) {
       bar.classList.add('hidden');
       setInnerHtmlIfChanged(bar, '');
       return;
     }
+    const diagStatus = String(latestCycle?.status || '').toUpperCase();
+    const isFailedDiag = diagStatus === 'FAILED';
     const diagId = String(latestCycle.cycle_id || '');
     const inFlight = isReviewCycleActionInFlight(lc.wsId, diagId);
     const diagHasFindings = Array.isArray(latestCycle.findings) && latestCycle.findings.length > 0;
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
     const jumpBtn =
-      lc.channel === 'acp'
+      lc.channel === 'acp' &&
+      visibleInlineCycles.some(c => String(c.cycle_id || '') === diagId)
         ? `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(diagId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`
         : '';
     const diagHtml = isFailedDiag
@@ -15842,7 +15899,8 @@ function renderConsoleReviewBarrierBar() {
       ? `<span class="px-2 py-0.5 rounded-full bg-white/90 border border-slate-300 text-slate-700 font-medium">已挂起 ${esc(String(queuedTotal))} 项待办防插队</span>`
       : '';
   const jumpBtn =
-    lc.channel === 'acp'
+    lc.channel === 'acp' &&
+    visibleInlineCycles.some(c => String(c.cycle_id || '') === cycleId)
       ? `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(cycleId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`
       : '';
 
@@ -16734,7 +16792,7 @@ async function openLiveConsole(wsId, opts = {}) {
         acpItems.some(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
         hasHistory ||
         hasQueuedTurns ||
-        Boolean(detail?.active_review_cycle || (Array.isArray(detail?.review_cycles) && detail.review_cycles.length > 0)) ||
+        getConsoleActiveOrUnresolvedReviewCycles(detail, lc, { matchSession: false }).length > 0 ||
         (prevOpenSameWs && prevChannel === 'acp')
       ) {
         lc.channel = 'acp';

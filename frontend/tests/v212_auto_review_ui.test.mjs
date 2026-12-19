@@ -563,7 +563,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, parseRemediationPromptMeta, findTurnReviewExemption, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1765,7 +1765,7 @@ test('v2.12 inline review cards stream live review-*, hydrate once on reload, su
   assert.ok(vpTurnHtml.includes('评审基线已自动推进'));
   const bucketMain = hooks.ensureSessionBucket('main');
   assert.equal(hooks.renderAcpTurnCard(bucketMain.turns[2]).includes('wc-review-exemption-pill'), false);
-  assert.ok(revHostHtml.includes('全部 4 项门禁与架构检查已通过'));
+  assert.equal(revHostHtml.includes('全部 4 项门禁与架构检查已通过'), false);
   assert.ok(revHostHtml.includes('复核范围冻结'));
   assert.ok(revHostHtml.includes('检查架构隔离'));
   assert.ok(revHostHtml.includes('Guard Runner'));
@@ -2413,4 +2413,305 @@ test('v2.12 F-05 & F-06: terminal cards render escaped findings and session_key+
   assert.equal(state.liveConsole.selectedExecSessionKey, revSk);
   assert.ok(domById.get('wc-tool-detail').innerHTML.includes('Review Diff Updated'));
   assert.ok(domById.get('wc-tool-detail').innerHTML.includes('review failure output'));
+});
+
+test('v2.12 DRF-20261219-CD36E2: console hides inline review host and barrier bar when no active review process exists', async () => {
+  const historyCalls = [];
+  const nowMs = Date.now();
+  const { hooks, domById, eventSources } = createV212Harness({
+    apiOverrides: {
+      getWorkspaceSessionHistory: async (wsId, sk) => {
+        historyCalls.push({ wsId, sk });
+        return { meta: { turn_count: 1 }, events: [] };
+      },
+    },
+  });
+  const { state } = hooks;
+  const wsId = 'WS-20261208-30A0A3';
+  const makeHistoricalCycles = () => [
+    {
+      cycle_id: 'RCY-76A681F3BF36',
+      status: 'PASSED',
+      trigger_tier: 'TIER2',
+      last_verdict: 'LGTM',
+      last_p0_count: 0,
+      last_p1_count: 0,
+      last_p2_count: 0,
+      current_review_session_key: 'review-rcy-76a68-r1',
+      created_at: new Date(nowMs - 300_000).toISOString(),
+      finished_at: new Date(nowMs - 240_000).toISOString(),
+      findings: [],
+    },
+    {
+      cycle_id: 'RCY-67B535BC257B',
+      status: 'PASSED',
+      trigger_tier: 'TIER2',
+      last_verdict: 'LGTM',
+      last_p0_count: 0,
+      last_p1_count: 0,
+      last_p2_count: 4,
+      current_review_session_key: 'review-rcy-67b53-r2',
+      created_at: new Date(nowMs - 600_000).toISOString(),
+      finished_at: new Date(nowMs - 540_000).toISOString(),
+      findings: [],
+    },
+    {
+      cycle_id: 'RCY-3AD22B92712E',
+      status: 'CANCELLED_BY_USER',
+      trigger_tier: 'TIER2',
+      escalation_reason: 'skipped by user',
+      current_review_session_key: 'review-rcy-3ad22-r1',
+      created_at: new Date(nowMs - 900_000).toISOString(),
+      finished_at: new Date(nowMs - 840_000).toISOString(),
+      findings: [],
+    },
+    {
+      cycle_id: 'RCY-79F1CF27528A',
+      status: 'CANCELLED_BY_USER',
+      trigger_tier: 'TIER2',
+      escalation_reason: 'skipped by user',
+      current_review_session_key: 'review-rcy-79f1c-r1',
+      created_at: new Date(nowMs - 1_200_000).toISOString(),
+      finished_at: new Date(nowMs - 1_140_000).toISOString(),
+      findings: [],
+    },
+    {
+      cycle_id: 'RCY-61DB325B0A3B',
+      status: 'CANCELLED_BY_USER',
+      trigger_tier: 'TIER2',
+      escalation_reason: 'skipped by user',
+      current_review_session_key: 'review-rcy-61db3-r1',
+      created_at: new Date(nowMs - 1_500_000).toISOString(),
+      finished_at: new Date(nowMs - 1_440_000).toISOString(),
+      findings: [],
+    },
+  ];
+
+  // 1. Exact reproduction of pasted-1797646506874.png: Turn #373 done + Turn #374 running,
+  //    active_review_cycle = null, 5 historical PASSED/CANCELLED_BY_USER cycles.
+  state.workspaces = [{ workspace_id: wsId, work_dir: 'ws', status: 'ACTIVE', assigned_node_id: 'N1' }];
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    _hydratedReviewSessions: new Set(),
+    _hydratingReviewSessions: new Set(),
+    _reviewHydrateRetryAt: {},
+    _openReviewCycles: {},
+    _openReviewDetails: {},
+    _reviewNotesByCycle: {},
+    detail: {
+      workspace: state.workspaces[0],
+      items: [
+        {
+          item_id: 'ITM-MAIN-374',
+          exec_type: 'ACP_AGENT',
+          driver_mode: 'ACP_AGENT',
+          status: 'RUNNING',
+          driver_config: { session_key: 'main' },
+        },
+      ],
+      active_review_cycle: null,
+      review_cycles: makeHistoricalCycles(),
+    },
+    snapshot: {
+      workspace_status: 'ACTIVE',
+      sessions: [{ session_key: 'main', status: 'RUNNING', active_item_id: 'ITM-MAIN-374' }],
+    },
+  });
+  hooks.ingestSessionUpdate({
+    seq: 1,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-374',
+    session_key: 'main',
+    turn_index: 373,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'release rc.82' },
+    timestamp: new Date(nowMs - 320_000).toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 2,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-374',
+    session_key: 'main',
+    turn_index: 373,
+    kind: 'TURN_COMPLETED',
+    payload: { stop_reason: 'end_turn', turn_count: 373 },
+    timestamp: new Date(nowMs - 260_000).toISOString(),
+  });
+  hooks.ingestSessionUpdate({
+    seq: 3,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-374',
+    session_key: 'main',
+    turn_index: 374,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'audit governance' },
+    timestamp: new Date(nowMs - 60_000).toISOString(),
+  });
+
+  hooks.hydrateActiveReviewSessionsForConsole(wsId, state.liveConsole);
+  assert.equal(historyCalls.length, 0, 'historical terminal review cycles must not be hydrated');
+  hooks.renderConsoleOutput();
+  const vp = domById.get('wc-primary-viewport');
+  const revHost = vp.querySelector('[data-review-cycles-host="1"]');
+  const bar = domById.get('wc-review-barrier-bar');
+  assert.equal(revHost.classList.contains('hidden'), true);
+  assert.equal(revHost.children.length, 0);
+  assert.equal(bar.classList.contains('hidden'), true);
+
+  // 2. Lifecycle open -> closed via SSE state_changed removes inline slot and prunes finished review-* bucket.
+  const activeSk = 'review-rcy-live-close-r1';
+  state.liveConsole.turnsBySession[activeSk] = {
+    turnOrder: [1],
+    turns: { 1: { turnIndex: 1, assistantText: 'reviewing...' } },
+  };
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'RCY-LIVE-CLOSE',
+    source_session_key: 'main',
+    status: 'REVIEWING',
+    barrier_released: false,
+    trigger_tier: 'TIER1',
+    current_review_session_key: activeSk,
+    created_at: new Date(nowMs - 20_000).toISOString(),
+    findings: [],
+  };
+  state.liveConsole.detail.review_cycles = [
+    state.liveConsole.detail.active_review_cycle,
+    ...makeHistoricalCycles(),
+  ];
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), false);
+  assert.equal(revHost.children.length, 1);
+  assert.equal(bar.classList.contains('hidden'), false);
+
+  await hooks.connectConsoleSse();
+  eventSources.at(-1).emit('state_changed', {
+    workspace_id: wsId,
+    workspace_status: 'IDLE',
+    active_review_cycle: {
+      cycle_id: 'RCY-LIVE-CLOSE',
+      source_session_key: 'main',
+      status: 'PASSED',
+      barrier_released: true,
+      trigger_tier: 'TIER1',
+      last_verdict: 'LGTM',
+      current_review_session_key: activeSk,
+      created_at: new Date(nowMs - 20_000).toISOString(),
+      finished_at: new Date(nowMs - 10_000).toISOString(),
+      findings: [],
+    },
+  });
+  hooks.pruneDestroyedEphemeralSubSessions(state.liveConsole);
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), true);
+  assert.equal(revHost.children.length, 0);
+  assert.equal(bar.classList.contains('hidden'), true);
+  assert.equal(state.liveConsole.turnsBySession[activeSk], undefined);
+
+  // 3. Stale released AWAITING_HUMAN superseded by a newer PASSED cycle stays hidden in both revHost and bar.
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [
+    {
+      cycle_id: 'RCY-STALE-AH',
+      status: 'AWAITING_HUMAN',
+      barrier_released: true,
+      escalation_reason: 'superseded deferred',
+      created_at: new Date(nowMs - 500_000).toISOString(),
+      findings: [],
+    },
+    {
+      cycle_id: 'RCY-NEWER-PASS',
+      status: 'PASSED',
+      barrier_released: true,
+      last_verdict: 'LGTM',
+      created_at: new Date(nowMs - 100_000).toISOString(),
+      findings: [],
+    },
+  ];
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), true);
+  assert.equal(revHost.children.length, 0);
+  assert.equal(bar.classList.contains('hidden'), true);
+
+  // 4. FAILED diagnostic cycle shows when no newer turn exists, and hides once a newer real turn starts.
+  const failedCycle = {
+    cycle_id: 'RCY-FAIL-DIAG',
+    source_session_key: 'main',
+    status: 'FAILED',
+    barrier_released: true,
+    escalation_reason: 'dirty worktree violation',
+    created_at: new Date(nowMs - 40_000).toISOString(),
+    finished_at: new Date(nowMs - 30_000).toISOString(),
+    findings: [],
+  };
+  state.liveConsole.detail.review_cycles = [failedCycle, ...makeHistoricalCycles()];
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), false);
+  assert.equal(revHost.children.length, 1);
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('RCY-FAIL-DIAG'));
+
+  hooks.ingestSessionUpdate({
+    seq: 4,
+    workspace_id: wsId,
+    item_id: 'ITM-MAIN-374',
+    session_key: 'main',
+    turn_index: 375,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'continue after failure' },
+    timestamp: new Date(nowMs - 10_000).toISOString(),
+  });
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), true);
+  assert.equal(revHost.children.length, 0);
+  assert.equal(bar.classList.contains('hidden'), true);
+
+  // 5. Cross-session isolation: switching to sub-1 hides main's REVIEWING card and suppresses jump button.
+  state.liveConsole.detail.active_review_cycle = {
+    cycle_id: 'RCY-MAIN-ACTIVE',
+    source_session_key: 'main',
+    status: 'REVIEWING',
+    barrier_released: false,
+    trigger_tier: 'TIER1',
+    created_at: new Date(nowMs - 5_000).toISOString(),
+    findings: [],
+  };
+  state.liveConsole.sessionKey = 'sub-1';
+  hooks.ensureSessionBucket('sub-1');
+  hooks.ingestSessionUpdate({
+    seq: 5,
+    workspace_id: wsId,
+    item_id: 'ITM-SUB-1',
+    session_key: 'sub-1',
+    turn_index: 1,
+    kind: 'USER_PROMPT',
+    payload: { prompt: 'sub work' },
+    timestamp: new Date(nowMs - 4_000).toISOString(),
+  });
+  hooks.renderConsoleOutput();
+  assert.equal(revHost.classList.contains('hidden'), true);
+  assert.equal(revHost.children.length, 0);
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.equal(bar.innerHTML.includes('wc-jump-review-card'), false);
+
+  // 6. Empty session with only historical PASSED review_cycles shows empty-session hint and no review host.
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.turnsBySession = {};
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = makeHistoricalCycles();
+  assert.equal(
+    hooks.getConsoleActiveOrUnresolvedReviewCycles(state.liveConsole.detail, state.liveConsole, {
+      matchSession: false,
+    }).length,
+    0
+  );
+  hooks.renderConsoleOutput();
+  assert.equal(vp.dataset.emptyState, '1');
+  assert.ok(vp.innerHTML.includes('暂无历史记录'));
+  assert.equal(vp.querySelector('[data-review-cycles-host="1"]'), null);
+  assert.equal(bar.classList.contains('hidden'), true);
 });
