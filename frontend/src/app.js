@@ -38443,7 +38443,12 @@ function getEnabledMultiDataReposForDiff(wsId) {
   return [];
 }
 
-function resolveMultiRepoPathForDiff(wsObj, rawPath, selectedRepoId = '') {
+function resolveMultiRepoPathForDiff(
+  wsObj,
+  rawPath,
+  selectedRepoId = '',
+  { pathIsMounted = false } = {}
+) {
   const clean = String(rawPath || '').replace(/^\/+|\/+$/g, '');
   const wsId = wsObj?.workspace_id || '';
   const repos = wsId ? getEnabledMultiDataReposForDiff(wsId) : [];
@@ -38453,7 +38458,16 @@ function resolveMultiRepoPathForDiff(wsObj, rawPath, selectedRepoId = '') {
   const cleanLower = clean.toLowerCase();
   if (selectedRepoId && selectedRepoId !== 'ALL') {
     const matched = repos.find(r => r.repo_id.toLowerCase() === String(selectedRepoId).toLowerCase());
-    return { repoId: matched ? matched.repo_id : selectedRepoId, relPath: clean };
+    if (!matched) {
+      return { repoId: selectedRepoId, relPath: clean };
+    }
+    if (pathIsMounted && matched.mount_path) {
+      const prefix = `${matched.mount_path.toLowerCase()}/`;
+      if (cleanLower.startsWith(prefix)) {
+        return { repoId: matched.repo_id, relPath: clean.slice(matched.mount_path.length + 1) };
+      }
+    }
+    return { repoId: matched.repo_id, relPath: clean };
   }
   const sortedRepos = [...repos].sort((a, b) => b.mount_path.length - a.mount_path.length);
   for (const r of sortedRepos) {
@@ -38466,7 +38480,13 @@ function resolveMultiRepoPathForDiff(wsObj, rawPath, selectedRepoId = '') {
   return { repoId: fallback?.repo_id || '', relPath: clean };
 }
 
-function findDirtyFileMetaInGitStatus(wsId, scope, path, repoId = '') {
+function findDirtyFileMetaInGitStatus(
+  wsId,
+  scope,
+  path,
+  repoId = '',
+  { pathIsMounted = true } = {}
+) {
   if (!wsId || !path || scope === 'tmp') return null;
   const gs = state.wsGitStatusById[wsId];
   if (!gs) return null;
@@ -38492,8 +38512,14 @@ function findDirtyFileMetaInGitStatus(wsId, scope, path, repoId = '') {
   }
   if (gs.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs.data_repos)) {
     if (repoId && repoId !== 'ALL') {
-      const nr = gs.data_repos.find(r => r && r.repo_id === repoId);
-      return matchSampleExact(nr?.status?.dirty_sample);
+      const ridLower = String(repoId).toLowerCase();
+      const nr = gs.data_repos.find(r => r && String(r.repo_id || '').toLowerCase() === ridLower);
+      if (!nr) return null;
+      if (pathIsMounted) {
+        const mp = String(nr.mount_path || nr.repo_id || '').replace(/^\/+|\/+$/g, '');
+        return matchSampleMounted(nr.status?.dirty_sample, mp);
+      }
+      return matchSampleExact(nr.status?.dirty_sample);
     }
     for (const nr of gs.data_repos) {
       if (!nr || nr.enabled === false) continue;
@@ -39018,7 +39044,7 @@ function closeWorkspaceGitDiffModal() {
 
 async function openWorkspaceGitDiffModal(
   wsId,
-  { scope = 'workspace', repoId = '', path = '', oldPath = '', mode = '' } = {}
+  { scope = 'workspace', repoId = '', path = '', oldPath = '', mode = '', pathIsMounted = false } = {}
 ) {
   if (!wsId) return;
   document.getElementById('wc-git-popover')?.classList.add('hidden');
@@ -39026,10 +39052,16 @@ async function openWorkspaceGitDiffModal(
   const w = getWorkspaceObjForDiff(wsId);
   let targetRepoId = '';
   let targetPath = String(path || '').replace(/^\/+|\/+$/g, '');
+  let targetOldPath = String(oldPath || '').replace(/^\/+|\/+$/g, '');
   if (normScope === 'data') {
-    const resolved = resolveMultiRepoPathForDiff(w, targetPath, repoId);
+    const resolved = resolveMultiRepoPathForDiff(w, targetPath, repoId, { pathIsMounted });
     targetRepoId = resolved.repoId;
     if (targetPath) targetPath = resolved.relPath;
+    if (targetOldPath && pathIsMounted) {
+      targetOldPath = resolveMultiRepoPathForDiff(w, targetOldPath, targetRepoId, {
+        pathIsMounted: true,
+      }).relPath;
+    }
   }
   let chosenMode = mode;
   if (!['working_tree', 'unpushed', 'last_commit'].includes(chosenMode)) {
@@ -39063,11 +39095,11 @@ async function openWorkspaceGitDiffModal(
   gitDiffState.filesResp = null;
   gitDiffState.fileResp = null;
   gitDiffState.selectedPath = targetPath;
-  gitDiffState.selectedOldPath = String(oldPath || '').replace(/^\/+|\/+$/g, '');
+  gitDiffState.selectedOldPath = targetOldPath;
   openModal('ws-git-diff-modal');
   await loadWorkspaceGitDiffFiles({
     preferredPath: targetPath,
-    preferredOldPath: gitDiffState.selectedOldPath,
+    preferredOldPath: targetOldPath,
   });
 }
 
@@ -39079,7 +39111,7 @@ document.addEventListener('click', e => {
     const repoId = openDiffFileBtn.getAttribute('data-git-repo-id') || '';
     const path = openDiffFileBtn.getAttribute('data-git-path') || '';
     const oldPath = openDiffFileBtn.getAttribute('data-git-old-path') || '';
-    openWorkspaceGitDiffModal(wsId, { scope, repoId, path, oldPath });
+    openWorkspaceGitDiffModal(wsId, { scope, repoId, path, oldPath, pathIsMounted: false });
     return;
   }
   const openDiffBtn = e.target.closest?.('[data-git-open-diff]');
@@ -39096,6 +39128,7 @@ document.addEventListener('click', e => {
         scope: feState.scope,
         repoId: feEffectiveRepoId(feState.scope),
         path: feState.selectedPath,
+        pathIsMounted: true,
       });
     }
     return;
@@ -39106,6 +39139,7 @@ document.addEventListener('click', e => {
         scope: qfpState.scope,
         repoId: qfpState.repoId || '',
         path: qfpState.path,
+        pathIsMounted: true,
       });
     }
     return;
@@ -39174,13 +39208,21 @@ document.addEventListener('click', e => {
     const wsId = gitDiffState.wsId;
     const scope = gitDiffState.scope;
     const repoId = gitDiffState.repoId;
-    const path = gitDiffState.selectedPath;
+    let explorerPath = gitDiffState.selectedPath;
+    if (scope === 'data' && repoId) {
+      const matched = getEnabledMultiDataReposForDiff(wsId).find(
+        r => r.repo_id.toLowerCase() === String(repoId).toLowerCase()
+      );
+      if (matched?.mount_path) {
+        explorerPath = `${matched.mount_path}/${explorerPath}`;
+      }
+    }
     closeModal('ws-git-diff-modal');
     if (state.liveConsole?.fullscreen) {
       state.liveConsole.fullscreen = false;
       syncWorkspaceConsoleHeaderMeta();
     }
-    openWorkspaceFilesView(wsId, { scope, path, ...(repoId ? { repoId } : {}) });
+    openWorkspaceFilesView(wsId, { scope, path: explorerPath, ...(repoId ? { repoId } : {}) });
   }
 });
 

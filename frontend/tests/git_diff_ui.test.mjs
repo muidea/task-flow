@@ -613,8 +613,23 @@ test('git diff renders binary, empty, and error states cleanly', async () => {
   assert.equal(h.domById.get('gd-copy-patch-btn').disabled, true);
 });
 
-test('MULTI_SUBDIR concrete repoId preserves same-name top-level dir and matches dirty sample strictly', () => {
-  const { hooks } = createDiffHarness();
+test('MULTI_SUBDIR distinguishes mounted explorer paths from sub-repo-relative paths explicitly', async () => {
+  const { hooks, calls } = createDiffHarness({
+    getWorkspaceGitDiffFiles: async (wsId, opts) => ({
+      workspace_id: wsId,
+      scope: opts.scope.toUpperCase(),
+      repo_id: opts.repoId || undefined,
+      mode: opts.mode,
+      branch: 'master',
+      head_sha: 'abcdef01',
+      base_ref: 'HEAD',
+      base_sha: 'abcdef01',
+      total_files: 0,
+      total_additions: 0,
+      total_deletions: 0,
+      files: [],
+    }),
+  });
   const wsId = 'WS-MULTI-SAME';
   hooks.state.workspaces = [
     {
@@ -652,24 +667,109 @@ test('MULTI_SUBDIR concrete repoId preserves same-name top-level dir and matches
     ],
   };
 
+  // 1. resolveMultiRepoPathForDiff: unmounted (dirty_sample default) never strips mount_path
   assert.deepEqual(
     { ...hooks.resolveMultiRepoPathForDiff(hooks.state.workspaces[0], 'backend/src/main.rs', 'backend') },
     { repoId: 'backend', relPath: 'backend/src/main.rs' }
   );
   assert.deepEqual(
-    { ...hooks.resolveMultiRepoPathForDiff(hooks.state.workspaces[0], 'backend/backend/src/main.rs', 'ALL') },
+    {
+      ...hooks.resolveMultiRepoPathForDiff(hooks.state.workspaces[0], 'src/main.rs', 'api', {
+        pathIsMounted: false,
+      }),
+    },
+    { repoId: 'api', relPath: 'src/main.rs' }
+  );
+
+  // 2. resolveMultiRepoPathForDiff: mounted (file explorer / QFP) strips exactly one mount layer
+  assert.deepEqual(
+    {
+      ...hooks.resolveMultiRepoPathForDiff(
+        hooks.state.workspaces[0],
+        'services/api/src/main.rs',
+        'api',
+        { pathIsMounted: true }
+      ),
+    },
+    { repoId: 'api', relPath: 'src/main.rs' }
+  );
+  assert.deepEqual(
+    {
+      ...hooks.resolveMultiRepoPathForDiff(
+        hooks.state.workspaces[0],
+        'backend/backend/src/main.rs',
+        'backend',
+        { pathIsMounted: true }
+      ),
+    },
     { repoId: 'backend', relPath: 'backend/src/main.rs' }
   );
+  assert.deepEqual(
+    {
+      ...hooks.resolveMultiRepoPathForDiff(
+        hooks.state.workspaces[0],
+        'backend/src/main.rs',
+        'backend',
+        { pathIsMounted: true }
+      ),
+    },
+    { repoId: 'backend', relPath: 'src/main.rs' }
+  );
+  assert.deepEqual(
+    {
+      ...hooks.resolveMultiRepoPathForDiff(
+        hooks.state.workspaces[0],
+        'backend/backend/src/main.rs',
+        'ALL',
+        { pathIsMounted: true }
+      ),
+    },
+    { repoId: 'backend', relPath: 'backend/src/main.rs' }
+  );
+
+  // 3. openWorkspaceGitDiffModal forwards normalized sub-repo-relative paths to API
+  await hooks.openWorkspaceGitDiffModal(wsId, {
+    scope: 'data',
+    repoId: 'api',
+    path: 'services/api/src/main.rs',
+    pathIsMounted: true,
+  });
+  assert.equal(calls.getWorkspaceGitDiffFile.at(-1)?.opts.repoId, 'api');
+  assert.equal(calls.getWorkspaceGitDiffFile.at(-1)?.opts.path, 'src/main.rs');
+
+  await hooks.openWorkspaceGitDiffModal(wsId, {
+    scope: 'data',
+    repoId: 'backend',
+    path: 'backend/backend/src/main.rs',
+    pathIsMounted: true,
+  });
+  assert.equal(calls.getWorkspaceGitDiffFile.at(-1)?.opts.repoId, 'backend');
+  assert.equal(calls.getWorkspaceGitDiffFile.at(-1)?.opts.path, 'backend/src/main.rs');
+
+  await hooks.openWorkspaceGitDiffModal(wsId, {
+    scope: 'data',
+    repoId: 'backend',
+    path: 'backend/src/main.rs',
+    pathIsMounted: false,
+  });
+  assert.equal(calls.getWorkspaceGitDiffFile.at(-1)?.opts.repoId, 'backend');
+  assert.equal(calls.getWorkspaceGitDiffFile.at(-1)?.opts.path, 'backend/src/main.rs');
+
+  // 4. findDirtyFileMetaInGitStatus: default mounted mode (explorer tree/header)
   assert.equal(
-    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend')?.code,
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'services/api/src/main.rs', 'api')?.code,
     ' M'
   );
   assert.equal(
-    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'src/main.rs', 'backend'),
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'src/main.rs', 'api'),
     null
   );
   assert.equal(
-    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'api'),
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/backend/src/main.rs', 'backend')?.code,
+    ' M'
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend'),
     null
   );
   assert.equal(
@@ -680,11 +780,31 @@ test('MULTI_SUBDIR concrete repoId preserves same-name top-level dir and matches
     hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', ''),
     null
   );
+
+  // 5. findDirtyFileMetaInGitStatus: explicit unmounted mode (sub-repo-relative)
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend', {
+      pathIsMounted: false,
+    })?.code,
+    ' M'
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'src/main.rs', 'backend', {
+      pathIsMounted: false,
+    }),
+    null
+  );
+
+  // 6. Mounted mode when backend dirty_sample is src/main.rs
   hooks.state.wsGitStatusById[wsId].data_repos[0].status.dirty_sample = [
     { code: ' M', path: 'src/main.rs' },
   ];
   assert.equal(
-    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend'),
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/src/main.rs', 'backend')?.code,
+    ' M'
+  );
+  assert.equal(
+    hooks.findDirtyFileMetaInGitStatus(wsId, 'data', 'backend/backend/src/main.rs', 'backend'),
     null
   );
 });
