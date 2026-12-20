@@ -8041,10 +8041,10 @@ mod tests {
             (c, Some(pf))
         };
         #[cfg(windows)]
-        let (timeout_cmd, pid_file): (tokio::process::Command, Option<PathBuf>) = {
+        let timeout_cmd = {
             let mut c = tokio::process::Command::new("cmd");
             c.args(["/C", "ping -n 30 127.0.0.1"]);
-            (c, None)
+            c
         };
         let timeout_res =
             run_repack_process_tree(timeout_cmd, Duration::from_millis(250), None).await;
