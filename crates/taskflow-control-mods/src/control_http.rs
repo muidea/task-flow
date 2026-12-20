@@ -127,6 +127,10 @@ use tokio::{
 };
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
+/// Wait budget for `CONTROL_WORKSPACES_ACTION` Start/Resume (exceeds `state_ledger` 1230s,
+/// `agent_rpc` 1200s, and `GIT_CLONE_TIMEOUT` 900s to prevent premature DB rollback split-brain).
+const WORKSPACE_START_RESUME_ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(1245);
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ControlHttpConfig {
     #[serde(default = "default_listen_addr")]
@@ -8375,7 +8379,7 @@ async fn post_workspace_action(
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let wait_timeout = if matches!(req.action, WorkspaceAction::Start | WorkspaceAction::Resume) {
-        Duration::from_secs(1245)
+        WORKSPACE_START_RESUME_ACTION_WAIT_TIMEOUT
     } else {
         Duration::from_secs(45)
     };
@@ -11368,7 +11372,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 )
                 .map_err(map_hub_err)?;
             let reply = h
-                .wait(Duration::from_secs(405))
+                .wait(WORKSPACE_START_RESUME_ACTION_WAIT_TIMEOUT)
                 .await
                 .map_err(map_hub_err)?;
             let updated_ws: Workspace = decode_reply(reply)?;
@@ -12605,7 +12609,7 @@ async fn fallback_execute_acp_turn(
             )
             .map_err(map_hub_err)?;
         let reply = h
-            .wait(Duration::from_secs(405))
+            .wait(WORKSPACE_START_RESUME_ACTION_WAIT_TIMEOUT)
             .await
             .map_err(map_hub_err)?;
         let _ws_out: Workspace = decode_reply(reply)?;

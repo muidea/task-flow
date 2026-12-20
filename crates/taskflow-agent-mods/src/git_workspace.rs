@@ -3298,7 +3298,7 @@ impl GitWorkspaceService {
         {
             return None;
         }
-        Some(host.to_ascii_lowercase())
+        Some(host.to_string())
     }
 
     fn parse_ssh_effective_config(stdout: &str) -> Option<SshHostEffectiveConfig> {
@@ -3331,22 +3331,10 @@ impl GitWorkspaceService {
         })
     }
 
-    async fn probe_ssh_host_config(ssh_host: &str) -> Option<SshHostEffectiveConfig> {
-        const CACHE_TTL: Duration = Duration::from_secs(30);
-        const CACHE_MAX: usize = 64;
-        type SshHostConfigCache = HashMap<String, (Instant, Option<SshHostEffectiveConfig>)>;
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<SshHostConfigCache>> =
-            std::sync::OnceLock::new();
-
-        let key = ssh_host.to_ascii_lowercase();
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock()
-            && let Some((ts, cached)) = guard.get(&key)
-            && ts.elapsed() < CACHE_TTL
-        {
-            return cached.clone();
-        }
-
+    async fn run_ssh_probe_g(
+        ssh_host: &str,
+        config_file: Option<&Path>,
+    ) -> Option<SshHostEffectiveConfig> {
         let snap = crate::host_env::global_host_env().snapshot().await;
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut ssh_bin = snap
@@ -3366,7 +3354,11 @@ impl GitWorkspaceService {
         let ssh_exe = ssh_bin.unwrap_or_else(|| "ssh".to_string());
         let mut cmd = Command::new(ssh_exe);
         apply_host_snapshot_to_tokio_git_cmd(&mut cmd, &snap);
-        cmd.args(["-G", "--", ssh_host])
+        cmd.arg("-G");
+        if let Some(cfg) = config_file {
+            cmd.arg("-F").arg(cfg);
+        }
+        cmd.args(["--", ssh_host])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -3377,12 +3369,31 @@ impl GitWorkspaceService {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let parsed = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
             Ok(Ok(out)) if out.status.success() => {
                 Self::parse_ssh_effective_config(&String::from_utf8_lossy(&out.stdout))
             }
             _ => None,
-        };
+        }
+    }
+
+    async fn probe_ssh_host_config(ssh_host: &str) -> Option<SshHostEffectiveConfig> {
+        const CACHE_TTL: Duration = Duration::from_secs(30);
+        const CACHE_MAX: usize = 64;
+        type SshHostConfigCache = HashMap<String, (Instant, Option<SshHostEffectiveConfig>)>;
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<SshHostConfigCache>> =
+            std::sync::OnceLock::new();
+
+        let key = ssh_host.to_string();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, cached)) = guard.get(&key)
+            && ts.elapsed() < CACHE_TTL
+        {
+            return cached.clone();
+        }
+
+        let parsed = Self::run_ssh_probe_g(ssh_host, None).await;
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= CACHE_MAX {
                 guard.clear();
@@ -3887,6 +3898,48 @@ impl GitWorkspaceService {
             .await
     }
 
+    async fn fetch_with_partial_fallback(
+        &self,
+        dir: &Path,
+        auth: &[(String, String)],
+        repo_url: &str,
+        refspec: &str,
+        total_timeout: Duration,
+        stall_timeout: Duration,
+    ) -> TaskFlowResult<()> {
+        if let Err(err) = self
+            .run_git_clone_with_stall_timeout(
+                dir,
+                auth,
+                &["fetch", "--filter=blob:none", "origin", refspec],
+                total_timeout,
+                stall_timeout,
+            )
+            .await
+        {
+            let hinted =
+                TaskFlowError::GitSyncFailed(format_clone_failure_hint(repo_url, &err.to_string()));
+            if Self::is_transient_git_remote_error(&hinted) {
+                return Err(hinted);
+            }
+            self.run_git_clone_with_stall_timeout(
+                dir,
+                auth,
+                &["fetch", "origin", refspec],
+                total_timeout,
+                stall_timeout,
+            )
+            .await
+            .map_err(|fallback_err| {
+                TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                    repo_url,
+                    &fallback_err.to_string(),
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     pub async fn prefetch(
         &self,
         req: &PrefetchWorkspaceRequest,
@@ -3918,18 +3971,16 @@ impl GitWorkspaceService {
             "refs/heads/{}:refs/heads/{}",
             req.source_branch, req.source_branch
         );
-        if self
-            .run_git(
-                &cache,
-                &auth,
-                &["fetch", "--filter=blob:none", "origin", &refspec],
-            )
-            .await
-            .is_err()
-        {
-            self.run_git(&cache, &auth, &["fetch", "origin", &refspec])
-                .await?;
-        }
+        let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
+        self.fetch_with_partial_fallback(
+            &cache,
+            &auth,
+            &req.git_repo_url,
+            &refspec,
+            clone_timeout,
+            stall_timeout,
+        )
+        .await?;
         let sha = self
             .run_git(&cache, &[], &["rev-parse", &req.target_sha])
             .await
@@ -5049,11 +5100,45 @@ impl GitWorkspaceService {
                 .await
                 .is_err()
             {
-                let _ = self
-                    .run_git(data_dir, &auth, &["fetch", "--unshallow", "origin"])
-                    .await;
-                self.run_git(data_dir, &auth, &["fetch", "origin", sha])
-                    .await?;
+                let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
+                if let Err(unshallow_err) = self
+                    .run_git_clone_with_stall_timeout(
+                        data_dir,
+                        &auth,
+                        &["fetch", "--unshallow", "origin"],
+                        clone_timeout,
+                        stall_timeout,
+                    )
+                    .await
+                {
+                    let hinted = TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                        &cfg.git_repo_url,
+                        &unshallow_err.to_string(),
+                    ));
+                    if Self::is_transient_git_remote_error(&hinted) {
+                        return Err(hinted);
+                    }
+                }
+                if self
+                    .run_git(data_dir, &[], &["cat-file", "-e", sha])
+                    .await
+                    .is_err()
+                {
+                    self.run_git_clone_with_stall_timeout(
+                        data_dir,
+                        &auth,
+                        &["fetch", "origin", sha],
+                        clone_timeout,
+                        stall_timeout,
+                    )
+                    .await
+                    .map_err(|err| {
+                        TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                            &cfg.git_repo_url,
+                            &err.to_string(),
+                        ))
+                    })?;
+                }
             }
             let already_on_branch_and_ahead = local_branch.as_deref() == Some(branch.as_str())
                 && match local_head.as_deref() {
@@ -6311,19 +6396,40 @@ impl GitWorkspaceService {
         let target_branch = Self::effective_data_branch(cfg, None);
         let auth = Self::resolve_git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg)).await;
 
+        let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
         let fetch_refspec =
             format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
-        if self
-            .run_git(
+        if let Err(err) = self
+            .run_git_clone_with_stall_timeout(
                 data_dir,
                 &auth,
                 &["fetch", "--prune", "origin", &fetch_refspec],
+                clone_timeout,
+                stall_timeout,
             )
             .await
-            .is_err()
         {
-            self.run_git(data_dir, &auth, &["fetch", "--prune", "origin"])
-                .await?;
+            let hinted = TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                &cfg.git_repo_url,
+                &err.to_string(),
+            ));
+            if Self::is_transient_git_remote_error(&hinted) {
+                return Err(hinted);
+            }
+            self.run_git_clone_with_stall_timeout(
+                data_dir,
+                &auth,
+                &["fetch", "--prune", "origin"],
+                clone_timeout,
+                stall_timeout,
+            )
+            .await
+            .map_err(|fallback_err| {
+                TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                    &cfg.git_repo_url,
+                    &fallback_err.to_string(),
+                ))
+            })?;
         }
 
         let live_symbolic_branch = self
@@ -22601,6 +22707,15 @@ source = "git+https://example.com/repo.git#111"
             Some("host-alias.internal")
         );
         assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("git@GitHub-Work:team/repo.git").as_deref(),
+            Some("GitHub-Work")
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("ssh://git@GitLab-Corp:2222/team/repo.git")
+                .as_deref(),
+            Some("GitLab-Corp")
+        );
+        assert_eq!(
             GitWorkspaceService::extract_ssh_git_host("https://github.com/muidea/r.git"),
             None
         );
@@ -22642,6 +22757,43 @@ source = "git+https://example.com/repo.git#111"
         assert!(with_jump.has_custom_proxy);
 
         assert!(GitWorkspaceService::parse_ssh_effective_config("port 22\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_ssh_host_config_preserves_case_for_openssh_host_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = normalize_workspace_path(tmp.path().join("ssh_config"));
+        std::fs::write(
+            &cfg_path,
+            "Host GitHub-Work\n    HostName 10.0.0.5\n    ProxyJump bastion.internal\n",
+        )
+        .unwrap();
+
+        let upper = GitWorkspaceService::run_ssh_probe_g("GitHub-Work", Some(&cfg_path)).await;
+        #[cfg(unix)]
+        assert!(
+            upper.is_some(),
+            "expected ssh -G -F to succeed for GitHub-Work on Unix"
+        );
+        if let Some(upper_cfg) = upper {
+            assert_eq!(
+                upper_cfg,
+                SshHostEffectiveConfig {
+                    hostname: "10.0.0.5".into(),
+                    has_custom_proxy: true,
+                }
+            );
+            let lower_cfg = GitWorkspaceService::run_ssh_probe_g("github-work", Some(&cfg_path))
+                .await
+                .expect("expected ssh -G -F to succeed for github-work");
+            assert_eq!(
+                lower_cfg,
+                SshHostEffectiveConfig {
+                    hostname: "github-work".into(),
+                    has_custom_proxy: false,
+                }
+            );
+        }
     }
 
     #[test]
@@ -22828,6 +22980,97 @@ source = "git+https://example.com/repo.git#111"
         assert!(
             err.contains("last progress: remote: fetching"),
             "err was: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_partial_fetch_short_circuits_transient_stall_and_falls_back_on_unsupported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let repo = tmp.path().join("prefetch_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        svc.run_git(&repo, &[], &["init", "--bare"]).await.unwrap();
+        let repo_url = "git@github.com:muidea/magicOrm.git";
+        svc.run_git(&repo, &[], &["remote", "add", "origin", repo_url])
+            .await
+            .unwrap();
+
+        #[cfg(unix)]
+        let stall_timeout = Duration::from_millis(400);
+        #[cfg(windows)]
+        let stall_timeout = Duration::from_millis(800);
+
+        // Subcase A: transient stall on `--filter=blob:none` short-circuits immediately (1 fetch attempt).
+        let counter_a = normalize_workspace_path(tmp.path().join("counter_a.txt"))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let auth_a = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            format!(
+                "sh -c 'if [ \"$1\" = \"-G\" ]; then exit 0; fi; echo x >> \"{counter_a}\"; echo remote: partial >&2; sleep 30' _"
+            ),
+        )];
+        let err_a = svc
+            .fetch_with_partial_fallback(
+                &repo,
+                &auth_a,
+                repo_url,
+                "refs/heads/main:refs/heads/main",
+                Duration::from_secs(15),
+                stall_timeout,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_a.contains("--filter=blob:none"), "err_a: {err_a}");
+        assert!(err_a.contains("\"--progress\""), "err_a: {err_a}");
+        assert!(err_a.contains("stalled with no progress"), "err_a: {err_a}");
+        assert!(err_a.contains("ProxyCommand"), "err_a: {err_a}");
+        let count_a = std::fs::read_to_string(&counter_a)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            count_a, 1,
+            "transient stall must not trigger fallback fetch"
+        );
+
+        // Subcase B: non-transient failure falls back to full fetch (2 fetch attempts).
+        let counter_b = normalize_workspace_path(tmp.path().join("counter_b.txt"))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let auth_b = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            format!(
+                "sh -c 'if [ \"$1\" = \"-G\" ]; then exit 0; fi; echo x >> \"{counter_b}\"; echo \"fatal: server does not support filter\" >&2; exit 128' _"
+            ),
+        )];
+        let err_b = svc
+            .fetch_with_partial_fallback(
+                &repo,
+                &auth_b,
+                repo_url,
+                "refs/heads/main:refs/heads/main",
+                Duration::from_secs(15),
+                stall_timeout,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_b.contains("server does not support filter"),
+            "err_b: {err_b}"
+        );
+        let count_b = std::fs::read_to_string(&counter_b)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            count_b, 2,
+            "non-transient failure must fall back to full fetch"
         );
     }
 }
