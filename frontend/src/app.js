@@ -10490,9 +10490,11 @@ function formatAcpToolChip(ex, wsCtx) {
     /^(?:\/|[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|crates\/|bins\/|frontend\/|docs\/|artifacts\/|drafts\/|scripts\/)/.test(
       rawTarget
     );
+  const targetIsDir = /[\\/]$/.test(rawTarget);
+  const targetLeaf = rawTarget.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
   const nameLooksFile =
     Boolean(filePrefixMatch) ||
-    (targetLooksPath && rawName.includes(rawTarget.split(/[\\/]/).pop() || ''));
+    (targetLooksPath && !targetIsDir && Boolean(targetLeaf) && rawName.includes(targetLeaf));
   if (nameLooksFile) {
     const candidatePath = targetLooksPath
       ? rawTarget
@@ -11217,10 +11219,19 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
   if (titleEl) titleEl.textContent = `工作区控制台 · ${wsName}`;
   if (subEl) subEl.textContent = `${lc.wsId} · 交互对话、终端接管与实时执行状态`;
 
+  const activeBarrier = getConsoleActiveReviewCycleForSupplement(lc);
+  const awaitingHumanBarrier =
+    st === 'IDLE' && String(activeBarrier?.status || '').toUpperCase() === 'AWAITING_HUMAN';
   const stEl = document.getElementById('wc-ws-status');
   if (stEl) {
-    stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
-    stEl.textContent = sm.label;
+    if (awaitingHumanBarrier) {
+      stEl.className =
+        'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-rose-50 text-rose-700 border-rose-200';
+      stEl.textContent = '待评审决策';
+    } else {
+      stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
+      stEl.textContent = sm.label;
+    }
   }
 
   const epoch = w?.current_epoch ?? lc.epoch ?? 1;
@@ -11238,7 +11249,7 @@ function syncWorkspaceConsoleHeaderMeta(opts = {}) {
     if (st === 'PAUSED') {
       const label = inFlightAct === 'RESUME' ? '恢复中...' : '▶ 恢复运行';
       lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
-    } else if (st === 'BLOCKED' || st === 'IDLE') {
+    } else if (st === 'BLOCKED' || (st === 'IDLE' && !awaitingHumanBarrier)) {
       const label = inFlightAct === 'START' ? '启动中...' : st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动';
       lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" ${actionBusy ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 font-semibold">${label}</button>`;
     } else if (st === 'ACTIVE' || st === 'AWAITING_INPUT') {
@@ -15895,6 +15906,77 @@ function renderInlineReviewPipelineHtml(statusUpper, cycle) {
   return `<div class="wc-pipeline">${s1}<span class="text-slate-300">→</span>${s2}<span class="text-slate-300">→</span>${s3}<span class="text-slate-300">→</span>${s4}</div>`;
 }
 
+function splitReviewAssistantReport(rawText, isCompleted = true) {
+  const src = String(rawText || '');
+  if (!src) return { bodyText: '', hasPendingReport: false };
+  const lines = src.split('\n');
+  const out = [];
+  let hasPendingReport = false;
+  let i = 0;
+
+  const isReportFence = (lang, body) => {
+    if (lang === 'taskflow-review' || lang === 'review') return true;
+    if (lang === 'json' || lang === '') {
+      return (
+        body.includes('"verdict"') &&
+        (body.includes('"findings"') || body.includes('"severity_counts"'))
+      );
+    }
+    return false;
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmedStart = line.replace(/^ {0,3}/, '');
+    const fenceChar = trimmedStart[0];
+    if (fenceChar === '`' || fenceChar === '~') {
+      let fenceLen = 0;
+      while (trimmedStart[fenceLen] === fenceChar) fenceLen += 1;
+      if (fenceLen >= 3) {
+        const info = trimmedStart.slice(fenceLen).trim();
+        const lang = (info.split(/\s+/)[0] || '').toLowerCase();
+        let closeIdx = -1;
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const cand = lines[j].replace(/^ {0,3}/, '');
+          let cLen = 0;
+          while (cand[cLen] === fenceChar) cLen += 1;
+          if (cLen >= fenceLen && cand.slice(cLen).trim() === '') {
+            closeIdx = j;
+            break;
+          }
+        }
+        if (closeIdx >= 0) {
+          const body = lines.slice(i + 1, closeIdx).join('\n');
+          if (isReportFence(lang, body)) {
+            hasPendingReport = true;
+            i = closeIdx + 1;
+            continue;
+          }
+          for (let k = i; k <= closeIdx; k += 1) out.push(lines[k]);
+          i = closeIdx + 1;
+          continue;
+        }
+        const body = lines.slice(i + 1).join('\n');
+        const unclosedReport =
+          lang === 'taskflow-review' ||
+          lang === 'review' ||
+          ((lang === 'json' || lang === '') && body.includes('"verdict"'));
+        if (unclosedReport) {
+          hasPendingReport = true;
+          break;
+        }
+      }
+    }
+    out.push(line);
+    i += 1;
+  }
+
+  return {
+    bodyText: out.join('\n').trim(),
+    hasPendingReport: hasPendingReport && !isCompleted,
+  };
+}
+
 function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
   if (!reviewSk) return '';
   const bucket = lc.turnsBySession?.[reviewSk] || null;
@@ -15974,10 +16056,22 @@ function renderInlineReviewStreamHtml(lc, cycle, reviewSk, cid) {
        </details>`
     : '';
 
-  const ansText = String(turn?.assistantText || '').trim();
+  const cycStatusUpper = String(cycle?.status || '').toUpperCase();
+  const isCompletedReview = !['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING'].includes(
+    cycStatusUpper
+  );
+  const { bodyText: ansText, hasPendingReport } = splitReviewAssistantReport(
+    String(turn?.assistantText || ''),
+    isCompletedReview
+  );
+  const hasStructuredSummaryOrFindings =
+    Boolean(String(cycle?.last_summary || '').trim()) ||
+    (Array.isArray(cycle?.findings) && cycle.findings.length > 0);
   const ansHtml = ansText
     ? `<div data-review-scroll="stream" class="rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-2 text-[11px] text-slate-800 leading-relaxed whitespace-pre-wrap break-words max-h-48 overflow-y-auto">${esc(ansText)}</div>`
-    : '';
+    : hasPendingReport && !hasStructuredSummaryOrFindings
+      ? `<div class="rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5 text-[10.5px] text-slate-500">正在生成结构化评审结论...</div>`
+      : '';
 
   if (!planHtml && !execChipsHtml && !thoughtHtml && !ansHtml) return '';
   return `<div class="space-y-1.5">${planHtml}${execChipsHtml}${thoughtHtml}${ansHtml}</div>`;
@@ -16292,10 +16386,15 @@ function renderInlineReviewCycleCard(cycle, lc) {
         ex => ex.session_key === reviewSk && (!revTurnIdx || ex.turn === revTurnIdx)
       ).length
     : 0;
-  const isRemediateStage = ['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper);
+  const collapseReviewStream = [
+    'PENDING_REMEDIATE',
+    'REMEDIATING',
+    'AWAITING_HUMAN',
+    'FAILED',
+  ].includes(statusUpper);
   const isStreamOpen = Boolean(lc._openReviewDetails?.[`stream-${cid}`]);
   const wrappedStreamHtml =
-    isRemediateStage && streamHtml
+    collapseReviewStream && streamHtml
       ? `<details data-review-detail="stream-${esc(cid)}" ${isStreamOpen ? 'open' : ''} class="rounded-lg border border-indigo-200/80 bg-white/75 px-2.5 py-1.5 space-y-1.5">
            <summary class="cursor-pointer select-none text-[10.5px] font-semibold text-indigo-900">r${esc(String(rDisp))} 独立评审过程记录（${revExecCount} 项工具 · P0:${esc(String(Number(cycle.last_p0_count || 0)))} P1:${esc(String(Number(cycle.last_p1_count || 0)))} P2:${esc(String(Number(cycle.last_p2_count || 0)))}）</summary>
            <div class="pt-1.5 border-t border-indigo-100">${streamHtml}</div>
@@ -16365,7 +16464,14 @@ function renderConsoleReviewBarrierBar() {
   const blocking = unresolvedOrActive.find(c => isReviewCycleBlocking(c)) || null;
   const visibleInlineCycles = getVisibleInlineReviewCycles(lc);
 
+  const syncHeaderIfReviewBarrierChanged = sig => {
+    if (lc._lastHeaderReviewBarrierSig === sig) return;
+    lc._lastHeaderReviewBarrierSig = sig;
+    syncWorkspaceConsoleHeaderMeta();
+  };
+
   if (!blocking) {
+    syncHeaderIfReviewBarrierChanged(`${lc.wsId}:`);
     const latestCycle = unresolvedOrActive[0] || null;
     if (!latestCycle || !isUnresolvedDiagnosticReviewCycle(latestCycle, lc)) {
       bar.classList.add('hidden');
@@ -16495,6 +16601,9 @@ function renderConsoleReviewBarrierBar() {
 
   bar.classList.remove('hidden');
   setInnerHtmlIfChanged(bar, bannerHtml);
+  syncHeaderIfReviewBarrierChanged(
+    `${lc.wsId}:${statusUpper === 'AWAITING_HUMAN' ? `AWAITING_HUMAN:${cycleId}` : ''}`
+  );
 }
 
 function renderConsoleInteraction() {

@@ -522,7 +522,7 @@ fn compact_turn_completed_guard_runs(payload: &mut Value) {
     }
 }
 
-fn has_non_empty_content(content: Option<&Value>) -> bool {
+fn has_non_empty_text_content(content: Option<&Value>) -> bool {
     let Some(Value::Array(items)) = content else {
         return false;
     };
@@ -530,9 +530,6 @@ fn has_non_empty_content(content: Option<&Value>) -> bool {
         let Some(obj) = item.as_object() else {
             return false;
         };
-        if obj.get("type").and_then(Value::as_str) == Some("diff") {
-            return true;
-        }
         if obj
             .get("text")
             .and_then(Value::as_str)
@@ -548,7 +545,7 @@ fn has_non_empty_content(content: Option<&Value>) -> bool {
 }
 
 fn dedup_raw_output_against_content(map: &mut serde_json::Map<String, Value>) {
-    if !has_non_empty_content(map.get("content")) || !map.contains_key("rawOutput") {
+    if !has_non_empty_text_content(map.get("content")) || !map.contains_key("rawOutput") {
         return;
     }
     match map.get("rawOutput") {
@@ -950,5 +947,55 @@ mod tests {
             guard_payload.get("rawOutput").and_then(Value::as_str),
             Some("客观门禁完成: passed=3, failed=0, skipped=2 (total=5)")
         );
+    }
+
+    #[test]
+    fn preserves_raw_output_when_content_only_contains_diff_blocks() {
+        let mut diff_only_str = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-DIFF-1",
+            "name": "edit_file",
+            "kind": "edit",
+            "status": "completed",
+            "rawOutput": "Applied 1 edit to crates/demo/src/lib.rs",
+            "content": [{ "type": "diff", "path": "crates/demo/src/lib.rs", "oldText": "a", "newText": "b" }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut diff_only_str);
+        assert_eq!(
+            diff_only_str.get("rawOutput").and_then(Value::as_str),
+            Some("Applied 1 edit to crates/demo/src/lib.rs")
+        );
+
+        let mut diff_only_obj = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-DIFF-2",
+            "name": "edit_file",
+            "kind": "edit",
+            "status": "completed",
+            "rawOutput": { "exit_code": 0, "output": "Patch applied cleanly" },
+            "content": [{ "type": "diff", "path": "crates/demo/src/lib.rs", "oldText": "a", "newText": "b" }]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut diff_only_obj);
+        assert_eq!(
+            diff_only_obj
+                .pointer("/rawOutput/output")
+                .and_then(Value::as_str),
+            Some("Patch applied cleanly")
+        );
+
+        let mut diff_plus_text = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-DIFF-3",
+            "name": "edit_file",
+            "kind": "edit",
+            "status": "completed",
+            "rawOutput": "duplicate summary",
+            "content": [
+                { "type": "diff", "path": "crates/demo/src/lib.rs", "oldText": "a", "newText": "b" },
+                { "type": "content", "content": { "type": "text", "text": "duplicate summary" } }
+            ]
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut diff_plus_text);
+        assert!(diff_plus_text.get("rawOutput").is_none());
     }
 }

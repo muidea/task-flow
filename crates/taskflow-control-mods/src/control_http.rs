@@ -3860,7 +3860,7 @@ async fn get_workspace_git_diff_files(
             Some(Duration::from_secs(15)),
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("节点差异比对请求失败: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("节点差异比对请求失败"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -3956,7 +3956,7 @@ async fn get_workspace_git_diff_file(
             Some(Duration::from_secs(15)),
         )
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("节点文件差异请求失败: {e}")))?;
+        .map_err(|e| e.into_taskflow_error("节点文件差异请求失败"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -7893,10 +7893,85 @@ async fn get_workspace_harvest_audit(
         }
     }
 
+    let mut orphan_review_sessions: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    if let Some(n) = live_node {
+        let url_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
+        let query = [
+            ("scope", "workspace"),
+            ("dir", ".taskflow/sessions"),
+            ("recursive", "false"),
+            ("include_hidden", "true"),
+            ("hide_ignored", "false"),
+            ("work_dir", ws.work_dir.as_str()),
+            ("limit", "200"),
+            ("offset", "0"),
+        ];
+        if let Ok(resp) = s
+            .transport
+            .get(
+                &n.node.node_id,
+                &url_path,
+                &query,
+                Some(Duration::from_secs(3)),
+            )
+            .await
+            && resp.status().is_success()
+            && let Ok(tree) = resp.json::<WorkspaceFileTreeResponse>().await
+        {
+            let review_cycles = lease
+                .list_workspace_review_cycles(&ws_id, 200)
+                .await
+                .unwrap_or_default();
+            let mut active_review_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for rc in &review_cycles {
+                if !rc.status.is_terminal()
+                    && let Some(ref rsk) = rc.current_review_session_key
+                {
+                    let trimmed = rsk.trim();
+                    if !trimmed.is_empty() {
+                        active_review_keys.insert(trimmed.to_string());
+                    }
+                }
+            }
+            for it in &items {
+                if !it.status.is_terminal()
+                    && let Some(sk) = it
+                        .driver_config
+                        .as_ref()
+                        .and_then(|v| v.get("session_key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && taskflow_proto::is_review_subsession_key(sk)
+                {
+                    active_review_keys.insert(sk.to_string());
+                }
+            }
+            for entry in &tree.entries {
+                if entry.is_dir {
+                    continue;
+                }
+                let base = entry
+                    .name
+                    .strip_suffix(".meta.json")
+                    .or_else(|| entry.name.strip_suffix(".jsonl"));
+                if let Some(sk) = base
+                    && taskflow_proto::is_review_subsession_key(sk)
+                    && !active_review_keys.contains(sk)
+                {
+                    orphan_review_sessions.insert(sk.to_string());
+                }
+            }
+        }
+    }
+
     if !overdue_subs.is_empty()
         || !reclaim_failed.is_empty()
         || !orphan_draft_sessions.is_empty()
         || !uncleaned_subs.is_empty()
+        || !orphan_review_sessions.is_empty()
     {
         escalate_audit_level(
             &mut level,
@@ -7914,6 +7989,9 @@ async fn get_workspace_harvest_audit(
         for d in &orphan_draft_sessions {
             details.push(format!("orphan draft subsession not destroyed: {d}"));
         }
+        for r in &orphan_review_sessions {
+            details.push(format!("orphan review session files not purged: {r}"));
+        }
         for d in &reclaim_failed {
             details.push(format!("draft reclaim failed: {d}"));
         }
@@ -7927,6 +8005,7 @@ async fn get_workspace_harvest_audit(
                 overdue_subs.len()
                     + uncleaned_subs.len()
                     + orphan_draft_sessions.len()
+                    + orphan_review_sessions.len()
                     + reclaim_failed.len()
             ),
             details,

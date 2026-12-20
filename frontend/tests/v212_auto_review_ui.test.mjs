@@ -564,7 +564,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, api, sanitizeReviewAutoFixMeta, isReviewCycleBlocking, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncComposerStopButton, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -4172,4 +4172,146 @@ test('RCY-04DE441DD85C F-02: mid-flight recall skips INTERRUPT and itemId backfi
     true
   );
   assert.ok(queuedTurnRefreshes.length >= 0);
+});
+
+test('Option B UI: trailing-slash dir tool chip, review report stripping/collapse in AWAITING_HUMAN, and header status override', () => {
+  const wsId = 'WS-OPT-B-UI';
+  const { hooks, domById } = createV212Harness();
+  const state = hooks.state;
+
+  // 1. formatAcpToolChip must NOT misclassify trailing-slash directory paths as FILE chips.
+  const dirChip = hooks.formatAcpToolChip(
+    {
+      name: 'list directory crates/taskflow-agent-mods/',
+      kind: 'other',
+      target: 'crates/taskflow-agent-mods/',
+      detail: 'list_dir',
+    },
+    { wsId, workDir: wsId, activeDataDir: '', source: 'auto' }
+  );
+  assert.notEqual(dirChip.badgeKind, 'FILE');
+  assert.equal(dirChip.badgeKind, 'TOOL');
+
+  const fileChip = hooks.formatAcpToolChip(
+    {
+      name: 'crates/taskflow-agent-mods/src/lib.rs',
+      kind: 'read',
+      target: 'crates/taskflow-agent-mods/src/lib.rs',
+      detail: 'read_file',
+    },
+    { wsId, workDir: wsId, activeDataDir: '', source: 'auto' }
+  );
+  assert.equal(fileChip.badgeKind, 'READ');
+
+  // 2. splitReviewAssistantReport strips review/taskflow-review/json verdict fences and preserves normal text & unrelated json.
+  const mixed = [
+    '检查完成，未发现其他问题。',
+    '```json',
+    '{"sample": 1}',
+    '```',
+    '```taskflow-review',
+    '{"verdict":"NEEDS_FIX","summary":"bad","findings":[{"id":"F-01"}]}',
+    '```',
+    '```json',
+    '{"verdict":"NEEDS_FIX","severity_counts":{"p0":0,"p1":1,"p2":0}}',
+    '```',
+  ].join('\n');
+  const parsed = hooks.splitReviewAssistantReport(mixed, true);
+  assert.ok(parsed.bodyText.includes('检查完成，未发现其他问题。'));
+  assert.ok(parsed.bodyText.includes('{"sample": 1}'));
+  assert.ok(!parsed.bodyText.includes('taskflow-review'));
+  assert.ok(!parsed.bodyText.includes('severity_counts'));
+  assert.equal(parsed.hasPendingReport, false);
+
+  const streaming = hooks.splitReviewAssistantReport(
+    '分析中...\n```taskflow-review\n{"verdict":"NEEDS_FIX"',
+    false
+  );
+  assert.equal(streaming.bodyText, '分析中...');
+  assert.equal(streaming.hasPendingReport, true);
+
+  // 3. AWAITING_HUMAN card collapses review stream inside <details> and suppresses raw JSON report.
+  const reviewSk = 'review-RCY-OPTB-r1';
+  state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Option B WS',
+      status: 'IDLE',
+      version: 1,
+      current_epoch: 2,
+      work_dir: wsId,
+      common_goal: 'test',
+    },
+  ];
+  const ahCycle = {
+    cycle_id: 'RCY-OPTB',
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    trigger_tier: 'TIER2',
+    current_review_session_key: reviewSk,
+    last_summary: '发现待人工决策项',
+    last_p0_count: 0,
+    last_p1_count: 1,
+    last_p2_count: 0,
+    findings: [{ finding_id: 'F-01', severity: 'P1', title: 'Test finding' }],
+    supplemental_notes: [],
+  };
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    wsStatus: 'IDLE',
+    detail: {
+      workspace: state.workspaces[0],
+      active_review_cycle: ahCycle,
+      review_cycles: [ahCycle],
+      items: [],
+      queued_turns: [],
+    },
+    turnsBySession: {
+      [reviewSk]: {
+        turnOrder: [1],
+        turns: {
+          1: {
+            assistantText: '```taskflow-review\n{"verdict":"NEEDS_FIX","findings":[{"id":"F-01"}]}\n```',
+            thoughtText: 'thinking...',
+            planEntries: [],
+          },
+        },
+      },
+    },
+    executions: [
+      {
+        session_key: reviewSk,
+        turn: 1,
+        name: 'read_file',
+        kind: 'read',
+        detail: 'crates/taskflow-proto/src/lib.rs',
+        status: 'completed',
+      },
+    ],
+    _openReviewDetails: {},
+    _lastHeaderReviewBarrierSig: '',
+  });
+
+  const cardHtml = hooks.renderInlineReviewCycleCard(ahCycle, state.liveConsole);
+  assert.ok(cardHtml.includes('data-review-detail="stream-RCY-OPTB"'));
+  assert.ok(!cardHtml.includes('&quot;verdict&quot;'));
+  assert.ok(!cardHtml.includes('data-review-scroll="stream"'));
+
+  // 4. IDLE + blocking AWAITING_HUMAN renders 待评审决策 badge and hides ▶ 启动 button, then restores on resolve.
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(domById.get('wc-ws-status').textContent, '待评审决策');
+  assert.ok(domById.get('wc-ws-status').className.includes('bg-rose-50'));
+  assert.ok(!domById.get('wc-lifecycle-actions').innerHTML.includes('▶ 启动'));
+
+  state.liveConsole.detail.active_review_cycle = {
+    ...ahCycle,
+    status: 'PASSED',
+    barrier_released: true,
+  };
+  state.liveConsole.detail.review_cycles = [state.liveConsole.detail.active_review_cycle];
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(domById.get('wc-ws-status').textContent, '空闲中');
+  assert.ok(domById.get('wc-lifecycle-actions').innerHTML.includes('▶ 启动'));
 });

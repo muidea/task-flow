@@ -270,6 +270,7 @@ struct TargetInvocation {
     extra_env: BTreeMap<String, String>,
 }
 
+#[derive(Debug)]
 enum CargoLibScopeDecision {
     FullWorkspace,
     Scoped { command: String, scope_note: String },
@@ -629,6 +630,429 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
     })
 }
 
+const MAX_EMBED_SCAN_RS_FILES: usize = 2000;
+
+#[derive(Default)]
+struct WorkspaceEmbedIndex {
+    by_path: BTreeMap<String, BTreeSet<String>>,
+    opaque_embed_members: BTreeSet<String>,
+    scan_overflow: bool,
+}
+
+fn is_immediate_fail_closed_external_file(norm_file: &str) -> bool {
+    let lower = norm_file.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cargo.toml" | "cargo.lock" | "rust-toolchain" | "rust-toolchain.toml"
+    ) || lower.starts_with(".cargo/")
+        || lower.ends_with(".rs")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".lock")
+}
+
+fn is_safe_non_rust_external_file(norm_file: &str) -> bool {
+    let lower = norm_file.to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.starts_with(".github/")
+        || matches!(
+            lower.as_str(),
+            ".gitignore" | ".gitattributes" | ".editorconfig"
+        )
+        || (!lower.contains('/') && lower.starts_with("license"))
+        || lower.starts_with("frontend/tests/")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".test.cjs")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".spec.mjs")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".spec.cjs")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+}
+
+fn normalize_lexical_workspace_path(base_dir: &str, rel_literal: &str) -> Option<String> {
+    let lit = rel_literal.trim().replace('\\', "/");
+    if lit.is_empty() || lit.starts_with('/') {
+        return None;
+    }
+    let b = lit.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in base_dir.split('/') {
+        if !seg.is_empty() && seg != "." {
+            stack.push(seg);
+        }
+    }
+    for seg in lit.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
+fn collect_rs_files_bounded(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                if !collect_rs_files_bounded(&path, out, limit) {
+                    return false;
+                }
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+            {
+                if out.len() >= limit {
+                    return false;
+                }
+                out.push(path);
+            }
+        }
+    }
+    true
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    // Assumes bytes[i..i+2] == b"/*"
+    i += 2;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn parse_raw_string_literal(bytes: &[u8], r_pos: usize) -> Option<(String, usize)> {
+    let mut i = r_pos + 1;
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut ok = true;
+            for h in 0..hashes {
+                if bytes.get(i + 1 + h) != Some(&b'#') {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let s = std::str::from_utf8(&bytes[start..i]).ok()?.to_string();
+                return Some((s, i + 1 + hashes));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_quoted_string_literal(bytes: &[u8], q_pos: usize) -> Option<(String, usize)> {
+    if bytes.get(q_pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = q_pos + 1;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let esc = bytes[i + 1];
+            match esc {
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'\n' => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => return None,
+            }
+            i += 2;
+        } else if b == b'"' {
+            let s = String::from_utf8(out).ok()?;
+            return Some((s, i + 1));
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_rust_string_literal(bytes: &[u8], i: usize) -> Option<(String, usize)> {
+    match bytes.get(i) {
+        Some(b'"') => parse_quoted_string_literal(bytes, i),
+        Some(b'r') => parse_raw_string_literal(bytes, i),
+        Some(b'b') if bytes.get(i + 1) == Some(&b'"') => parse_quoted_string_literal(bytes, i + 1),
+        Some(b'b') if bytes.get(i + 1) == Some(&b'r') => parse_raw_string_literal(bytes, i + 1),
+        _ => None,
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn scan_rs_embedded_paths(
+    src: &str,
+    file_rel_dir: &str,
+    member_name: &str,
+    index: &mut WorkspaceEmbedIndex,
+) {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    'scan: while i < bytes.len() {
+        let b = bytes[i];
+        // Skip comments
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        // Skip char literals (without swallowing lifetimes like 'a)
+        if b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                let end = (i + 12).min(bytes.len());
+                if let Some(rel_q) = bytes[i + 2..end]
+                    .iter()
+                    .position(|c| *c == b'\'' || *c == b'\n')
+                    && bytes[i + 2 + rel_q] == b'\''
+                {
+                    i = i + 2 + rel_q + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Skip raw and regular string literals (including b"..." / c"..." / br#"..."# / cr#"..."#)
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident {
+            if b == b'"' || (matches!(b, b'b' | b'c') && bytes.get(i + 1) == Some(&b'"')) {
+                i = if b == b'"' { i + 1 } else { i + 2 };
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if (b == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')))
+                || (matches!(b, b'b' | b'c')
+                    && bytes.get(i + 1) == Some(&b'r')
+                    && matches!(bytes.get(i + 2), Some(b'"' | b'#')))
+            {
+                let r_pos = if b == b'r' { i } else { i + 1 };
+                if let Some((_, next)) = parse_raw_string_literal(bytes, r_pos) {
+                    i = next;
+                    continue;
+                }
+            }
+            // Check include_str! / include_bytes! / include!
+            for macro_name in [
+                b"include_str".as_slice(),
+                b"include_bytes".as_slice(),
+                b"include".as_slice(),
+            ] {
+                if bytes[i..].starts_with(macro_name) {
+                    let after_name = i + macro_name.len();
+                    if bytes.get(after_name).copied().is_some_and(is_ident_byte) {
+                        continue;
+                    }
+                    let bang_pos = skip_ws_and_comments(bytes, after_name);
+                    if bytes.get(bang_pos) != Some(&b'!') {
+                        continue;
+                    }
+                    if macro_name == b"include" {
+                        index.opaque_embed_members.insert(member_name.to_string());
+                        i = bang_pos + 1;
+                        continue 'scan;
+                    }
+                    let open_pos = skip_ws_and_comments(bytes, bang_pos + 1);
+                    if bytes.get(open_pos) != Some(&b'(') {
+                        index.opaque_embed_members.insert(member_name.to_string());
+                        i = bang_pos + 1;
+                        continue 'scan;
+                    }
+                    let arg_pos = skip_ws_and_comments(bytes, open_pos + 1);
+                    let Some((lit, after_lit)) = parse_rust_string_literal(bytes, arg_pos) else {
+                        index.opaque_embed_members.insert(member_name.to_string());
+                        i = open_pos + 1;
+                        continue 'scan;
+                    };
+                    let mut close_pos = skip_ws_and_comments(bytes, after_lit);
+                    if bytes.get(close_pos) == Some(&b',') {
+                        close_pos = skip_ws_and_comments(bytes, close_pos + 1);
+                    }
+                    if bytes.get(close_pos) != Some(&b')') {
+                        index.opaque_embed_members.insert(member_name.to_string());
+                        i = after_lit;
+                        continue 'scan;
+                    }
+                    match normalize_lexical_workspace_path(file_rel_dir, &lit) {
+                        Some(norm_target) => {
+                            index
+                                .by_path
+                                .entry(norm_target)
+                                .or_default()
+                                .insert(member_name.to_string());
+                        }
+                        None => {
+                            index.opaque_embed_members.insert(member_name.to_string());
+                        }
+                    }
+                    i = close_pos + 1;
+                    continue 'scan;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn member_cargo_toml_has_custom_build(member_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(member_dir.join("Cargo.toml")) else {
+        return true;
+    };
+    let mut in_package = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]"
+                || trimmed.starts_with("[package] ")
+                || trimmed.starts_with("[package]#");
+            continue;
+        }
+        if in_package
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "build"
+        {
+            let val = v.split('#').next().unwrap_or("").trim();
+            if val != "false" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_workspace_embed_index(
+    safe_cwd: &Path,
+    members: &[WorkspaceMemberInfo],
+) -> WorkspaceEmbedIndex {
+    let mut index = WorkspaceEmbedIndex::default();
+    let mut scanned_rs_count = 0usize;
+    for member in members {
+        if !member.has_lib {
+            continue;
+        }
+        let mdir = safe_cwd.join(&member.rel_dir);
+        if mdir.join("build.rs").exists() || member_cargo_toml_has_custom_build(&mdir) {
+            index.opaque_embed_members.insert(member.name.clone());
+        }
+        let src_dir = mdir.join("src");
+        let mut rs_files = Vec::new();
+        let remaining = MAX_EMBED_SCAN_RS_FILES.saturating_sub(scanned_rs_count);
+        if remaining == 0 || !collect_rs_files_bounded(&src_dir, &mut rs_files, remaining) {
+            index.scan_overflow = true;
+            return index;
+        }
+        scanned_rs_count += rs_files.len();
+        for rs_path in rs_files {
+            let Ok(content) = std::fs::read_to_string(&rs_path) else {
+                index.opaque_embed_members.insert(member.name.clone());
+                continue;
+            };
+            let rel_parent = rs_path
+                .parent()
+                .and_then(|p| p.strip_prefix(safe_cwd).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| format!("{}/src", member.rel_dir));
+            scan_rs_embedded_paths(&content, &rel_parent, &member.name, &mut index);
+        }
+    }
+    index
+}
+
 fn try_scope_cargo_workspace_lib_test(
     rule: &EffectiveGuardRule,
     safe_cwd: &Path,
@@ -716,6 +1140,8 @@ fn try_scope_cargo_workspace_lib_test(
     }
 
     let mut directly_touched = BTreeSet::new();
+    let mut embed_index: Option<WorkspaceEmbedIndex> = None;
+    let mut saw_safe_external = false;
     for raw_file in all_matched_files {
         let norm_file = raw_file
             .trim()
@@ -732,11 +1158,22 @@ fn try_scope_cargo_workspace_lib_test(
             })
             .max_by_key(|m| m.rel_dir.len());
         let Some(member) = best_member else {
-            // Only pure root-level Markdown docs may be ignored outside workspace members;
-            // any manifest/lockfile/config/script outside members fails closed to FullWorkspace.
-            let is_root_md =
-                !norm_file.contains('/') && norm_file.to_ascii_lowercase().ends_with(".md");
-            if is_root_md {
+            if is_immediate_fail_closed_external_file(&norm_file) {
+                return CargoLibScopeDecision::FullWorkspace;
+            }
+            let idx =
+                embed_index.get_or_insert_with(|| build_workspace_embed_index(safe_cwd, &members));
+            if idx.scan_overflow {
+                return CargoLibScopeDecision::FullWorkspace;
+            }
+            if let Some(owners) = idx.by_path.get(&norm_file) {
+                for owner in owners {
+                    directly_touched.insert(owner.clone());
+                }
+                continue;
+            }
+            if idx.opaque_embed_members.is_empty() && is_safe_non_rust_external_file(&norm_file) {
+                saw_safe_external = true;
                 continue;
             }
             return CargoLibScopeDecision::FullWorkspace;
@@ -753,9 +1190,12 @@ fn try_scope_cargo_workspace_lib_test(
     }
 
     if directly_touched.is_empty() {
-        return CargoLibScopeDecision::Skip(
-            "only integration tests/examples/benches changed; no lib target affected".to_string(),
-        );
+        let reason = if saw_safe_external {
+            "only non-lib/external safe files or integration tests changed; no lib target affected"
+        } else {
+            "only integration tests/examples/benches changed; no lib target affected"
+        };
+        return CargoLibScopeDecision::Skip(reason.to_string());
     }
 
     let mut affected = BTreeSet::new();
@@ -4002,6 +4442,115 @@ members = [
                 &rule,
                 &root,
                 &["crates/control-mods/src/lib.rs".to_string()],
+                false,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+
+        // Reset clean control-mods Cargo.toml for external-file embed & allowlist tests.
+        std::fs::write(
+            root.join("crates/control-mods/Cargo.toml"),
+            "[package]\nname = \"control-mods\"\nversion = \"0.1.0\"\n[dependencies]\nproto = { path = \"../proto\" }\nstorage = { path = \"../storage\" }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("frontend/src")).unwrap();
+        std::fs::create_dir_all(root.join("frontend/tests")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("frontend/src/app.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(
+            root.join("crates/control-mods/src/embedded_ui.rs"),
+            "const APP: &[u8] = include_bytes!(\"../../../frontend/src/app.js\");\n// include_str!(\"../../../scripts/commented.sh\");\nconst _DESC: &str = \"include_str!(\\\"../../../scripts/quoted.sh\\\")\";\n",
+        )
+        .unwrap();
+
+        // 7. Embedded frontend/src/app.js scopes to owning lib crate (control-mods).
+        match try_scope_cargo_workspace_lib_test(
+            &rule,
+            &root,
+            &["frontend/src/app.js".to_string()],
+            false,
+        ) {
+            CargoLibScopeDecision::Scoped { scope_note, .. } => {
+                assert_eq!(scope_note, "scoped: control-mods");
+            }
+            other => {
+                panic!("expected scoped control-mods for embedded frontend file, got {other:?}")
+            }
+        }
+
+        // 8. Safe non-Rust docs/ and frontend/tests/ files alongside control-mods/src/lib.rs still scope.
+        match try_scope_cargo_workspace_lib_test(
+            &rule,
+            &root,
+            &[
+                "docs/design.md".to_string(),
+                "frontend/tests/demo.test.mjs".to_string(),
+                "crates/control-mods/src/lib.rs".to_string(),
+            ],
+            false,
+        ) {
+            CargoLibScopeDecision::Scoped { scope_note, .. } => {
+                assert_eq!(scope_note, "scoped: control-mods");
+            }
+            other => panic!("expected scoped control-mods with safe external files, got {other:?}"),
+        }
+
+        // 9. Unreferenced unknown external file or Rust/lock/config external file fails closed.
+        for fail_closed_file in [
+            "scripts/unreferenced.sh",
+            "Cargo.lock",
+            ".cargo/config.toml",
+            "tools/extra.rs",
+        ] {
+            assert!(
+                matches!(
+                    try_scope_cargo_workspace_lib_test(
+                        &rule,
+                        &root,
+                        &[
+                            fail_closed_file.to_string(),
+                            "crates/control-mods/src/lib.rs".to_string(),
+                        ],
+                        false,
+                    ),
+                    CargoLibScopeDecision::FullWorkspace
+                ),
+                "expected FullWorkspace for {fail_closed_file}"
+            );
+        }
+
+        // 10. Opaque include_str! macro arg or lib build.rs fails closed for safe external files.
+        std::fs::write(
+            root.join("crates/control-mods/src/embedded_ui.rs"),
+            "const DYN: &str = include_str!(env!(\"DYNAMIC_ASSET\"));\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                &root,
+                &[
+                    "docs/design.md".to_string(),
+                    "crates/control-mods/src/lib.rs".to_string(),
+                ],
+                false,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+        std::fs::write(
+            root.join("crates/control-mods/src/embedded_ui.rs"),
+            "const APP: &[u8] = include_bytes!(\"../../../frontend/src/app.js\");\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/control-mods/build.rs"), "fn main() {}\n").unwrap();
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                &root,
+                &[
+                    "docs/design.md".to_string(),
+                    "crates/control-mods/src/lib.rs".to_string(),
+                ],
                 false,
             ),
             CargoLibScopeDecision::FullWorkspace

@@ -368,7 +368,38 @@ fn build_untracked_file_unified_diff(
             patch.push('\n');
         }
     }
-    Ok((false, patch.trim_end().to_string(), count, truncated))
+    Ok((
+        false,
+        patch.trim_end_matches(['\r', '\n']).to_string(),
+        count,
+        truncated,
+    ))
+}
+
+fn rewrite_no_index_diff_headers(raw_diff: &str, clean_path: &str) -> String {
+    let mut out = String::with_capacity(raw_diff.len());
+    let mut in_hunk = false;
+    for line in raw_diff.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[stripped.len()..];
+        if !in_hunk {
+            if stripped.starts_with("@@ ") {
+                in_hunk = true;
+                out.push_str(line);
+            } else if stripped.starts_with("diff --git ") {
+                out.push_str(&format!("diff --git a/{clean_path} b/{clean_path}{eol}"));
+            } else if stripped.starts_with("--- ") {
+                out.push_str(&format!("--- a/{clean_path}{eol}"));
+            } else if stripped.starts_with("+++ ") {
+                out.push_str(&format!("+++ b/{clean_path}{eol}"));
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 fn count_unified_diff_adds_dels(patch: &str) -> (u32, u32) {
@@ -522,6 +553,17 @@ pub struct SanitizeStats {
     pub purged_paths: Vec<String>,
     pub retained_files_hashes: BTreeMap<String, String>,
     pub retained_total_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedCheckpointCommit {
+    pub workspace_id: String,
+    pub epoch: i64,
+    pub branch: String,
+    pub sha: String,
+    pub context_digest_sha256: String,
+    pub context_file: WorkspaceContextFile,
+    pub sanitize_stats: SanitizeStats,
 }
 
 pub struct WorkspaceSanitizer;
@@ -6629,6 +6671,7 @@ impl GitWorkspaceService {
                 vec![
                     "--no-optional-locks",
                     "diff",
+                    "--no-ext-diff",
                     "--unified=3",
                     "--no-color",
                     resolved_base_ref.as_deref().unwrap_or("HEAD"),
@@ -6639,6 +6682,7 @@ impl GitWorkspaceService {
                 vec![
                     "--no-optional-locks",
                     "diff",
+                    "--no-ext-diff",
                     "--unified=3",
                     "--no-color",
                     "--cached",
@@ -6654,6 +6698,7 @@ impl GitWorkspaceService {
             vec![
                 "--no-optional-locks",
                 "diff",
+                "--no-ext-diff",
                 "--unified=3",
                 "--no-color",
                 range_storage.as_str(),
@@ -7577,8 +7622,8 @@ impl GitWorkspaceService {
         };
 
         let mut porcelain_map: BTreeMap<String, PorcelainDiffEntry> = BTreeMap::new();
-        if include_worktree
-            && let Ok(raw_status) = self
+        if include_worktree {
+            let raw_status = self
                 .run_git_raw_with_timeout(
                     &dir,
                     &[],
@@ -7591,8 +7636,7 @@ impl GitWorkspaceService {
                     ],
                     GIT_DIFF_TIMEOUT,
                 )
-                .await
-        {
+                .await?;
             porcelain_map = parse_porcelain_diff_entries(&raw_status, req.scope);
         }
 
@@ -7647,12 +7691,10 @@ impl GitWorkspaceService {
 
         let numstat_raw = self
             .run_git_raw_with_timeout(&dir, &[], &numstat_args, GIT_DIFF_TIMEOUT)
-            .await
-            .unwrap_or_default();
+            .await?;
         let name_status_raw = self
             .run_git_raw_with_timeout(&dir, &[], &name_status_args, GIT_DIFF_TIMEOUT)
-            .await
-            .unwrap_or_default();
+            .await?;
 
         let mut merged: BTreeMap<String, GitDiffFileSummary> = BTreeMap::new();
         for (status, old_path, path) in parse_git_name_status_z(&name_status_raw) {
@@ -7759,6 +7801,17 @@ impl GitWorkspaceService {
                         continue;
                     }
                 } else {
+                    continue;
+                }
+                if req.mode == GitDiffCompareMode::Unpushed
+                    && let Some(existing) = merged.get_mut(path)
+                    && existing.status == GitDiffFileStatus::Deleted
+                {
+                    existing.status = GitDiffFileStatus::Modified;
+                    existing.porcelain_code = Some(p_entry.code.clone());
+                    existing.unstaged = true;
+                    existing.is_binary |= is_binary;
+                    existing.additions = additions;
                     continue;
                 }
                 merged
@@ -8003,6 +8056,8 @@ impl GitWorkspaceService {
         let trunc_suffix = format!("\n... [diff output truncated at {} KiB]", max_bytes / 1024);
 
         // Handle untracked file by reading safely and synthesizing unified diff.
+        // In Unpushed mode, if the same path still exists on the remote base commit
+        // (delete-then-recreate), diff against that remote base blob instead of /dev/null.
         if p_entry.as_ref().is_some_and(|p| p.untracked) {
             let (_c, safe_path) = self.resolve_safe_file_path(&dir, &clean_path)?;
             if self.is_diff_blocked_secret_path(
@@ -8014,6 +8069,211 @@ impl GitWorkspaceService {
                 return Err(TaskFlowError::InvalidRequest(
                     "access to runtime SSH private key or secret file is forbidden".to_string(),
                 ));
+            }
+            if req.mode == GitDiffCompareMode::Unpushed {
+                let ls_tree = self
+                    .run_git_raw_with_timeout(
+                        &dir,
+                        &[],
+                        &[
+                            "--literal-pathspecs",
+                            "--no-optional-locks",
+                            "ls-tree",
+                            "-z",
+                            base_spec.as_str(),
+                            "--",
+                            clean_path.as_str(),
+                        ],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await?;
+                if ls_tree.starts_with("100644 blob ") || ls_tree.starts_with("100755 blob ") {
+                    let show_spec = format!("{base_spec}:{clean_path}");
+                    let base_out = tokio::time::timeout(
+                        GIT_DIFF_TIMEOUT,
+                        build_tokio_git_command(&dir)
+                            .await
+                            .args(["--no-optional-locks", "show", show_spec.as_str()])
+                            .stdin(std::process::Stdio::null())
+                            .output(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        TaskFlowError::GitSyncFailed(format!(
+                            "git show timed out for '{clean_path}'"
+                        ))
+                    })?
+                    .map_err(|e| TaskFlowError::GitSyncFailed(format!("git show failed: {e}")))?;
+                    if !base_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&base_out.stderr);
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "git show failed for '{show_spec}': {}",
+                            stderr.trim()
+                        )));
+                    }
+                    let base_bytes = base_out.stdout;
+                    let mut local_sniff = Vec::with_capacity(8192);
+                    if let Ok(mut f) = fs::File::open(&safe_path) {
+                        let _ = f.by_ref().take(8192).read_to_end(&mut local_sniff);
+                    }
+                    if detect_is_binary(&clean_path, &base_bytes[..base_bytes.len().min(8192)])
+                        || detect_is_binary(&clean_path, &local_sniff)
+                    {
+                        return Ok(WorkspaceGitDiffFileResponse {
+                            workspace_id: safe_ws_id,
+                            scope: req.scope,
+                            repo_id: repo_id_out,
+                            mount_path: mount_path_out,
+                            mode: req.mode,
+                            path: clean_path,
+                            old_path: None,
+                            status: GitDiffFileStatus::Modified,
+                            porcelain_code: p_entry.map(|p| p.code),
+                            base_ref: base_ref_label,
+                            base_sha: base_sha_out,
+                            head_sha: meta.head_sha,
+                            is_binary: true,
+                            additions: 0,
+                            deletions: 0,
+                            truncated: false,
+                            patch_bytes: 0,
+                            patch: String::new(),
+                            notice: Some("二进制文件不支持文本逐行差异比对".to_string()),
+                        });
+                    }
+                    struct TempDiffBaseGuard(PathBuf);
+                    impl Drop for TempDiffBaseGuard {
+                        fn drop(&mut self) {
+                            let _ = fs::remove_file(&self.0);
+                        }
+                    }
+                    let tmp_base_path = std::env::temp_dir()
+                        .join(format!("taskflow-diff-base-{}.tmp", uuid::Uuid::new_v4()));
+                    {
+                        use std::io::Write as _;
+                        let mut opts = fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt as _;
+                            opts.mode(0o600);
+                        }
+                        let mut tmp_file = opts.open(&tmp_base_path).map_err(|e| {
+                            TaskFlowError::Internal(format!("create temp base file failed: {e}"))
+                        })?;
+                        tmp_file.write_all(&base_bytes).map_err(|e| {
+                            let _ = fs::remove_file(&tmp_base_path);
+                            TaskFlowError::Internal(format!("write temp base file failed: {e}"))
+                        })?;
+                        tmp_file.flush().map_err(|e| {
+                            let _ = fs::remove_file(&tmp_base_path);
+                            TaskFlowError::Internal(format!("flush temp base file failed: {e}"))
+                        })?;
+                    }
+                    let _tmp_base_guard = TempDiffBaseGuard(tmp_base_path.clone());
+                    let unified_flag = format!("--unified={context_lines}");
+                    let no_idx_out = tokio::time::timeout(
+                        GIT_DIFF_TIMEOUT,
+                        build_tokio_git_command(&dir)
+                            .await
+                            .args([
+                                "--no-optional-locks",
+                                "diff",
+                                "--no-index",
+                                "--no-ext-diff",
+                                unified_flag.as_str(),
+                                "--no-color",
+                                "--",
+                            ])
+                            .arg(&tmp_base_path)
+                            .arg(&safe_path)
+                            .stdin(std::process::Stdio::null())
+                            .output(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        TaskFlowError::GitSyncFailed(format!(
+                            "git diff --no-index timed out for '{clean_path}'"
+                        ))
+                    })?
+                    .map_err(|e| {
+                        TaskFlowError::GitSyncFailed(format!("git diff --no-index failed: {e}"))
+                    })?;
+                    if !matches!(no_idx_out.status.code(), Some(0 | 1)) {
+                        let stderr = String::from_utf8_lossy(&no_idx_out.stderr);
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "git diff --no-index failed for '{clean_path}': {}",
+                            stderr.trim()
+                        )));
+                    }
+                    let raw_no_idx = String::from_utf8_lossy(&no_idx_out.stdout);
+                    if raw_no_idx.starts_with("Binary files ") {
+                        return Ok(WorkspaceGitDiffFileResponse {
+                            workspace_id: safe_ws_id,
+                            scope: req.scope,
+                            repo_id: repo_id_out,
+                            mount_path: mount_path_out,
+                            mode: req.mode,
+                            path: clean_path,
+                            old_path: None,
+                            status: GitDiffFileStatus::Modified,
+                            porcelain_code: p_entry.map(|p| p.code),
+                            base_ref: base_ref_label,
+                            base_sha: base_sha_out,
+                            head_sha: meta.head_sha,
+                            is_binary: true,
+                            additions: 0,
+                            deletions: 0,
+                            truncated: false,
+                            patch_bytes: 0,
+                            patch: String::new(),
+                            notice: Some("二进制文件不支持文本逐行差异比对".to_string()),
+                        });
+                    }
+                    let rewritten = rewrite_no_index_diff_headers(&raw_no_idx, &clean_path);
+                    let trimmed = rewritten.trim_end_matches(['\r', '\n']);
+                    let (adds, dels) = count_unified_diff_adds_dels(trimmed);
+                    let redacted = Self::redact_embedded_url_credentials_multiline(
+                        &eff_redactor.redact_str(trimmed),
+                    );
+                    let final_truncated = redacted.len() > max_bytes;
+                    let final_patch = if final_truncated {
+                        Self::truncate_utf8_bytes_with_suffix(&redacted, max_bytes, &trunc_suffix)
+                    } else {
+                        redacted
+                    };
+                    let notice = if final_truncated {
+                        Some(format!(
+                            "差异内容超过 {} KiB 上限，已截断显示",
+                            max_bytes / 1024
+                        ))
+                    } else if final_patch.is_empty() {
+                        Some("当前基准下该文件无文本差异".to_string())
+                    } else {
+                        None
+                    };
+                    return Ok(WorkspaceGitDiffFileResponse {
+                        workspace_id: safe_ws_id,
+                        scope: req.scope,
+                        repo_id: repo_id_out,
+                        mount_path: mount_path_out,
+                        mode: req.mode,
+                        path: clean_path,
+                        old_path: None,
+                        status: GitDiffFileStatus::Modified,
+                        porcelain_code: p_entry.map(|p| p.code),
+                        base_ref: base_ref_label,
+                        base_sha: base_sha_out,
+                        head_sha: meta.head_sha,
+                        is_binary: false,
+                        additions: adds,
+                        deletions: dels,
+                        truncated: final_truncated,
+                        patch_bytes: final_patch.len(),
+                        patch: final_patch,
+                        notice,
+                    });
+                }
             }
             let (is_bin, synth_patch, adds, truncated) =
                 build_untracked_file_unified_diff(&safe_path, &clean_path, max_bytes)?;
@@ -8103,6 +8363,7 @@ impl GitWorkspaceService {
             "--literal-pathspecs",
             "--no-optional-locks",
             "diff",
+            "--no-ext-diff",
             unified_flag.as_str(),
             "--no-color",
             "--find-renames",
@@ -8274,7 +8535,7 @@ impl GitWorkspaceService {
         let additions = matched_ns.map(|(_, _, a, _, _)| *a).unwrap_or(patch_adds);
         let deletions = matched_ns.map(|(_, _, _, d, _)| *d).unwrap_or(patch_dels);
 
-        let trimmed = diff_raw.trim_end();
+        let trimmed = diff_raw.trim_end_matches(['\r', '\n']);
         let redacted =
             Self::redact_embedded_url_credentials_multiline(&eff_redactor.redact_str(trimmed));
         let truncated = redacted.len() > max_bytes;
@@ -9255,6 +9516,8 @@ impl GitWorkspaceService {
             ".taskflow/runtime/",
             ".taskflow/runtime.staging/",
             ".taskflow/runtime.old/",
+            ".taskflow/sessions/review-*.jsonl",
+            ".taskflow/sessions/review-*.meta.json",
             ".taskflow/*.tmp",
             ".taskflow/**/*.tmp",
             "tmp/",
@@ -9290,6 +9553,8 @@ impl GitWorkspaceService {
             ".taskflow/runtime/",
             ".taskflow/runtime.staging/",
             ".taskflow/runtime.old/",
+            ".taskflow/sessions/review-*.jsonl",
+            ".taskflow/sessions/review-*.meta.json",
             ".taskflow/*.tmp",
             ".taskflow/**/*.tmp",
             "tmp/",
@@ -9346,6 +9611,17 @@ impl GitWorkspaceService {
             .await
             .map(|s| s.trim().is_empty())
             .unwrap_or(false)
+    }
+
+    pub async fn has_tracked_or_unignored_workspace_changes(&self, dir: &Path) -> bool {
+        self.run_git(
+            dir,
+            &[],
+            &["--no-optional-locks", "status", "--porcelain", "-uall"],
+        )
+        .await
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(true)
     }
 
     pub async fn read_context_file(dir: &Path) -> TaskFlowResult<WorkspaceContextFile> {
@@ -9428,6 +9704,8 @@ impl GitWorkspaceService {
                     ".taskflow/runtime",
                     ".taskflow/runtime.staging",
                     ".taskflow/runtime.old",
+                    ":(glob).taskflow/sessions/review-*.jsonl",
+                    ":(glob).taskflow/sessions/review-*.meta.json",
                 ],
             )
             .await;
@@ -9551,6 +9829,48 @@ impl GitWorkspaceService {
         git_repo_url: &str,
         scoped_git_token: Option<&str>,
     ) -> TaskFlowResult<CheckpointPushOutput> {
+        let mut prepared = self
+            .prepare_checkpoint_commit_with_anchors(
+                workspace_id,
+                workspace_dir,
+                epoch,
+                context_revision,
+                common_goal,
+                retention_policy,
+                shared_facts_patch,
+                completed_task_refs_patch,
+                active_execution,
+                process_data_anchor,
+                process_data_anchors,
+                reason,
+            )
+            .await?;
+        self.push_prepared_checkpoint_with_reconcile(
+            &mut prepared,
+            workspace_dir,
+            retention_policy,
+            git_repo_url,
+            scoped_git_token,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_checkpoint_commit_with_anchors(
+        &self,
+        workspace_id: &str,
+        workspace_dir: &Path,
+        epoch: i64,
+        context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        shared_facts_patch: Option<&Value>,
+        completed_task_refs_patch: Option<(&str, &str)>,
+        active_execution: Option<ActiveExecutionContext>,
+        process_data_anchor: Option<ProcessDataAnchor>,
+        process_data_anchors: Vec<DataRepoAnchor>,
+        reason: CommitReason,
+    ) -> TaskFlowResult<PreparedCheckpointCommit> {
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
 
@@ -9566,7 +9886,7 @@ impl GitWorkspaceService {
         compact_oversized_session_jsonls_async(dir.clone(), workspace_id.to_string()).await;
 
         // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
-        let mut sanitize_stats =
+        let sanitize_stats =
             enforce_workspace_sanitizer_async(dir.clone(), retention_policy.clone()).await?;
         if sanitize_stats.purged_ephemeral_count > 0 {
             tracing::info!(
@@ -9647,9 +9967,9 @@ impl GitWorkspaceService {
         Self::write_context_file_atomic(&dir, &ctx_file).await?;
 
         // 3) Compute deterministic cross-OS digest.
-        let mut context_digest_sha256 = compute_context_digest_async(dir.clone()).await?;
+        let context_digest_sha256 = compute_context_digest_async(dir.clone()).await?;
 
-        // 4) Stage, commit, verify clean working tree, and push.
+        // 4) Stage, commit, verify clean working tree.
         let msg = format!(
             "checkpoint({}): ws={} epoch={} rev={}",
             reason.as_str(),
@@ -9695,9 +10015,40 @@ impl GitWorkspaceService {
             )));
         }
 
-        let mut sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
+        let sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
         let branch = format!("ws/{workspace_id}/epoch-{epoch}");
+        Ok(PreparedCheckpointCommit {
+            workspace_id: workspace_id.to_string(),
+            epoch,
+            branch,
+            sha,
+            context_digest_sha256,
+            context_file: ctx_file,
+            sanitize_stats,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn push_prepared_checkpoint_with_reconcile(
+        &self,
+        prepared: &mut PreparedCheckpointCommit,
+        workspace_dir: &Path,
+        retention_policy: &WorkspaceRetentionPolicy,
+        git_repo_url: &str,
+        scoped_git_token: Option<&str>,
+    ) -> TaskFlowResult<CheckpointPushOutput> {
+        let workspace_id = prepared.workspace_id.as_str();
+        let epoch = prepared.epoch;
+        let lock = self.lock_for_workspace(workspace_id).await;
+        let _guard = lock.lock().await;
+
+        let dir = workspace_dir.to_path_buf();
+        let branch = prepared.branch.clone();
         let refspec = format!("HEAD:refs/heads/{branch}");
+        let mut ctx_file = prepared.context_file.clone();
+        let mut sanitize_stats = prepared.sanitize_stats.clone();
+        let mut context_digest_sha256 = prepared.context_digest_sha256.clone();
+        let mut sha = prepared.sha.clone();
         if !git_repo_url.trim().is_empty() {
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
         }
@@ -10040,9 +10391,13 @@ impl GitWorkspaceService {
                     .await;
                     match post_merge_res {
                         Ok((merged_stats, next_digest, next_sha)) => {
-                            sanitize_stats = merged_stats;
-                            context_digest_sha256 = next_digest;
-                            sha = next_sha;
+                            sanitize_stats = merged_stats.clone();
+                            context_digest_sha256 = next_digest.clone();
+                            sha = next_sha.clone();
+                            prepared.sanitize_stats = merged_stats;
+                            prepared.context_digest_sha256 = next_digest;
+                            prepared.sha = next_sha;
+                            prepared.context_file = ctx_file.clone();
                         }
                         Err(err) => {
                             let _ = self.run_git(&dir, &[], &["merge", "--abort"]).await;
@@ -18320,5 +18675,336 @@ source = "git+https://example.com/repo.git#111"
         assert_eq!(diff.path, "backend/src/main.rs");
         assert!(diff.patch.contains("-fn main() { /* v1 */ }"));
         assert!(diff.patch.contains("+fn main() { /* v2 */ }"));
+    }
+
+    #[tokio::test]
+    async fn git_diff_ignores_external_diff_and_propagates_errors_and_handles_recreated_unpushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let remote_bare = dir.path().join("remote.git");
+        let ws_id = "WS-DIFF-FIXES";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&remote_bare).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&remote_bare, &["init", "--bare", "-b", "master"]);
+        let remote_url = format!(
+            "file://{}",
+            remote_bare.to_string_lossy().replace('\\', "/")
+        );
+
+        run_git(&repo_dir, &["init", "-b", "master"]);
+        run_git(&repo_dir, &["config", "user.email", "t@t.local"]);
+        run_git(&repo_dir, &["config", "user.name", "T"]);
+        run_git(
+            &repo_dir,
+            &["config", "diff.external", "nonexistent-ext-diff-tool-xyz"],
+        );
+        run_git(&repo_dir, &["remote", "add", "origin", &remote_url]);
+        fs::write(repo_dir.join("hello.txt"), "line1 \nline2\t\n").unwrap();
+        fs::write(repo_dir.join("recreated.txt"), "old-line\nshared\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+        run_git(&repo_dir, &["push", "-u", "origin", "master"]);
+
+        // 1. Modify hello.txt keeping trailing space/tab, and add untracked file with trailing spaces.
+        fs::write(repo_dir.join("hello.txt"), "line1 \nline2-mod\t \n").unwrap();
+        fs::write(repo_dir.join("new_ws.txt"), "keep_space   \n").unwrap();
+
+        // 2. Delete recreated.txt in local HEAD commit, then recreate as untracked file.
+        run_git(&repo_dir, &["rm", "recreated.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "delete recreated"]);
+        fs::write(repo_dir.join("recreated.txt"), "new-line\nshared\n").unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+
+        // F-04: collect_repo_diff_patch_preview and get_workspace_git_diff_file ignore diff.external.
+        let preview = svc
+            .collect_repo_diff_patch_preview(
+                ws_id,
+                &repo_dir,
+                1,
+                Some("HEAD"),
+                None,
+                None,
+                GitRepoScope::Workspace,
+            )
+            .await;
+        assert!(
+            preview.is_some(),
+            "patch preview must succeed despite broken diff.external"
+        );
+        let file_diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                path: "hello.txt".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            file_diff.patch.contains("+line2-mod\t "),
+            "must preserve trailing spaces/tabs on tracked diff, got: {:?}",
+            file_diff.patch
+        );
+
+        let untracked_diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                path: "new_ws.txt".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            untracked_diff.patch.contains("+keep_space   "),
+            "must preserve trailing spaces on untracked diff, got: {:?}",
+            untracked_diff.patch
+        );
+
+        // F-03: Unpushed mode upgrades deleted+recreated untracked file to Modified and diffs vs remote base.
+        let unpushed_list = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        let rec_entry = unpushed_list
+            .files
+            .iter()
+            .find(|f| f.path == "recreated.txt")
+            .expect("expected recreated.txt in unpushed diff list");
+        assert_eq!(rec_entry.status, GitDiffFileStatus::Modified);
+        assert!(rec_entry.unstaged);
+        assert_eq!(rec_entry.porcelain_code.as_deref(), Some("??"));
+
+        let rec_diff = svc
+            .get_workspace_git_diff_file(&AgentWorkspaceGitDiffFileRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                path: "recreated.txt".into(),
+                old_path: None,
+                context_lines: Some(3),
+                max_bytes: None,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rec_diff.status, GitDiffFileStatus::Modified);
+        assert!(rec_diff.patch.contains("--- a/recreated.txt"));
+        assert!(rec_diff.patch.contains("+++ b/recreated.txt"));
+        assert!(rec_diff.patch.contains("-old-line"));
+        assert!(rec_diff.patch.contains("+new-line"));
+
+        // F-01: Corrupt .git/index so git status/diff fails -> must return Err, not silent 0-file Ok.
+        fs::write(repo_dir.join(".git/index"), b"corrupt").unwrap();
+        let err = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Workspace,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                process_data_store: None,
+                workspace_base_ref: None,
+                workspace_expected_branch: Some("master".into()),
+                data_expected_branch: None,
+            })
+            .await;
+        assert!(
+            err.is_err(),
+            "list_workspace_git_diff_files must propagate git errors instead of returning 0 files"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_session_files_excluded_and_prepared_checkpoint_retry_creates_single_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let remote_bare = dir.path().join("remote.git");
+        let ws_id = "WS-CKPT-HYGIENE";
+        let repo_dir = ws_root.join(ws_id);
+        fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+        fs::create_dir_all(&remote_bare).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&remote_bare, &["init", "--bare", "-b", "master"]);
+        let remote_url = format!(
+            "file://{}",
+            remote_bare.to_string_lossy().replace('\\', "/")
+        );
+
+        run_git(&repo_dir, &["init", "-b", "master"]);
+        run_git(&repo_dir, &["config", "user.email", "t@t.local"]);
+        run_git(&repo_dir, &["config", "user.name", "T"]);
+        run_git(&repo_dir, &["remote", "add", "origin", &remote_url]);
+        fs::write(
+            repo_dir.join(".taskflow/sessions/review-ABC-r1.jsonl"),
+            "{\"k\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".taskflow/sessions/review-ABC-r1.meta.json"),
+            "{\"closed\":true}\n",
+        )
+        .unwrap();
+        fs::write(repo_dir.join(".taskflow/sessions/main.jsonl"), "{}\n").unwrap();
+        run_git(&repo_dir, &["add", "-f", ".taskflow/sessions"]);
+        run_git(&repo_dir, &["commit", "-m", "seed tracked review files"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        assert!(
+            svc.stage_and_commit_workspace_dir(&repo_dir, "exclude review files")
+                .await
+                .unwrap()
+        );
+        let tracked = run_git(&repo_dir, &["ls-files", ".taskflow/sessions"]);
+        assert!(
+            tracked.contains("main.jsonl"),
+            "main.jsonl must stay tracked, got: {tracked}"
+        );
+        assert!(
+            !tracked.contains("review-ABC-r1"),
+            "review-* session files must be untracked, got: {tracked}"
+        );
+        assert!(
+            !svc.has_tracked_or_unignored_workspace_changes(&repo_dir)
+                .await,
+            "excluded review files must not mark workspace dirty"
+        );
+
+        let before_count: usize = run_git(&repo_dir, &["rev-list", "--count", "HEAD"])
+            .parse()
+            .unwrap();
+        let policy = WorkspaceRetentionPolicy::ContextOnly;
+        let mut prepared = svc
+            .prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                1,
+                1,
+                "goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::IdleSuspend,
+            )
+            .await
+            .unwrap();
+        let after_prepare_count: usize = run_git(&repo_dir, &["rev-list", "--count", "HEAD"])
+            .parse()
+            .unwrap();
+        assert_eq!(after_prepare_count, before_count + 1);
+
+        // First push attempt fails due to invalid remote URL.
+        let bad_url = format!(
+            "file://{}",
+            dir.path()
+                .join("missing-remote.git")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        assert!(
+            svc.push_prepared_checkpoint_with_reconcile(
+                &mut prepared,
+                &repo_dir,
+                &policy,
+                &bad_url,
+                None,
+            )
+            .await
+            .is_err()
+        );
+
+        // Retry with valid remote URL must push the exact single prepared commit without rev+1 duplicate.
+        let pushed = svc
+            .push_prepared_checkpoint_with_reconcile(
+                &mut prepared,
+                &repo_dir,
+                &policy,
+                &remote_url,
+                None,
+            )
+            .await
+            .unwrap();
+        let after_retry_count: usize = run_git(&repo_dir, &["rev-list", "--count", "HEAD"])
+            .parse()
+            .unwrap();
+        assert_eq!(after_retry_count, after_prepare_count);
+        assert_eq!(pushed.git_commit_sha, prepared.sha);
+        assert_eq!(pushed.context_file.context_revision, 1);
     }
 }

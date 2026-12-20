@@ -1783,6 +1783,16 @@ async fn activate_workspace_session(
             .with_orchestrator_token(req.runtime_spec.orchestrator_token.as_deref()),
     );
 
+    purge_stale_closed_review_session_files(
+        &checkout.workspace_dir,
+        &req.runtime_spec
+            .active_item
+            .as_ref()
+            .map(|i| resolve_effective_session_key(&resolve_acp_item_config(i), &i.item_id))
+            .into_iter()
+            .collect(),
+    )
+    .await;
     let persisted_session_summaries = scan_persisted_session_summaries(
         &checkout.workspace_dir,
         req.runtime_spec
@@ -7381,6 +7391,32 @@ async fn checkpoint_push_with_token_refresh_anchors(
         (initial_repo_url, initial_git_token)
     };
 
+    let mut prepared = {
+        let g = rt.lock().await;
+        if g.fenced || g.epoch != epoch || g.instance_token != instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch fenced before checkpoint_push"
+            )));
+        }
+        drop(g);
+        git_lease
+            .prepare_checkpoint_commit_with_anchors(
+                workspace_id,
+                workspace_dir,
+                epoch,
+                context_revision,
+                common_goal,
+                retention_policy,
+                shared_facts_patch,
+                completed_task_refs_patch,
+                active_execution,
+                process_data_anchor,
+                process_data_anchors,
+                reason,
+            )
+            .await?
+    };
+
     const TRANSIENT_BACKOFFS_MS: [u64; 2] = [100, 300];
     let mut auth_refreshed = false;
     let mut transient_attempts = 0usize;
@@ -7394,19 +7430,10 @@ async fn checkpoint_push_with_token_refresh_anchors(
             }
         }
         match git_lease
-            .checkpoint_push_with_anchors(
-                workspace_id,
+            .push_prepared_checkpoint_with_reconcile(
+                &mut prepared,
                 workspace_dir,
-                epoch,
-                context_revision,
-                common_goal,
                 retention_policy,
-                shared_facts_patch,
-                completed_task_refs_patch,
-                active_execution.clone(),
-                process_data_anchor.clone(),
-                process_data_anchors.clone(),
-                reason,
                 &repo_url,
                 git_tok.as_deref(),
             )
@@ -7455,6 +7482,50 @@ async fn checkpoint_push_with_token_refresh_anchors(
             Err(err) => return Err(err),
         }
     }
+}
+
+async fn purge_stale_closed_review_session_files(
+    ws_dir: &Path,
+    active_keys: &std::collections::HashSet<String>,
+) -> usize {
+    let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+    let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await else {
+        return 0;
+    };
+    let mut purged = 0usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".meta.json") {
+            continue;
+        }
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&raw) else {
+            continue;
+        };
+        if !meta.closed
+            || !is_review_subsession_key(&meta.session_key)
+            || active_keys.contains(&meta.session_key)
+        {
+            continue;
+        }
+        let (_sessions_dir, meta_path, jsonl_path) = session_files_paths(ws_dir, &meta.session_key);
+        let mut removed_any = false;
+        if tokio::fs::remove_file(&meta_path).await.is_ok() {
+            removed_any = true;
+        }
+        if tokio::fs::remove_file(&jsonl_path).await.is_ok() {
+            removed_any = true;
+        }
+        if removed_any {
+            purged += 1;
+        }
+    }
+    purged
 }
 
 async fn scan_persisted_session_summaries(
@@ -7689,6 +7760,15 @@ async fn recover_workspace_after_restart(
         );
     }
 
+    purge_stale_closed_review_session_files(
+        ws_dir,
+        &recovered_active_item
+            .as_ref()
+            .map(|i| resolve_effective_session_key(&resolve_acp_item_config(i), &i.item_id))
+            .into_iter()
+            .collect(),
+    )
+    .await;
     let session_summaries = scan_persisted_session_summaries(
         ws_dir,
         recovered_active_item
@@ -14932,7 +15012,9 @@ async fn launch_acp_turn(
 
             let (append_tx, mut append_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PendingAppendTurn>();
-            let mut append_rx_open = session_mode == SessionMode::MultiTurn || is_review_session;
+            let mut append_rx_open = session_mode == SessionMode::MultiTurn
+                || is_review_session
+                || review_auto_fix_meta.is_some();
             let mut mid_turn_append_mode = mid_turn_append_mode;
 
             let prompt_timeout_cfg = config
@@ -15967,7 +16049,7 @@ async fn launch_acp_turn(
                     };
                     if let Some(mut handle) = progress_consumer {
                         let _ =
-                            tokio::time::timeout(Duration::from_millis(200), &mut handle).await;
+                            tokio::time::timeout(Duration::from_millis(2000), &mut handle).await;
                         handle.abort();
                     }
                     drop(guard_keepalive_drop);
@@ -16048,11 +16130,19 @@ async fn launch_acp_turn(
                                 runs.len()
                             )
                         };
-                        let final_progress = latest_guard_progress
-                            .lock()
-                            .ok()
-                            .map(|g| g.clone())
-                            .filter(|v| !v.is_empty());
+                        let final_progress = {
+                            let latest = latest_guard_progress
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let reconciled = reconcile_terminal_guard_progress(
+                                latest,
+                                &runs,
+                                matches!(post_guard_stop, Some(StopReason::Cancel)),
+                            );
+                            (!reconciled.is_empty()).then_some(reconciled)
+                        };
                         let mut payload = json!({
                             "toolCallId": guard_tool_call_id,
                             "title": "客观门禁校验 (Guard Runner)",
@@ -17775,6 +17865,44 @@ async fn emit_appended_user_prompt(
     }
 }
 
+fn reconcile_terminal_guard_progress(
+    mut latest: Vec<taskflow_proto::GuardRuleProgressItem>,
+    runs: &[taskflow_proto::GuardRunEvidence],
+    cancelled: bool,
+) -> Vec<taskflow_proto::GuardRuleProgressItem> {
+    let mut matched = vec![false; runs.len()];
+    for item in &mut latest {
+        if let Some((idx, run)) = runs
+            .iter()
+            .enumerate()
+            .find(|(i, r)| !matched[*i] && r.rule_id == item.rule_id && r.repo_id == item.repo_id)
+        {
+            matched[idx] = true;
+            item.status = run.status.as_str().to_string();
+            item.duration_ms = run.duration_ms;
+            if item.rule_name.trim().is_empty() {
+                item.rule_name = run.rule_name.clone();
+            }
+        } else if matches!(item.status.as_str(), "PENDING" | "RUNNING") {
+            item.status = if cancelled { "CANCELLED" } else { "ERROR" }.to_string();
+        }
+    }
+    for (idx, run) in runs.iter().enumerate() {
+        if !matched[idx] {
+            latest.push(taskflow_proto::GuardRuleProgressItem {
+                rule_id: run.rule_id.clone(),
+                rule_name: run.rule_name.clone(),
+                enforcement: run.enforcement,
+                status: run.status.as_str().to_string(),
+                duration_ms: run.duration_ms,
+                repo_id: run.repo_id.clone(),
+                scope_note: None,
+            });
+        }
+    }
+    latest
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_append_turn(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -17838,7 +17966,8 @@ async fn handle_acp_append_turn(
             ));
         }
         if active_turn.session_mode != SessionMode::MultiTurn
-            && !(allow_review_context && active_turn.is_review_session)
+            && !(allow_review_context
+                && (active_turn.is_review_session || active_turn.review_auto_fix))
         {
             return Err(TaskFlowError::Conflict(
                 "mid-turn append is only supported for MultiTurn ACP sessions".into(),
@@ -18831,6 +18960,7 @@ async fn handle_acp_close_session(
         workspace_dir,
         ring,
         reclaimed_sess,
+        active_review_keys,
         closed_active_item,
         facts_changed,
         prev_pending_purge_commit,
@@ -18902,6 +19032,14 @@ async fn handle_acp_close_session(
         g.session_summaries.remove(&clean_sk);
         g.session_anchor_cursors.remove(&clean_sk);
         let reclaimed_sess = g.sessions.remove(&clean_sk);
+        let mut active_review_keys: std::collections::HashSet<String> =
+            g.sessions.keys().cloned().collect();
+        if let Some(ref ai) = g.active_item {
+            active_review_keys.insert(resolve_effective_session_key(
+                &resolve_acp_item_config(ai),
+                &ai.item_id,
+            ));
+        }
 
         let facts_changed = if purge && let Some(mut rec) = reclaim_record.clone() {
             let redactor = g.ring.lock().unwrap().redactor();
@@ -18979,6 +19117,7 @@ async fn handle_acp_close_session(
             g.workspace_dir.clone(),
             g.ring.clone(),
             reclaimed_sess,
+            active_review_keys,
             closed_active_item,
             facts_changed,
             prev_pending_purge_commit,
@@ -19014,7 +19153,24 @@ async fn handle_acp_close_session(
     )
     .await;
 
-    if purge && has_git_repo && changed {
+    if is_review_subsession_key(&clean_sk) {
+        purge_stale_closed_review_session_files(&workspace_dir, &active_review_keys).await;
+    }
+
+    let skip_empty_review_purge = purge
+        && has_git_repo
+        && is_review_subsession_key(&clean_sk)
+        && !facts_changed
+        && !prev_pending_purge_commit
+        && match git_handle.acquire() {
+            Ok(gl) => {
+                !gl.has_tracked_or_unignored_workspace_changes(&workspace_dir)
+                    .await
+            }
+            Err(_) => false,
+        };
+
+    if purge && has_git_repo && changed && !skip_empty_review_purge {
         let mut g = rt.lock().await;
         if g.epoch == epoch && g.instance_token == instance_token {
             g.pending_ephemeral_purge_commit = true;
@@ -19054,6 +19210,7 @@ async fn handle_acp_close_session(
         && (changed || facts_changed || prev_pending_purge_commit)
         && !has_active_exec
         && has_git_repo
+        && !skip_empty_review_purge
     {
         commit_ephemeral_session_purge_checkpoint(
             rt,
@@ -31546,6 +31703,86 @@ time.sleep(8)
                 "allow_review_context=true must bypass review remediation guard, got {err_raf_allowed:?}"
             );
 
+            // SingleTurn WORK_TASK remediation turns also accept authorized review supplements.
+            let (tx_ok_raf_st, _rx_ok_raf_st) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut g = rt.lock().await;
+                g.active_acp_turn = Some(super::ActiveAcpTurn {
+                    session_key: "main".to_string(),
+                    acp_session_id: Some("sid-raf-st".to_string()),
+                    client: None,
+                    session_mode: SessionMode::SingleTurn,
+                    turn_id: None,
+                    guard_auto_fix: false,
+                    review_auto_fix: true,
+                    is_review_session: false,
+                    review_cycle_id: Some("RCY-ST".to_string()),
+                    stop_tx: None,
+                    append_tx: Some(tx_ok_raf_st),
+                    finished_rx: None,
+                });
+            }
+            let err_raf_st_allowed = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-raf-st-ctx-ok".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "single-turn remediation note".into(),
+                        attachments: Vec::new(),
+                        turn_id: Some("RVN-SUP-RAF-ST".into()),
+                        allow_review_context: true,
+                        review_cycle_id: Some("RCY-ST".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_raf_st_allowed, TaskFlowError::Conflict(ref m) if m.contains("does not support mid-turn append")),
+                "allow_review_context=true must allow SingleTurn review_auto_fix turn past mode gate, got {err_raf_st_allowed:?}"
+            );
+            let err_raf_st_denied = super::handle_workspace_input(
+                &workspaces,
+                None,
+                &deps.git_handle,
+                &deps.tasks,
+                &http,
+                &deps.hub,
+                &cfg,
+                &profile_registry,
+                "WS-V212-SUP",
+                WorkspaceInputCommand {
+                    expected_epoch: 1,
+                    idempotency_key: "app-raf-st-no-ctx".into(),
+                    payload: WorkspaceInputPayload::AppendTurn {
+                        session_key: "main".into(),
+                        item_id: Some(item.item_id.clone()),
+                        prompt: "unauthorized user append".into(),
+                        attachments: Vec::new(),
+                        turn_id: None,
+                        allow_review_context: false,
+                        review_cycle_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_raf_st_denied, TaskFlowError::Conflict(ref m) if m.contains("MultiTurn")),
+                "allow_review_context=false must still reject SingleTurn remediation turn, got {err_raf_st_denied:?}"
+            );
+
             let (tx_ok_rev, _rx_ok_rev) = tokio::sync::mpsc::unbounded_channel();
             {
                 let mut g = rt.lock().await;
@@ -31694,6 +31931,115 @@ time.sleep(8)
         );
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn reconcile_terminal_guard_progress_aligns_and_closes_inflight_entries() {
+        let mk_progress = |rule_id: &str, repo_id: Option<&str>, status: &str, duration_ms: u64| {
+            taskflow_proto::GuardRuleProgressItem {
+                rule_id: rule_id.into(),
+                rule_name: format!("Name {rule_id}"),
+                enforcement: taskflow_proto::GuardEnforcementMode::Required,
+                status: status.into(),
+                duration_ms,
+                repo_id: repo_id.map(str::to_string),
+                scope_note: None,
+            }
+        };
+        let mk_run = |rule_id: &str,
+                      repo_id: Option<&str>,
+                      status: taskflow_proto::GuardRunStatus,
+                      duration_ms: u64| taskflow_proto::GuardRunEvidence {
+            rule_id: rule_id.into(),
+            rule_name: format!("Run {rule_id}"),
+            source_profile_slug: "core".into(),
+            enforcement: taskflow_proto::GuardEnforcementMode::Required,
+            status,
+            exit_code: Some(0),
+            duration_ms,
+            matched_files: Vec::new(),
+            repo_id: repo_id.map(str::to_string),
+            output_tail_redacted: String::new(),
+            executed_at: "2026-12-20T00:00:00Z".into(),
+        };
+
+        let latest = vec![
+            mk_progress("r1", Some("repo-a"), "RUNNING", 10),
+            mk_progress("r2", None, "PENDING", 0),
+            mk_progress("r3", Some("repo-b"), "RUNNING", 5),
+        ];
+        let runs = vec![
+            mk_run(
+                "r1",
+                Some("repo-a"),
+                taskflow_proto::GuardRunStatus::Passed,
+                120,
+            ),
+            mk_run("r4", None, taskflow_proto::GuardRunStatus::Failed, 45),
+        ];
+
+        let cancelled = super::reconcile_terminal_guard_progress(latest.clone(), &runs, true);
+        assert_eq!(cancelled.len(), 4);
+        assert_eq!(cancelled[0].rule_id, "r1");
+        assert_eq!(cancelled[0].status, "PASSED");
+        assert_eq!(cancelled[0].duration_ms, 120);
+        assert_eq!(cancelled[1].rule_id, "r2");
+        assert_eq!(cancelled[1].status, "CANCELLED");
+        assert_eq!(cancelled[2].rule_id, "r3");
+        assert_eq!(cancelled[2].status, "CANCELLED");
+        assert_eq!(cancelled[3].rule_id, "r4");
+        assert_eq!(cancelled[3].status, "FAILED");
+        assert_eq!(cancelled[3].duration_ms, 45);
+
+        let errored = super::reconcile_terminal_guard_progress(latest, &runs, false);
+        assert_eq!(errored[1].status, "ERROR");
+        assert_eq!(errored[2].status, "ERROR");
+    }
+
+    #[tokio::test]
+    async fn purge_stale_closed_review_session_files_only_removes_unreferenced_closed_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("ws");
+        let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let seed = |sk: &str, closed: bool| {
+            let (_sessions_dir, meta, jsonl) = super::session_files_paths(&ws_dir, sk);
+            std::fs::write(&jsonl, "{}\n").unwrap();
+            let meta_doc = super::PersistedSessionMeta {
+                session_key: sk.to_string(),
+                acp_session_id: format!("sid-{sk}"),
+                agent_profile: "mock".to_string(),
+                turn_count: 1,
+                updated_at: "2026-12-20T00:00:00Z".to_string(),
+                closed,
+                current_model: None,
+                current_model_name: None,
+                current_thought_level: None,
+                current_thought_level_name: None,
+                available_models: Vec::new(),
+                available_thought_levels: Vec::new(),
+            };
+            std::fs::write(&meta, serde_json::to_vec(&meta_doc).unwrap()).unwrap();
+            (jsonl, meta)
+        };
+
+        let (stale_j, stale_m) = seed("review-STALE-r1", true);
+        let (active_j, active_m) = seed("review-ACTIVE-r1", true);
+        let (open_j, open_m) = seed("review-OPEN-r1", false);
+        let (main_j, main_m) = seed("main", true);
+        let (sub_j, sub_m) = seed("draft-SUB1", true);
+
+        let mut active_keys = std::collections::HashSet::new();
+        active_keys.insert("review-ACTIVE-r1".to_string());
+
+        let purged = super::purge_stale_closed_review_session_files(&ws_dir, &active_keys).await;
+        assert_eq!(purged, 1);
+        assert!(!stale_j.exists() && !stale_m.exists());
+        assert!(active_j.exists() && active_m.exists());
+        assert!(open_j.exists() && open_m.exists());
+        assert!(main_j.exists() && main_m.exists());
+        assert!(sub_j.exists() && sub_m.exists());
     }
 
     #[test]
