@@ -13549,14 +13549,10 @@ function renderWorkspaceConsoleControls() {
     if (attachBtn) {
       attachBtn.classList.add('hidden');
     }
-    const enqueueBtn = document.getElementById('wc-composer-enqueue-btn');
-    if (enqueueBtn) {
-      enqueueBtn.classList.add('hidden');
-      enqueueBtn.disabled = true;
-    }
     if (submitBtn) {
       submitBtn.disabled = !ptyReady;
       submitBtn.textContent = '发送';
+      submitBtn.title = ptyReady ? '发送至终端标准输入（Enter）' : '当前无运行中的 PTY 终端';
     }
     stopBtn?.classList.add('hidden');
   } else {
@@ -13567,15 +13563,6 @@ function renderWorkspaceConsoleControls() {
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
     const stageMeta = getConsoleActiveAppendStageMeta(lc, st);
-    const enqueueBtn = document.getElementById('wc-composer-enqueue-btn');
-    if (enqueueBtn) {
-      enqueueBtn.classList.toggle('hidden', !stageMeta.showEnqueueBtn);
-      enqueueBtn.disabled =
-        isMigrating ||
-        Boolean(lc._uploadingAttachments) ||
-        Boolean(lc._appendingActiveStage);
-      enqueueBtn.textContent = '加入队列';
-    }
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
     if (attachBtn) {
@@ -13609,6 +13596,11 @@ function renderWorkspaceConsoleControls() {
         : lc._appendingActiveStage
           ? '追加中...'
           : stageMeta.submitLabel;
+      submitBtn.title = lc._uploadingAttachments
+        ? '正在上传附件...'
+        : lc._appendingActiveStage
+          ? '正在追加到当前阶段...'
+          : stageMeta.submitTitle;
     }
     syncComposerStopButton(st);
   }
@@ -16210,8 +16202,8 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
     return {
       canDirectAppend: false,
       kind: 'none',
-      showEnqueueBtn: false,
       submitLabel: '发送',
+      submitTitle: '工作区正在迁移中，请稍候...',
       placeholder: '工作区正在迁移中，请稍候...',
     };
   }
@@ -16220,8 +16212,8 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
     return {
       canDirectAppend: false,
       kind: 'none',
-      showEnqueueBtn: false,
       submitLabel: st?.isBusy ? '加入队列' : '发送',
+      submitTitle: st?.isBusy ? '加入提交队列，待恢复后顺序执行' : '发送指令（Enter）',
       placeholder:
         wsSt === 'PAUSED'
           ? '工作区已暂停，Enter 发送新指令可自动唤醒恢复（↑/↓ 复用历史输入）...'
@@ -16235,17 +16227,17 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
     return {
       canDirectAppend: true,
       kind: 'review',
-      showEnqueueBtn: true,
       submitLabel: '发送',
-      placeholder: `${st.label}，Enter 自动追加到当前评审/收口阶段（不阻塞）；排下一轮请点「加入队列」或 Ctrl+Enter...`,
+      submitTitle: 'Enter 自动追加到当前评审/收口阶段（不阻塞）；Ctrl+Enter / Cmd+Enter 显式排入下一轮队列',
+      placeholder: `${st.label}，Enter 自动追加到当前评审/收口阶段（不阻塞）；排下一轮请按 Ctrl+Enter...`,
     };
   }
   if (!st.isBusy) {
     return {
       canDirectAppend: false,
       kind: 'none',
-      showEnqueueBtn: false,
       submitLabel: '发送',
+      submitTitle: '发送指令（Enter，Shift+Enter 换行）',
       placeholder: `输入指令与 ${lc?.agentProfile || 'agy'} 对话（会话 ${curSk} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`,
     };
   }
@@ -16253,8 +16245,8 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
     return {
       canDirectAppend: false,
       kind: 'none',
-      showEnqueueBtn: false,
       submitLabel: '加入队列',
+      submitTitle: `当前自动评审归属会话 ${reviewSk}，提交将排入队列`,
       placeholder: `当前自动评审归属会话 ${reviewSk}，Enter 加入提交队列（↑/↓ 复用历史输入）...`,
     };
   }
@@ -16267,16 +16259,16 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
     return {
       canDirectAppend: true,
       kind: 'active_turn',
-      showEnqueueBtn: true,
       submitLabel: '发送',
-      placeholder: `${st.label}，Enter 自动追加到当前执行轮；排下一轮请点「加入队列」或 Ctrl+Enter...`,
+      submitTitle: 'Enter 自动追加到当前执行轮；Ctrl+Enter / Cmd+Enter 显式排入下一轮队列',
+      placeholder: `${st.label}，Enter 自动追加到当前执行轮；排下一轮请按 Ctrl+Enter...`,
     };
   }
   return {
     canDirectAppend: false,
     kind: 'none',
-    showEnqueueBtn: false,
     submitLabel: '加入队列',
+    submitTitle: '加入提交队列，待当前执行完成后顺序执行',
     placeholder:
       st.code === 'busy_other_session'
         ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
@@ -17565,11 +17557,6 @@ function closeLiveConsole() {
   state.liveConsole._hydratingReviewSessions = new Set();
   state.liveConsole._reviewHydrateRetryAt = {};
   state.liveConsole._appendingActiveStage = false;
-  const enqueueBtn = document.getElementById('wc-composer-enqueue-btn');
-  if (enqueueBtn) {
-    enqueueBtn.classList.add('hidden');
-    enqueueBtn.disabled = true;
-  }
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
   renderConsoleReviewBarrierBar();
@@ -22357,7 +22344,7 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
       if (state.liveConsole.channel === 'acp') {
         const stageMeta = getConsoleActiveAppendStageMeta(state.liveConsole);
-        if (stageMeta.showEnqueueBtn) {
+        if (stageMeta.canDirectAppend) {
           e.preventDefault();
           void enqueueComposerInput();
           return;
@@ -23588,8 +23575,6 @@ document.addEventListener('click', async e => {
           onConfirm: doSkip,
         });
       }
-    } else if (action === 'wc-composer-enqueue') {
-      await enqueueComposerInput();
     } else if (action === 'wc-jump-review-card') {
       const cycleId = String(btn.dataset.cycleId || '').trim();
       const lc = state.liveConsole;

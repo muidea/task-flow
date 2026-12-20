@@ -3319,14 +3319,15 @@ test('v2.12 DRF-20261219-CDD427: supplemental review notes inline, composer, que
   assert.equal(cardHtml.includes('追加评审补充'), false);
   assert.equal(domById.get('wc-composer-append-review-btn'), undefined);
 
-  // 2. Unified composer shows primary "发送" + secondary "加入队列" during review stage, hidden when PTY or closed.
+  // 2. Unified composer renders single merged "发送" button with Ctrl+Enter queue shortcut hint during review stage (no standalone enqueue button).
   hooks.renderWorkspaceConsoleControls();
   const submitBtn = domById.get('wc-composer-submit');
-  const enqueueBtn = domById.get('wc-composer-enqueue-btn');
+  const composerInp = domById.get('wc-composer-input');
+  assert.equal(domById.get('wc-composer-enqueue-btn'), undefined);
   assert.equal(submitBtn.textContent, '发送');
-  assert.equal(enqueueBtn.classList.contains('hidden'), false);
-  assert.equal(enqueueBtn.textContent, '加入队列');
-  assert.equal(enqueueBtn.disabled, false);
+  assert.ok(submitBtn.title.includes('Ctrl+Enter'));
+  assert.ok(composerInp.placeholder.includes('排下一轮请按 Ctrl+Enter'));
+  assert.equal(composerInp.placeholder.includes('请点「加入队列」'), false);
 
   const mkActionBtn = attrs => {
     const el = {
@@ -3417,15 +3418,25 @@ test('v2.12 DRF-20261219-CDD427: supplemental review notes inline, composer, que
   assert.equal(state.liveConsole.detail.active_review_cycle.supplemental_notes.length, 3);
   assert.ok(toasts.some(t => t.msg.includes('实时注入')));
 
-  // 4. Secondary "加入队列" button (and Ctrl+Enter) sends append_if_active=false.
-  domById.get('wc-composer-input').value = 'run after review finishes';
-  await dispatchDocEvent({
-    type: 'click',
-    target: mkActionBtn({ action: 'wc-composer-enqueue' }),
-  });
+  // 4. Ctrl+Enter and Meta+Enter shortcuts send append_if_active=false; IME composing ignores Ctrl+Enter.
+  composerInp.value = 'ignored while composing';
+  await composerInp.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, isComposing: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(turnPayloads.length, 1);
+
+  composerInp.value = 'run after review finishes';
+  await composerInp.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true });
+  await new Promise(r => setTimeout(r, 0));
   assert.equal(turnPayloads.length, 2);
   assert.equal(turnPayloads[1].payload.append_if_active, false);
   assert.equal(turnPayloads[1].payload.queue_if_busy, true);
+
+  composerInp.value = 'run after review finishes (meta)';
+  await composerInp.dispatchEvent({ type: 'keydown', key: 'Enter', metaKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(turnPayloads.length, 3);
+  assert.equal(turnPayloads[2].payload.append_if_active, false);
+  assert.equal(turnPayloads[2].payload.queue_if_busy, true);
 
   // 5. Idle-to-busy race cleanup removes optimistic empty turn slot on APPENDED_REVIEW_NOTE.
   const origStatusCycle = state.liveConsole.detail.active_review_cycle;
@@ -3482,15 +3493,29 @@ test('v2.12 DRF-20261219-CDD427: supplemental review notes inline, composer, que
     `remediate button must be enabled when supplemental_notes exist: ${remBtnMatch[0]}`
   );
 
-  // 8. PTY channel and closeLiveConsole hide #wc-composer-enqueue-btn.
+  // 8. PTY channel ignores enqueue shortcut (delegates to normal form submit) and keeps clean submit label/title; closeLiveConsole completes cleanly.
+  const composerForm = domById.get('wc-composer-form');
+  let ptyRequestSubmits = 0;
+  composerForm.requestSubmit = () => {
+    ptyRequestSubmits += 1;
+  };
   state.liveConsole.channel = 'pty';
   hooks.renderWorkspaceConsoleControls();
-  assert.equal(enqueueBtn.classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-enqueue-btn'), undefined);
+  assert.equal(submitBtn.textContent, '发送');
+  assert.equal(submitBtn.title.includes('Ctrl+Enter'), false);
+  const beforePtyCount = turnPayloads.length;
+  composerInp.value = 'ls';
+  await composerInp.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(turnPayloads.length, beforePtyCount);
+  assert.equal(ptyRequestSubmits, 1);
+  delete composerForm.requestSubmit;
   state.liveConsole.channel = 'acp';
   hooks.renderWorkspaceConsoleControls();
-  assert.equal(enqueueBtn.classList.contains('hidden'), false);
+  assert.equal(submitBtn.textContent, '发送');
   hooks.closeLiveConsole();
-  assert.equal(enqueueBtn.classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-enqueue-btn'), undefined);
 });
 
 test('v2.12 RCY-5F71EF313CAE F-02: REMEDIATING with running main session keeps composer append & queue hint active', async () => {
@@ -3598,17 +3623,17 @@ test('v2.12 RCY-5F71EF313CAE F-02: REMEDIATING with running main session keeps c
   hooks.renderWorkspaceConsoleControls();
   hooks.renderConsoleOutput();
   const submitBtn = domById.get('wc-composer-submit');
-  const enqueueBtn = domById.get('wc-composer-enqueue-btn');
   const inp = domById.get('wc-composer-input');
   const qBar = domById.get('wc-prompt-queue-bar');
   const qHost = domById
     .get('wc-primary-viewport')
     .querySelector(':scope > [data-queued-prompts-host="1"]');
   assert.ok(qHost, 'queued prompts host must exist in viewport');
+  assert.equal(domById.get('wc-composer-enqueue-btn'), undefined);
   assert.equal(submitBtn.textContent, '发送');
-  assert.equal(enqueueBtn.classList.contains('hidden'), false, 'enqueue button must be visible during REMEDIATING');
-  assert.equal(enqueueBtn.disabled, false);
+  assert.ok(submitBtn.title.includes('Ctrl+Enter'), `unexpected submit title: ${submitBtn.title}`);
   assert.ok(inp.placeholder.includes('自动追加到当前评审/收口阶段'), `unexpected placeholder: ${inp.placeholder}`);
+  assert.ok(inp.placeholder.includes('排下一轮请按 Ctrl+Enter'), `unexpected placeholder: ${inp.placeholder}`);
   assert.ok(
     qBar.innerHTML.includes('将此排队项作为评审补充信息立即追加到当前自动评审，不中断屏障'),
     'queue bar promote button must carry review supplement title'
@@ -3627,12 +3652,16 @@ test('v2.12 RCY-5F71EF313CAE F-02: REMEDIATING with running main session keeps c
   assert.equal(noteCalls[0].payload.prompt, 'also cover empty list');
   assert.equal(noteCalls[0].payload.append_if_active, true);
 
-  // Excluded workspace statuses hide the secondary enqueue button even when active_review_cycle is still present.
+  // Excluded workspace statuses disable direct-append Ctrl+Enter hints even when active_review_cycle is still present.
   for (const wsStatus of ['MIGRATING', 'PAUSED', 'BLOCKED']) {
     state.liveConsole.wsStatus = wsStatus;
     state.liveConsole.detail.workspace = { ...baseWs, status: wsStatus };
     hooks.renderWorkspaceConsoleControls();
-    assert.equal(enqueueBtn.classList.contains('hidden'), true, `${wsStatus} must hide enqueue button`);
+    assert.equal(submitBtn.title.includes('Ctrl+Enter'), false, `${wsStatus} must omit Ctrl+Enter direct-append hint`);
+    assert.equal(inp.placeholder.includes('Ctrl+Enter'), false, `${wsStatus} must omit Ctrl+Enter placeholder hint`);
+    if (wsStatus === 'MIGRATING') {
+      assert.equal(submitBtn.disabled, true, 'MIGRATING must disable submit button');
+    }
   }
   state.liveConsole.wsStatus = 'ACTIVE';
   state.liveConsole.detail.workspace = { ...baseWs, status: 'ACTIVE' };
@@ -3641,7 +3670,9 @@ test('v2.12 RCY-5F71EF313CAE F-02: REMEDIATING with running main session keeps c
   ];
   state.liveConsole.snapshot = { workspace_status: 'ACTIVE', sessions: [] };
   hooks.renderWorkspaceConsoleControls();
-  assert.equal(enqueueBtn.classList.contains('hidden'), true, 'busy_other_item must hide enqueue button');
+  assert.equal(submitBtn.textContent, '加入队列', 'busy_other_item must switch submit label to 加入队列');
+  assert.equal(submitBtn.title.includes('Ctrl+Enter'), false, 'busy_other_item must omit Ctrl+Enter direct-append hint');
+  assert.equal(inp.placeholder.includes('Ctrl+Enter'), false, 'busy_other_item must omit Ctrl+Enter placeholder hint');
 });
 
 test('v2.12 RCY-5F71EF313CAE F-03: non-blocking cycle update does not clear different active blocking cycle or drain queue', async () => {
