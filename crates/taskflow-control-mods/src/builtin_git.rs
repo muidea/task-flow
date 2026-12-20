@@ -16,13 +16,14 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
-    io::{Read, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
     },
+    time::{Duration, Instant},
 };
 use taskflow_proto::{
     ContextFileEntry, TaskFlowError, TaskFlowResult, WorkspaceContextFile, WorkspaceFileEntry,
@@ -37,6 +38,187 @@ use uuid::Uuid;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const MAX_SCOPED_GIT_TOKENS: usize = 4096;
+const MAX_PACKED_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PACK_DELTA_DEPTH: usize = 128;
+const BUILTIN_GIT_AUTO_REPACK_LOOSE_BYTES: u64 = 128 * 1024 * 1024;
+const BUILTIN_GIT_AUTO_REPACK_LOOSE_COUNT: usize = 2000;
+const BUILTIN_GIT_AUTO_REPACK_PACK_COUNT: usize = 8;
+const BUILTIN_GIT_AUTO_REPACK_COOLDOWN: Duration = Duration::from_secs(300);
+const BUILTIN_GIT_AUTO_REPACK_MAX_COOLDOWN: Duration = Duration::from_secs(3600);
+const BUILTIN_GIT_AUTO_REPACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitObjectsHealth {
+    pub loose_count: usize,
+    pub loose_bytes: u64,
+    pub pack_count: usize,
+    pub pack_bytes: u64,
+}
+
+impl GitObjectsHealth {
+    pub fn needs_repack(&self, thresholds: GitRepackThresholds) -> bool {
+        (thresholds.max_loose_bytes > 0 && self.loose_bytes >= thresholds.max_loose_bytes)
+            || (thresholds.max_loose_count > 0 && self.loose_count >= thresholds.max_loose_count)
+            || (thresholds.max_pack_count > 0 && self.pack_count >= thresholds.max_pack_count)
+    }
+
+    pub fn should_consolidate_packs(&self, thresholds: GitRepackThresholds) -> bool {
+        thresholds.max_pack_count > 0 && self.pack_count >= thresholds.max_pack_count
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RepackCooldownState {
+    last_attempt: Instant,
+    cooldown: Duration,
+}
+
+fn record_repack_cooldown(
+    state_map: &Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
+    key: &str,
+    productive: bool,
+    force_max: bool,
+) {
+    if let Ok(mut state) = state_map.lock() {
+        let next_cooldown = if force_max {
+            BUILTIN_GIT_AUTO_REPACK_MAX_COOLDOWN
+        } else if productive {
+            BUILTIN_GIT_AUTO_REPACK_COOLDOWN
+        } else {
+            state
+                .get(key)
+                .map(|prev| {
+                    prev.cooldown
+                        .saturating_mul(2)
+                        .min(BUILTIN_GIT_AUTO_REPACK_MAX_COOLDOWN)
+                })
+                .unwrap_or_else(|| {
+                    BUILTIN_GIT_AUTO_REPACK_COOLDOWN
+                        .saturating_mul(2)
+                        .min(BUILTIN_GIT_AUTO_REPACK_MAX_COOLDOWN)
+                })
+        };
+        state.insert(
+            key.to_string(),
+            RepackCooldownState {
+                last_attempt: Instant::now(),
+                cooldown: next_cooldown,
+            },
+        );
+    }
+}
+
+fn cleanup_orphan_repack_temps(git_dir: &Path) {
+    let pack_dir = git_dir.join("objects").join("pack");
+    let Ok(entries) = fs::read_dir(&pack_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GitRepackThresholds {
+    pub max_loose_bytes: u64,
+    pub max_loose_count: usize,
+    pub max_pack_count: usize,
+}
+
+impl Default for GitRepackThresholds {
+    fn default() -> Self {
+        Self {
+            max_loose_bytes: BUILTIN_GIT_AUTO_REPACK_LOOSE_BYTES,
+            max_loose_count: BUILTIN_GIT_AUTO_REPACK_LOOSE_COUNT,
+            max_pack_count: BUILTIN_GIT_AUTO_REPACK_PACK_COUNT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GitRepackReport {
+    pub before: GitObjectsHealth,
+    pub after: GitObjectsHealth,
+}
+
+fn inspect_git_objects_health(git_dir: &Path) -> GitObjectsHealth {
+    let mut health = GitObjectsHealth::default();
+    let objects_dir = git_dir.join("objects");
+    let Ok(entries) = fs::read_dir(&objects_dir) else {
+        return health;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if name == "pack" {
+            if let Ok(pack_entries) = fs::read_dir(&path) {
+                for pe in pack_entries.flatten() {
+                    let pname_os = pe.file_name();
+                    let Some(pname) = pname_os.to_str() else {
+                        continue;
+                    };
+                    if pname.starts_with("tmp_")
+                        || pname.ends_with(".tmp")
+                        || !pname.ends_with(".pack")
+                    {
+                        continue;
+                    }
+                    if let Ok(meta) = pe.metadata()
+                        && meta.is_file()
+                    {
+                        health.pack_count += 1;
+                        health.pack_bytes = health.pack_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        } else if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(shard_entries) = fs::read_dir(&path) {
+                for se in shard_entries.flatten() {
+                    let sname_os = se.file_name();
+                    let Some(sname) = sname_os.to_str() else {
+                        continue;
+                    };
+                    if sname.starts_with("tmp_")
+                        || sname.ends_with(".tmp")
+                        || sname.len() != 38
+                        || !sname.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        continue;
+                    }
+                    if let Ok(meta) = se.metadata()
+                        && meta.is_file()
+                    {
+                        health.loose_count += 1;
+                        health.loose_bytes = health.loose_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    health
+}
+
+struct RepackInflightGuard {
+    key: String,
+    inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+impl Drop for RepackInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inflight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
 
 fn is_transient_fs_sharing_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
@@ -316,9 +498,11 @@ impl BoundedSha256Cache {
 pub struct BuiltinGitService {
     config: BuiltinGitConfig,
     repos_dir: PathBuf,
-    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
     tokens: RwLock<HashMap<String, ScopedGitToken>>,
     oid_sha256_cache: Arc<std::sync::Mutex<BoundedSha256Cache>>,
+    repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
+    repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     default_http_port: AtomicU16,
 }
 
@@ -331,11 +515,13 @@ impl BuiltinGitService {
         Ok(Self {
             config,
             repos_dir,
-            locks: Mutex::new(HashMap::new()),
+            locks: Arc::new(Mutex::new(HashMap::new())),
             tokens: RwLock::new(HashMap::new()),
             oid_sha256_cache: Arc::new(std::sync::Mutex::new(BoundedSha256Cache::new(
                 MAX_OID_SHA256_CACHE_ENTRIES,
             ))),
+            repack_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            repack_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             default_http_port: AtomicU16::new(8080),
         })
     }
@@ -438,6 +624,7 @@ impl BuiltinGitService {
         let ws_lock = self.workspace_lock(&clean).await;
         let _guard = ws_lock.write_owned().await;
         let repo = self.repo_path(&clean)?;
+        let clean_for_state = clean.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = _guard;
             if repo.exists() {
@@ -449,6 +636,9 @@ impl BuiltinGitService {
         })
         .await
         .map_err(|e| TaskFlowError::Internal(format!("delete_repo task failed: {e}")))??;
+        if let Ok(mut state) = self.repack_state.lock() {
+            state.remove(&clean_for_state);
+        }
         Ok(())
     }
 
@@ -616,6 +806,151 @@ impl BuiltinGitService {
         guard.retain(|_, v| !(v.workspace_id == clean_ws && v.epoch < min_epoch));
     }
 
+    fn clone_for_repack(&self) -> BuiltinGitRepackHandle {
+        BuiltinGitRepackHandle {
+            repos_dir: self.repos_dir.clone(),
+            locks: Arc::clone(&self.locks),
+            repack_state: Arc::clone(&self.repack_state),
+            repack_inflight: Arc::clone(&self.repack_inflight),
+        }
+    }
+
+    pub async fn maybe_repack_repo_with_thresholds(
+        &self,
+        workspace_id: &str,
+        thresholds: GitRepackThresholds,
+    ) -> TaskFlowResult<Option<GitRepackReport>> {
+        self.clone_for_repack()
+            .maybe_repack_repo_with_thresholds(workspace_id, thresholds)
+            .await
+    }
+
+    async fn run_native_repack_and_prune(
+        repo: &Path,
+        consolidate_all_packs: bool,
+    ) -> TaskFlowResult<bool> {
+        let mut repack_cmd = tokio::process::Command::new("git");
+        repack_cmd.current_dir(repo).args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "pack.threads=1",
+            "-c",
+            "pack.windowMemory=256m",
+            "repack",
+        ]);
+        if consolidate_all_packs {
+            repack_cmd.arg("-A");
+        }
+        repack_cmd
+            .args(["-d", "-l", "--window=10", "--depth=50"])
+            .stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            repack_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let repack_out = match tokio::time::timeout(
+            BUILTIN_GIT_AUTO_REPACK_TIMEOUT,
+            repack_cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("native git unavailable; skipping builtin-git auto-repack");
+                return Ok(false);
+            }
+            Ok(Err(e)) => {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "spawn git repack failed: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "git repack timed out".to_string(),
+                ));
+            }
+        };
+        if !repack_out.status.success() {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git repack failed: {}",
+                String::from_utf8_lossy(&repack_out.stderr).trim()
+            )));
+        }
+
+        let mut prune_cmd = tokio::process::Command::new("git");
+        prune_cmd
+            .current_dir(repo)
+            .args(["-c", "safe.directory=*", "-c", "gc.auto=0", "prune-packed"])
+            .stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            prune_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let prune_out = tokio::time::timeout(BUILTIN_GIT_AUTO_REPACK_TIMEOUT, prune_cmd.output())
+            .await
+            .map_err(|_| TaskFlowError::GitSyncFailed("git prune-packed timed out".to_string()))?
+            .map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("spawn git prune-packed failed: {e}"))
+            })?;
+        if !prune_out.status.success() {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git prune-packed failed: {}",
+                String::from_utf8_lossy(&prune_out.stderr).trim()
+            )));
+        }
+        Ok(true)
+    }
+
+    fn schedule_repo_repack_if_needed(&self, workspace_id: &str) {
+        let Ok(clean_ws) = Self::validate_workspace_id(workspace_id).map(str::to_string) else {
+            return;
+        };
+        if let Ok(state) = self.repack_state.lock()
+            && state
+                .get(&clean_ws)
+                .is_some_and(|entry| entry.last_attempt.elapsed() < entry.cooldown)
+        {
+            return;
+        }
+        let inserted = self
+            .repack_inflight
+            .lock()
+            .map(|mut set| set.insert(clean_ws.clone()))
+            .unwrap_or(false);
+        if !inserted {
+            return;
+        }
+        let handle_repack = self.clone_for_repack();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            if let Ok(mut set) = self.repack_inflight.lock() {
+                set.remove(&clean_ws);
+            }
+            return;
+        };
+        handle.spawn(async move {
+            let _inflight_guard = RepackInflightGuard {
+                key: clean_ws.clone(),
+                inflight: Arc::clone(&handle_repack.repack_inflight),
+            };
+            let _ = handle_repack
+                .maybe_repack_repo_with_thresholds(&clean_ws, GitRepackThresholds::default())
+                .await;
+        });
+    }
+
     pub async fn prune_old_epochs(
         &self,
         workspace_id: &str,
@@ -626,9 +961,14 @@ impl BuiltinGitService {
         let _guard = ws_lock.write_owned().await;
         let repo = self.repo_path(&clean_ws)?;
         let keep = self.config.keep_recent_epochs as i64;
-        tokio::task::spawn_blocking(move || {
+        let clean_for_task = clean_ws.clone();
+        let removed = tokio::task::spawn_blocking(move || {
             let _guard = _guard;
-            let epoch_dir = repo.join("refs").join("heads").join("ws").join(&clean_ws);
+            let epoch_dir = repo
+                .join("refs")
+                .join("heads")
+                .join("ws")
+                .join(&clean_for_task);
             if !epoch_dir.exists() {
                 return Ok(0);
             }
@@ -648,7 +988,9 @@ impl BuiltinGitService {
             Ok(removed)
         })
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("prune_old_epochs task failed: {e}")))?
+        .map_err(|e| TaskFlowError::Internal(format!("prune_old_epochs task failed: {e}")))??;
+        self.schedule_repo_repack_if_needed(&clean_ws);
+        Ok(removed)
     }
 
     // -------------------------------------------------------------------------
@@ -1077,15 +1419,19 @@ impl BuiltinGitService {
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
 
-        tokio::task::spawn_blocking(move || {
+        let clean_for_repack = clean_ws.clone();
+        let (resp, should_schedule_repack) = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
-                return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                return (
+                    plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                    false,
+                );
             }
 
             let (commands, caps, pack_slice) = match parse_receive_pack_request(&payload) {
                 Ok(v) => v,
-                Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+                Err(e) => return (plain_err(StatusCode::BAD_REQUEST, &e.to_string()), false),
             };
 
             let max_obj_bytes = if max_pack_bytes > 0 {
@@ -1101,6 +1447,7 @@ impl BuiltinGitService {
 
             let mut report = Vec::new();
             let report_status = caps.contains("report-status");
+            let mut updated_any_ref = false;
 
             match unpack_res {
                 Ok(_) => {
@@ -1110,6 +1457,7 @@ impl BuiltinGitService {
                     for cmd in &commands {
                         match Self::apply_ref_command(&repo, cmd) {
                             Ok(()) => {
+                                updated_any_ref = true;
                                 if report_status {
                                     write_pkt_line(
                                         &mut report,
@@ -1138,7 +1486,7 @@ impl BuiltinGitService {
                             );
                         }
                     } else {
-                        return plain_err(StatusCode::BAD_REQUEST, &e.to_string());
+                        return (plain_err(StatusCode::BAD_REQUEST, &e.to_string()), false);
                     }
                 }
             }
@@ -1156,18 +1504,31 @@ impl BuiltinGitService {
                     write_pkt_line(&mut muxed, &pkt);
                 }
                 muxed.extend_from_slice(b"0000");
-                return ok_git_response("application/x-git-receive-pack-result", muxed);
+                return (
+                    ok_git_response("application/x-git-receive-pack-result", muxed),
+                    updated_any_ref,
+                );
             }
 
-            ok_git_response("application/x-git-receive-pack-result", report)
+            (
+                ok_git_response("application/x-git-receive-pack-result", report),
+                updated_any_ref,
+            )
         })
         .await
         .unwrap_or_else(|e| {
-            plain_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("receive-pack worker failed: {e}"),
+            (
+                plain_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("receive-pack worker failed: {e}"),
+                ),
+                false,
             )
-        })
+        });
+        if should_schedule_repack {
+            self.schedule_repo_repack_if_needed(&clean_for_repack);
+        }
+        resp
     }
 
     // -------------------------------------------------------------------------
@@ -1481,7 +1842,8 @@ impl BuiltinGitService {
         let commit_message = commit_message.to_string();
         let oid_sha256_cache = self.oid_sha256_cache.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let ws_for_repack = clean_ws.clone();
+        let out = tokio::task::spawn_blocking(move || {
             let _guard = _guard;
             Self::init_bare_repo_on_disk(&repo)?;
 
@@ -1523,7 +1885,11 @@ impl BuiltinGitService {
             )
         })
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("commit_workspace_files task failed: {e}")))?
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("commit_workspace_files task failed: {e}"))
+        })??;
+        self.schedule_repo_repack_if_needed(&ws_for_repack);
+        Ok(out)
     }
 
     fn ensure_no_ancestor_file_conflict(
@@ -1577,7 +1943,8 @@ impl BuiltinGitService {
         let commit_message = commit_message.to_string();
         let oid_sha256_cache = self.oid_sha256_cache.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let ws_for_repack = clean_ws.clone();
+        let res = tokio::task::spawn_blocking(move || {
             let _guard = _guard;
             Self::init_bare_repo_on_disk(&repo)?;
 
@@ -1851,7 +2218,9 @@ impl BuiltinGitService {
         .await
         .map_err(|e| {
             TaskFlowError::Internal(format!("mutate_workspace_files_extended task failed: {e}"))
-        })?
+        })??;
+        self.schedule_repo_repack_if_needed(&ws_for_repack);
+        Ok(res)
     }
 
     fn resolve_control_commit_parent_and_tree(
@@ -2686,14 +3055,437 @@ impl BuiltinGitService {
         Ok(oid_hex)
     }
 
-    fn read_loose_object(repo: &Path, oid_hex: &str) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
-        let path = Self::object_path(repo, oid_hex)?;
-        if !path.exists() {
-            return Err(TaskFlowError::NotFound(format!(
-                "git object {oid_hex} not found"
+    fn parse_oid_20(oid_hex: &str) -> Option<[u8; 20]> {
+        if oid_hex.len() != 40 || !oid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut out = [0u8; 20];
+        let bytes = oid_hex.as_bytes();
+        for (i, slot) in out.iter_mut().enumerate() {
+            let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+            let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+            *slot = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    fn find_oid_in_pack_idx(idx_path: &Path, target_oid: &[u8; 20]) -> TaskFlowResult<Option<u64>> {
+        let mut file = match fs::File::open(idx_path) {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        let file_len = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => return Ok(None),
+        };
+        if file_len < 1032 + 40 {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            return Ok(None);
+        }
+        if hdr[..4] != [0xff, 0x74, 0x4f, 0x63] || hdr[4..8] != [0, 0, 0, 2] {
+            return Ok(None);
+        }
+        let mut fanout_buf = [0u8; 256 * 4];
+        if file.read_exact(&mut fanout_buf).is_err() {
+            return Ok(None);
+        }
+        let mut fanout = [0u64; 256];
+        let mut prev = 0u64;
+        for (i, slot) in fanout.iter_mut().enumerate() {
+            let v = u32::from_be_bytes(fanout_buf[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
+            if v < prev {
+                return Ok(None);
+            }
+            prev = v;
+            *slot = v;
+        }
+        let total = fanout[255];
+        let names_off = 1032u64;
+        let Some(min_len) = total
+            .checked_mul(28)
+            .and_then(|n| names_off.checked_add(n))
+            .and_then(|n| n.checked_add(40))
+        else {
+            return Ok(None);
+        };
+        if file_len < min_len {
+            return Ok(None);
+        }
+        let first = target_oid[0] as usize;
+        let mut lo = if first == 0 { 0 } else { fanout[first - 1] };
+        let mut hi = fanout[first];
+        if lo >= hi {
+            return Ok(None);
+        }
+        let mut candidate = [0u8; 20];
+        let mut found_idx = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let oid_pos = names_off + mid * 20;
+            if file.seek(SeekFrom::Start(oid_pos)).is_err()
+                || file.read_exact(&mut candidate).is_err()
+            {
+                return Ok(None);
+            }
+            match candidate.cmp(target_oid) {
+                std::cmp::Ordering::Equal => {
+                    found_idx = Some(mid);
+                    break;
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        let Some(idx) = found_idx else {
+            return Ok(None);
+        };
+        let offsets_off = names_off + total * 24;
+        let off_pos = offsets_off + idx * 4;
+        let mut raw_off_buf = [0u8; 4];
+        if file.seek(SeekFrom::Start(off_pos)).is_err()
+            || file.read_exact(&mut raw_off_buf).is_err()
+        {
+            return Ok(None);
+        }
+        let raw_off = u32::from_be_bytes(raw_off_buf);
+        if (raw_off & 0x8000_0000) == 0 {
+            return Ok(Some(raw_off as u64));
+        }
+        let large_idx = (raw_off & 0x7fff_ffff) as u64;
+        let large_table_off = names_off + total * 28;
+        let Some(large_pos) = large_idx
+            .checked_mul(8)
+            .and_then(|n| large_table_off.checked_add(n))
+        else {
+            return Ok(None);
+        };
+        if large_pos.saturating_add(8) > file_len - 40 {
+            return Ok(None);
+        }
+        let mut large_buf = [0u8; 8];
+        if file.seek(SeekFrom::Start(large_pos)).is_err()
+            || file.read_exact(&mut large_buf).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(u64::from_be_bytes(large_buf)))
+    }
+
+    fn locate_packed_object(repo: &Path, oid_hex: &str) -> TaskFlowResult<Option<(PathBuf, u64)>> {
+        let Some(target_oid) = Self::parse_oid_20(oid_hex) else {
+            return Ok(None);
+        };
+        let pack_dir = repo.join("objects").join("pack");
+        let Ok(entries) = fs::read_dir(&pack_dir) else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("idx") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("tmp_") || name.ends_with(".tmp") {
+                continue;
+            }
+            let pack_path = path.with_extension("pack");
+            if !pack_path.is_file() {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((mtime, path, pack_path));
+        }
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, idx_path, pack_path) in candidates {
+            if let Some(offset) = Self::find_oid_in_pack_idx(&idx_path, &target_oid)? {
+                return Ok(Some((pack_path, offset)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn open_pack_at_offset(
+        pack_path: &Path,
+        offset: u64,
+    ) -> TaskFlowResult<(BufReader<fs::File>, u8, u64)> {
+        let mut file = fs::File::open(pack_path).map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!("open pack {:?} failed: {e}", pack_path))
+        })?;
+        let file_len = file.metadata().map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!("stat pack {:?} failed: {e}", pack_path))
+        })?;
+        if file_len.len() < 32 || offset < 12 || offset >= file_len.len() - 20 {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "invalid pack offset {offset} in {:?}",
+                pack_path
             )));
         }
-        let compressed = fs::read(&path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!("read pack header {:?} failed: {e}", pack_path))
+        })?;
+        if &hdr[..4] != b"PACK" || u32::from_be_bytes(hdr[4..8].try_into().unwrap()) != 2 {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "unsupported pack format in {:?}",
+                pack_path
+            )));
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!("seek pack {:?} failed: {e}", pack_path))
+        })?;
+        let mut reader = BufReader::new(file);
+        let (obj_type, size) = Self::read_pack_entry_header(&mut reader)?;
+        Ok((reader, obj_type, size))
+    }
+
+    fn read_pack_entry_header(reader: &mut BufReader<fs::File>) -> TaskFlowResult<(u8, u64)> {
+        let mut b = [0u8; 1];
+        reader
+            .read_exact(&mut b)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("truncated pack header: {e}")))?;
+        let obj_type = (b[0] >> 4) & 0x07;
+        let mut size = (b[0] & 0x0f) as u64;
+        let mut shift = 4u32;
+        let mut cont = (b[0] & 0x80) != 0;
+        while cont {
+            reader.read_exact(&mut b).map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("truncated pack header varint: {e}"))
+            })?;
+            if shift >= 64 || (shift == 60 && (b[0] & 0x70) != 0) {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "pack entry header size overflow".into(),
+                ));
+            }
+            size |= ((b[0] & 0x7f) as u64) << shift;
+            shift += 7;
+            cont = (b[0] & 0x80) != 0;
+        }
+        Ok((obj_type, size))
+    }
+
+    fn read_ofs_delta_back_offset(reader: &mut BufReader<fs::File>) -> TaskFlowResult<u64> {
+        let mut b = [0u8; 1];
+        reader
+            .read_exact(&mut b)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("truncated OFS_DELTA: {e}")))?;
+        let mut back_off = (b[0] & 0x7f) as u64;
+        while (b[0] & 0x80) != 0 {
+            reader
+                .read_exact(&mut b)
+                .map_err(|e| TaskFlowError::GitSyncFailed(format!("truncated OFS_DELTA: {e}")))?;
+            back_off = back_off
+                .checked_add(1)
+                .and_then(|v| v.checked_shl(7))
+                .map(|v| v | ((b[0] & 0x7f) as u64))
+                .ok_or_else(|| TaskFlowError::GitSyncFailed("OFS_DELTA offset overflow".into()))?;
+        }
+        Ok(back_off)
+    }
+
+    fn read_pack_zlib_exact(
+        reader: &mut BufReader<fs::File>,
+        expected_size: u64,
+        max_obj_bytes: usize,
+        label: &str,
+    ) -> TaskFlowResult<Vec<u8>> {
+        if expected_size > max_obj_bytes as u64 {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "packed object {label} size {expected_size} exceeds limit {max_obj_bytes}"
+            )));
+        }
+        let expected = expected_size as usize;
+        let mut decoder = ZlibDecoder::new(reader);
+        let mut out = Vec::with_capacity(expected.min(64 * 1024));
+        decoder
+            .by_ref()
+            .take(expected_size.saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("corrupt packed object {label}: {e}"))
+            })?;
+        if out.len() != expected {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "packed object {label} size mismatch: expected {expected}, got {}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
+
+    fn read_pack_delta_dst_size(reader: &mut BufReader<fs::File>) -> TaskFlowResult<u64> {
+        let mut decoder = ZlibDecoder::new(reader);
+        let mut hdr = Vec::with_capacity(64);
+        let mut chunk = [0u8; 64];
+        while hdr.len() < 64 {
+            let n = Self::read_retry_eintr(&mut decoder, &mut chunk).map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("corrupt packed delta header: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(64 - hdr.len());
+            hdr.extend_from_slice(&chunk[..take]);
+        }
+        let (_, next_pos) = read_delta_varint(&hdr, 0)?;
+        let (dst_size, _) = read_delta_varint(&hdr, next_pos)?;
+        Ok(dst_size as u64)
+    }
+
+    fn read_packed_object_at(
+        repo: &Path,
+        pack_path: &Path,
+        offset: u64,
+        max_obj_bytes: usize,
+        depth: usize,
+    ) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
+        if depth > MAX_PACK_DELTA_DEPTH {
+            return Err(TaskFlowError::GitSyncFailed(
+                "pack delta chain depth limit exceeded".into(),
+            ));
+        }
+        let (mut reader, obj_type, size) = Self::open_pack_at_offset(pack_path, offset)?;
+        let label = format!("{}:{}", pack_path.display(), offset);
+        match obj_type {
+            1..=4 => {
+                let kind = match obj_type {
+                    1 => GitObjKind::Commit,
+                    2 => GitObjKind::Tree,
+                    3 => GitObjKind::Blob,
+                    4 => GitObjKind::Tag,
+                    _ => unreachable!(),
+                };
+                let data = Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
+                Ok((kind, data))
+            }
+            6 => {
+                let back_off = Self::read_ofs_delta_back_offset(&mut reader)?;
+                let base_offset = offset.checked_sub(back_off).ok_or_else(|| {
+                    TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
+                })?;
+                if base_offset < 12 || base_offset >= offset {
+                    return Err(TaskFlowError::GitSyncFailed(
+                        "OFS_DELTA base offset out of bounds".into(),
+                    ));
+                }
+                let delta = Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
+                drop(reader);
+                let (kind, base_bytes) = Self::read_packed_object_at(
+                    repo,
+                    pack_path,
+                    base_offset,
+                    max_obj_bytes,
+                    depth + 1,
+                )?;
+                let data = apply_git_delta(&base_bytes, &delta, max_obj_bytes)?;
+                Ok((kind, data))
+            }
+            7 => {
+                let mut base_oid_raw = [0u8; 20];
+                reader.read_exact(&mut base_oid_raw).map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("truncated REF_DELTA base oid: {e}"))
+                })?;
+                let base_oid = hex_encode(&base_oid_raw);
+                let delta = Self::read_pack_zlib_exact(&mut reader, size, max_obj_bytes, &label)?;
+                drop(reader);
+                let (kind, base_bytes) =
+                    Self::read_object_with_depth(repo, &base_oid, max_obj_bytes, depth + 1)?;
+                let data = apply_git_delta(&base_bytes, &delta, max_obj_bytes)?;
+                Ok((kind, data))
+            }
+            other => Err(TaskFlowError::GitSyncFailed(format!(
+                "unsupported packed object type {other}"
+            ))),
+        }
+    }
+
+    fn read_packed_object_header_at(
+        repo: &Path,
+        pack_path: &Path,
+        offset: u64,
+        depth: usize,
+    ) -> TaskFlowResult<(GitObjKind, u64)> {
+        if depth > MAX_PACK_DELTA_DEPTH {
+            return Err(TaskFlowError::GitSyncFailed(
+                "pack delta chain depth limit exceeded".into(),
+            ));
+        }
+        let (mut reader, obj_type, size) = Self::open_pack_at_offset(pack_path, offset)?;
+        match obj_type {
+            1..=4 => {
+                let kind = match obj_type {
+                    1 => GitObjKind::Commit,
+                    2 => GitObjKind::Tree,
+                    3 => GitObjKind::Blob,
+                    4 => GitObjKind::Tag,
+                    _ => unreachable!(),
+                };
+                Ok((kind, size))
+            }
+            6 => {
+                let back_off = Self::read_ofs_delta_back_offset(&mut reader)?;
+                let base_offset = offset.checked_sub(back_off).ok_or_else(|| {
+                    TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
+                })?;
+                if base_offset < 12 || base_offset >= offset {
+                    return Err(TaskFlowError::GitSyncFailed(
+                        "OFS_DELTA base offset out of bounds".into(),
+                    ));
+                }
+                let dst_size = Self::read_pack_delta_dst_size(&mut reader)?;
+                drop(reader);
+                let (kind, _) =
+                    Self::read_packed_object_header_at(repo, pack_path, base_offset, depth + 1)?;
+                Ok((kind, dst_size))
+            }
+            7 => {
+                let mut base_oid_raw = [0u8; 20];
+                reader.read_exact(&mut base_oid_raw).map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("truncated REF_DELTA base oid: {e}"))
+                })?;
+                let base_oid = hex_encode(&base_oid_raw);
+                let dst_size = Self::read_pack_delta_dst_size(&mut reader)?;
+                drop(reader);
+                let (kind, _) = Self::read_object_header_with_depth(repo, &base_oid, depth + 1)?;
+                Ok((kind, dst_size))
+            }
+            other => Err(TaskFlowError::GitSyncFailed(format!(
+                "unsupported packed object type {other}"
+            ))),
+        }
+    }
+
+    fn read_object_with_depth(
+        repo: &Path,
+        oid_hex: &str,
+        max_obj_bytes: usize,
+        depth: usize,
+    ) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
+        let path = Self::object_path(repo, oid_hex)?;
+        let compressed = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)? {
+                    return Self::read_packed_object_at(
+                        repo,
+                        &pack_path,
+                        offset,
+                        max_obj_bytes,
+                        depth,
+                    );
+                }
+                return Err(TaskFlowError::NotFound(format!(
+                    "git object {oid_hex} not found"
+                )));
+            }
+            Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
+        };
         let mut decoder = ZlibDecoder::new(&compressed[..]);
         let mut raw = Vec::new();
         decoder.read_to_end(&mut raw).map_err(|e| {
@@ -2724,24 +3516,24 @@ impl BuiltinGitService {
         Ok((kind, content))
     }
 
-    fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            match reader.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn read_loose_object_header(repo: &Path, oid_hex: &str) -> TaskFlowResult<(GitObjKind, u64)> {
+    fn read_object_header_with_depth(
+        repo: &Path,
+        oid_hex: &str,
+        depth: usize,
+    ) -> TaskFlowResult<(GitObjKind, u64)> {
         let path = Self::object_path(repo, oid_hex)?;
-        if !path.exists() {
-            return Err(TaskFlowError::NotFound(format!(
-                "git object {oid_hex} not found"
-            )));
-        }
-        let file = fs::File::open(&path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)? {
+                    return Self::read_packed_object_header_at(repo, &pack_path, offset, depth);
+                }
+                return Err(TaskFlowError::NotFound(format!(
+                    "git object {oid_hex} not found"
+                )));
+            }
+            Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
+        };
         let mut decoder = ZlibDecoder::new(std::io::BufReader::new(file));
         let mut hdr = Vec::with_capacity(64);
         let mut chunk = [0u8; 64];
@@ -2778,6 +3570,24 @@ impl BuiltinGitService {
         }
     }
 
+    fn read_loose_object(repo: &Path, oid_hex: &str) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
+        Self::read_object_with_depth(repo, oid_hex, MAX_PACKED_OBJECT_BYTES, 0)
+    }
+
+    fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match reader.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn read_loose_object_header(repo: &Path, oid_hex: &str) -> TaskFlowResult<(GitObjKind, u64)> {
+        Self::read_object_header_with_depth(repo, oid_hex, 0)
+    }
+
     fn read_commit_entry_bytes(repo: &Path, entry: &CommitFileEntry) -> TaskFlowResult<Vec<u8>> {
         match entry {
             CommitFileEntry::NewBytes(bytes) => Ok(bytes.clone()),
@@ -2799,12 +3609,67 @@ impl BuiltinGitService {
         mut on_part: impl FnMut(Option<u64>, &[u8]),
     ) -> TaskFlowResult<()> {
         let path = Self::object_path(repo, oid_hex)?;
-        if !path.exists() {
-            return Err(TaskFlowError::NotFound(format!(
-                "git object {oid_hex} not found"
-            )));
-        }
-        let file = fs::File::open(&path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)? else {
+                    return Err(TaskFlowError::NotFound(format!(
+                        "git object {oid_hex} not found"
+                    )));
+                };
+                let (reader, obj_type, size) = Self::open_pack_at_offset(&pack_path, offset)?;
+                if obj_type == 3 {
+                    let mut decoder = ZlibDecoder::new(reader);
+                    on_part(Some(size), &[]);
+                    let mut read_total: u64 = 0;
+                    let mut stream_buf = [0u8; 64 * 1024];
+                    loop {
+                        match Self::read_retry_eintr(&mut decoder, &mut stream_buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                read_total = read_total.saturating_add(n as u64);
+                                if read_total > size {
+                                    return Err(TaskFlowError::GitSyncFailed(format!(
+                                        "packed blob {oid_hex} size mismatch"
+                                    )));
+                                }
+                                on_part(None, &stream_buf[..n]);
+                            }
+                            Err(e) => {
+                                return Err(TaskFlowError::GitSyncFailed(format!(
+                                    "corrupt packed blob {oid_hex}: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    if read_total != size {
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "packed blob {oid_hex} size mismatch"
+                        )));
+                    }
+                    return Ok(());
+                }
+                drop(reader);
+                let (kind, data) = Self::read_packed_object_at(
+                    repo,
+                    &pack_path,
+                    offset,
+                    MAX_PACKED_OBJECT_BYTES,
+                    0,
+                )?;
+                if kind != GitObjKind::Blob {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "expected blob for {oid_hex}"
+                    )));
+                }
+                on_part(Some(data.len() as u64), &[]);
+                for chunk in data.chunks(64 * 1024) {
+                    on_part(None, chunk);
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
+        };
         let mut decoder = ZlibDecoder::new(std::io::BufReader::new(file));
         let mut hdr = Vec::with_capacity(64);
         let mut chunk = [0u8; 64];
@@ -3372,6 +4237,98 @@ impl BuiltinGitService {
         }
 
         Ok(count)
+    }
+}
+
+struct BuiltinGitRepackHandle {
+    repos_dir: PathBuf,
+    locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
+    repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
+    repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+impl BuiltinGitRepackHandle {
+    async fn maybe_repack_repo_with_thresholds(
+        &self,
+        workspace_id: &str,
+        thresholds: GitRepackThresholds,
+    ) -> TaskFlowResult<Option<GitRepackReport>> {
+        let clean_ws = BuiltinGitService::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = {
+            let mut map = self.locks.lock().await;
+            Arc::clone(
+                map.entry(clean_ws.clone())
+                    .or_insert_with(|| Arc::new(RwLock::new(()))),
+            )
+        };
+        let Ok(guard) = ws_lock.try_write_owned() else {
+            tracing::debug!(
+                workspace_id = %clean_ws,
+                "skipping builtin-git auto-repack because repository lock is busy"
+            );
+            return Ok(None);
+        };
+        let repo = self.repos_dir.join(format!("{clean_ws}.git"));
+        if !repo.join("objects").is_dir() {
+            return Ok(None);
+        }
+        let repo_scan = repo.clone();
+        let before = tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_scan))
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("inspect git objects failed: {e}")))?;
+        if !before.needs_repack(thresholds) {
+            return Ok(None);
+        }
+        let _guard = guard;
+        let consolidate_all_packs = before.should_consolidate_packs(thresholds);
+        let run_res =
+            BuiltinGitService::run_native_repack_and_prune(&repo, consolidate_all_packs).await;
+        match run_res {
+            Ok(true) => {
+                let repo_after = repo.clone();
+                let after =
+                    tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_after))
+                        .await
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!("inspect git objects failed: {e}"))
+                        })?;
+                record_repack_cooldown(
+                    &self.repack_state,
+                    &clean_ws,
+                    !after.needs_repack(thresholds),
+                    false,
+                );
+                tracing::info!(
+                    workspace_id = %clean_ws,
+                    consolidate_all_packs,
+                    before_loose_count = before.loose_count,
+                    before_loose_bytes = before.loose_bytes,
+                    before_pack_count = before.pack_count,
+                    before_pack_bytes = before.pack_bytes,
+                    after_loose_count = after.loose_count,
+                    after_loose_bytes = after.loose_bytes,
+                    after_pack_count = after.pack_count,
+                    after_pack_bytes = after.pack_bytes,
+                    "completed builtin-git auto-repack"
+                );
+                Ok(Some(GitRepackReport { before, after }))
+            }
+            Ok(false) => {
+                record_repack_cooldown(&self.repack_state, &clean_ws, false, true);
+                Ok(None)
+            }
+            Err(err) => {
+                cleanup_orphan_repack_temps(&repo);
+                record_repack_cooldown(&self.repack_state, &clean_ws, false, false);
+                tracing::warn!(
+                    workspace_id = %clean_ws,
+                    consolidate_all_packs,
+                    error = %err,
+                    "builtin-git auto-repack failed"
+                );
+                Err(err)
+            }
+        }
     }
 }
 
@@ -5887,6 +6844,437 @@ mod tests {
         assert_eq!(
             fs::read_to_string(r_legacy.join("HEAD")).unwrap(),
             "ref: refs/heads/main\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn packed_repo_supports_all_object_reads_streaming_mutations_and_ref_delta_pushes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let ws_id = "WS-PACK-READ";
+        let branch = "ws/WS-PACK-READ/epoch-1";
+        svc.ensure_repo_with_branch(ws_id, branch).await.unwrap();
+
+        let base_chunk = "event=tool_call_payload data=".repeat(3000);
+        let mut session_content = String::new();
+        let mut parent_sha: Option<String> = None;
+        for rev in 1..=8 {
+            session_content.push_str(&format!("turn={rev} {base_chunk}\n"));
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    ws_id,
+                    branch,
+                    parent_sha.as_deref(),
+                    1,
+                    rev,
+                    "packed object read test",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[
+                        WorkspaceFileOp::UpsertBytes {
+                            path: "artifacts/session-sim.jsonl".to_string(),
+                            content: session_content.as_bytes().to_vec(),
+                        },
+                        WorkspaceFileOp::UpsertBytes {
+                            path: format!("artifacts/note-{rev}.md"),
+                            content: format!("note revision {rev}\n").into_bytes(),
+                        },
+                    ],
+                    &format!("rev {rev}"),
+                )
+                .await
+                .unwrap();
+            parent_sha = Some(out.commit_sha);
+        }
+        let tip_sha = parent_sha.unwrap();
+        let bare = svc.repo_path(ws_id).unwrap();
+
+        // Capture expected sha256 & digest while objects are still loose.
+        let tree_oid = BuiltinGitService::commit_tree_oid(&bare, &tip_sha).unwrap();
+        let mut digest_entries = BTreeMap::new();
+        let mut modes = BTreeMap::new();
+        BuiltinGitService::collect_tree_entries(
+            &bare,
+            &tree_oid,
+            "",
+            &mut digest_entries,
+            &mut modes,
+        )
+        .unwrap();
+        let main_jsonl_oid = match &digest_entries["artifacts/session-sim.jsonl"] {
+            CommitFileEntry::ExistingOid(oid) => oid.clone(),
+            CommitFileEntry::NewBytes(_) => panic!("expected ExistingOid"),
+        };
+        let sha256_before =
+            BuiltinGitService::stream_loose_blob_sha256(&bare, &main_jsonl_oid).unwrap();
+        let digest_before =
+            BuiltinGitService::compute_context_digest_from_entries(&bare, &digest_entries).unwrap();
+
+        // Repack all objects into a single pack with zero loose objects left.
+        let report = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected repack report");
+        assert_eq!(report.after.loose_count, 0, "after={:?}", report.after);
+        assert_eq!(report.after.pack_count, 1, "after={:?}", report.after);
+        assert!(
+            report.after.pack_bytes < report.before.loose_bytes,
+            "expected pack_bytes ({}) < loose_bytes ({})",
+            report.after.pack_bytes,
+            report.before.loose_bytes
+        );
+
+        // 1. list_files_at_commit
+        let listed = svc.list_files_at_commit(ws_id, &tip_sha).await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|f| f.path == "artifacts/session-sim.jsonl")
+        );
+        assert!(listed.iter().any(|f| f.path == "artifacts/note-8.md"));
+
+        // 2. list_dir_entries_at_commit (tests packed non-delta & delta header reads)
+        let (art_entries, art_total, _) = svc
+            .list_dir_entries_at_commit(ws_id, &tip_sha, "artifacts", true, 50, 0)
+            .await
+            .unwrap();
+        assert!(art_total >= 9);
+        let sim_entry = art_entries
+            .iter()
+            .find(|e| e.name == "session-sim.jsonl")
+            .expect("expected session-sim.jsonl entry");
+        assert_eq!(sim_entry.size_bytes, session_content.len() as u64);
+
+        // 3. read_file_at_commit (across OFS_DELTA/REF_DELTA chain)
+        let read_back = svc
+            .read_file_at_commit(ws_id, &tip_sha, "artifacts/session-sim.jsonl")
+            .await
+            .unwrap()
+            .expect("expected session-sim.jsonl bytes");
+        assert_eq!(read_back, session_content.as_bytes());
+        let note_back = svc
+            .read_file_at_commit(ws_id, &tip_sha, "artifacts/note-1.md")
+            .await
+            .unwrap()
+            .expect("expected note-1.md bytes");
+        assert_eq!(note_back, b"note revision 1\n");
+
+        // 4. stream_loose_blob_sha256 & compute_context_digest_from_entries
+        let sha256_after =
+            BuiltinGitService::stream_loose_blob_sha256(&bare, &main_jsonl_oid).unwrap();
+        let digest_after =
+            BuiltinGitService::compute_context_digest_from_entries(&bare, &digest_entries).unwrap();
+        assert_eq!(sha256_after, sha256_before);
+        assert_eq!(digest_after, digest_before);
+
+        // 5. mutate_workspace_files_extended on top of purely packed parent commit
+        let (mut_out, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                Some(&tip_sha),
+                1,
+                9,
+                "post-pack mutation",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "artifacts/after-pack.md".to_string(),
+                    content: b"created on packed base\n".to_vec(),
+                }],
+                "rev 9 after pack",
+            )
+            .await
+            .unwrap();
+        let after_pack_note = svc
+            .read_file_at_commit(ws_id, &mut_out.commit_sha, "artifacts/after-pack.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_pack_note, b"created on packed base\n");
+
+        // Repack again so the new parent is also fully packed before HTTP push.
+        let report2 = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected second repack");
+        assert_eq!(report2.after.loose_count, 0);
+
+        // 6. Real git clone + modify large session file + git push (exercises REF_DELTA on packed base).
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(upload_pack_ep))
+            .route("/git/{ws_repo}/git-receive-pack", post(receive_pack_ep))
+            .with_state(Arc::clone(&svc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tok = svc.issue_scoped_token(ws_id, "node-1", 1, Some(300)).await;
+        let url = format!("http://{addr}/git/{ws_id}.git");
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok}");
+        let git_no_proxy = || {
+            let mut c = Command::new("git");
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+        let clone_dir = tmp.path().join("clone");
+        let clone_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                "--branch",
+                branch,
+                &url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        let mut pushed_content = session_content.clone();
+        pushed_content.push_str(&format!("turn=10 {base_chunk}\n"));
+        fs::write(
+            clone_dir.join("artifacts/session-sim.jsonl"),
+            &pushed_content,
+        )
+        .unwrap();
+        assert!(
+            git_no_proxy()
+                .args(["config", "user.email", "t@t.local"])
+                .current_dir(&clone_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            git_no_proxy()
+                .args(["config", "user.name", "T"])
+                .current_dir(&clone_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            git_no_proxy()
+                .args(["add", "artifacts/session-sim.jsonl"])
+                .current_dir(&clone_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            git_no_proxy()
+                .args(["commit", "-m", "turn 10"])
+                .current_dir(&clone_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let pushed_sha = String::from_utf8(
+            git_no_proxy()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let push_out = git_no_proxy()
+            .args(["-c", &auth_hdr, "push", "origin", branch])
+            .current_dir(&clone_dir)
+            .output()
+            .unwrap();
+        assert!(
+            push_out.status.success(),
+            "push failed: {}",
+            String::from_utf8_lossy(&push_out.stderr)
+        );
+        let read_pushed = svc
+            .read_file_at_commit(ws_id, &pushed_sha, "artifacts/session-sim.jsonl")
+            .await
+            .unwrap()
+            .expect("expected pushed session-sim.jsonl");
+        assert_eq!(read_pushed, pushed_content.as_bytes());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_repack_respects_thresholds_and_skips_when_lock_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-REPACK-LOCK";
+        let branch = "ws/WS-REPACK-LOCK/epoch-1";
+        svc.ensure_repo_with_branch(ws_id, branch).await.unwrap();
+        let content_a = "hello\n".repeat(2000).into_bytes();
+        let content_b = "world\n".repeat(2000).into_bytes();
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                None,
+                1,
+                1,
+                "repack threshold",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "notes/a.txt".to_string(),
+                    content: content_a.clone(),
+                }],
+                "init",
+            )
+            .await
+            .unwrap();
+
+        // Below threshold -> Ok(None).
+        let below = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: u64::MAX,
+                    max_loose_count: usize::MAX,
+                    max_pack_count: usize::MAX,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(below.is_none());
+
+        // Read lock held -> try_write_owned skips cleanly without blocking.
+        let ws_lock = svc.workspace_lock(ws_id).await;
+        let reader_guard = ws_lock.read_owned().await;
+        let busy = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(busy.is_none());
+        drop(reader_guard);
+
+        // Unlocked and above threshold -> compacts all loose objects.
+        let report = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected repack report");
+        assert_eq!(report.after.loose_count, 0);
+        assert_eq!(report.after.pack_count, 1);
+
+        // Tier 1 incremental repack adds a second pack without rewriting the existing pack.
+        let (c2, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                Some(&c1.commit_sha),
+                1,
+                2,
+                "repack threshold",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "notes/b.txt".to_string(),
+                    content: content_b.clone(),
+                }],
+                "add b",
+            )
+            .await
+            .unwrap();
+        let incremental = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 8,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected incremental repack report");
+        assert_eq!(incremental.after.loose_count, 0);
+        assert_eq!(incremental.after.pack_count, 2);
+
+        // Tier 2 consolidation repack merges packs when pack_count reaches threshold.
+        let consolidated = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: u64::MAX,
+                    max_loose_count: usize::MAX,
+                    max_pack_count: 2,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected consolidation repack report");
+        assert_eq!(consolidated.after.loose_count, 0);
+        assert_eq!(consolidated.after.pack_count, 1);
+
+        assert_eq!(
+            svc.read_file_at_commit(ws_id, &c2.commit_sha, "notes/a.txt")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(content_a.as_slice())
+        );
+        assert_eq!(
+            svc.read_file_at_commit(ws_id, &c2.commit_sha, "notes/b.txt")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(content_b.as_slice())
         );
     }
 }

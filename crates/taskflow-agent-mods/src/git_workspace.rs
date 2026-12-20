@@ -60,6 +60,340 @@ const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 256 * 1024;
 const MAX_GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
 const MAX_GIT_NO_INDEX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTO_REPACK_LOOSE_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
+const AUTO_REPACK_LOOSE_COUNT_THRESHOLD: usize = 2000;
+const AUTO_REPACK_PACK_COUNT_THRESHOLD: usize = 8;
+const AUTO_REPACK_COOLDOWN: Duration = Duration::from_secs(300);
+const AUTO_REPACK_MAX_COOLDOWN: Duration = Duration::from_secs(3600);
+const AUTO_REPACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitObjectsHealth {
+    pub loose_count: usize,
+    pub loose_bytes: u64,
+    pub pack_count: usize,
+    pub pack_bytes: u64,
+}
+
+impl GitObjectsHealth {
+    pub fn needs_repack(&self, thresholds: GitRepackThresholds) -> bool {
+        (thresholds.max_loose_bytes > 0 && self.loose_bytes >= thresholds.max_loose_bytes)
+            || (thresholds.max_loose_count > 0 && self.loose_count >= thresholds.max_loose_count)
+            || (thresholds.max_pack_count > 0 && self.pack_count >= thresholds.max_pack_count)
+    }
+
+    pub fn should_consolidate_packs(&self, thresholds: GitRepackThresholds) -> bool {
+        thresholds.max_pack_count > 0 && self.pack_count >= thresholds.max_pack_count
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RepackCooldownState {
+    last_attempt: Instant,
+    cooldown: Duration,
+}
+
+fn record_repack_cooldown(
+    state_map: &Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
+    key: &str,
+    productive: bool,
+    force_max: bool,
+) {
+    if let Ok(mut state) = state_map.lock() {
+        let next_cooldown = if force_max {
+            AUTO_REPACK_MAX_COOLDOWN
+        } else if productive {
+            AUTO_REPACK_COOLDOWN
+        } else {
+            state
+                .get(key)
+                .map(|prev| {
+                    prev.cooldown
+                        .saturating_mul(2)
+                        .min(AUTO_REPACK_MAX_COOLDOWN)
+                })
+                .unwrap_or_else(|| {
+                    AUTO_REPACK_COOLDOWN
+                        .saturating_mul(2)
+                        .min(AUTO_REPACK_MAX_COOLDOWN)
+                })
+        };
+        state.insert(
+            key.to_string(),
+            RepackCooldownState {
+                last_attempt: Instant::now(),
+                cooldown: next_cooldown,
+            },
+        );
+    }
+}
+
+fn cleanup_orphan_repack_temps(git_dir: &Path) {
+    let pack_dir = git_dir.join("objects").join("pack");
+    let Ok(entries) = fs::read_dir(&pack_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GitRepackThresholds {
+    pub max_loose_bytes: u64,
+    pub max_loose_count: usize,
+    pub max_pack_count: usize,
+}
+
+impl Default for GitRepackThresholds {
+    fn default() -> Self {
+        Self {
+            max_loose_bytes: AUTO_REPACK_LOOSE_BYTES_THRESHOLD,
+            max_loose_count: AUTO_REPACK_LOOSE_COUNT_THRESHOLD,
+            max_pack_count: AUTO_REPACK_PACK_COUNT_THRESHOLD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GitRepackReport {
+    pub before: GitObjectsHealth,
+    pub after: GitObjectsHealth,
+}
+
+fn inspect_git_objects_health(git_dir: &Path) -> GitObjectsHealth {
+    let mut health = GitObjectsHealth::default();
+    let objects_dir = git_dir.join("objects");
+    let Ok(entries) = fs::read_dir(&objects_dir) else {
+        return health;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if name == "pack" {
+            if let Ok(pack_entries) = fs::read_dir(&path) {
+                for pe in pack_entries.flatten() {
+                    let pname_os = pe.file_name();
+                    let Some(pname) = pname_os.to_str() else {
+                        continue;
+                    };
+                    if pname.starts_with("tmp_")
+                        || pname.ends_with(".tmp")
+                        || !pname.ends_with(".pack")
+                    {
+                        continue;
+                    }
+                    if let Ok(meta) = pe.metadata()
+                        && meta.is_file()
+                    {
+                        health.pack_count += 1;
+                        health.pack_bytes = health.pack_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        } else if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(shard_entries) = fs::read_dir(&path) {
+                for se in shard_entries.flatten() {
+                    let sname_os = se.file_name();
+                    let Some(sname) = sname_os.to_str() else {
+                        continue;
+                    };
+                    if sname.starts_with("tmp_")
+                        || sname.ends_with(".tmp")
+                        || sname.len() != 38
+                        || !sname.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        continue;
+                    }
+                    if let Ok(meta) = se.metadata()
+                        && meta.is_file()
+                    {
+                        health.loose_count += 1;
+                        health.loose_bytes = health.loose_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    health
+}
+
+struct RepackInflightGuard {
+    key: String,
+    inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+impl Drop for RepackInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inflight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+struct WorkspaceRepackHandle {
+    workspace_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
+    repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+impl WorkspaceRepackHandle {
+    async fn maybe_repack_workspace_repo_with_thresholds(
+        &self,
+        workspace_id: &str,
+        workspace_dir: &Path,
+        thresholds: GitRepackThresholds,
+    ) -> TaskFlowResult<Option<GitRepackReport>> {
+        let lock = {
+            let mut map = self.workspace_locks.lock().await;
+            Arc::clone(
+                map.entry(workspace_id.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let Ok(guard) = lock.try_lock_owned() else {
+            tracing::debug!(
+                workspace_id = %workspace_id,
+                "skipping workspace auto-repack because workspace lock is busy"
+            );
+            return Ok(None);
+        };
+        let git_dir = workspace_dir.join(".git");
+        if !git_dir.is_dir() {
+            return Ok(None);
+        }
+        let scan_dir = git_dir.clone();
+        let before = tokio::task::spawn_blocking(move || inspect_git_objects_health(&scan_dir))
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("inspect git objects failed: {e}")))?;
+        if !before.needs_repack(thresholds) {
+            return Ok(None);
+        }
+        let _guard = guard;
+        let consolidate_all_packs = before.should_consolidate_packs(thresholds);
+        let run_res = async {
+            let mut repack_cmd = build_tokio_git_command(workspace_dir).await;
+            repack_cmd.args([
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "pack.threads=1",
+                "-c",
+                "pack.windowMemory=256m",
+                "repack",
+            ]);
+            if consolidate_all_packs {
+                repack_cmd.arg("-A");
+            }
+            repack_cmd
+                .args(["-d", "-l", "--window=10", "--depth=50"])
+                .stdin(std::process::Stdio::null())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "")
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                repack_cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let repack_out = tokio::time::timeout(AUTO_REPACK_TIMEOUT, repack_cmd.output())
+                .await
+                .map_err(|_| TaskFlowError::GitSyncFailed("git repack timed out".to_string()))?
+                .map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("spawn git repack failed: {e}"))
+                })?;
+            if !repack_out.status.success() {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "git repack failed: {}",
+                    String::from_utf8_lossy(&repack_out.stderr).trim()
+                )));
+            }
+
+            let mut prune_cmd = build_tokio_git_command(workspace_dir).await;
+            prune_cmd
+                .args(["-c", "safe.directory=*", "-c", "gc.auto=0", "prune-packed"])
+                .stdin(std::process::Stdio::null())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "")
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                prune_cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let prune_out = tokio::time::timeout(AUTO_REPACK_TIMEOUT, prune_cmd.output())
+                .await
+                .map_err(|_| {
+                    TaskFlowError::GitSyncFailed("git prune-packed timed out".to_string())
+                })?
+                .map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("spawn git prune-packed failed: {e}"))
+                })?;
+            if !prune_out.status.success() {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "git prune-packed failed: {}",
+                    String::from_utf8_lossy(&prune_out.stderr).trim()
+                )));
+            }
+            Ok::<(), TaskFlowError>(())
+        }
+        .await;
+        match run_res {
+            Ok(()) => {
+                let after =
+                    tokio::task::spawn_blocking(move || inspect_git_objects_health(&git_dir))
+                        .await
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!("inspect git objects failed: {e}"))
+                        })?;
+                record_repack_cooldown(
+                    &self.repack_state,
+                    workspace_id,
+                    !after.needs_repack(thresholds),
+                    false,
+                );
+                tracing::info!(
+                    workspace_id = %workspace_id,
+                    consolidate_all_packs,
+                    before_loose_count = before.loose_count,
+                    before_loose_bytes = before.loose_bytes,
+                    before_pack_count = before.pack_count,
+                    before_pack_bytes = before.pack_bytes,
+                    after_loose_count = after.loose_count,
+                    after_loose_bytes = after.loose_bytes,
+                    after_pack_count = after.pack_count,
+                    after_pack_bytes = after.pack_bytes,
+                    "completed workspace auto-repack"
+                );
+                Ok(Some(GitRepackReport { before, after }))
+            }
+            Err(err) => {
+                cleanup_orphan_repack_temps(&git_dir);
+                record_repack_cooldown(&self.repack_state, workspace_id, false, false);
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    consolidate_all_packs,
+                    error = %err,
+                    "workspace auto-repack failed"
+                );
+                Err(err)
+            }
+        }
+    }
+}
 
 struct RepoDiffMeta {
     branch: Option<String>,
@@ -1671,7 +2005,7 @@ pub struct GitWorkspaceService {
     git_user_name: String,
     git_user_email: String,
     remote_status_cooldown: Duration,
-    workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    workspace_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     data_repo_locks: Mutex<HashMap<DataRepoLockKey, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
     remote_probe_cache: RemoteProbeCacheMap,
@@ -1679,6 +2013,8 @@ pub struct GitWorkspaceService {
     dir_size_cache: Arc<std::sync::Mutex<HashMap<PathBuf, (Instant, u64)>>>,
     dir_size_inflight:
         Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<u64>>>>>,
+    repack_state: Arc<std::sync::Mutex<HashMap<String, RepackCooldownState>>>,
+    repack_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     #[cfg(test)]
     test_fail_git_raw_args: std::sync::Mutex<Option<Vec<String>>>,
 }
@@ -1777,13 +2113,15 @@ impl GitWorkspaceService {
             git_user_name: cfg.git_user_name.clone(),
             git_user_email: cfg.git_user_email.clone(),
             remote_status_cooldown: Duration::from_secs(15),
-            workspace_locks: Mutex::new(HashMap::new()),
+            workspace_locks: Arc::new(Mutex::new(HashMap::new())),
             data_repo_locks: Mutex::new(HashMap::new()),
             writability_cache: Mutex::new(HashMap::new()),
             remote_probe_cache: Mutex::new(HashMap::new()),
             workspace_redactors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             dir_size_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dir_size_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            repack_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            repack_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             #[cfg(test)]
             test_fail_git_raw_args: std::sync::Mutex::new(None),
         }
@@ -10782,6 +11120,9 @@ impl GitWorkspaceService {
             "purged_ephemeral_count": sanitize_stats.purged_ephemeral_count,
         });
 
+        drop(_guard);
+        self.schedule_workspace_repack_if_needed(workspace_id, dir);
+
         Ok(CheckpointPushOutput {
             git_branch: branch,
             git_commit_sha: sha,
@@ -10790,6 +11131,64 @@ impl GitWorkspaceService {
             purged_ephemeral_count: sanitize_stats.purged_ephemeral_count,
             workspace_stats,
         })
+    }
+
+    pub async fn maybe_repack_workspace_repo_with_thresholds(
+        &self,
+        workspace_id: &str,
+        workspace_dir: &Path,
+        thresholds: GitRepackThresholds,
+    ) -> TaskFlowResult<Option<GitRepackReport>> {
+        WorkspaceRepackHandle {
+            workspace_locks: Arc::clone(&self.workspace_locks),
+            repack_state: Arc::clone(&self.repack_state),
+            repack_inflight: Arc::clone(&self.repack_inflight),
+        }
+        .maybe_repack_workspace_repo_with_thresholds(workspace_id, workspace_dir, thresholds)
+        .await
+    }
+
+    fn schedule_workspace_repack_if_needed(&self, workspace_id: &str, workspace_dir: PathBuf) {
+        if let Ok(state) = self.repack_state.lock()
+            && state
+                .get(workspace_id)
+                .is_some_and(|entry| entry.last_attempt.elapsed() < entry.cooldown)
+        {
+            return;
+        }
+        let inserted = self
+            .repack_inflight
+            .lock()
+            .map(|mut set| set.insert(workspace_id.to_string()))
+            .unwrap_or(false);
+        if !inserted {
+            return;
+        }
+        let handle_repack = WorkspaceRepackHandle {
+            workspace_locks: Arc::clone(&self.workspace_locks),
+            repack_state: Arc::clone(&self.repack_state),
+            repack_inflight: Arc::clone(&self.repack_inflight),
+        };
+        let ws_id = workspace_id.to_string();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            if let Ok(mut set) = self.repack_inflight.lock() {
+                set.remove(&ws_id);
+            }
+            return;
+        };
+        rt.spawn(async move {
+            let _inflight_guard = RepackInflightGuard {
+                key: ws_id.clone(),
+                inflight: Arc::clone(&handle_repack.repack_inflight),
+            };
+            let _ = handle_repack
+                .maybe_repack_workspace_repo_with_thresholds(
+                    &ws_id,
+                    &workspace_dir,
+                    GitRepackThresholds::default(),
+                )
+                .await;
+        });
     }
 
     pub async fn gc_workspace(
@@ -10861,6 +11260,9 @@ impl GitWorkspaceService {
         }
         self.invalidate_remote_probe_cache(workspace_id, None).await;
         self.remove_workspace_redactor(workspace_id, None);
+        if let Ok(mut state) = self.repack_state.lock() {
+            state.remove(workspace_id);
+        }
         Ok(GcWorkspaceResponse {
             scheduled: true,
             workspace_id: workspace_id.to_string(),
@@ -19880,5 +20282,225 @@ source = "git+https://example.com/repo.git#111"
             "expected size limit notice, got {:?}",
             res.notice
         );
+    }
+
+    #[tokio::test]
+    async fn auto_repack_workspace_repo_compacts_loose_objects_and_preserves_head_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let ws_id = "WS-AUTO-REPACK";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "ws/WS-AUTO-REPACK/epoch-1"]);
+        run_git(&["config", "user.email", "t@t.local"]);
+        run_git(&["config", "user.name", "T"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let policy = WorkspaceRetentionPolicy::ContextOnly;
+        let base_chunk = "event=tool_output payload=".repeat(4000);
+        let mut session_buf = String::new();
+        for rev in 1..=8 {
+            session_buf.push_str(&format!("turn={rev} {base_chunk}\n"));
+            fs::write(repo_dir.join(".taskflow/sessions/main.jsonl"), &session_buf).unwrap();
+            svc.prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                1,
+                rev,
+                "auto repack goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::TaskOutcome,
+            )
+            .await
+            .unwrap();
+        }
+
+        let head_before = svc
+            .run_git(&repo_dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let digest_before = compute_context_digest_async(repo_dir.clone())
+            .await
+            .unwrap();
+        let health_before = inspect_git_objects_health(&repo_dir.join(".git"));
+        assert!(
+            health_before.loose_count >= 8,
+            "expected multiple loose objects before repack, got {health_before:?}"
+        );
+
+        // Below thresholds -> no-op.
+        let skipped = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: u64::MAX,
+                    max_loose_count: usize::MAX,
+                    max_pack_count: usize::MAX,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+
+        // Lock held -> non-blocking skip.
+        let ws_lock = svc.lock_for_workspace(ws_id).await;
+        let held = ws_lock.lock().await;
+        let busy_skip = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(busy_skip.is_none());
+        drop(held);
+
+        // Trigger repack with low loose_count threshold.
+        let report = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected repack report");
+        assert_eq!(report.after.loose_count, 0, "after={:?}", report.after);
+        assert_eq!(report.after.pack_count, 1, "after={:?}", report.after);
+        assert!(
+            report.after.pack_bytes < report.before.loose_bytes,
+            "expected pack_bytes ({}) < loose_bytes ({})",
+            report.after.pack_bytes,
+            report.before.loose_bytes
+        );
+
+        let head_after = svc
+            .run_git(&repo_dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let digest_after = compute_context_digest_async(repo_dir.clone())
+            .await
+            .unwrap();
+        assert_eq!(head_after, head_before);
+        assert_eq!(digest_after, digest_before);
+
+        // Tier 1 incremental repack compacts new loose objects into a second pack.
+        for rev in 9..=10 {
+            session_buf.push_str(&format!("turn={rev} {base_chunk}\n"));
+            fs::write(repo_dir.join(".taskflow/sessions/main.jsonl"), &session_buf).unwrap();
+            svc.prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                1,
+                rev,
+                "auto repack goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::TaskOutcome,
+            )
+            .await
+            .unwrap();
+        }
+        let head_tier_before = svc
+            .run_git(&repo_dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let digest_tier_before = compute_context_digest_async(repo_dir.clone())
+            .await
+            .unwrap();
+        let incremental = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 8,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected incremental repack report");
+        assert_eq!(
+            incremental.after.loose_count, 0,
+            "after={:?}",
+            incremental.after
+        );
+        assert_eq!(
+            incremental.after.pack_count, 2,
+            "after={:?}",
+            incremental.after
+        );
+
+        // Tier 2 consolidation repack merges both packs into one.
+        let consolidated = svc
+            .maybe_repack_workspace_repo_with_thresholds(
+                ws_id,
+                &repo_dir,
+                GitRepackThresholds {
+                    max_loose_bytes: u64::MAX,
+                    max_loose_count: usize::MAX,
+                    max_pack_count: 2,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected consolidation repack report");
+        assert_eq!(
+            consolidated.after.loose_count, 0,
+            "after={:?}",
+            consolidated.after
+        );
+        assert_eq!(
+            consolidated.after.pack_count, 1,
+            "after={:?}",
+            consolidated.after
+        );
+
+        let head_tier_after = svc
+            .run_git(&repo_dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let digest_tier_after = compute_context_digest_async(repo_dir).await.unwrap();
+        assert_eq!(head_tier_after, head_tier_before);
+        assert_eq!(digest_tier_after, digest_tier_before);
     }
 }
