@@ -4424,6 +4424,19 @@ test('v2.12 Plan B FE-1..FE-6: auto-expand evidence, strict Guard Runner chip, s
   assert.equal(revHost.innerHTML.includes('data-action="wc-release-review-queue"'), false);
   assert.equal(revHost.innerHTML.includes('data-action="wc-skip-review-cycle"'), false);
   assert.equal(revHost.innerHTML.includes('data-review-note-for='), false);
+  // RCY-C9086A051D23 F-01: barrier_released=false invites supplemental append; barrier_released=true clarifies ordinary command send.
+  assert.ok(revHost.innerHTML.includes('如需补充修复要求，可直接在底部输入框发送追加'));
+  assert.equal(revHost.innerHTML.includes('底部输入框发送将作为普通新指令执行'), false);
+  const releasedAhHtml = hooks.renderInlineReviewCycleCard(
+    {
+      ...state.liveConsole.detail.active_review_cycle,
+      status: 'AWAITING_HUMAN',
+      barrier_released: true,
+    },
+    state.liveConsole
+  );
+  assert.ok(releasedAhHtml.includes('队列屏障已释放，底部输入框发送将作为普通新指令执行'));
+  assert.equal(releasedAhHtml.includes('如需补充修复要求，可直接在底部输入框发送追加'), false);
 
   // FE-4 & FE-5: consecutive completed chips fold with ×4 in main turn & review card; review chips have badgeKind + clickable data-open-exec and switch toolsFilter to 'all'; round label uses reviewSk -r1 even when remediate_round=2; compactMeta deduplicates baseline/trigger & widens max-h-96.
   const reviewSk = 'review-RCY-PB-2-r1';

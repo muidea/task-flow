@@ -16312,7 +16312,6 @@ function renderInlineReviewCycleCard(cycle, lc) {
   const cid = String(cycle.cycle_id);
   const statusUpper = String(cycle.status || '').toUpperCase();
   const tier = String(cycle.trigger_tier || 'TIER1');
-  const inFlight = isReviewCycleActionInFlight(lc.wsId, cid);
   const openMap = lc?._openReviewCycles || {};
 
   if (statusUpper === 'PASSED' || statusUpper === 'CANCELLED_BY_USER') {
@@ -16419,10 +16418,6 @@ function renderInlineReviewCycleCard(cycle, lc) {
   const reasons = Array.isArray(cycle.trigger_reasons)
     ? cycle.trigger_reasons.map(r => String(r || '').trim()).filter(Boolean)
     : [];
-  const hasFindings = Array.isArray(cycle.findings) && cycle.findings.length > 0;
-  const hasSupplementalNotes =
-    Array.isArray(cycle.supplemental_notes) && cycle.supplemental_notes.length > 0;
-  const canRemediate = hasFindings || hasSupplementalNotes;
   const supplementalNotesHtml = renderReviewSupplementalNotesHtml(cycle);
   const evidenceHtml = renderConsoleReviewEvidenceDetailsHtml(lc, cycle, {
     openByDefault: statusUpper === 'AWAITING_HUMAN' && !cycle.barrier_released,
@@ -16434,7 +16429,7 @@ function renderInlineReviewCycleCard(cycle, lc) {
       ? `<div class="pt-2 border-t border-rose-200/70 text-[10.5px] text-rose-900/85">
            ${
              cycle.barrier_released
-               ? '请在顶部评审栏选择「一键按评审收口 / 跳过」；如需补充修复要求，可直接在底部输入框发送追加。'
+               ? '请在顶部评审栏选择「一键按评审收口 / 跳过」；队列屏障已释放，底部输入框发送将作为普通新指令执行。'
                : '请在顶部评审栏选择「一键按评审收口 / 暂缓并释放队列 / 跳过」；如需补充修复要求，可直接在底部输入框发送追加。'
            }
          </div>`
