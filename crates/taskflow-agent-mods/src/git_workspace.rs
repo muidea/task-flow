@@ -20868,7 +20868,10 @@ source = "git+https://example.com/repo.git#111"
             let mut c = Command::new("sh");
             c.args([
                 "-c",
-                &format!("sleep 30 & echo $! > '{}'; wait", pf.display()),
+                &format!(
+                    "sleep 30 & echo $! > '{0}.tmp' && mv '{0}.tmp' '{0}'; wait",
+                    pf.display()
+                ),
             ]);
             (c, Some(pf))
         };
@@ -20879,14 +20882,16 @@ source = "git+https://example.com/repo.git#111"
             c
         };
         let timeout_res =
-            run_workspace_repack_process_tree(timeout_cmd, Duration::from_millis(250), None).await;
+            run_workspace_repack_process_tree(timeout_cmd, Duration::from_millis(500), None).await;
         assert!(timeout_res.is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
         #[cfg(unix)]
         if let Some(pf) = pid_file {
             let raw_pid = fs::read_to_string(&pf).unwrap();
             let pid = raw_pid.trim();
-            if !pid.is_empty() {
+            assert!(!pid.is_empty(), "grandchild pid file must not be empty");
+            let mut dead = false;
+            for _ in 0..40 {
                 let alive = std::process::Command::new("kill")
                     .args(["-0", pid])
                     .stdout(std::process::Stdio::null())
@@ -20894,8 +20899,13 @@ source = "git+https://example.com/repo.git#111"
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);
-                assert!(!alive, "grandchild pid {pid} should be killed on timeout");
+                if !alive {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            assert!(dead, "grandchild pid {pid} should be killed on timeout");
         }
 
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);

@@ -1751,7 +1751,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             depends_on: vec![],
             exec_type: "PROCESS".into(),
             driver_mode: ExecutionDriverMode::StructuredIpc,
-            driver_config: None,
+            driver_config: Some(serde_json::json!({ "auto_dispatch": false })),
             exec_command: "echo ok".into(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
