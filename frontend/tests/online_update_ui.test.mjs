@@ -342,7 +342,7 @@ function createOnlineUpdateHarness({ apiOverrides = {}, mockTimers = false } = {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v211Hooks = { api, state, render, renderOverview, renderUpdateStrip, renderTopology, renderUpdateDrawer, openUpdateDrawer, closeUpdateDrawer, openConfirm, closeModal, withUpdateFlightLock, startControlReconnectWatcher, reconcileControlUpgradeWatcher, renderControlReconnectBanner, refreshUpdateStatusFast, syncUpdateFastPolling, hasActiveUpdateWork };\n'
+      '\n;globalThis.__v211Hooks = { api, state, render, renderOverview, renderTopology, renderUpdateDrawer, openUpdateDrawer, closeUpdateDrawer, openConfirm, closeModal, withUpdateFlightLock, startControlReconnectWatcher, reconcileControlUpgradeWatcher, renderControlReconnectBanner, refreshUpdateStatusFast, syncUpdateFastPolling, hasActiveUpdateWork };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -432,14 +432,18 @@ test('TaskFlowApiClient serializes v2.11 healthz, cancel job, and rollout endpoi
 
   assert.match(indexHtmlRaw, /id="control-reconnect-banner"/);
   assert.match(indexHtmlRaw, /id="update-drawer-panel"[^>]*max-w-3xl/);
+  assert.match(indexHtmlRaw, /id="sidebar-console-version"/);
+  assert.match(indexHtmlRaw, /id="header-version-badge"/);
   assert.match(indexHtmlRaw, /集群版本与升级中心/);
+  assert.doesNotMatch(indexHtmlRaw, /id="cluster-update-strip"/);
+  assert.doesNotMatch(indexHtmlRaw, /id="overview-update-banner"/);
   const inlineHandlerRe = /\son(click|change|input|submit|keydown|keyup|mouseover|mouseout|focus|blur|load|error)=/i;
   assert.doesNotMatch(indexHtmlRaw, inlineHandlerRe);
   assert.doesNotMatch(appCodeRaw, inlineHandlerRe);
   assert.doesNotMatch(apiCodeRaw, inlineHandlerRe);
 });
 
-test('version badges, overview banner, strip and drawer trust authoritative control_update_available', () => {
+test('version badges and drawer trust authoritative control_update_available and consolidate upgrade entry to top-left badge', async () => {
   const { hooks, domById } = createOnlineUpdateHarness();
   hooks.state.overview = { status_breakdown: {} };
   hooks.state.nodes = [];
@@ -460,9 +464,8 @@ test('version badges, overview banner, strip and drawer trust authoritative cont
   hooks.render();
   assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.72 ⓘ');
   assert.equal(domById.get('header-version-badge').textContent, 'v0.2.0-rc.72');
-  assert.ok(domById.get('overview-update-banner').classList.contains('hidden'));
-  hooks.renderUpdateStrip();
-  assert.match(domById.get('cluster-update-strip').innerHTML, /<button data-action="upgrade-control" type="button" disabled[^>]*>\s*控制面已最新/);
+  assert.equal(domById.get('overview-update-banner'), undefined);
+  assert.equal(domById.get('cluster-update-strip'), undefined);
   hooks.renderUpdateDrawer();
   assert.match(domById.get('update-drawer-body').innerHTML, /<button data-action="upgrade-control" type="button" disabled[^>]*>\s*控制面已最新/);
 
@@ -474,9 +477,8 @@ test('version badges, overview banner, strip and drawer trust authoritative cont
   };
   hooks.render();
   assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.71 ⓘ');
-  assert.ok(domById.get('overview-update-banner').classList.contains('hidden'));
 
-  // Case 3: control_update_available: true -> advertises update and enables Control upgrade CTA
+  // Case 3: control_update_available: true -> advertises update on top-left badge and enables Control upgrade CTA in drawer
   hooks.state.updateStatus = {
     ...hooks.state.updateStatus,
     control_version: '0.2.0-rc.70',
@@ -486,10 +488,76 @@ test('version badges, overview banner, strip and drawer trust authoritative cont
   hooks.render();
   assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.70 · 有更新 ⓘ');
   assert.equal(domById.get('header-version-badge').textContent, 'v0.2.0-rc.70 · 有更新');
-  assert.ok(!domById.get('overview-update-banner').classList.contains('hidden'));
-  assert.match(domById.get('overview-update-banner').innerHTML, /发现新版本.*0\.2\.0-rc\.71/);
-  hooks.renderUpdateStrip();
-  assert.match(domById.get('cluster-update-strip').innerHTML, /<button data-action="upgrade-control" type="button"\s+title=[^>]*>\s*升级控制面 -> v0\.2\.0-rc\.71/);
+  hooks.renderUpdateDrawer();
+  assert.match(domById.get('update-drawer-body').innerHTML, /<button data-action="upgrade-control" type="button"[^>]*>\s*升级控制面 -> v0\.2\.0-rc\.71/);
+
+  // Case 4: control_update_available: false with outdated node -> top-left badge still alerts with node count
+  hooks.state.nodes = [
+    {
+      node_id: 'n-out',
+      name: 'Outdated Node',
+      endpoint: 'tunnel://n-out',
+      zone: 'default',
+      admin_status: 'ONLINE',
+      health_status: 'HEALTHY',
+      connection_mode: 'TUNNEL',
+      tunnel_connected: true,
+      used_slots: 0,
+      max_slots: 4,
+      cpu_usage_pct: 5.0,
+      mem_usage_pct: 20.0,
+      disk_used_mb: 100,
+      disk_total_mb: 1000,
+      host_info: { agent_version: '0.2.0-rc.70', supports_idle_inplace_upgrade: true },
+    },
+  ];
+  hooks.state.updateStatus = {
+    ...hooks.state.updateStatus,
+    control_version: '0.2.0-rc.71',
+    control_update_available: false,
+    nodes: [
+      {
+        node_id: 'n-out',
+        name: 'Outdated Node',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.70',
+        update_available: true,
+        can_upgrade: true,
+        active_job: { job_id: 'UPD-ACT-1', status: 'DOWNLOADING', progress_pct: 50 },
+      },
+    ],
+  };
+  hooks.state.activeTab = 'overview';
+  hooks.render();
+  const runtimeHtml = domById.get('overview-runtime-strip').innerHTML;
+  assert.doesNotMatch(runtimeHtml, /data-action="open-update-drawer"/);
+  assert.doesNotMatch(runtimeHtml, /版本与升级/);
+  assert.equal(domById.get('sidebar-console-version').textContent, 'v0.2.0-rc.71 · 有更新 ⓘ');
+  assert.equal(domById.get('header-version-badge').textContent, 'v0.2.0-rc.71 · 有更新');
+  assert.match(domById.get('sidebar-console-version').title, /1 台计算节点可升级/);
+  assert.match(domById.get('header-version-badge').title, /1 台计算节点可升级/);
+
+  // Topology cards render read-only version only with zero upgrade controls/badges
+  hooks.renderTopology();
+  const gridHtml = domById.get('nodes-grid').innerHTML;
+  assert.match(gridHtml, /v0\.2\.0-rc\.70/);
+  assert.doesNotMatch(gridHtml, /-> v0\.2\.0-rc\.71/);
+  assert.doesNotMatch(gridHtml, /版本维护/);
+  assert.doesNotMatch(gridHtml, /data-action="upgrade-node"/);
+  assert.doesNotMatch(gridHtml, /data-action="cancel-update-job"/);
+  assert.doesNotMatch(gridHtml, /data-action="drain-node"/);
+  assert.doesNotMatch(gridHtml, /data-action="open-update-drawer"/);
+  assert.doesNotMatch(gridHtml, /支持原地升级|需排空升级/);
+
+  // Both top-left version badges open the Update Center drawer
+  hooks.closeUpdateDrawer();
+  assert.equal(hooks.state.updateDrawerOpen, false);
+  await domById.get('sidebar-console-version').trigger('click');
+  assert.equal(hooks.state.updateDrawerOpen, true);
+  hooks.closeUpdateDrawer();
+  assert.equal(hooks.state.updateDrawerOpen, false);
+  await domById.get('header-version-badge').trigger('click');
+  assert.equal(hooks.state.updateDrawerOpen, true);
 });
 
 test('renderUpdateDrawer fixes agent/status filters and renders per-platform SHA256 digests', () => {
@@ -695,7 +763,7 @@ test('client single-flight locks prevent concurrent duplicate upgrade dispatches
   const p2 = dispatchAction('upgrade-node', 'n-1');
   assert.equal(nodeCalls, 1);
   assert.equal(hooks.state._updateActionInFlight['node:n-1'], true);
-  assert.match(domById.get('nodes-grid').innerHTML, /<button data-action="upgrade-node" data-id="n-1" type="button" disabled[^>]*>下发中\.\.\.<\/button>/);
+  assert.doesNotMatch(domById.get('nodes-grid').innerHTML, /data-action="upgrade-node"/);
   assert.match(domById.get('update-drawer-body').innerHTML, /<button data-action="upgrade-node" data-id="n-1" type="button" disabled[^>]*>下发中\.\.\.<\/button>/);
   nodeDeferred.resolve({ job_id: 'UPD-N1-1' });
   await Promise.all([p1, p2]);
@@ -1025,16 +1093,13 @@ test('v2.11 UI hardening: TUNNEL_OFFLINE drawer parity, shared batch lock, check
   assert.match(drawerBody.innerHTML, /检查更新/);
   assert.ok(toasts.some(t => t.includes('github 403 rate limit')));
 
-  // 4. toggle-prerelease synchronizes checkbox siblings
-  const stripToggle = { id: 'update-prerelease-toggle', checked: true };
+  // 4. toggle-prerelease updates drawer checkbox and state cleanly
   const drawerToggle = { id: 'upd-drawer-prerelease', checked: true };
-  domById.set('update-prerelease-toggle', stripToggle);
   domById.set('upd-drawer-prerelease', drawerToggle);
   for (const h of docListeners.get('change') || []) {
     await h({ target: { checked: false, closest: sel => (sel === '[data-action="toggle-prerelease"]' ? { checked: false } : null) } });
   }
   assert.equal(hooks.state.includePrereleases, false);
-  assert.equal(stripToggle.checked, false);
   assert.equal(drawerToggle.checked, false);
 
   // 5. controlUpgradeWatcher reconciles recent_jobs failure and stops polling

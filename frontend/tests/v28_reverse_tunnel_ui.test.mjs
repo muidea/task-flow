@@ -215,7 +215,7 @@ function createV28TunnelHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v28Hooks = { state, CONNECTION_MODE_META, resolveNodeConnectionMode, isNodeTunnelOffline, evalNodeCompat, evaluateNodeOnlineForAttach, selectBestNodeForPty, render, renderOverview, renderUpdateStrip, renderTopology, renderHostDrawer, updateOnboardCommandPreview };\n'
+      '\n;globalThis.__v28Hooks = { state, CONNECTION_MODE_META, resolveNodeConnectionMode, isNodeTunnelOffline, evalNodeCompat, evaluateNodeOnlineForAttach, selectBestNodeForPty, render, renderOverview, renderTopology, renderHostDrawer, renderUpdateDrawer, updateOnboardCommandPreview };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -335,9 +335,16 @@ test('renderTopology displays connection mode badges and disables upgrade when T
   assert.match(gridHtml, /反向隧道/);
   assert.match(gridHtml, /隧道断开/);
   assert.doesNotMatch(gridHtml, /直连/);
-  assert.match(gridHtml, /<button disabled type="button" title="反向隧道未连接，暂无法下发升级指令"[^>]*>\s*隧道未连接\s*<\/button>/);
-  assert.doesNotMatch(gridHtml, /data-action="drain-node" data-id="node-tunnel-off"/);
-  assert.match(gridHtml, /data-action="upgrade-node" data-id="node-tunnel-on"/);
+  assert.doesNotMatch(gridHtml, /data-action="upgrade-node"/);
+  assert.doesNotMatch(gridHtml, /data-action="drain-node"/);
+  assert.doesNotMatch(gridHtml, /data-action="cancel-update-job"/);
+  assert.doesNotMatch(gridHtml, /版本维护/);
+
+  hooks.renderUpdateDrawer();
+  const drawerHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(drawerHtml, /反向隧道未连接，暂无法下发升级指令/);
+  assert.doesNotMatch(drawerHtml, /data-action="upgrade-node" data-id="node-tunnel-off"/);
+  assert.match(drawerHtml, /data-action="upgrade-node" data-id="node-tunnel-on"/);
 });
 
 test('renderHostDrawer renders connection mode badge and tunnel connection timestamp', () => {
@@ -534,12 +541,14 @@ test('v28 hardening enforces TUNNEL_OFFLINE fallback for legacy rows, selector/a
 
   hooks.state.activeTab = 'topology';
   hooks.render();
-  assert.match(domById.get('cluster-update-strip').innerHTML, /批量升级节点 \(0\)/);
-  assert.match(
-    domById.get('nodes-grid').innerHTML,
-    /<button disabled type="button" title="反向隧道未连接，暂无法下发升级指令"[^>]*>\s*隧道未连接\s*<\/button>/
-  );
-  assert.doesNotMatch(domById.get('nodes-grid').innerHTML, /data-action="upgrade-node" data-id="node-tun-off-busy"/);
+  assert.equal(domById.get('cluster-update-strip'), undefined);
+  assert.doesNotMatch(domById.get('nodes-grid').innerHTML, /data-action="upgrade-node"/);
+  assert.doesNotMatch(domById.get('nodes-grid').innerHTML, /版本维护/);
+  hooks.renderUpdateDrawer();
+  const drawerHtml = domById.get('update-drawer-body').innerHTML;
+  assert.match(drawerHtml, /批量升级可升级节点 \(0\)/);
+  assert.match(drawerHtml, /反向隧道未连接，暂无法下发升级指令/);
+  assert.doesNotMatch(drawerHtml, /data-action="upgrade-node" data-id="node-tun-off-busy"/);
 
   // 4. renderHostDrawer renders '模拟节点（无隧道）' for SIM nodes
   hooks.renderHostDrawer('node-sim');
