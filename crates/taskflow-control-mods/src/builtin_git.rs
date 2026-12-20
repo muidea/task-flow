@@ -1971,10 +1971,13 @@ impl BuiltinGitService {
             .to_string();
         let required_lines = [
             ".taskflow/runtime_state.json",
+            ".taskflow/data_repos.json",
             ".taskflow/runtime_epoch",
             ".taskflow/runtime/",
             ".taskflow/runtime.staging/",
             ".taskflow/runtime.old/",
+            ".taskflow/sessions/review-*.jsonl",
+            ".taskflow/sessions/review-*.meta.json",
             ".taskflow/*.tmp",
             ".taskflow/**/*.tmp",
             "tmp/",
@@ -3982,10 +3985,25 @@ fn hex_decode_oid(oid_hex: &str) -> TaskFlowResult<[u8; 20]> {
     Ok(out)
 }
 
+fn is_review_session_file_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let Some(fname) = norm.strip_prefix(".taskflow/sessions/") else {
+        return false;
+    };
+    if fname.contains('/') {
+        return false;
+    }
+    let base = fname
+        .strip_suffix(".meta.json")
+        .or_else(|| fname.strip_suffix(".jsonl"));
+    base.is_some_and(taskflow_proto::is_review_subsession_key)
+}
+
 fn is_context_digest_excluded_path(rel: &str) -> bool {
     rel == ".git"
         || rel.starts_with(".git/")
         || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/data_repos.json"
         || rel == ".taskflow/runtime_epoch"
         || rel == ".taskflow/runtime"
         || rel.starts_with(".taskflow/runtime/")
@@ -3993,6 +4011,8 @@ fn is_context_digest_excluded_path(rel: &str) -> bool {
         || rel.starts_with(".taskflow/runtime.staging/")
         || rel == ".taskflow/runtime.old"
         || rel.starts_with(".taskflow/runtime.old/")
+        || (rel.starts_with(".taskflow/") && rel.ends_with(".tmp"))
+        || is_review_session_file_path(rel)
         || rel == "tmp"
         || rel.starts_with("tmp/")
 }

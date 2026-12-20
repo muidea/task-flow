@@ -1551,6 +1551,20 @@ async fn enforce_workspace_sanitizer_async(
         .map_err(|e| TaskFlowError::Internal(format!("WorkspaceSanitizer task error: {e}")))?
 }
 
+fn is_review_session_file_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let Some(fname) = norm.strip_prefix(".taskflow/sessions/") else {
+        return false;
+    };
+    if fname.contains('/') {
+        return false;
+    }
+    let base = fname
+        .strip_suffix(".meta.json")
+        .or_else(|| fname.strip_suffix(".jsonl"));
+    base.is_some_and(taskflow_proto::is_review_subsession_key)
+}
+
 fn collect_digest_files(
     root: &Path,
     curr: &Path,
@@ -1585,6 +1599,7 @@ fn collect_digest_files(
             || rel == ".taskflow/runtime_epoch"
             || is_transient_taskflow_tmp(&rel)
             || is_taskflow_runtime_dir_path(&rel)
+            || is_review_session_file_path(&rel)
             || rel == "tmp"
             || rel.starts_with("tmp/")
         {
@@ -10049,6 +10064,30 @@ impl GitWorkspaceService {
         let mut sanitize_stats = prepared.sanitize_stats.clone();
         let mut context_digest_sha256 = prepared.context_digest_sha256.clone();
         let mut sha = prepared.sha.clone();
+        let current_head = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
+        if current_head != sha {
+            let is_descendant = self
+                .run_git(&dir, &[], &["merge-base", "--is-ancestor", &sha, "HEAD"])
+                .await
+                .is_ok();
+            if !is_descendant {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} HEAD ({current_head}) is not a descendant of prepared checkpoint ({sha})"
+                )));
+            }
+            let refreshed_ctx = Self::read_context_file(&dir).await?;
+            let refreshed_stats =
+                enforce_workspace_sanitizer_async(dir.clone(), retention_policy.clone()).await?;
+            let refreshed_digest = compute_context_digest_async(dir.clone()).await?;
+            sha = current_head;
+            ctx_file = refreshed_ctx;
+            sanitize_stats = refreshed_stats;
+            context_digest_sha256 = refreshed_digest;
+            prepared.sha = sha.clone();
+            prepared.context_file = ctx_file.clone();
+            prepared.sanitize_stats = sanitize_stats.clone();
+            prepared.context_digest_sha256 = context_digest_sha256.clone();
+        }
         if !git_repo_url.trim().is_empty() {
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
         }
@@ -19006,5 +19045,211 @@ source = "git+https://example.com/repo.git#111"
         assert_eq!(after_retry_count, after_prepare_count);
         assert_eq!(pushed.git_commit_sha, prepared.sha);
         assert_eq!(pushed.context_file.context_revision, 1);
+        assert!(
+            repo_dir
+                .join(".taskflow/sessions/review-ABC-r1.jsonl")
+                .exists(),
+            "ignored review-*.jsonl must still exist on disk during digest parity test"
+        );
+
+        // Fresh clone via activate_workspace with expected_context_digest must match (no DigestMismatch).
+        let clone_root = dir.path().join("clone_root");
+        let clone_svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: clone_root.to_string_lossy().to_string(),
+            scratch_root: Some(
+                dir.path()
+                    .join("clone_scratch")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        let act_out = clone_svc
+            .activate_workspace(&ActivateWorkspaceRequest {
+                workspace_id: ws_id.into(),
+                new_epoch: 1,
+                instance_token: "tok-digest-parity".into(),
+                checkout_sha: Some(pushed.git_commit_sha.clone()),
+                expected_context_revision: Some(pushed.context_file.context_revision),
+                expected_context_digest: Some(pushed.context_digest_sha256.clone()),
+                source_branch: Some(pushed.git_branch.clone()),
+                mode: MigrationMode::LiveCheckpoint,
+                runtime_spec: taskflow_proto::WorkspaceRuntimeSpec {
+                    name: "Digest Parity WS".into(),
+                    work_dir: None,
+                    common_goal: "goal".into(),
+                    retention_policy: policy.clone(),
+                    git_repo_url: remote_url.clone(),
+                    git_base_ref: "master".into(),
+                    disk_quota_mb: 256,
+                    default_input_timeout: Default::default(),
+                    allow_auto_plan_mutation: false,
+                    active_task: None,
+                    active_item: None,
+                    completed_task_refs: Default::default(),
+                    process_data_store: None,
+                    expected_data_branch: None,
+                    expected_data_sha: None,
+                    expected_data_repos: Vec::new(),
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    orchestrator_api_url: None,
+                    orchestrator_token: None,
+                    context_manifest: None,
+                    metadata_version: 1,
+                    governance_policy_revision: 0,
+                    effective_governance_policy: None,
+                },
+                scoped_git_token: None,
+                resolved_resources: None,
+                initial_runtime_seq: 0,
+            })
+            .await
+            .expect(
+                "activate_workspace must match digest when review-* files exist on source node",
+            );
+        assert_eq!(act_out.checked_out_sha, pushed.git_commit_sha);
+    }
+
+    #[tokio::test]
+    async fn push_prepared_checkpoint_refreshes_advanced_head_and_rejects_diverged_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws_root");
+        let scratch_root = dir.path().join("scratch_root");
+        let remote_bare = dir.path().join("remote.git");
+        let ws_id = "WS-CKPT-HEAD-RACE";
+        let repo_dir = ws_root.join("workspaces").join(ws_id);
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&remote_bare).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&remote_bare, &["init", "--bare", "-b", "master"]);
+        let remote_url = format!(
+            "file://{}",
+            remote_bare.to_string_lossy().replace('\\', "/")
+        );
+
+        run_git(&repo_dir, &["init", "-b", "master"]);
+        run_git(&repo_dir, &["config", "user.email", "t@t.local"]);
+        run_git(&repo_dir, &["config", "user.name", "T"]);
+        run_git(&repo_dir, &["remote", "add", "origin", &remote_url]);
+        fs::write(repo_dir.join("doc.txt"), "v0\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+        let policy = WorkspaceRetentionPolicy::ContextOnly;
+
+        // 1. Prepare checkpoint A (rev 1) without pushing yet.
+        fs::write(repo_dir.join("doc.txt"), "v1\n").unwrap();
+        let mut prepared_a = svc
+            .prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                1,
+                1,
+                "goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::IdleSuspend,
+            )
+            .await
+            .unwrap();
+        let sha_a = prepared_a.sha.clone();
+
+        // 2. Concurrent commit advances HEAD to B (rev 2) before A's push retry acquires the lock.
+        fs::write(repo_dir.join("doc.txt"), "v2\n").unwrap();
+        let prepared_b = svc
+            .prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                1,
+                2,
+                "goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::IdleSuspend,
+            )
+            .await
+            .unwrap();
+        let sha_b = prepared_b.sha.clone();
+        assert_ne!(sha_a, sha_b);
+
+        let pushed = svc
+            .push_prepared_checkpoint_with_reconcile(
+                &mut prepared_a,
+                &repo_dir,
+                &policy,
+                &remote_url,
+                None,
+            )
+            .await
+            .unwrap();
+        let live_digest = compute_context_digest(&repo_dir).unwrap();
+        assert_eq!(pushed.git_commit_sha, sha_b);
+        assert_eq!(pushed.context_file.context_revision, 2);
+        assert_eq!(pushed.context_digest_sha256, live_digest);
+        assert_eq!(prepared_a.sha, sha_b);
+        assert_eq!(prepared_a.context_file.context_revision, 2);
+
+        // 3. Non-ancestor divergence (HEAD reset behind prepared commit) must fail with Conflict.
+        fs::write(repo_dir.join("doc.txt"), "v3\n").unwrap();
+        let mut prepared_c = svc
+            .prepare_checkpoint_commit_with_anchors(
+                ws_id,
+                &repo_dir,
+                1,
+                3,
+                "goal",
+                &policy,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                CommitReason::IdleSuspend,
+            )
+            .await
+            .unwrap();
+        run_git(&repo_dir, &["reset", "--hard", &sha_a]);
+        let err = svc
+            .push_prepared_checkpoint_with_reconcile(
+                &mut prepared_c,
+                &repo_dir,
+                &policy,
+                &remote_url,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::Conflict(_)),
+            "expected Conflict when HEAD is not a descendant of prepared checkpoint, got {err:?}"
+        );
     }
 }

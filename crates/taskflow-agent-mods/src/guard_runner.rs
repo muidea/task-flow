@@ -281,6 +281,7 @@ struct WorkspaceMemberInfo {
     rel_dir: String,
     name: String,
     has_lib: bool,
+    lib_path_outside_src: bool,
     raw_deps: Vec<String>,
 }
 
@@ -549,6 +550,7 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
     let content = std::fs::read_to_string(member_dir.join("Cargo.toml")).ok()?;
     let mut name: Option<String> = None;
     let mut has_lib_section = false;
+    let mut lib_path_outside_src = false;
     let mut section = String::new();
     let mut subtable_dep: Option<String> = None;
     let mut raw_deps: Vec<String> = Vec::new();
@@ -580,6 +582,29 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
         let val = rhs.trim();
         if section == "package" && key == "name" {
             name = parse_toml_first_string_value(val);
+            continue;
+        }
+        if section == "lib" && key == "path" {
+            match parse_toml_first_string_value(val) {
+                None => {
+                    lib_path_outside_src = true;
+                }
+                Some(p) => {
+                    let norm_p = p.trim().replace('\\', "/");
+                    let norm_p = norm_p.trim_start_matches("./");
+                    let is_drive_abs = norm_p.len() >= 2
+                        && norm_p.as_bytes()[0].is_ascii_alphabetic()
+                        && norm_p.as_bytes()[1] == b':';
+                    if norm_p.is_empty()
+                        || !norm_p.starts_with("src/")
+                        || norm_p.contains("..")
+                        || norm_p.starts_with('/')
+                        || is_drive_abs
+                    {
+                        lib_path_outside_src = true;
+                    }
+                }
+            }
             continue;
         }
         if is_dependency_section(&section).is_some() {
@@ -626,6 +651,7 @@ fn parse_member_cargo_toml(rel_dir: &str, member_dir: &Path) -> Option<Workspace
             .to_string(),
         name: pkg_name,
         has_lib,
+        lib_path_outside_src,
         raw_deps,
     })
 }
@@ -710,24 +736,31 @@ fn collect_rs_files_bounded(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) ->
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
         let path = entry.path();
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_dir() {
-                if !collect_rs_files_bounded(&path, out, limit) {
-                    return false;
-                }
-            } else if ft.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
-            {
-                if out.len() >= limit {
-                    return false;
-                }
-                out.push(path);
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() {
+            return false;
+        }
+        if ft.is_dir() {
+            if !collect_rs_files_bounded(&path, out, limit) {
+                return false;
             }
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+        {
+            if out.len() >= limit {
+                return false;
+            }
+            out.push(path);
         }
     }
     true
@@ -1026,7 +1059,10 @@ fn build_workspace_embed_index(
             continue;
         }
         let mdir = safe_cwd.join(&member.rel_dir);
-        if mdir.join("build.rs").exists() || member_cargo_toml_has_custom_build(&mdir) {
+        if mdir.join("build.rs").exists()
+            || member.lib_path_outside_src
+            || member_cargo_toml_has_custom_build(&mdir)
+        {
             index.opaque_embed_members.insert(member.name.clone());
         }
         let src_dir = mdir.join("src");
@@ -1167,6 +1203,9 @@ fn try_scope_cargo_workspace_lib_test(
                 return CargoLibScopeDecision::FullWorkspace;
             }
             if let Some(owners) = idx.by_path.get(&norm_file) {
+                if !idx.opaque_embed_members.is_empty() {
+                    return CargoLibScopeDecision::FullWorkspace;
+                }
                 for owner in owners {
                     directly_touched.insert(owner.clone());
                 }
@@ -4555,5 +4594,69 @@ members = [
             ),
             CargoLibScopeDecision::FullWorkspace
         ));
+
+        // 11. Literal by_path hit in control-mods MUST still fail closed when another lib crate
+        // (storage) has an opaque embed marker (build.rs).
+        std::fs::remove_file(root.join("crates/control-mods/build.rs")).unwrap();
+        let storage_build_rs = root.join("crates/storage/build.rs");
+        std::fs::write(&storage_build_rs, "fn main() {}\n").unwrap();
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                &root,
+                &["frontend/src/app.js".to_string()],
+                false,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+        std::fs::remove_file(&storage_build_rs).unwrap();
+
+        // 12. Custom [lib] path outside src/ marks member opaque and fails closed.
+        let storage_toml_path = root.join("crates/storage/Cargo.toml");
+        let orig_storage_toml = std::fs::read_to_string(&storage_toml_path).unwrap();
+        std::fs::write(
+            &storage_toml_path,
+            format!("{orig_storage_toml}\n[lib]\npath = \"alt/lib.rs\"\n"),
+        )
+        .unwrap();
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                &root,
+                &["frontend/src/app.js".to_string()],
+                false,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+        assert!(matches!(
+            try_scope_cargo_workspace_lib_test(
+                &rule,
+                &root,
+                &[
+                    "docs/design.md".to_string(),
+                    "crates/control-mods/src/lib.rs".to_string(),
+                ],
+                false,
+            ),
+            CargoLibScopeDecision::FullWorkspace
+        ));
+        std::fs::write(&storage_toml_path, &orig_storage_toml).unwrap();
+
+        // 13. Symlink under src/ triggers fail-closed FullWorkspace (Unix only for Windows CI).
+        #[cfg(unix)]
+        {
+            let linked_rs = root.join("crates/storage/src/linked.rs");
+            std::os::unix::fs::symlink(root.join("crates/storage/src/lib.rs"), &linked_rs).unwrap();
+            assert!(matches!(
+                try_scope_cargo_workspace_lib_test(
+                    &rule,
+                    &root,
+                    &["frontend/src/app.js".to_string()],
+                    false,
+                ),
+                CargoLibScopeDecision::FullWorkspace
+            ));
+            std::fs::remove_file(&linked_rs).unwrap();
+        }
     }
 }
