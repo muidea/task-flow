@@ -1942,27 +1942,50 @@ fn normalize_review_finding_title(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn find_repeated_unresolved_blocking_finding<'a>(
+fn is_severity_in_remediation_scope(
+    policy: &GovernanceReviewPolicy,
+    sev: ReviewFindingSeverity,
+) -> bool {
+    match policy.auto_remediate_mode {
+        AutoRemediateMode::AllFindings => true,
+        AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
+            is_severity_blocking(policy, sev)
+        }
+    }
+}
+
+fn count_matching_severity_issues(
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    matches: impl Fn(ReviewFindingSeverity) -> bool,
+) -> u32 {
+    let mut total = 0u32;
+    if matches(ReviewFindingSeverity::P0) {
+        total = total.saturating_add(p0);
+    }
+    if matches(ReviewFindingSeverity::P1) {
+        total = total.saturating_add(p1);
+    }
+    if matches(ReviewFindingSeverity::P2) {
+        total = total.saturating_add(p2);
+    }
+    total
+}
+
+fn find_repeated_unresolved_finding<'a>(
     prev: &[ReviewFinding],
     next: &'a [ReviewFinding],
-    policy: &GovernanceReviewPolicy,
+    matches_scope: impl Fn(ReviewFindingSeverity) -> bool,
 ) -> Option<&'a ReviewFinding> {
-    let prev_blocking: Vec<&ReviewFinding> = prev
-        .iter()
-        .filter(|f| is_severity_blocking(policy, f.severity))
-        .collect();
-    for nf in next
-        .iter()
-        .filter(|f| is_severity_blocking(policy, f.severity))
-    {
+    let prev_scoped: Vec<&ReviewFinding> =
+        prev.iter().filter(|f| matches_scope(f.severity)).collect();
+    for nf in next.iter().filter(|f| matches_scope(f.severity)) {
         let n_file = nf.file.trim().replace('\\', "/").to_ascii_lowercase();
-        if n_file.is_empty() {
-            continue;
-        }
         let n_title = normalize_review_finding_title(&nf.title);
         let n_cat = nf.category.trim().to_ascii_uppercase();
         let n_range = nf.line_start.map(|s| (s, nf.line_end.unwrap_or(s).max(s)));
-        for pf in &prev_blocking {
+        for pf in &prev_scoped {
             let p_file = pf.file.trim().replace('\\', "/").to_ascii_lowercase();
             if p_file != n_file {
                 continue;
@@ -1973,7 +1996,8 @@ fn find_repeated_unresolved_blocking_finding<'a>(
             }
             let p_cat = pf.category.trim().to_ascii_uppercase();
             let p_range = pf.line_start.map(|s| (s, pf.line_end.unwrap_or(s).max(s)));
-            if !n_cat.is_empty()
+            if !n_file.is_empty()
+                && !n_cat.is_empty()
                 && n_cat == p_cat
                 && let (Some((s1, e1)), Some((s2, e2))) = (p_range, n_range)
                 && s1 <= e2
@@ -1997,12 +2021,7 @@ fn evaluate_human_escalation_reason(
     let relevant_findings: Vec<&ReviewFinding> = report
         .findings
         .iter()
-        .filter(|f| match policy.auto_remediate_mode {
-            AutoRemediateMode::AllFindings => true,
-            AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
-                is_severity_blocking(policy, f.severity)
-            }
-        })
+        .filter(|f| is_severity_in_remediation_scope(policy, f.severity))
         .collect();
 
     if let Some(hit) = relevant_findings
@@ -2039,20 +2058,61 @@ fn evaluate_human_escalation_reason(
     }
 
     if cycle.status == WorkspaceReviewCycleStatus::Reverifying {
-        let prev_blocking = cycle.last_p0_count.saturating_add(cycle.last_p1_count);
-        let new_blocking = report.p0_count.saturating_add(report.p1_count);
+        let prev_blocking = count_matching_severity_issues(
+            cycle.last_p0_count,
+            cycle.last_p1_count,
+            cycle.last_p2_count,
+            |s| is_severity_blocking(policy, s),
+        );
+        let new_blocking = count_matching_severity_issues(
+            report.p0_count,
+            report.p1_count,
+            report.p2_count,
+            |s| is_severity_blocking(policy, s),
+        );
+        let prev_scoped = count_matching_severity_issues(
+            cycle.last_p0_count,
+            cycle.last_p1_count,
+            cycle.last_p2_count,
+            |s| is_severity_in_remediation_scope(policy, s),
+        );
+        let new_scoped = count_matching_severity_issues(
+            report.p0_count,
+            report.p1_count,
+            report.p2_count,
+            |s| is_severity_in_remediation_scope(policy, s),
+        );
         if new_blocking > prev_blocking {
             return Some(format!(
                 "增量复核触发恶化熔断：阻断问题数由 {prev_blocking} 增至 {new_blocking}，停止自动收口"
             ));
         }
+        if new_scoped > prev_scoped {
+            return Some(format!(
+                "增量复核触发恶化熔断：待收口问题数由 {prev_scoped} 增至 {new_scoped}，停止自动收口"
+            ));
+        }
         if new_blocking >= prev_blocking
             && new_blocking > 0
             && let Some(dup) =
-                find_repeated_unresolved_blocking_finding(&cycle.findings, &report.findings, policy)
+                find_repeated_unresolved_finding(&cycle.findings, &report.findings, |s| {
+                    is_severity_blocking(policy, s)
+                })
         {
             return Some(format!(
                 "增量复核检测到未收敛的重复阻断问题 [{}]（{}），阻断数未下降（{prev_blocking} -> {new_blocking}），转交人工裁决",
+                dup.id, dup.file
+            ));
+        }
+        if new_scoped >= prev_scoped
+            && new_scoped > 0
+            && let Some(dup) =
+                find_repeated_unresolved_finding(&cycle.findings, &report.findings, |s| {
+                    is_severity_in_remediation_scope(policy, s)
+                })
+        {
+            return Some(format!(
+                "增量复核检测到未收敛的重复待收口问题 [{}]（{}），问题数未下降（{prev_scoped} -> {new_scoped}），转交人工裁决",
                 dup.id, dup.file
             ));
         }
@@ -8897,5 +8957,189 @@ mod tests {
             &[],
         );
         assert!(prompt.contains("(第 2 轮)"));
+    }
+
+    #[test]
+    fn all_findings_mode_enforces_p2_worsening_and_repeat_stagnation_fuses() {
+        let policy = GovernanceReviewPolicy {
+            auto_remediate_mode: AutoRemediateMode::AllFindings,
+            max_review_fix_rounds: 0,
+            max_total_auto_rounds: 0,
+            ..Default::default()
+        };
+        let make_finding = |id: &str,
+                            sev: ReviewFindingSeverity,
+                            file: &str,
+                            cat: &str,
+                            ls: u32,
+                            le: u32,
+                            title: &str| ReviewFinding {
+            id: id.into(),
+            severity: sev,
+            category: cat.into(),
+            file: file.into(),
+            line_start: Some(ls),
+            line_end: Some(le),
+            title: title.into(),
+            evidence: "ev".into(),
+            fix_hint: "fix".into(),
+            needs_human_decision: false,
+            blocks_auto_remediate_reason: None,
+        };
+        let base_cycle =
+            |p0: u32, p1: u32, p2: u32, findings: Vec<ReviewFinding>| WorkspaceReviewCycle {
+                cycle_id: "RCY-ALL".into(),
+                workspace_id: "WS-1".into(),
+                source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+                source_task_id: "TSK-1".into(),
+                source_item_id: "ITM-1".into(),
+                source_session_key: "main".into(),
+                source_draft_id: None,
+                status: WorkspaceReviewCycleStatus::Reverifying,
+                trigger_tier: ReviewTriggerTier::Tier1,
+                trigger_reasons: vec![],
+                review_base_commits: BTreeMap::new(),
+                review_target_commits: BTreeMap::new(),
+                dirty_fingerprint_before: None,
+                current_review_item_id: None,
+                current_review_session_key: None,
+                current_remediate_item_id: None,
+                remediate_round: 1,
+                max_remediate_rounds: 0,
+                total_auto_rounds_used: 1,
+                max_total_auto_rounds: 0,
+                last_verdict: Some(ReviewVerdict::NeedsFix),
+                last_p0_count: p0,
+                last_p1_count: p1,
+                last_p2_count: p2,
+                findings,
+                escalation_reason: None,
+                last_summary: None,
+                supplemental_notes: vec![],
+                barrier_released: false,
+                expected_epoch: 1,
+                context_revision: 1,
+                created_at: "2026-12-20T00:00:00Z".into(),
+                updated_at: "2026-12-20T00:00:00Z".into(),
+                finished_at: None,
+            };
+        let make_report =
+            |p0: u32, p1: u32, p2: u32, findings: Vec<ReviewFinding>| ParsedReviewReport {
+                verdict: ReviewVerdict::NeedsFix,
+                p0_count: p0,
+                p1_count: p1,
+                p2_count: p2,
+                summary: "s".into(),
+                findings,
+            };
+
+        let p2_old = make_finding(
+            "F-01",
+            ReviewFindingSeverity::P2,
+            "src/ui.rs",
+            "CORRECTNESS",
+            10,
+            20,
+            "stale tooltip text",
+        );
+        let p2_distinct = make_finding(
+            "F-02",
+            ReviewFindingSeverity::P2,
+            "src/other.rs",
+            "TESTS",
+            50,
+            60,
+            "add edge assertion",
+        );
+        let p2_repeat_title = make_finding(
+            "F-01",
+            ReviewFindingSeverity::P2,
+            "src/ui.rs",
+            "CORRECTNESS",
+            100,
+            110,
+            "stale   TOOLTIP text",
+        );
+        let p2_repeat_overlap = make_finding(
+            "F-03",
+            ReviewFindingSeverity::P2,
+            "src\\ui.rs",
+            "correctness",
+            15,
+            25,
+            "rephrased wording",
+        );
+        let p1_a = make_finding(
+            "F-10",
+            ReviewFindingSeverity::P1,
+            "src/core.rs",
+            "CONCURRENCY",
+            30,
+            40,
+            "lock ordering",
+        );
+        let p1_b = make_finding(
+            "F-11",
+            ReviewFindingSeverity::P1,
+            "src/net.rs",
+            "SECURITY",
+            70,
+            80,
+            "unvalidated header",
+        );
+
+        // 1. Pure P2 worsening (1 -> 2) escalates immediately.
+        let r_worse = evaluate_human_escalation_reason(
+            &base_cycle(0, 0, 1, vec![p2_old.clone()]),
+            &policy,
+            &make_report(0, 0, 2, vec![p2_old.clone(), p2_distinct.clone()]),
+        )
+        .unwrap();
+        assert!(r_worse.contains("恶化熔断"));
+
+        // 2. Pure P2 repeat stagnation (1 -> 1) escalates on same normalized title and on same category + overlapping lines.
+        let r_dup_title = evaluate_human_escalation_reason(
+            &base_cycle(0, 0, 1, vec![p2_old.clone()]),
+            &policy,
+            &make_report(0, 0, 1, vec![p2_repeat_title]),
+        )
+        .unwrap();
+        assert!(r_dup_title.contains("未收敛的重复待收口问题"));
+
+        let r_dup_overlap = evaluate_human_escalation_reason(
+            &base_cycle(0, 0, 1, vec![p2_old.clone()]),
+            &policy,
+            &make_report(0, 0, 1, vec![p2_repeat_overlap]),
+        )
+        .unwrap();
+        assert!(r_dup_overlap.contains("未收敛的重复待收口问题"));
+
+        // 3. Pure P2 progress (2 -> 1) and distinct new P2 (1 -> 1) continue remediation.
+        assert!(
+            evaluate_human_escalation_reason(
+                &base_cycle(0, 0, 2, vec![p2_old.clone()]),
+                &policy,
+                &make_report(0, 0, 1, vec![p2_distinct.clone()])
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_human_escalation_reason(
+                &base_cycle(0, 0, 1, vec![p2_old]),
+                &policy,
+                &make_report(0, 0, 1, vec![p2_distinct])
+            )
+            .is_none()
+        );
+
+        // 4. Mixed regression (0 P0, 1 P1, 3 P2 -> 0 P0, 2 P1, 0 P2) escalates on blocking worsening even though total dropped.
+        let r_mixed = evaluate_human_escalation_reason(
+            &base_cycle(0, 1, 3, vec![p1_a.clone()]),
+            &policy,
+            &make_report(0, 2, 0, vec![p1_a, p1_b]),
+        )
+        .unwrap();
+        assert!(r_mixed.contains("恶化熔断"));
+        assert!(r_mixed.contains("阻断问题数由 1 增至 2"));
     }
 }
