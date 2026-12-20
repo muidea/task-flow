@@ -8284,7 +8284,11 @@ impl GitWorkspaceService {
                     }
                     let _tmp_base_guard = TempDiffBaseGuard(tmp_base_path.clone());
                     let tmp_base_arg = strip_windows_verbatim_for_git(&tmp_base_path);
-                    let safe_path_arg = strip_windows_verbatim_for_git(&safe_path);
+                    let local_diff_arg = if clean_path == "-" {
+                        "./-"
+                    } else {
+                        clean_path.as_str()
+                    };
                     let unified_flag = format!("--unified={context_lines}");
                     let no_idx_out = tokio::time::timeout(
                         GIT_DIFF_TIMEOUT,
@@ -8302,7 +8306,7 @@ impl GitWorkspaceService {
                                 "--",
                             ])
                             .arg(&tmp_base_arg)
-                            .arg(&safe_path_arg)
+                            .arg(local_diff_arg)
                             .stdin(std::process::Stdio::null())
                             .output(),
                     )
