@@ -3342,35 +3342,45 @@ impl BuiltinGitService {
         Some(out)
     }
 
-    fn find_oid_in_pack_idx(idx_path: &Path, target_oid: &[u8; 20]) -> TaskFlowResult<Option<u64>> {
+    fn find_oid_in_pack_idx(idx_path: &Path, target_oid: &[u8; 20]) -> IdxLookupOutcome {
         let mut file = match fs::File::open(idx_path) {
             Ok(f) => f,
-            Err(_) => return Ok(None),
+            Err(e) if is_transient_pack_io_error(&e) => return IdxLookupOutcome::TransientError,
+            Err(_) => return IdxLookupOutcome::NotFound,
         };
         let file_len = match file.metadata() {
             Ok(m) => m.len(),
-            Err(_) => return Ok(None),
+            Err(e) if is_transient_pack_io_error(&e) => return IdxLookupOutcome::TransientError,
+            Err(_) => return IdxLookupOutcome::NotFound,
         };
         if file_len < 1032 + 40 {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         }
         let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            return Ok(None);
+        if let Err(e) = file.read_exact(&mut hdr) {
+            return if is_transient_pack_io_error(&e) {
+                IdxLookupOutcome::TransientError
+            } else {
+                IdxLookupOutcome::NotFound
+            };
         }
         if hdr[..4] != [0xff, 0x74, 0x4f, 0x63] || hdr[4..8] != [0, 0, 0, 2] {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         }
         let mut fanout_buf = [0u8; 256 * 4];
-        if file.read_exact(&mut fanout_buf).is_err() {
-            return Ok(None);
+        if let Err(e) = file.read_exact(&mut fanout_buf) {
+            return if is_transient_pack_io_error(&e) {
+                IdxLookupOutcome::TransientError
+            } else {
+                IdxLookupOutcome::NotFound
+            };
         }
         let mut fanout = [0u64; 256];
         let mut prev = 0u64;
         for (i, slot) in fanout.iter_mut().enumerate() {
             let v = u32::from_be_bytes(fanout_buf[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
             if v < prev {
-                return Ok(None);
+                return IdxLookupOutcome::NotFound;
             }
             prev = v;
             *slot = v;
@@ -3382,26 +3392,35 @@ impl BuiltinGitService {
             .and_then(|n| names_off.checked_add(n))
             .and_then(|n| n.checked_add(40))
         else {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         };
         if file_len < min_len {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         }
         let first = target_oid[0] as usize;
         let mut lo = if first == 0 { 0 } else { fanout[first - 1] };
         let mut hi = fanout[first];
         if lo >= hi {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         }
         let mut candidate = [0u8; 20];
         let mut found_idx = None;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let oid_pos = names_off + mid * 20;
-            if file.seek(SeekFrom::Start(oid_pos)).is_err()
-                || file.read_exact(&mut candidate).is_err()
-            {
-                return Ok(None);
+            if let Err(e) = file.seek(SeekFrom::Start(oid_pos)) {
+                return if is_transient_pack_io_error(&e) {
+                    IdxLookupOutcome::TransientError
+                } else {
+                    IdxLookupOutcome::NotFound
+                };
+            }
+            if let Err(e) = file.read_exact(&mut candidate) {
+                return if is_transient_pack_io_error(&e) {
+                    IdxLookupOutcome::TransientError
+                } else {
+                    IdxLookupOutcome::NotFound
+                };
             }
             match candidate.cmp(target_oid) {
                 std::cmp::Ordering::Equal => {
@@ -3413,19 +3432,28 @@ impl BuiltinGitService {
             }
         }
         let Some(idx) = found_idx else {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         };
         let offsets_off = names_off + total * 24;
         let off_pos = offsets_off + idx * 4;
         let mut raw_off_buf = [0u8; 4];
-        if file.seek(SeekFrom::Start(off_pos)).is_err()
-            || file.read_exact(&mut raw_off_buf).is_err()
-        {
-            return Ok(None);
+        if let Err(e) = file.seek(SeekFrom::Start(off_pos)) {
+            return if is_transient_pack_io_error(&e) {
+                IdxLookupOutcome::TransientError
+            } else {
+                IdxLookupOutcome::NotFound
+            };
+        }
+        if let Err(e) = file.read_exact(&mut raw_off_buf) {
+            return if is_transient_pack_io_error(&e) {
+                IdxLookupOutcome::TransientError
+            } else {
+                IdxLookupOutcome::NotFound
+            };
         }
         let raw_off = u32::from_be_bytes(raw_off_buf);
         if (raw_off & 0x8000_0000) == 0 {
-            return Ok(Some(raw_off as u64));
+            return IdxLookupOutcome::Found(raw_off as u64);
         }
         let large_idx = (raw_off & 0x7fff_ffff) as u64;
         let large_table_off = names_off + total * 28;
@@ -3433,28 +3461,73 @@ impl BuiltinGitService {
             .checked_mul(8)
             .and_then(|n| large_table_off.checked_add(n))
         else {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         };
         if large_pos.saturating_add(8) > file_len - 40 {
-            return Ok(None);
+            return IdxLookupOutcome::NotFound;
         }
         let mut large_buf = [0u8; 8];
-        if file.seek(SeekFrom::Start(large_pos)).is_err()
-            || file.read_exact(&mut large_buf).is_err()
-        {
-            return Ok(None);
+        if let Err(e) = file.seek(SeekFrom::Start(large_pos)) {
+            return if is_transient_pack_io_error(&e) {
+                IdxLookupOutcome::TransientError
+            } else {
+                IdxLookupOutcome::NotFound
+            };
         }
-        Ok(Some(u64::from_be_bytes(large_buf)))
+        if let Err(e) = file.read_exact(&mut large_buf) {
+            return if is_transient_pack_io_error(&e) {
+                IdxLookupOutcome::TransientError
+            } else {
+                IdxLookupOutcome::NotFound
+            };
+        }
+        IdxLookupOutcome::Found(u64::from_be_bytes(large_buf))
     }
 
-    fn locate_packed_object(repo: &Path, oid_hex: &str) -> TaskFlowResult<Option<(PathBuf, u64)>> {
+    fn list_non_temp_pack_idx_names(pack_dir: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(pack_dir) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_temp_pack_entry_name(&name) || !name.ends_with(".idx") {
+                continue;
+            }
+            names.push(name);
+        }
+        names.sort();
+        names
+    }
+
+    fn locate_packed_object_detailed(repo: &Path, oid_hex: &str) -> PackLocateOutcome {
         let Some(target_oid) = Self::parse_oid_20(oid_hex) else {
-            return Ok(None);
+            return PackLocateOutcome {
+                found: None,
+                observed_mutation: false,
+                idx_names: Vec::new(),
+            };
         };
         let pack_dir = repo.join("objects").join("pack");
-        let Ok(entries) = fs::read_dir(&pack_dir) else {
-            return Ok(None);
+        let entries = match fs::read_dir(&pack_dir) {
+            Ok(e) => e,
+            Err(e) if is_transient_fs_sharing_error(&e) => {
+                return PackLocateOutcome {
+                    found: None,
+                    observed_mutation: true,
+                    idx_names: Vec::new(),
+                };
+            }
+            Err(_) => {
+                return PackLocateOutcome {
+                    found: None,
+                    observed_mutation: false,
+                    idx_names: Vec::new(),
+                };
+            }
         };
+        let mut observed_mutation = false;
+        let mut idx_names: Vec<String> = Vec::new();
         let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
@@ -3465,32 +3538,64 @@ impl BuiltinGitService {
             if is_temp_pack_entry_name(&name) {
                 continue;
             }
+            idx_names.push(name);
             let pack_path = path.with_extension("pack");
             if !pack_path.is_file() {
+                observed_mutation = true;
                 continue;
             }
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
+            let mtime = match entry.metadata() {
+                Ok(m) => m.modified().unwrap_or(std::time::UNIX_EPOCH),
+                Err(e) => {
+                    if is_transient_pack_io_error(&e) {
+                        observed_mutation = true;
+                    }
+                    std::time::UNIX_EPOCH
+                }
+            };
             candidates.push((mtime, path, pack_path));
         }
+        idx_names.sort();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, idx_path, pack_path) in candidates {
-            if let Some(offset) = Self::find_oid_in_pack_idx(&idx_path, &target_oid)? {
-                return Ok(Some((pack_path, offset)));
+            match Self::find_oid_in_pack_idx(&idx_path, &target_oid) {
+                IdxLookupOutcome::Found(offset) => {
+                    return PackLocateOutcome {
+                        found: Some((pack_path, offset)),
+                        observed_mutation,
+                        idx_names,
+                    };
+                }
+                IdxLookupOutcome::TransientError => {
+                    observed_mutation = true;
+                }
+                IdxLookupOutcome::NotFound => {}
             }
         }
-        Ok(None)
+        PackLocateOutcome {
+            found: None,
+            observed_mutation,
+            idx_names,
+        }
+    }
+
+    #[cfg(test)]
+    fn locate_packed_object(repo: &Path, oid_hex: &str) -> TaskFlowResult<Option<(PathBuf, u64)>> {
+        Ok(Self::locate_packed_object_detailed(repo, oid_hex).found)
+    }
+
+    fn should_retry_pack_miss(repo: &Path, loose_path: &Path, locate: &PackLocateOutcome) -> bool {
+        if locate.observed_mutation || loose_path.exists() {
+            return true;
+        }
+        let pack_dir = repo.join("objects").join("pack");
+        Self::list_non_temp_pack_idx_names(&pack_dir) != locate.idx_names
     }
 
     fn open_validated_pack_file(pack_path: &Path) -> Result<(fs::File, u64), PackOpenError> {
         let mut file = match fs::File::open(pack_path) {
             Ok(f) => f,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || is_transient_fs_sharing_error(&e) =>
-            {
+            Err(e) if is_transient_pack_io_error(&e) => {
                 return Err(PackOpenError::Disappeared);
             }
             Err(e) => {
@@ -3800,43 +3905,49 @@ impl BuiltinGitService {
         depth: usize,
     ) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
         let path = Self::object_path(repo, oid_hex)?;
-        let compressed = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                for attempt in 0..3 {
-                    let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)?
-                    else {
-                        return Err(TaskFlowError::NotFound(format!(
-                            "git object {oid_hex} not found"
-                        )));
-                    };
-                    match Self::open_validated_pack_file(&pack_path) {
-                        Ok((file, file_len)) => {
-                            return Self::read_packed_object_from_file(
-                                repo,
-                                file,
-                                file_len,
-                                &pack_path,
-                                offset,
-                                max_obj_bytes,
-                                depth,
-                            );
-                        }
-                        Err(PackOpenError::Disappeared) if attempt < 2 => continue,
-                        Err(PackOpenError::Disappeared) => {
-                            return Err(TaskFlowError::GitSyncFailed(format!(
-                                "pack {:?} disappeared during read of {oid_hex}",
-                                pack_path
+        let compressed = 'resolve: {
+            for attempt in 0..3 {
+                match fs::read(&path) {
+                    Ok(bytes) => break 'resolve bytes,
+                    Err(e) if is_transient_pack_io_error(&e) => {
+                        let locate = Self::locate_packed_object_detailed(repo, oid_hex);
+                        if let Some((pack_path, offset)) = locate.found {
+                            match Self::open_validated_pack_file(&pack_path) {
+                                Ok((file, file_len)) => {
+                                    return Self::read_packed_object_from_file(
+                                        repo,
+                                        file,
+                                        file_len,
+                                        &pack_path,
+                                        offset,
+                                        max_obj_bytes,
+                                        depth,
+                                    );
+                                }
+                                Err(PackOpenError::Disappeared) if attempt < 2 => continue,
+                                Err(PackOpenError::Disappeared) => {
+                                    return Err(TaskFlowError::GitSyncFailed(format!(
+                                        "pack {:?} disappeared during read of {oid_hex}",
+                                        pack_path
+                                    )));
+                                }
+                                Err(PackOpenError::Fatal(err)) => return Err(err),
+                            }
+                        } else if attempt < 2 && Self::should_retry_pack_miss(repo, &path, &locate)
+                        {
+                            continue;
+                        } else {
+                            return Err(TaskFlowError::NotFound(format!(
+                                "git object {oid_hex} not found"
                             )));
                         }
-                        Err(PackOpenError::Fatal(err)) => return Err(err),
                     }
+                    Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
                 }
-                return Err(TaskFlowError::NotFound(format!(
-                    "git object {oid_hex} not found"
-                )));
             }
-            Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
+            return Err(TaskFlowError::NotFound(format!(
+                "git object {oid_hex} not found"
+            )));
         };
         let mut decoder = ZlibDecoder::new(&compressed[..]);
         let mut raw = Vec::new();
@@ -3874,37 +3985,43 @@ impl BuiltinGitService {
         depth: usize,
     ) -> TaskFlowResult<(GitObjKind, u64)> {
         let path = Self::object_path(repo, oid_hex)?;
-        let file = match fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                for attempt in 0..3 {
-                    let Some((pack_path, offset)) = Self::locate_packed_object(repo, oid_hex)?
-                    else {
-                        return Err(TaskFlowError::NotFound(format!(
-                            "git object {oid_hex} not found"
-                        )));
-                    };
-                    match Self::open_validated_pack_file(&pack_path) {
-                        Ok((file, file_len)) => {
-                            return Self::read_packed_object_header_from_file(
-                                repo, file, file_len, &pack_path, offset, depth,
-                            );
-                        }
-                        Err(PackOpenError::Disappeared) if attempt < 2 => continue,
-                        Err(PackOpenError::Disappeared) => {
-                            return Err(TaskFlowError::GitSyncFailed(format!(
-                                "pack {:?} disappeared during header read of {oid_hex}",
-                                pack_path
+        let file = 'resolve: {
+            for attempt in 0..3 {
+                match fs::File::open(&path) {
+                    Ok(f) => break 'resolve f,
+                    Err(e) if is_transient_pack_io_error(&e) => {
+                        let locate = Self::locate_packed_object_detailed(repo, oid_hex);
+                        if let Some((pack_path, offset)) = locate.found {
+                            match Self::open_validated_pack_file(&pack_path) {
+                                Ok((file, file_len)) => {
+                                    return Self::read_packed_object_header_from_file(
+                                        repo, file, file_len, &pack_path, offset, depth,
+                                    );
+                                }
+                                Err(PackOpenError::Disappeared) if attempt < 2 => continue,
+                                Err(PackOpenError::Disappeared) => {
+                                    return Err(TaskFlowError::GitSyncFailed(format!(
+                                        "pack {:?} disappeared during header read of {oid_hex}",
+                                        pack_path
+                                    )));
+                                }
+                                Err(PackOpenError::Fatal(err)) => return Err(err),
+                            }
+                        } else if attempt < 2 && Self::should_retry_pack_miss(repo, &path, &locate)
+                        {
+                            continue;
+                        } else {
+                            return Err(TaskFlowError::NotFound(format!(
+                                "git object {oid_hex} not found"
                             )));
                         }
-                        Err(PackOpenError::Fatal(err)) => return Err(err),
                     }
+                    Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
                 }
-                return Err(TaskFlowError::NotFound(format!(
-                    "git object {oid_hex} not found"
-                )));
             }
-            Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
+            return Err(TaskFlowError::NotFound(format!(
+                "git object {oid_hex} not found"
+            )));
         };
         let mut decoder = ZlibDecoder::new(std::io::BufReader::new(file));
         let mut hdr = Vec::with_capacity(64);
@@ -3980,37 +4097,66 @@ impl BuiltinGitService {
         oid_hex: &str,
         mut on_part: impl FnMut(Option<u64>, &[u8]),
     ) -> TaskFlowResult<()> {
+        enum BlobStreamSource {
+            Loose(fs::File),
+            Packed {
+                pack_path: PathBuf,
+                offset: u64,
+                file: fs::File,
+                file_len: u64,
+            },
+        }
+
         let path = Self::object_path(repo, oid_hex)?;
-        let file = match fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let (pack_path, offset, pack_file, file_len) = {
-                    let mut opened = None;
-                    for attempt in 0..3 {
-                        let Some((pp, off)) = Self::locate_packed_object(repo, oid_hex)? else {
+        let source = 'resolve: {
+            for attempt in 0..3 {
+                match fs::File::open(&path) {
+                    Ok(f) => break 'resolve BlobStreamSource::Loose(f),
+                    Err(e) if is_transient_pack_io_error(&e) => {
+                        let locate = Self::locate_packed_object_detailed(repo, oid_hex);
+                        if let Some((pack_path, offset)) = locate.found {
+                            match Self::open_validated_pack_file(&pack_path) {
+                                Ok((file, file_len)) => {
+                                    break 'resolve BlobStreamSource::Packed {
+                                        pack_path,
+                                        offset,
+                                        file,
+                                        file_len,
+                                    };
+                                }
+                                Err(PackOpenError::Disappeared) if attempt < 2 => continue,
+                                Err(PackOpenError::Disappeared) => {
+                                    return Err(TaskFlowError::GitSyncFailed(format!(
+                                        "pack {:?} disappeared during stream of {oid_hex}",
+                                        pack_path
+                                    )));
+                                }
+                                Err(PackOpenError::Fatal(err)) => return Err(err),
+                            }
+                        } else if attempt < 2 && Self::should_retry_pack_miss(repo, &path, &locate)
+                        {
+                            continue;
+                        } else {
                             return Err(TaskFlowError::NotFound(format!(
                                 "git object {oid_hex} not found"
                             )));
-                        };
-                        match Self::open_validated_pack_file(&pp) {
-                            Ok((pf, flen)) => {
-                                opened = Some((pp, off, pf, flen));
-                                break;
-                            }
-                            Err(PackOpenError::Disappeared) if attempt < 2 => continue,
-                            Err(PackOpenError::Disappeared) => {
-                                return Err(TaskFlowError::GitSyncFailed(format!(
-                                    "pack {:?} disappeared during stream of {oid_hex}",
-                                    pp
-                                )));
-                            }
-                            Err(PackOpenError::Fatal(err)) => return Err(err),
                         }
                     }
-                    opened.ok_or_else(|| {
-                        TaskFlowError::NotFound(format!("git object {oid_hex} not found"))
-                    })?
-                };
+                    Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
+                }
+            }
+            return Err(TaskFlowError::NotFound(format!(
+                "git object {oid_hex} not found"
+            )));
+        };
+        let file = match source {
+            BlobStreamSource::Loose(f) => f,
+            BlobStreamSource::Packed {
+                pack_path,
+                offset,
+                file: pack_file,
+                file_len,
+            } => {
                 let (reader, obj_type, size) =
                     Self::seek_pack_entry(pack_file, file_len, &pack_path, offset)?;
                 if obj_type == 3 {
@@ -4065,7 +4211,6 @@ impl BuiltinGitService {
                 }
                 return Ok(());
             }
-            Err(e) => return Err(TaskFlowError::Internal(e.to_string())),
         };
         let mut decoder = ZlibDecoder::new(std::io::BufReader::new(file));
         let mut hdr = Vec::with_capacity(64);
@@ -4635,6 +4780,22 @@ impl BuiltinGitService {
 
         Ok(count)
     }
+}
+
+fn is_transient_pack_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound || is_transient_fs_sharing_error(err)
+}
+
+enum IdxLookupOutcome {
+    Found(u64),
+    NotFound,
+    TransientError,
+}
+
+struct PackLocateOutcome {
+    found: Option<(PathBuf, u64)>,
+    observed_mutation: bool,
+    idx_names: Vec<String>,
 }
 
 enum PackOpenError {
@@ -7928,5 +8089,255 @@ mod tests {
         let _ = cancel_task.await;
         assert!(matches!(cancel_res, Ok(RepackExecOutcome::Cancelled)));
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn locate_packed_object_detailed_flags_orphan_idx_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-ORPHAN-IDX";
+        let branch = "ws/WS-ORPHAN-IDX/epoch-1";
+        svc.ensure_repo_with_branch(ws_id, branch).await.unwrap();
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                branch,
+                None,
+                1,
+                1,
+                "orphan idx",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "notes/a.txt".to_string(),
+                    content: b"orphan-idx-check".repeat(200),
+                }],
+                "init",
+            )
+            .await
+            .unwrap();
+        let report = svc
+            .maybe_repack_repo_with_thresholds(
+                ws_id,
+                GitRepackThresholds {
+                    max_loose_bytes: 0,
+                    max_loose_count: 1,
+                    max_pack_count: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("expected repack report");
+        assert_eq!(report.after.pack_count, 1);
+
+        let repo = svc.repo_path(ws_id).unwrap();
+        let pack_dir = repo.join("objects").join("pack");
+        let orphan_name = "pack-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.idx";
+        fs::write(pack_dir.join(orphan_name), b"orphan-idx").unwrap();
+
+        let missing_oid = "11".repeat(20);
+        let locate = BuiltinGitService::locate_packed_object_detailed(&repo, &missing_oid);
+        assert!(locate.found.is_none());
+        assert!(locate.observed_mutation);
+        assert!(locate.idx_names.iter().any(|n| n == orphan_name));
+        let loose_path = BuiltinGitService::object_path(&repo, &missing_oid).unwrap();
+        assert!(BuiltinGitService::should_retry_pack_miss(
+            &repo,
+            &loose_path,
+            &locate
+        ));
+
+        let tree_oid = BuiltinGitService::commit_tree_oid(&repo, &c1.commit_sha).unwrap();
+        let (_, tree_data) = BuiltinGitService::read_loose_object(&repo, &tree_oid).unwrap();
+        let notes_oid = BuiltinGitService::parse_tree_entries(&tree_data)
+            .unwrap()
+            .into_iter()
+            .find(|(_, name, _)| name == "notes")
+            .unwrap()
+            .2;
+        let (_, notes_data) = BuiltinGitService::read_loose_object(&repo, &notes_oid).unwrap();
+        let blob_oid = BuiltinGitService::parse_tree_entries(&notes_data)
+            .unwrap()
+            .into_iter()
+            .find(|(_, name, _)| name == "a.txt")
+            .unwrap()
+            .2;
+        assert!(
+            BuiltinGitService::locate_packed_object(&repo, &blob_oid)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_repack_consolidation_never_causes_spurious_not_found_on_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-CONC-REPACK";
+        let branch = "ws/WS-CONC-REPACK/epoch-1";
+        svc.ensure_repo_with_branch(ws_id, branch).await.unwrap();
+
+        let mut parent: Option<String> = None;
+        let mut expected_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut commit_oids: Vec<String> = Vec::new();
+        for rev in 1..=6i64 {
+            let content = format!("rev-{rev}-payload-").repeat(400).into_bytes();
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    ws_id,
+                    branch,
+                    parent.as_deref(),
+                    1,
+                    rev,
+                    "concurrent repack",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[WorkspaceFileOp::UpsertBytes {
+                        path: format!("notes/f{rev}.txt"),
+                        content: content.clone(),
+                    }],
+                    &format!("rev {rev}"),
+                )
+                .await
+                .unwrap();
+            let repo = svc.repo_path(ws_id).unwrap();
+            let tree_oid = BuiltinGitService::commit_tree_oid(&repo, &out.commit_sha).unwrap();
+            let (_, tree_data) = BuiltinGitService::read_loose_object(&repo, &tree_oid).unwrap();
+            let notes_oid = BuiltinGitService::parse_tree_entries(&tree_data)
+                .unwrap()
+                .into_iter()
+                .find(|(_, name, _)| name == "notes")
+                .unwrap()
+                .2;
+            let (_, notes_data) = BuiltinGitService::read_loose_object(&repo, &notes_oid).unwrap();
+            let target_name = format!("f{rev}.txt");
+            let blob_oid = BuiltinGitService::parse_tree_entries(&notes_data)
+                .unwrap()
+                .into_iter()
+                .find(|(_, name, _)| *name == target_name)
+                .unwrap()
+                .2;
+            expected_blobs.push((blob_oid, content));
+            commit_oids.push(out.commit_sha.clone());
+            parent = Some(out.commit_sha);
+
+            if rev == 3 || rev == 6 {
+                let rep = svc
+                    .maybe_repack_repo_with_thresholds(
+                        ws_id,
+                        GitRepackThresholds {
+                            max_loose_bytes: 0,
+                            max_loose_count: 1,
+                            max_pack_count: 100,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .expect("expected incremental repack");
+                assert_eq!(rep.after.loose_count, 0);
+            }
+        }
+        let repo = svc.repo_path(ws_id).unwrap();
+        assert_eq!(inspect_git_objects_health(&repo).pack_count, 2);
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader_handles = Vec::new();
+        for _ in 0..2 {
+            let repo_c = repo.clone();
+            let blobs_c = expected_blobs.clone();
+            let commits_c = commit_oids.clone();
+            let done_c = Arc::clone(&done);
+            reader_handles.push(std::thread::spawn(move || {
+                let mut iterations = 0usize;
+                while !done_c.load(Ordering::Relaxed) || iterations < 5 {
+                    for (oid, expected) in &blobs_c {
+                        let (kind, data) =
+                            BuiltinGitService::read_loose_object(&repo_c, oid).unwrap();
+                        assert_eq!(kind, GitObjKind::Blob);
+                        assert_eq!(&data, expected);
+
+                        let (hkind, hlen) =
+                            BuiltinGitService::read_loose_object_header(&repo_c, oid).unwrap();
+                        assert_eq!(hkind, GitObjKind::Blob);
+                        assert_eq!(hlen, expected.len() as u64);
+
+                        let mut streamed = Vec::with_capacity(expected.len());
+                        let mut announced = None;
+                        BuiltinGitService::stream_loose_blob_with(&repo_c, oid, |len, chunk| {
+                            if let Some(l) = len {
+                                announced = Some(l);
+                            }
+                            if !chunk.is_empty() {
+                                streamed.extend_from_slice(chunk);
+                            }
+                        })
+                        .unwrap();
+                        assert_eq!(announced, Some(expected.len() as u64));
+                        assert_eq!(&streamed, expected);
+                    }
+                    for coid in &commits_c {
+                        let (kind, _) =
+                            BuiltinGitService::read_loose_object(&repo_c, coid).unwrap();
+                        assert_eq!(kind, GitObjKind::Commit);
+                    }
+                    iterations += 1;
+                }
+            }));
+        }
+
+        for round in 1..=3i64 {
+            let rev = 6 + round;
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    ws_id,
+                    branch,
+                    parent.as_deref(),
+                    1,
+                    rev,
+                    "concurrent repack",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[WorkspaceFileOp::UpsertBytes {
+                        path: format!("notes/f{rev}.txt"),
+                        content: format!("round-{round}-data-").repeat(400).into_bytes(),
+                    }],
+                    &format!("rev {rev}"),
+                )
+                .await
+                .unwrap();
+            parent = Some(out.commit_sha);
+            let _ = svc
+                .maybe_repack_repo_with_thresholds(
+                    ws_id,
+                    GitRepackThresholds {
+                        max_loose_bytes: 0,
+                        max_loose_count: 1,
+                        max_pack_count: 100,
+                    },
+                )
+                .await
+                .unwrap();
+            let _ = svc
+                .maybe_repack_repo_with_thresholds(
+                    ws_id,
+                    GitRepackThresholds {
+                        max_loose_bytes: u64::MAX,
+                        max_loose_count: usize::MAX,
+                        max_pack_count: 2,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in reader_handles {
+            h.join()
+                .expect("reader thread should succeed without spurious NotFound");
+        }
     }
 }
