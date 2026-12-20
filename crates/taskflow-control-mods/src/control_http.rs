@@ -8375,7 +8375,7 @@ async fn post_workspace_action(
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let wait_timeout = if matches!(req.action, WorkspaceAction::Start | WorkspaceAction::Resume) {
-        Duration::from_secs(405)
+        Duration::from_secs(1245)
     } else {
         Duration::from_secs(45)
     };

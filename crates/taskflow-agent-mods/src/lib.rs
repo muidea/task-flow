@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod pty_driver;
 pub mod runtime_resources;
 pub mod session_supervisor;
+pub mod ssh_proxy;
 
 pub use agent_rpc::AgentRpcFactory;
 pub use bootstrap::{

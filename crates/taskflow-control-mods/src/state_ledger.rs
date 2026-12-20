@@ -4468,9 +4468,9 @@ async fn reattach_workspace_idle_on_agent(
 
     let _act_guard = lease.enter_workspace_activating(&ws.workspace_id);
     let act_timeout = if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
-        Duration::from_secs(390)
+        Duration::from_secs(1230)
     } else {
-        Duration::from_secs(60)
+        Duration::from_secs(990)
     };
     let act_path = "/agent/v1/workspaces/activate";
     match transport
@@ -4641,7 +4641,7 @@ async fn reactivate_fenced_workspace_with_rollback(
             expected_node_id,
             act_path,
             &act_req,
-            Some(Duration::from_secs(390)),
+            Some(Duration::from_secs(1230)),
         )
         .await
     {

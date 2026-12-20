@@ -2011,7 +2011,7 @@ function renderCreatePdsPreview(valOverride = null) {
       const credInfo = formatPdsEffectiveCredInfo('', defaultCred);
       const sshWarnHtml =
         isSshGitRepoUrl(singleUrl) && !credInfo.isEmpty
-          ? '<div class="text-[10.5px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1">⚠ SSH 地址不会使用上方 HTTP 凭据，且不走 HTTP(S) 代理；若需生效凭据或代理，请改用 https:// 地址。</div>'
+          ? '<div class="text-[10.5px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1">⚠ SSH 地址不会使用上方 HTTP 凭据（如需生效页面 HTTP 凭据请改用 https:// 地址；若宿主已配置 HTTP(S)/SOCKS5 代理，Agent 会自动尝试经代理 CONNECT 隧道连接并按需回退直连）。</div>'
           : '';
       derivedEl.innerHTML = `
         <div class="pds-derived-row">
@@ -2338,7 +2338,7 @@ function renderPdsMultiRows(prefix) {
             <span data-pds-cred-note="${idx}" data-pds-row-idx="${idx}" class="text-slate-500">凭据：${esc(formatPdsCredSummaryText(credInfo))}</span>
             ${showRepoNormalize ? `<button type="button" data-pds-prefix="${esc(prefix)}" data-pds-normalize-repo="${esc(r.repo_id)}" title="检测到旧工作分支 ${esc(r.legacyWorkBranch)}，点击收口至 ${esc(r.base_ref || 'master')}" class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[10px] text-amber-800">收口旧分支</button>` : ''}
           </div>
-          <div data-pds-ssh-cred-warn="${idx}" data-pds-row-idx="${idx}" class="${isSshGitRepoUrl(r.git_repo_url) && !credInfo.isEmpty ? '' : 'hidden '}text-[10.5px] text-amber-800 bg-amber-50/90 px-2 py-1 rounded border border-amber-200">⚠ SSH 地址不会使用上方 HTTP 凭据，且不走 HTTP(S) 代理；若需生效凭据或代理，请改用 https:// 地址。</div>
+          <div data-pds-ssh-cred-warn="${idx}" data-pds-row-idx="${idx}" class="${isSshGitRepoUrl(r.git_repo_url) && !credInfo.isEmpty ? '' : 'hidden '}text-[10.5px] text-amber-800 bg-amber-50/90 px-2 py-1 rounded border border-amber-200">⚠ SSH 地址不会使用上方 HTTP 凭据（如需生效页面 HTTP 凭据请改用 https:// 地址；若宿主已配置 HTTP(S)/SOCKS5 代理，Agent 会自动尝试经代理 CONNECT 隧道连接并按需回退直连）。</div>
           <div data-pds-row-err="${idx}" data-pds-row-idx="${idx}" class="hidden text-[11px] text-rose-700 bg-rose-50/80 px-2 py-1 rounded border border-rose-200"></div>
         </div>
       `;

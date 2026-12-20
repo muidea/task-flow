@@ -835,9 +835,9 @@ async fn post_prefetch(
         )
         .map_err(map_err)?;
     let timeout = if has_pds {
-        Duration::from_secs(360)
+        Duration::from_secs(1200)
     } else {
-        Duration::from_secs(210)
+        Duration::from_secs(960)
     };
     let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
@@ -883,9 +883,9 @@ async fn post_activate(
         )
         .map_err(map_err)?;
     let timeout = if has_pds {
-        Duration::from_secs(360)
+        Duration::from_secs(1200)
     } else {
-        Duration::from_secs(210)
+        Duration::from_secs(960)
     };
     let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))

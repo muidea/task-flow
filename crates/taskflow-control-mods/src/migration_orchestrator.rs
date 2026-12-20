@@ -590,7 +590,7 @@ async fn run_migration_workflow(
                         target_id,
                         "/agent/v1/workspaces/prefetch",
                         &req,
-                        Duration::from_secs(390),
+                        Duration::from_secs(1230),
                     )
                     .await
                     {
@@ -1472,7 +1472,7 @@ async fn activate_on_target(
         target_id,
         "/agent/v1/workspaces/activate",
         &act_req,
-        Duration::from_secs(390),
+        Duration::from_secs(1230),
     )
     .await
     {

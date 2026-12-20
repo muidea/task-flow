@@ -97,6 +97,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if raw_args.get(1).map(String::as_str) == Some("--ssh-proxy-connect") {
+        if let Err(err) = taskflow_agent_mods::ssh_proxy::run_ssh_proxy_connect_cli(&raw_args[2..])
+        {
+            eprintln!("taskflow-agent --ssh-proxy-connect error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(

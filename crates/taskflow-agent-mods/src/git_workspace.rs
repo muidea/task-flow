@@ -61,7 +61,7 @@ const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 256 * 1024;
 const MAX_GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
 const MAX_GIT_NO_INDEX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
-const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(300);
+const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(900);
 const GIT_CLONE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const AUTO_REPACK_LOOSE_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
 const AUTO_REPACK_LOOSE_COUNT_THRESHOLD: usize = 2000;
@@ -316,6 +316,24 @@ fn extract_last_progress_line(bytes: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+fn effective_git_clone_timeouts() -> (Duration, Duration) {
+    let stall_secs = std::env::var("TASKFLOW_GIT_CLONE_STALL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(GIT_CLONE_STALL_TIMEOUT.as_secs())
+        .clamp(15, 600);
+    let total_secs = std::env::var("TASKFLOW_GIT_CLONE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(GIT_CLONE_TIMEOUT.as_secs())
+        .clamp(60, 3600)
+        .max(stall_secs);
+    (
+        Duration::from_secs(total_secs),
+        Duration::from_secs(stall_secs),
+    )
+}
+
 fn format_clone_failure_hint(repo_url: &str, err_text: &str) -> String {
     let is_stall_or_timeout =
         err_text.contains("timed out after") || err_text.contains("stalled with no progress");
@@ -325,7 +343,7 @@ fn format_clone_failure_hint(repo_url: &str, err_text: &str) -> String {
     let trimmed = repo_url.trim();
     if GitWorkspaceService::is_ssh_git_url(trimmed) {
         format!(
-            "{err_text} (提示：SSH URL 不使用 HTTP(S) 代理或页面 HTTP 凭据；如需代理请改用 https:// URL（注意排查宿主 ~/.gitconfig 是否存在 url.*.insteadOf 改写）或在 ~/.ssh/config 配置 ProxyCommand，并可按需设置 clone_depth)"
+            "{err_text} (提示：SSH URL 不使用页面 HTTP 凭据；若宿主已配置 HTTP(S)/SOCKS5 代理且 ~/.ssh/config 未自定义 ProxyCommand/ProxyJump，Agent 会自动尝试经代理 CONNECT 隧道并回退直连；如代理拒绝目标端口或仍较慢，请改用 https:// URL（注意排查宿主 ~/.gitconfig 是否存在 url.*.insteadOf 改写）、在 ~/.ssh/config 配置 ProxyCommand，或按需设置 clone_depth)"
         )
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         format!(
@@ -548,6 +566,12 @@ async fn run_git_clone_cmd_with_stall_timeout(
         ))),
         Err(CloneCmdError::Failed(err)) => Err(err),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SshHostEffectiveConfig {
+    hostname: String,
+    has_custom_proxy: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3220,6 +3244,7 @@ impl GitWorkspaceService {
     ) -> Vec<(String, String)> {
         let mut envs = Self::git_auth_env(git_repo_url, token);
         Self::append_outbound_proxy_env(&mut envs, git_repo_url).await;
+        Self::append_ssh_outbound_proxy_env(&mut envs, git_repo_url, false).await;
         envs
     }
 
@@ -3229,7 +3254,342 @@ impl GitWorkspaceService {
     ) -> Vec<(String, String)> {
         let mut envs = Self::git_remote_probe_auth_env(git_repo_url, token);
         Self::append_outbound_proxy_env(&mut envs, git_repo_url).await;
+        Self::append_ssh_outbound_proxy_env(&mut envs, git_repo_url, true).await;
         envs
+    }
+
+    fn extract_ssh_git_host(url: &str) -> Option<String> {
+        let u = url.trim();
+        if !Self::is_ssh_git_url(u) {
+            return None;
+        }
+        let host_raw = if let Some(rest) = u.strip_prefix("ssh://") {
+            let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..auth_end];
+            let host_port = authority
+                .rsplit_once('@')
+                .map(|(_, hp)| hp)
+                .unwrap_or(authority);
+            if let Some(bracketed) = host_port.strip_prefix('[') {
+                bracketed.split_once(']')?.0
+            } else if let Some((h, p)) = host_port.rsplit_once(':') {
+                if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                    h
+                } else {
+                    return None;
+                }
+            } else {
+                host_port
+            }
+        } else {
+            let (before_colon, _) = u.split_once(':')?;
+            before_colon
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(before_colon)
+        };
+        let host = host_raw.trim();
+        if host.is_empty()
+            || host.len() > 255
+            || host.starts_with('-')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+        {
+            return None;
+        }
+        Some(host.to_ascii_lowercase())
+    }
+
+    fn parse_ssh_effective_config(stdout: &str) -> Option<SshHostEffectiveConfig> {
+        let mut hostname: Option<String> = None;
+        let mut has_custom_proxy = false;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let val = val.trim();
+            match key.to_ascii_lowercase().as_str() {
+                "hostname" if hostname.is_none() && !val.is_empty() => {
+                    hostname = Some(val.to_ascii_lowercase());
+                }
+                "proxycommand" | "proxyjump"
+                    if !val.is_empty() && !val.eq_ignore_ascii_case("none") =>
+                {
+                    has_custom_proxy = true;
+                }
+                _ => {}
+            }
+        }
+        hostname.map(|hostname| SshHostEffectiveConfig {
+            hostname,
+            has_custom_proxy,
+        })
+    }
+
+    async fn probe_ssh_host_config(ssh_host: &str) -> Option<SshHostEffectiveConfig> {
+        const CACHE_TTL: Duration = Duration::from_secs(30);
+        const CACHE_MAX: usize = 64;
+        type SshHostConfigCache = HashMap<String, (Instant, Option<SshHostEffectiveConfig>)>;
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<SshHostConfigCache>> =
+            std::sync::OnceLock::new();
+
+        let key = ssh_host.to_ascii_lowercase();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, cached)) = guard.get(&key)
+            && ts.elapsed() < CACHE_TTL
+        {
+            return cached.clone();
+        }
+
+        let snap = crate::host_env::global_host_env().snapshot().await;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut ssh_bin = snap
+            .resolve_executable("ssh", None)
+            .map(|p| p.to_string_lossy().to_string());
+        #[cfg(windows)]
+        if ssh_bin.is_none()
+            && let Some(git_path) = snap.resolve_executable("git", None)
+            && let Some(candidate) = git_path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("usr").join("bin").join("ssh.exe"))
+            && candidate.is_file()
+        {
+            ssh_bin = Some(candidate.to_string_lossy().to_string());
+        }
+        let ssh_exe = ssh_bin.unwrap_or_else(|| "ssh".to_string());
+        let mut cmd = Command::new(ssh_exe);
+        apply_host_snapshot_to_tokio_git_cmd(&mut cmd, &snap);
+        cmd.args(["-G", "--", ssh_host])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let parsed = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                Self::parse_ssh_effective_config(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => None,
+        };
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= CACHE_MAX {
+                guard.clear();
+            }
+            guard.insert(key, (Instant::now(), parsed.clone()));
+        }
+        parsed
+    }
+
+    fn resolve_socks5_env_proxy(target_host: &str) -> Option<String> {
+        for np_key in ["NO_PROXY", "no_proxy"] {
+            if let Ok(bypass) = std::env::var(np_key)
+                && taskflow_updater::proxy::host_matches_bypass_list(target_host, &bypass)
+            {
+                return None;
+            }
+        }
+        for key in ["ALL_PROXY", "all_proxy"] {
+            if let Ok(raw) = std::env::var(key) {
+                let val = raw.trim();
+                let lower = val.to_ascii_lowercase();
+                if (lower.starts_with("socks5://") || lower.starts_with("socks5h://"))
+                    && crate::ssh_proxy::parse_ssh_proxy_url(val).is_ok()
+                {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_ssh_outbound_proxy_url(ssh_host: &str, resolved_hostname: &str) -> Option<String> {
+        if taskflow_updater::proxy::is_loopback_host(resolved_hostname)
+            || taskflow_updater::proxy::is_local_or_private_host(resolved_hostname)
+        {
+            return None;
+        }
+        let host_for_url = |h: &str| -> String {
+            if h.contains(':') && !h.starts_with('[') {
+                format!("https://[{h}]/")
+            } else {
+                format!("https://{h}/")
+            }
+        };
+        let check_orig_host =
+            ssh_host.contains('.') && !ssh_host.eq_ignore_ascii_case(resolved_hostname);
+        if check_orig_host {
+            for np_key in ["NO_PROXY", "no_proxy"] {
+                if let Ok(bypass) = std::env::var(np_key)
+                    && taskflow_updater::proxy::host_matches_bypass_list(ssh_host, &bypass)
+                {
+                    return None;
+                }
+            }
+        }
+        let probe_url_resolved = host_for_url(resolved_hostname);
+        if let Some(proxy_url) = taskflow_updater::resolve_outbound_proxy(None, &probe_url_resolved)
+        {
+            if check_orig_host {
+                let probe_url_orig = host_for_url(ssh_host);
+                taskflow_updater::resolve_outbound_proxy(None, &probe_url_orig)?;
+            }
+            if proxy_url.to_ascii_lowercase().starts_with("http://") {
+                return Some(proxy_url);
+            }
+        }
+        Self::resolve_socks5_env_proxy(resolved_hostname)
+    }
+
+    fn normalize_ssh_proxy_helper_exe_str(raw: &str, convert_backslashes: bool) -> Option<String> {
+        let stripped = if let Some(s) = raw.strip_prefix(r"\\?\") {
+            if s.len() >= 4 && s[..4].eq_ignore_ascii_case(r"UNC\") {
+                return None;
+            }
+            s
+        } else {
+            raw
+        };
+        let normalized = if convert_backslashes {
+            stripped.replace('\\', "/")
+        } else {
+            stripped.to_string()
+        };
+        if normalized.is_empty()
+            || normalized.chars().any(|c| {
+                matches!(
+                    c,
+                    '\'' | '"'
+                        | '\\'
+                        | '\n'
+                        | '\r'
+                        | '\0'
+                        | '\t'
+                        | '`'
+                        | '$'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '%'
+                        | '!'
+                        | '*'
+                        | '?'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                )
+            })
+        {
+            return None;
+        }
+        let file_name = normalized.rsplit('/').next()?;
+        let stem = match file_name.rsplit_once('.') {
+            Some((base, ext)) if ext.eq_ignore_ascii_case("exe") => base,
+            _ => file_name,
+        };
+        if !stem.eq_ignore_ascii_case("taskflow-agent") {
+            return None;
+        }
+        Some(normalized)
+    }
+
+    fn normalize_ssh_proxy_helper_exe_path(path: &Path) -> Option<String> {
+        Self::normalize_ssh_proxy_helper_exe_str(path.to_str()?, cfg!(windows))
+    }
+
+    fn resolve_ssh_proxy_helper_exe() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        Self::normalize_ssh_proxy_helper_exe_path(&exe)
+    }
+
+    fn apply_ssh_outbound_proxy_env(
+        envs: &mut Vec<(String, String)>,
+        proxy_url: &str,
+        helper_exe: &str,
+        probe_mode: bool,
+    ) -> bool {
+        if crate::ssh_proxy::parse_ssh_proxy_url(proxy_url).is_err() {
+            return false;
+        }
+        let Some((_, ssh_cmd)) = envs.iter_mut().find(|(k, _)| k == "GIT_SSH_COMMAND") else {
+            return false;
+        };
+        if ssh_cmd.to_ascii_lowercase().contains("proxycommand") {
+            return false;
+        }
+        ssh_cmd.push_str(&format!(
+            " -o 'ProxyCommand=\"{helper_exe}\" --ssh-proxy-connect %h %p'"
+        ));
+        envs.push(("TASKFLOW_SSH_PROXY_URL".to_string(), proxy_url.to_string()));
+        if probe_mode {
+            envs.push((
+                "TASKFLOW_SSH_PROXY_CONNECT_TIMEOUT_SECS".to_string(),
+                "4".to_string(),
+            ));
+        }
+        true
+    }
+
+    async fn append_ssh_outbound_proxy_env(
+        envs: &mut Vec<(String, String)>,
+        git_repo_url: &str,
+        probe_mode: bool,
+    ) {
+        let trimmed = git_repo_url.trim();
+        let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        if is_http
+            || !Self::is_ssh_git_url(trimmed)
+            || std::env::var_os("GIT_SSH_COMMAND").is_some()
+        {
+            return;
+        }
+        let Some(helper_exe) = Self::resolve_ssh_proxy_helper_exe() else {
+            return;
+        };
+        let Some(ssh_host) = Self::extract_ssh_git_host(trimmed) else {
+            return;
+        };
+        let Some(cfg) = Self::probe_ssh_host_config(&ssh_host).await else {
+            return;
+        };
+        if cfg.has_custom_proxy {
+            return;
+        }
+        let ssh_host_bg = ssh_host.clone();
+        let resolved_hostname_bg = cfg.hostname.clone();
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                Self::resolve_ssh_outbound_proxy_url(&ssh_host_bg, &resolved_hostname_bg)
+            }),
+        )
+        .await;
+        if let Ok(Ok(Some(proxy_url))) = resolved
+            && Self::apply_ssh_outbound_proxy_env(envs, &proxy_url, &helper_exe, probe_mode)
+        {
+            tracing::debug!(
+                proxy = %taskflow_updater::redact_proxy_url(&proxy_url),
+                repo = %sanitize_git_url_for_display(trimmed),
+                probe_mode,
+                "injected SSH ProxyCommand helper for git command"
+            );
+        }
     }
 
     pub async fn invalidate_remote_probe_cache(
@@ -3407,8 +3767,8 @@ impl GitWorkspaceService {
         let has_progress_flag = args
             .iter()
             .any(|a| matches!(*a, "--progress" | "--quiet" | "-q"));
-        if args.first() == Some(&"clone") && !has_progress_flag {
-            effective_args.push("clone");
+        if matches!(args.first(), Some(&"clone") | Some(&"fetch")) && !has_progress_flag {
+            effective_args.push(args[0]);
             effective_args.push("--progress");
             effective_args.extend_from_slice(&args[1..]);
         } else {
@@ -3926,13 +4286,14 @@ impl GitWorkspaceService {
         clone_args.push("--");
         clone_args.push(repo_url);
         clone_args.push(&stage_str);
+        let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
         if let Err(err) = self
             .run_git_clone_with_stall_timeout(
                 parent,
                 auth,
                 &clone_args,
-                GIT_CLONE_TIMEOUT,
-                GIT_CLONE_STALL_TIMEOUT,
+                clone_timeout,
+                stall_timeout,
             )
             .await
         {
@@ -4125,11 +4486,18 @@ impl GitWorkspaceService {
                     fetch_args.push("--depth");
                     fetch_args.push(&depth_str);
                 }
+                let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
                 if target_sha.is_some() {
                     fetch_args.push("+refs/heads/*:refs/remotes/origin/*");
                 } else {
                     let _ = self
-                        .run_git(data_dir, &auth, &["fetch", "origin", &target_refspec])
+                        .run_git_clone_with_stall_timeout(
+                            data_dir,
+                            &auth,
+                            &["fetch", "origin", &target_refspec],
+                            clone_timeout,
+                            stall_timeout,
+                        )
                         .await;
                     if !base_clean.is_empty() && base_clean != branch {
                         fetch_args.push(&base_refspec);
@@ -4137,7 +4505,15 @@ impl GitWorkspaceService {
                         fetch_args.push("+refs/heads/*:refs/remotes/origin/*");
                     }
                 }
-                let _ = self.run_git(data_dir, &auth, &fetch_args).await;
+                let _ = self
+                    .run_git_clone_with_stall_timeout(
+                        data_dir,
+                        &auth,
+                        &fetch_args,
+                        clone_timeout,
+                        stall_timeout,
+                    )
+                    .await;
             }
             let sha = if let Some(s) = target_sha.filter(|s| !s.is_empty()) {
                 self.run_git(data_dir, &[], &["rev-parse", s]).await.ok()
@@ -4574,6 +4950,7 @@ impl GitWorkspaceService {
         self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
 
         if !is_empty_remote && !freshly_cloned_full {
+            let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
             let mut fetch_done = false;
             if expected_sha.is_none()
                 && let Some(d) = cfg.clone_depth.filter(|&v| v > 0)
@@ -4581,10 +4958,12 @@ impl GitWorkspaceService {
                 let depth_str = d.to_string();
                 let target_refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
                 if self
-                    .run_git(
+                    .run_git_clone_with_stall_timeout(
                         data_dir,
                         &auth,
                         &["fetch", "--depth", &depth_str, "origin", &target_refspec],
+                        clone_timeout,
+                        stall_timeout,
                     )
                     .await
                     .is_ok()
@@ -4596,21 +4975,31 @@ impl GitWorkspaceService {
                     let base_refspec =
                         format!("+refs/heads/{base_clean}:refs/remotes/origin/{base_clean}");
                     let _ = self
-                        .run_git(
+                        .run_git_clone_with_stall_timeout(
                             data_dir,
                             &auth,
                             &["fetch", "--depth", &depth_str, "origin", &base_refspec],
+                            clone_timeout,
+                            stall_timeout,
                         )
                         .await;
                 }
             }
             if !fetch_done {
-                self.run_git(
+                self.run_git_clone_with_stall_timeout(
                     data_dir,
                     &auth,
                     &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                    clone_timeout,
+                    stall_timeout,
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                        &cfg.git_repo_url,
+                        &err.to_string(),
+                    ))
+                })?;
             }
         }
 
@@ -10255,7 +10644,16 @@ impl GitWorkspaceService {
         auth: &[(String, String)],
         refspec: &str,
     ) -> TaskFlowResult<()> {
-        if let Err(err) = self.run_git(dir, auth, &["fetch", "origin", refspec]).await
+        let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
+        if let Err(err) = self
+            .run_git_clone_with_stall_timeout(
+                dir,
+                auth,
+                &["fetch", "origin", refspec],
+                clone_timeout,
+                stall_timeout,
+            )
+            .await
             && Self::is_transient_git_remote_error(&err)
         {
             return Err(err);
@@ -10325,8 +10723,9 @@ impl GitWorkspaceService {
             return Ok(false);
         }
 
+        let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
         if let Err(err) = self
-            .run_git(
+            .run_git_clone_with_stall_timeout(
                 dir,
                 auth,
                 &[
@@ -10335,11 +10734,16 @@ impl GitWorkspaceService {
                     "origin",
                     "+refs/heads/*:refs/remotes/origin/*",
                 ],
+                clone_timeout,
+                stall_timeout,
             )
             .await
         {
             if Self::is_transient_git_remote_error(&err) {
-                return Err(err);
+                return Err(TaskFlowError::GitSyncFailed(format_clone_failure_hint(
+                    repo_url,
+                    &err.to_string(),
+                )));
             }
             return Ok(false);
         }
@@ -10383,6 +10787,7 @@ impl GitWorkspaceService {
 
         let dir_str = dir.to_string_lossy().to_string();
         let cache = self.cache_dir(workspace_id);
+        let (clone_timeout, stall_timeout) = effective_git_clone_timeouts();
         let mut cloned = false;
         if cache.join("HEAD").exists() && mode != MigrationMode::ColdTakeover {
             let cache_str = cache.to_string_lossy().to_string();
@@ -10401,8 +10806,8 @@ impl GitWorkspaceService {
                         repo_url,
                         &dir_str,
                     ],
-                    GIT_CLONE_TIMEOUT,
-                    GIT_CLONE_STALL_TIMEOUT,
+                    clone_timeout,
+                    stall_timeout,
                 )
                 .await
             {
@@ -10442,8 +10847,8 @@ impl GitWorkspaceService {
                     repo_url,
                     &dir_str,
                 ],
-                GIT_CLONE_TIMEOUT,
-                GIT_CLONE_STALL_TIMEOUT,
+                clone_timeout,
+                stall_timeout,
             )
             .await
             .map_err(|err| {
@@ -22171,5 +22576,258 @@ source = "git+https://example.com/repo.git#111"
         );
         drop(g_b);
         assert!(svc.list_activating_workspace_ids().is_empty());
+    }
+
+    #[test]
+    fn extract_ssh_git_host_and_ssh_effective_config_parser() {
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("git@github.com:muidea/magicOrm.git")
+                .as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("ssh://git@ssh.github.com:443/muidea/r.git")
+                .as_deref(),
+            Some("ssh.github.com")
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("ssh://git@[::1]:2222/muidea/r.git")
+                .as_deref(),
+            Some("::1")
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("host-alias.internal:team/repo.git")
+                .as_deref(),
+            Some("host-alias.internal")
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("https://github.com/muidea/r.git"),
+            None
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("-badhost:repo.git"),
+            None
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host("git@bad host:repo.git"),
+            None
+        );
+        assert_eq!(
+            GitWorkspaceService::extract_ssh_git_host(r"C:\repos\magic.git"),
+            None
+        );
+
+        let plain = GitWorkspaceService::parse_ssh_effective_config(
+            "host github.com\r\nhostname ssh.github.com\r\nport 443\r\nproxycommand none\r\nproxyjump none\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            plain,
+            SshHostEffectiveConfig {
+                hostname: "ssh.github.com".into(),
+                has_custom_proxy: false,
+            }
+        );
+
+        let with_cmd = GitWorkspaceService::parse_ssh_effective_config(
+            "hostname github.com\nProxyCommand nc -x 127.0.0.1:1080 %h %p\n",
+        )
+        .unwrap();
+        assert!(with_cmd.has_custom_proxy);
+
+        let with_jump = GitWorkspaceService::parse_ssh_effective_config(
+            "hostname internal.git\nProxyJump bastion.example.com\n",
+        )
+        .unwrap();
+        assert!(with_jump.has_custom_proxy);
+
+        assert!(GitWorkspaceService::parse_ssh_effective_config("port 22\n").is_none());
+    }
+
+    #[test]
+    fn ssh_proxy_helper_path_and_env_injection_respects_safety_and_existing_proxy() {
+        assert_eq!(
+            GitWorkspaceService::normalize_ssh_proxy_helper_exe_str(
+                "/usr/local/bin/taskflow-agent",
+                false
+            )
+            .as_deref(),
+            Some("/usr/local/bin/taskflow-agent")
+        );
+        assert_eq!(
+            GitWorkspaceService::normalize_ssh_proxy_helper_exe_str(
+                r"\\?\C:\Program Files\TaskFlow\taskflow-agent.exe",
+                true
+            )
+            .as_deref(),
+            Some("C:/Program Files/TaskFlow/taskflow-agent.exe")
+        );
+        assert_eq!(
+            GitWorkspaceService::normalize_ssh_proxy_helper_exe_str(
+                r"\\?\UNC\server\share\taskflow-agent.exe",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            GitWorkspaceService::normalize_ssh_proxy_helper_exe_str(
+                "/tmp/deps/taskflow_agent_mods-deadbeef",
+                false
+            ),
+            None
+        );
+        for unsafe_path in [
+            "/opt/task'flow/taskflow-agent",
+            "/opt/a\"b/taskflow-agent",
+            "/opt/a$b/taskflow-agent",
+            "/opt/a;b/taskflow-agent",
+            "/opt/a&b/taskflow-agent",
+            "/opt/a%b/taskflow-agent",
+        ] {
+            assert_eq!(
+                GitWorkspaceService::normalize_ssh_proxy_helper_exe_str(unsafe_path, false),
+                None,
+                "must reject unsafe path: {unsafe_path}"
+            );
+        }
+
+        let mut no_ssh_cmd = Vec::new();
+        assert!(!GitWorkspaceService::apply_ssh_outbound_proxy_env(
+            &mut no_ssh_cmd,
+            "http://127.0.0.1:10809",
+            "/usr/local/bin/taskflow-agent",
+            false
+        ));
+
+        let mut bad_scheme = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            "ssh -o BatchMode=yes".to_string(),
+        )];
+        assert!(!GitWorkspaceService::apply_ssh_outbound_proxy_env(
+            &mut bad_scheme,
+            "https://proxy:8443",
+            "/usr/local/bin/taskflow-agent",
+            false
+        ));
+
+        let mut existing_pc = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            "ssh -o ProxyCommand=custom".to_string(),
+        )];
+        assert!(!GitWorkspaceService::apply_ssh_outbound_proxy_env(
+            &mut existing_pc,
+            "http://127.0.0.1:10809",
+            "/usr/local/bin/taskflow-agent",
+            false
+        ));
+
+        let mut envs = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            "ssh -o BatchMode=yes -o ConnectTimeout=15".to_string(),
+        )];
+        assert!(GitWorkspaceService::apply_ssh_outbound_proxy_env(
+            &mut envs,
+            "http://alice:pw123@127.0.0.1:10809",
+            "/opt/taskflow/taskflow-agent",
+            false
+        ));
+        let ssh_cmd = &envs.iter().find(|(k, _)| k == "GIT_SSH_COMMAND").unwrap().1;
+        assert!(
+            ssh_cmd.contains(
+                "-o 'ProxyCommand=\"/opt/taskflow/taskflow-agent\" --ssh-proxy-connect %h %p'"
+            ),
+            "unexpected GIT_SSH_COMMAND: {ssh_cmd}"
+        );
+        assert!(
+            !ssh_cmd.contains("pw123") && !ssh_cmd.contains("alice"),
+            "proxy credentials must never appear in GIT_SSH_COMMAND: {ssh_cmd}"
+        );
+        assert_eq!(
+            envs.iter()
+                .find(|(k, _)| k == "TASKFLOW_SSH_PROXY_URL")
+                .map(|(_, v)| v.as_str()),
+            Some("http://alice:pw123@127.0.0.1:10809")
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, _)| k == "TASKFLOW_SSH_PROXY_CONNECT_TIMEOUT_SECS")
+        );
+
+        let mut probe_envs = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            "ssh -o BatchMode=yes -o ConnectTimeout=5".to_string(),
+        )];
+        assert!(GitWorkspaceService::apply_ssh_outbound_proxy_env(
+            &mut probe_envs,
+            "socks5h://127.0.0.1:1080",
+            "/opt/taskflow/taskflow-agent",
+            true
+        ));
+        assert_eq!(
+            probe_envs
+                .iter()
+                .find(|(k, _)| k == "TASKFLOW_SSH_PROXY_CONNECT_TIMEOUT_SECS")
+                .map(|(_, v)| v.as_str()),
+            Some("4")
+        );
+    }
+
+    #[tokio::test]
+    async fn git_fetch_also_injects_progress_and_respects_stall_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let repo = tmp.path().join("fetch_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        svc.run_git(&repo, &[], &["init"]).await.unwrap();
+        svc.run_git(
+            &repo,
+            &[],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "ssh://git@example.invalid/repo.git",
+            ],
+        )
+        .await
+        .unwrap();
+
+        #[cfg(unix)]
+        let stall_timeout = Duration::from_millis(400);
+        #[cfg(windows)]
+        let stall_timeout = Duration::from_millis(800);
+
+        let auth = vec![(
+            "GIT_SSH_COMMAND".to_string(),
+            "sh -c 'if [ \"$1\" = \"-G\" ]; then exit 0; fi; echo remote: fetching >&2; sleep 30' _"
+                .to_string(),
+        )];
+        let start = Instant::now();
+        let err = svc
+            .run_git_clone_with_stall_timeout(
+                &repo,
+                &auth,
+                &["fetch", "origin"],
+                Duration::from_secs(15),
+                stall_timeout,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "git fetch stall did not stop early: {:?}",
+            start.elapsed()
+        );
+        assert!(err.contains("\"fetch\", \"--progress\""), "err was: {err}");
+        assert!(err.contains("stalled with no progress"), "err was: {err}");
+        assert!(
+            err.contains("last progress: remote: fetching"),
+            "err was: {err}"
+        );
     }
 }

@@ -2198,7 +2198,7 @@ impl TaskFlowRepo {
             let orphan_grace_secs: i64 = if req.activating_workspace_ids.is_some() {
                 15
             } else {
-                400
+                1245
             };
             let active_rows: Vec<(String, String)> = sqlx::query_as(
                 "SELECT workspace_id, updated_at FROM workspaces WHERE assigned_node_id = ? AND status = 'ACTIVE'",
