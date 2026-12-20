@@ -1306,6 +1306,17 @@ fn normalize_path_for_prefix_cmp(p: &Path) -> PathBuf {
     }
 }
 
+fn strip_windows_verbatim_for_git(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 fn strip_contained_prefix(target: &Path, root: &Path) -> Option<String> {
     if let Ok(rel) = target.strip_prefix(root) {
         return Some(rel.to_string_lossy().replace('\\', "/"));
@@ -8189,12 +8200,16 @@ impl GitWorkspaceService {
                         })?;
                     }
                     let _tmp_base_guard = TempDiffBaseGuard(tmp_base_path.clone());
+                    let tmp_base_arg = strip_windows_verbatim_for_git(&tmp_base_path);
+                    let safe_path_arg = strip_windows_verbatim_for_git(&safe_path);
                     let unified_flag = format!("--unified={context_lines}");
                     let no_idx_out = tokio::time::timeout(
                         GIT_DIFF_TIMEOUT,
                         build_tokio_git_command(&dir)
                             .await
                             .args([
+                                "-c",
+                                "core.autocrlf=false",
                                 "--no-optional-locks",
                                 "diff",
                                 "--no-index",
@@ -8203,8 +8218,8 @@ impl GitWorkspaceService {
                                 "--no-color",
                                 "--",
                             ])
-                            .arg(&tmp_base_path)
-                            .arg(&safe_path)
+                            .arg(&tmp_base_arg)
+                            .arg(&safe_path_arg)
                             .stdin(std::process::Stdio::null())
                             .output(),
                     )
@@ -19125,6 +19140,15 @@ source = "git+https://example.com/repo.git#111"
         assert!(
             err.is_err(),
             "list_workspace_git_diff_files must propagate git errors instead of returning 0 files"
+        );
+
+        assert_eq!(
+            strip_windows_verbatim_for_git(Path::new(r"\\?\C:\Users\demo\file.txt")),
+            Path::new(r"C:\Users\demo\file.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_for_git(Path::new(r"\\?\UNC\srv\share\file.txt")),
+            Path::new(r"\\srv\share\file.txt")
         );
     }
 
